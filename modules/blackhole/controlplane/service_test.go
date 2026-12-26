@@ -3,14 +3,14 @@ package blackhole
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
+	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 )
 
 type mockModuleHandle struct{}
@@ -31,6 +31,7 @@ func (m *mockBackend) Delete(name string) error {
 	return cpconfig.ErrNotFound
 }
 
+// newTestService starts with an empty store and a successful publisher.
 func newTestService(t *testing.T) *BlackholeService {
 	t.Helper()
 	return NewBlackholeService(&mockBackend{})
@@ -39,44 +40,45 @@ func newTestService(t *testing.T) *BlackholeService {
 // Test_BlackholeService_UpdateAndShow verifies that a created config is
 // visible to a later read under the same name.
 func Test_BlackholeService_UpdateAndShow(t *testing.T) {
-	svc := newTestService(t)
+	service := newTestService(t)
 
-	resp, err := svc.UpdateConfig(t.Context(), &blackholepb.UpdateConfigRequest{Name: "blackhole0"})
-	require.NotNil(t, resp)
+	update := fbtest.Receive(blackholefb.NewUpdateConfigRequest("blackhole0"))
+	response, err := service.UpdateConfig(t.Context(), update)
 	require.NoError(t, err)
+	require.NotNil(t, fbtest.Receive(response))
 
-	show, err := svc.ShowConfig(t.Context(), &blackholepb.ShowConfigRequest{Name: "blackhole0"})
-	require.NotNil(t, show)
+	show, err := service.ShowConfig(t.Context(), fbtest.Receive(blackholefb.NewShowConfigRequest("blackhole0")))
 	require.NoError(t, err)
-	require.Equal(t, "blackhole0", show.Name)
+	require.Equal(t, "blackhole0", string(fbtest.Receive(show).Name()))
 }
 
 // Test_BlackholeService_ListUpdateList verifies that listing reflects an
 // empty store, then the entry added by an update, in that order.
 func Test_BlackholeService_ListUpdateList(t *testing.T) {
-	svc := newTestService(t)
+	service := newTestService(t)
 	ctx := t.Context()
 
-	list, err := svc.ListConfigs(ctx, &blackholepb.ListConfigsRequest{})
-	require.NotNil(t, list)
+	request := fbtest.Receive(blackholefb.NewListConfigsRequest())
+	list, err := service.ListConfigs(ctx, request)
 	require.NoError(t, err)
-	assert.Empty(t, list.Configs)
+	require.Zero(t, fbtest.Receive(list).ConfigsLength())
 
-	_, err = svc.UpdateConfig(ctx, &blackholepb.UpdateConfigRequest{Name: "blackhole0"})
+	_, err = service.UpdateConfig(ctx, fbtest.Receive(blackholefb.NewUpdateConfigRequest("blackhole0")))
 	require.NoError(t, err)
 
-	list, err = svc.ListConfigs(ctx, &blackholepb.ListConfigsRequest{})
-	require.NotNil(t, list)
+	list, err = service.ListConfigs(ctx, request)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"blackhole0"}, list.Configs)
+	response := fbtest.Receive(list)
+	require.Equal(t, 1, response.ConfigsLength())
+	require.Equal(t, "blackhole0", string(response.Configs(0)))
 }
 
 // Test_BlackholeService_DeleteMissing verifies that deleting an absent config
 // returns NotFound without mutating the store.
 func Test_BlackholeService_DeleteMissing(t *testing.T) {
-	svc := newTestService(t)
+	service := newTestService(t)
 
-	resp, err := svc.DeleteConfig(t.Context(), &blackholepb.DeleteConfigRequest{Name: "absent"})
-	require.Nil(t, resp)
+	response, err := service.DeleteConfig(t.Context(), fbtest.Receive(blackholefb.NewDeleteConfigRequest("absent")))
+	require.Nil(t, response)
 	require.Equal(t, codes.NotFound, status.Code(err))
 }

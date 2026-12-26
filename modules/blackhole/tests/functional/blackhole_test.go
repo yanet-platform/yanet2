@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/xerror"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -21,7 +22,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	blackhole "github.com/yanet-platform/yanet2/modules/blackhole/controlplane"
-	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
+	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 )
 
 const (
@@ -158,7 +159,7 @@ func requireDrops(t *testing.T, h *nativetest.Dataplane, pkt gopacket.Packet) {
 func Test_Blackhole_DropsAllPackets(t *testing.T) {
 	h, agent := newBlackholeHarness(t, "port0")
 	service := newBlackholeService(h, agent)
-	_, err := service.UpdateConfig(t.Context(), &blackholepb.UpdateConfigRequest{Name: "test"})
+	_, err := service.UpdateConfig(t.Context(), fbtest.Receive(blackholefb.NewUpdateConfigRequest("test")))
 	require.NoError(t, err)
 	wirePipeline(t, h, agent, "port0", "test")
 
@@ -191,9 +192,8 @@ func Test_Blackhole_RefusesOverlongName(t *testing.T) {
 	allocator := &agent.Agent.BlockAllocator
 	free := shmalloc.FreeSize(allocator)
 
-	_, err := service.UpdateConfig(t.Context(), &blackholepb.UpdateConfigRequest{
-		Name: strings.Repeat("n", len(layout.CpModule{}.Name)),
-	})
+	name := strings.Repeat("n", len(layout.CpModule{}.Name))
+	_, err := service.UpdateConfig(t.Context(), fbtest.Receive(blackholefb.NewUpdateConfigRequest(name)))
 
 	require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
 	require.Equal(t, free, shmalloc.FreeSize(allocator), "the agent's free bytes")
@@ -208,7 +208,7 @@ func Test_Blackhole_RefusesOverlongName(t *testing.T) {
 func Test_Blackhole_FailedUpdateKeepsThePublishedConfig(t *testing.T) {
 	h, agent := newBlackholeHarness(t, "port0")
 	service := newBlackholeService(h, agent)
-	request := &blackholepb.UpdateConfigRequest{Name: "test"}
+	request := fbtest.Receive(blackholefb.NewUpdateConfigRequest("test"))
 	_, err := service.UpdateConfig(t.Context(), request)
 	require.NoError(t, err)
 	wirePipeline(t, h, agent, "port0", "test")
@@ -235,9 +235,9 @@ func Test_Blackhole_ReplaceAndDeleteWhileChained(t *testing.T) {
 	h, agent := newBlackholeHarness(t, "port0")
 	service := newBlackholeService(h, agent)
 	allocator := &agent.Agent.BlockAllocator
-	update := &blackholepb.UpdateConfigRequest{Name: "test"}
-	show := &blackholepb.ShowConfigRequest{Name: "test"}
-	remove := &blackholepb.DeleteConfigRequest{Name: "test"}
+	update := fbtest.Receive(blackholefb.NewUpdateConfigRequest("test"))
+	show := fbtest.Receive(blackholefb.NewShowConfigRequest("test"))
+	remove := fbtest.Receive(blackholefb.NewDeleteConfigRequest("test"))
 	_, err := service.UpdateConfig(t.Context(), update)
 	require.NoError(t, err)
 	device := wirePipeline(t, h, agent, "port0", "test")

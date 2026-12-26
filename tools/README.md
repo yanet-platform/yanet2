@@ -107,15 +107,18 @@ Replay reads the bindings from `instance.fb`, uploads the captured
 frames in order and sets the rate last. Recapture snapshots containing
 device or generator frame JSON files.
 
-ACL uses FlatBuffers. Verification compares its stored bytes exactly.
-Capture a new snapshot after upgrading the gateway and tools together.
-Older JSON rule files cannot be replayed as binary ACL configurations.
+ACL and Blackhole store the binary `ShowConfig` response. Replay checks
+the configuration name against the manifest and sends the captured bytes
+unchanged to `UpdateConfig`. Verification compares the bytes exactly.
+Recapture snapshots containing JSON files for either module after
+upgrading the gateway and tools together.
 
 A snapshot has this layout:
 
 ```
 instance.fb    devices.fb    services.fb  workers.fb  manifest.json
-configs/acl/<name>.fb               configs/<other module type>/<name>.json
+configs/acl/<name>.fb               configs/blackhole/<name>.fb
+configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb
 devices/vxlan/<name>.fb             devices/trafgen/<name>.fb

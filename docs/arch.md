@@ -167,6 +167,21 @@ until the tunnel is configured again. Recapture [snapshots](../tools/README.md)
 containing device or generator frame JSON files.
 Keep the previous clients, gateway and snapshots together for rollback.
 
+## Upgrading Blackhole clients
+
+Upgrade the control plane, gateway, generic operator, CLI and snapshot
+tools together. In client code, access policies and generic operator
+method paths, replace `modules.blackhole.controlplane.blackholepb.v1.BlackholeService`
+with `modules.blackhole.controlplane.blackholefb.v1.BlackholeService`.
+[All four methods](../modules/blackhole/controlplane/blackholefb/v1/blackhole.fbs)
+require `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. The generic operator includes the schema.
+
+Run `ync blackhole list` and `ync blackhole show --name <name>` to check
+the published configurations. Recapture [snapshots](../tools/README.md)
+that contain `configs/blackhole/*.json`. Keep the old snapshots with the
+matching binaries for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -174,6 +189,7 @@ before regenerating the clients. Otherwise, a local build can still compile
 code that imports the old client.
 
 ```sh
+rm -f common/commonpb/v1/target.pb.go
 rm -f controlplane/ynpb/v1/gateway.pb.go controlplane/ynpb/v1/gateway_grpc.pb.go
 rm -f controlplane/ynpb/v1/auth.pb.go controlplane/ynpb/v1/auth_grpc.pb.go
 rm -f controlplane/ynpb/v1/logging.pb.go controlplane/ynpb/v1/logging_grpc.pb.go
@@ -186,6 +202,8 @@ rm -f controlplane/ynpb/v1/device.pb.go controlplane/ynpb/v1/device_grpc.pb.go
 rm -f devices/plain/controlplane/plainpb/v1/plain.pb.go devices/plain/controlplane/plainpb/v1/plain_grpc.pb.go
 rm -f devices/vlan/controlplane/vlanpb/v1/vlan.pb.go devices/vlan/controlplane/vlanpb/v1/vlan_grpc.pb.go
 rm -f devices/vxlan/controlplane/vxlanpb/v1/vxlan.pb.go devices/vxlan/controlplane/vxlanpb/v1/vxlan_grpc.pb.go
+rm -f devices/trafgen/controlplane/trafgenpb/v1/trafgen.pb.go devices/trafgen/controlplane/trafgenpb/v1/trafgen_grpc.pb.go
+rm -f modules/blackhole/controlplane/blackholepb/v1/blackhole.pb.go modules/blackhole/controlplane/blackholepb/v1/blackhole_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```

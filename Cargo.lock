@@ -2642,7 +2642,7 @@ version = "0.8.0"
 dependencies = [
  "clap",
  "clap_complete",
- "prost",
+ "flatbuffers 26.12.11",
  "serde",
  "tonic",
  "yanet-cli",

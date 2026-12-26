@@ -1,9 +1,6 @@
-use blackholepb::{
-    DeleteConfigRequest, ListConfigsRequest, ShowConfigRequest, UpdateConfigRequest,
-    blackhole_service_client::BlackholeServiceClient, blackhole_service_server::SERVICE_NAME,
-};
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
+use flatbuffers::FlatBufferBuilder;
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
@@ -11,12 +8,17 @@ use ync::{
     completion, display,
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod blackholepb {
-    tonic::include_proto!("modules.blackhole.controlplane.blackholepb.v1");
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/blackhole_client.rs"));
 }
+
+use self::wire::{
+    blackhole_service_client::BlackholeServiceClient, blackhole_service_server::SERVICE_NAME,
+    modules::blackhole::controlplane::blackholefb::v_1 as fb,
+};
 
 /// Manages blackhole module configs.
 #[derive(Debug, Clone, Parser)]
@@ -98,18 +100,25 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
 
 type BlackholeService = Service<BlackholeServiceClient<LayeredChannel>>;
 
+fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
 async fn list_configs(service: &mut BlackholeService) -> Result<(), Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
 
+    let configs = response.root().configs().unwrap_or_default();
     output::data(
-        || &response.configs,
+        || configs,
         || {
             display::print_names_with_hint(
-                &response.configs,
+                configs.iter(),
                 format_args!("No blackhole configurations found."),
                 format_args!("create one with 'yanet-cli-blackhole update --name <name>'"),
             )
@@ -120,28 +129,37 @@ async fn list_configs(service: &mut BlackholeService) -> Result<(), Error> {
 }
 
 async fn show_config(service: &mut BlackholeService, cmd: ShowConfigCmd) -> Result<(), Error> {
-    let request = ShowConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::ShowConfigRequest::create(&mut builder, &fb::ShowConfigRequestArgs { name });
     let response = service
         .unary_with(
             "show",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("show", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.show_config(request).await,
         )
         .await?;
 
+    let response = response.root();
     output::data(
-        || &response,
-        || display::KeyValue::new().row("name", &response.name).print(),
+        || response,
+        || {
+            display::KeyValue::new()
+                .row("name", response.name().unwrap_or_default())
+                .print()
+        },
     );
 
     Ok(())
 }
 
 async fn update_config(service: &mut BlackholeService, cmd: UpdateConfigCmd) -> Result<(), Error> {
-    let request = UpdateConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::UpdateConfigRequest::create(&mut builder, &fb::UpdateConfigRequestArgs { name });
     service
-        .unary("update", request, async |client, request| {
+        .unary("update", FlatRequest::finish(builder, root), async |client, request| {
             client.update_config(request).await
         })
         .await?;
@@ -152,11 +170,13 @@ async fn update_config(service: &mut BlackholeService, cmd: UpdateConfigCmd) -> 
 }
 
 async fn delete_config(service: &mut BlackholeService, cmd: DeleteConfigCmd) -> Result<(), Error> {
-    let request = DeleteConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::DeleteConfigRequest::create(&mut builder, &fb::DeleteConfigRequestArgs { name });
     service
         .unary_with(
             "delete",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("delete", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.delete_config(request).await,
         )
@@ -169,6 +189,13 @@ async fn delete_config(service: &mut BlackholeService, cmd: DeleteConfigCmd) -> 
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        let response = client.list_configs(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
 }

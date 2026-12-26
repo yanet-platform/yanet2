@@ -16,6 +16,7 @@ import (
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
+	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -165,14 +166,17 @@ func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
 	}
 }
 
-// Test_FlatBuffers_FailedRead verifies that a wrong ACL response is recorded
+// Test_FlatBuffers_FailedRead verifies that misnamed responses are recorded
 // as missing while a later protobuf config is still captured.
 func Test_FlatBuffers_FailedRead(t *testing.T) {
 	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
-		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "acl", Name: "edge"}, {Type: "fwstate", Name: "fw"}},
+		CpConfigs: []*ynfb.CPConfigInfoT{
+			{Type: "acl", Name: "edge"}, {Type: "blackhole", Name: "drop"}, {Type: "fwstate", Name: "fw"},
+		},
 	}}
 	connection := dialFake(t, inspected, func(server *grpc.Server) {
 		aclfb.RegisterACLServiceServer(server, &binaryACL{data: aclImage("other", aclfb.ActionKindPass)})
+		blackholefb.RegisterBlackholeServiceServer(server, &binaryBlackhole{name: "other"})
 		fwstatepb.RegisterFWStateServiceServer(server, &snapshotFWState{})
 	})
 	directory := t.TempDir()
@@ -181,11 +185,86 @@ func Test_FlatBuffers_FailedRead(t *testing.T) {
 	err = yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{})
 	require.ErrorContains(t, err, "config acl/edge")
 	require.NoFileExists(t, filepath.Join(directory, "configs/acl/edge.fb"))
+	require.ErrorContains(t, err, "config blackhole/drop")
+	require.NoFileExists(t, filepath.Join(directory, "configs/blackhole/drop.fb"))
 	snapshot, err := yanetsnap.Load(directory)
 	require.NoError(t, err)
 	require.False(t, snapshot.Manifest.Complete)
-	require.Len(t, snapshot.Missed(), 1)
+	require.Len(t, snapshot.Missed(), 2)
 	require.NotNil(t, snapshot.ConfigResponse("fwstate", "fw"))
+}
+
+// binaryBlackhole serves a fixed name and records the updates sent on replay.
+type binaryBlackhole struct {
+	blackholefb.UnimplementedBlackholeServiceServer
+	name   string
+	writes chan *blackholefb.UpdateConfigRequest
+}
+
+func (m *binaryBlackhole) ShowConfig(
+	ctx context.Context, request *blackholefb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[blackholefb.ShowConfigResponse], error) {
+	builder := flatbuffers.NewBuilder(64)
+	response := blackholefb.ShowConfigResponseT{Name: m.name}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[blackholefb.ShowConfigResponse](builder), nil
+}
+
+func (m *binaryBlackhole) UpdateConfig(
+	ctx context.Context, request *blackholefb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[blackholefb.UpdateConfigResponse], error) {
+	m.writes <- request
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&blackholefb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[blackholefb.UpdateConfigResponse](builder), nil
+}
+
+// Test_FlatBuffers_Blackhole verifies that replay sends the captured bytes
+// unchanged and refuses a file that would configure another module.
+func Test_FlatBuffers_Blackhole(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "blackhole", Name: "drop"}},
+	}}
+	service := &binaryBlackhole{name: "drop", writes: make(chan *blackholefb.UpdateConfigRequest, 1)}
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		blackholefb.RegisterBlackholeServiceServer(server, service)
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	snapshot, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	path := filepath.Join(directory, "configs/blackhole/drop.fb")
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	for range 2 {
+		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
+		require.NoError(t, err)
+		require.Equal(t, 1, report.Applied)
+		require.Len(t, service.writes, 1)
+		request := <-service.writes
+		require.Equal(t, "drop", string(request.Name()))
+		require.Equal(t, stored, request.Table().Bytes)
+	}
+
+	builder := flatbuffers.NewBuilder(64)
+	other := blackholefb.ShowConfigResponseT{Name: "other"}
+	builder.Finish(other.Pack(builder))
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated response", stored[:len(stored)/2]},
+		{"different name", builder.FinishedBytes()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			snapshot, err := yanetsnap.Load(directory)
+			require.ErrorContains(t, err, "configs/blackhole/drop.fb")
+			require.Nil(t, snapshot)
+		})
+	}
 }
 
 // Test_FlatBuffers_PlainBindings verifies that the complete device read

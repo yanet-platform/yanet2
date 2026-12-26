@@ -14,7 +14,7 @@ import (
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
-	blackholepb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholepb/v1"
+	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	decappb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decappb/v1"
 	dscppb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscppb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
@@ -138,16 +138,11 @@ var moduleKinds = Modules{
 			return decappb.NewDecapServiceClient(connection).UpdateConfig(ctx, request)
 		},
 	),
-	"blackhole": showUpdate(
-		blackholepb.BlackholeService_ServiceDesc.ServiceName, orderBlackhole, "name",
-		func(name string) *blackholepb.ShowConfigRequest { return &blackholepb.ShowConfigRequest{Name: name} },
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *blackholepb.ShowConfigRequest) (*blackholepb.ShowConfigResponse, error) {
-			return blackholepb.NewBlackholeServiceClient(connection).ShowConfig(ctx, request)
-		},
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *blackholepb.UpdateConfigRequest) (*blackholepb.UpdateConfigResponse, error) {
-			return blackholepb.NewBlackholeServiceClient(connection).UpdateConfig(ctx, request)
-		},
-	),
+	"blackhole": {
+		Service:     blackholefb.BlackholeService_ServiceDesc.ServiceName,
+		Order:       orderBlackhole,
+		FlatBuffers: blackholeModule{},
+	},
 	"fwstate": showUpdate(
 		fwstatepb.FWStateService_ServiceDesc.ServiceName, orderFWState, "name",
 		func(name string) *fwstatepb.ShowConfigRequest { return &fwstatepb.ShowConfigRequest{Name: name} },
