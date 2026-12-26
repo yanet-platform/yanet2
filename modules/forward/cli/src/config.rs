@@ -1,127 +1,73 @@
-//! Rule documents for the CLI and generic operator.
+//! Build ordered rules directly in the request and print borrowed responses.
 
 use core::net::{Ipv4Addr, Ipv6Addr};
 
-use flatbuffers::{FlatBufferBuilder, WIPOffset};
+use flatbuffers::{FlatBufferBuilder, Push, Vector, WIPOffset};
 use netip::{Ipv4Network, Ipv6Network};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeStruct};
+use rules::{Config, Mode, Network, Rule, VlanRange};
+use serde::{Serialize, Serializer};
 use ync::rpc::FlatRequest;
 
 use crate::{fb, filter, net};
 
-fn null_as_default<'de, T, D>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+pub fn pack(config: &Config) -> FlatRequest<fb::UpdateConfigRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&config.name));
+    let mut devices = Vec::new();
+    let rules: Vec<_> = config
+        .rules
+        .iter()
+        .map(|rule| pack_rule(&mut builder, rule, &mut devices))
+        .collect();
+    let rules = Some(builder.create_vector(&rules));
+    let root = fb::UpdateConfigRequest::create(&mut builder, &fb::UpdateConfigRequestArgs { name, rules });
+    FlatRequest::finish(builder, root)
 }
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
-pub struct Config {
-    #[serde(deserialize_with = "null_as_default")]
-    pub name: String,
-    #[serde(deserialize_with = "null_as_default")]
-    rules: Vec<Rule>,
-}
-
-impl Config {
-    pub fn pack(&self) -> FlatRequest<fb::UpdateConfigRequest<'static>> {
-        let mut builder = FlatBufferBuilder::new();
-        let name = Some(builder.create_string(&self.name));
-        let mut devices = Vec::new();
-        let rules: Vec<_> = self
-            .rules
-            .iter()
-            .map(|rule| rule.pack(&mut builder, &mut devices))
-            .collect();
-        let rules = Some(builder.create_vector(&rules));
-        let root = fb::UpdateConfigRequest::create(&mut builder, &fb::UpdateConfigRequestArgs { name, rules });
-        FlatRequest::finish(builder, root)
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
-struct Rule {
-    action: Option<Action>,
-    #[serde(deserialize_with = "null_as_default")]
-    devices: Vec<Device>,
-    #[serde(deserialize_with = "null_as_default")]
-    vlan_ranges: Vec<filter::VlanRange>,
-    #[serde(deserialize_with = "null_as_default")]
-    sources4: Vec<net::IPv4Network>,
-    #[serde(deserialize_with = "null_as_default")]
-    sources6: Vec<net::IPv6Network>,
-    #[serde(deserialize_with = "null_as_default")]
-    destinations4: Vec<net::IPv4Network>,
-    #[serde(deserialize_with = "null_as_default")]
-    destinations6: Vec<net::IPv6Network>,
-}
-
-impl Rule {
-    fn pack<'a>(
-        &self,
-        builder: &mut FlatBufferBuilder<'a>,
-        devices: &mut Vec<WIPOffset<filter::Device<'a>>>,
-    ) -> WIPOffset<fb::Rule<'a>> {
-        let action = self.action.as_ref().map(|action| {
-            let args = fb::ActionArgs {
-                target: Some(builder.create_shared_string(&action.target)),
-                mode: action.mode,
-                counter: (!action.counter.is_empty()).then(|| builder.create_string(&action.counter)),
-            };
-            fb::Action::create(builder, &args)
-        });
-        devices.clear();
-        devices.extend(self.devices.iter().map(|device| {
-            let name = Some(builder.create_shared_string(&device.name));
-            filter::Device::create(builder, &filter::DeviceArgs { name })
-        }));
-        let args = fb::RuleArgs {
-            action,
-            devices: (!devices.is_empty()).then(|| builder.create_vector(devices)),
-            vlan_ranges: (!self.vlan_ranges.is_empty()).then(|| builder.create_vector(&self.vlan_ranges)),
-            sources4: (!self.sources4.is_empty()).then(|| builder.create_vector(&self.sources4)),
-            sources6: (!self.sources6.is_empty()).then(|| builder.create_vector(&self.sources6)),
-            destinations4: (!self.destinations4.is_empty()).then(|| builder.create_vector(&self.destinations4)),
-            destinations6: (!self.destinations6.is_empty()).then(|| builder.create_vector(&self.destinations6)),
+fn pack_rule<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    rule: &Rule,
+    devices: &mut Vec<WIPOffset<filter::Device<'a>>>,
+) -> WIPOffset<fb::Rule<'a>> {
+    let action = rule.action.as_ref().map(|action| {
+        let args = fb::ActionArgs {
+            target: Some(builder.create_shared_string(&action.target)),
+            mode: action.mode.into(),
+            counter: (!action.counter.is_empty()).then(|| builder.create_string(&action.counter)),
         };
-        fb::Rule::create(builder, &args)
-    }
+        fb::Action::create(builder, &args)
+    });
+    devices.clear();
+    devices.extend(rule.devices.iter().map(|device| {
+        let name = Some(builder.create_shared_string(&device.name));
+        filter::Device::create(builder, &filter::DeviceArgs { name })
+    }));
+    let args = fb::RuleArgs {
+        action,
+        devices: (!devices.is_empty()).then(|| builder.create_vector(devices)),
+        vlan_ranges: vector(builder, &rule.vlan_ranges),
+        sources4: vector(builder, &rule.sources4),
+        sources6: vector(builder, &rule.sources6),
+        destinations4: vector(builder, &rule.destinations4),
+        destinations6: vector(builder, &rule.destinations6),
+    };
+    fb::Rule::create(builder, &args)
 }
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
-struct Action {
-    #[serde(deserialize_with = "null_as_default")]
-    target: String,
-    #[serde(deserialize_with = "null_as_default")]
-    mode: fb::ForwardMode,
-    #[serde(deserialize_with = "null_as_default")]
-    counter: String,
+fn vector<'a, T, U>(builder: &mut FlatBufferBuilder<'a>, values: &[T]) -> Option<WIPOffset<Vector<'a, U>>>
+where
+    T: Copy,
+    U: From<T> + Push<Output = U>,
+{
+    (!values.is_empty()).then(|| builder.create_vector_from_iter(values.iter().copied().map(U::from)))
 }
 
-impl<'de> Deserialize<'de> for fb::ForwardMode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Mode {
-            Number(i32),
-            Name(String),
-        }
-        match Mode::deserialize(deserializer)? {
-            Mode::Number(value) if Self(value).variant_name().is_some() => Ok(Self(value)),
-            Mode::Number(value) => Err(de::Error::custom(format!("unknown mode {value}"))),
-            Mode::Name(name) => Self::ENUM_VALUES
-                .iter()
-                .copied()
-                .find(|mode| {
-                    mode.variant_name()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(&name))
-                })
-                .ok_or_else(|| de::Error::custom(format!("unknown mode {name:?}"))),
+impl From<Mode> for fb::ForwardMode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::None => Self::NONE,
+            Mode::In => Self::IN,
+            Mode::Out => Self::OUT,
         }
     }
 }
@@ -135,40 +81,18 @@ impl Serialize for fb::ForwardMode {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
-struct Device {
-    #[serde(deserialize_with = "null_as_default")]
-    name: String,
-}
-
-impl<'de> Deserialize<'de> for filter::VlanRange {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Range {
-            from: Option<u32>,
-            to: Option<u32>,
-        }
-        let range = Range::deserialize(deserializer)?;
-        Ok(Self::new(range.from.unwrap_or_default(), range.to.unwrap_or_default()))
+impl From<VlanRange> for filter::VlanRange {
+    fn from(range: VlanRange) -> Self {
+        Self::new(range.from, range.to)
     }
 }
 
-impl From<Ipv4Network> for net::IPv4Network {
-    fn from(network: Ipv4Network) -> Self {
+impl From<Network<Ipv4Network>> for net::IPv4Network {
+    fn from(Network(network): Network<Ipv4Network>) -> Self {
         Self::new(
             &net::IPv4Address::new(network.addr().to_bits()),
             &net::IPv4Address::new(network.mask().to_bits()),
         )
-    }
-}
-
-impl<'de> Deserialize<'de> for net::IPv4Network {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?
-            .parse::<Ipv4Network>()
-            .map(Self::from)
-            .map_err(de::Error::custom)
     }
 }
 
@@ -193,18 +117,9 @@ impl From<&net::IPv6Address> for Ipv6Addr {
     }
 }
 
-impl From<Ipv6Network> for net::IPv6Network {
-    fn from(network: Ipv6Network) -> Self {
+impl From<Network<Ipv6Network>> for net::IPv6Network {
+    fn from(Network(network): Network<Ipv6Network>) -> Self {
         Self::new(&network.addr().into(), &network.mask().into())
-    }
-}
-
-impl<'de> Deserialize<'de> for net::IPv6Network {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?
-            .parse::<Ipv6Network>()
-            .map(Self::from)
-            .map_err(de::Error::custom)
     }
 }
 
@@ -214,33 +129,8 @@ impl Serialize for net::IPv6Network {
     }
 }
 
-impl Serialize for fb::ShowConfigResponse<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut config = serializer.serialize_struct("ShowConfigResponse", 2)?;
-        config.serialize_field("name", self.name().unwrap_or_default())?;
-        config.serialize_field("rules", &self.rules().unwrap_or_default())?;
-        config.end()
-    }
-}
-
-impl Serialize for fb::Rule<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut rule = serializer.serialize_struct("Rule", 7)?;
-        rule.serialize_field("action", &self.action())?;
-        rule.serialize_field("devices", &self.devices().unwrap_or_default())?;
-        rule.serialize_field("vlan_ranges", &self.vlan_ranges().unwrap_or_default())?;
-        rule.serialize_field("sources4", &self.sources4().unwrap_or_default())?;
-        rule.serialize_field("sources6", &self.sources6().unwrap_or_default())?;
-        rule.serialize_field("destinations4", &self.destinations4().unwrap_or_default())?;
-        rule.serialize_field("destinations6", &self.destinations6().unwrap_or_default())?;
-        rule.end()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use core::assert_matches;
-
     use serde_json::json;
     use tonic::Request;
     use ync::rpc::Encode;
@@ -262,10 +152,11 @@ rules:
     destinations6: ["2001:db8:1::/48"]
   - action: {mode: 1}
   - action: {}
+  - {}
 "#,
         )
         .unwrap();
-        let bytes = FlatRequest::encode_request(Request::new(config.pack())).into_inner();
+        let bytes = FlatRequest::encode_request(Request::new(pack(&config))).into_inner();
         let shown = flatbuffers::root::<fb::ShowConfigResponse>(&bytes).unwrap();
         let yaml = serde_yaml::to_string(&shown).unwrap();
         assert_eq!(config, serde_yaml::from_str::<Config>(&yaml).unwrap());
@@ -273,39 +164,17 @@ rules:
         assert_eq!(json!("OUT"), value["rules"][0]["action"]["mode"]);
         assert_eq!(json!("IN"), value["rules"][1]["action"]["mode"]);
         assert_eq!(json!("NONE"), value["rules"][2]["action"]["mode"]);
-        assert_eq!(json!([]), value["rules"][1]["devices"]);
+        assert_eq!(json!("192.0.2.0/24"), value["rules"][0]["sources4"][0]);
+        assert_eq!(json!(["2001:db8:1::/48"]), value["rules"][0]["destinations6"]);
+        assert_eq!(Some(&json!(null)), value["rules"][3].get("action"));
+        assert_eq!(json!([]), value["rules"][3]["devices"]);
+        assert_eq!(json!([]), value["rules"][3]["vlan_ranges"]);
+        assert_eq!(json!([]), value["rules"][3]["sources4"]);
         assert_eq!(config, serde_json::from_value::<Config>(value).unwrap());
     }
 
     #[test]
-    fn test_undeclared_mode_is_visible_on_output_and_rejected_on_input() {
+    fn test_undeclared_mode_is_visible_on_output() {
         assert_eq!(json!(99), serde_json::to_value(fb::ForwardMode(99)).unwrap());
-        for value in ["BOGUS", "99", "-1", "4294967296"] {
-            let input = format!("mode: {value}");
-            assert_matches!(serde_yaml::from_str::<Action>(&input), Err(_));
-        }
-    }
-
-    #[test]
-    fn test_null_fields_default_and_unknown_keys_are_ignored() {
-        let config: Config = serde_yaml::from_str(
-            r#"
-name: null
-future: null
-rules:
-  - action: {target: null, mode: null, counter: null}
-    devices: [{name: null}]
-    vlan_ranges: [{from: null, to: null}]
-    sources4: null
-    srcs: [future]
-"#,
-        )
-        .unwrap();
-        let rule = &config.rules[0];
-        assert_eq!("", config.name);
-        assert_eq!(Some(Action::default()), rule.action);
-        assert_eq!(vec![Device::default()], rule.devices);
-        assert_eq!(vec![filter::VlanRange::new(0, 0)], rule.vlan_ranges);
-        assert!(rule.sources4.is_empty());
     }
 }

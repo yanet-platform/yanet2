@@ -107,9 +107,10 @@ Replay reads the bindings from `instance.fb`, uploads the captured
 frames in order and sets the rate last. Recapture snapshots containing
 device or generator frame JSON files.
 
-ACL, Blackhole and Forward store the binary `ShowConfig` response. Replay checks
-the configuration name against the manifest and sends the captured bytes
-unchanged to `UpdateConfig`. Verification compares the bytes exactly.
+ACL, Blackhole, Forward and Mirror store the binary `ShowConfig` response.
+Replay checks the configuration name against the manifest and sends
+the captured bytes unchanged to `UpdateConfig`. Verification compares
+the bytes exactly.
 Recapture snapshots containing JSON files for these modules after
 upgrading the gateway and tools together.
 
@@ -125,7 +126,7 @@ A snapshot has this layout:
 instance.fb    devices.fb    services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/blackhole/<name>.fb
 configs/decap/<name>.fb             configs/dscp/<name>.fb
-configs/forward/<name>.fb
+configs/forward/<name>.fb            configs/mirror/<name>.fb
 configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb

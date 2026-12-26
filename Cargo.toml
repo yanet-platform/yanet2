@@ -19,6 +19,7 @@ exclude = ["bindings/rust"]
 members = [
     "common/rust/commonfb",
     "common/rust/commonpb",
+    "common/rust/filter",
     "common/rust/filterpb",
     "cli/ync-build",
     "cli/rpc",
@@ -75,6 +76,7 @@ publish = false
 # uses it.
 [workspace.dependencies]
 commonpb = { path = "common/rust/commonpb", package = "yanet-commonpb" }
+rules = { path = "common/rust/filter", package = "yanet-filter" }
 filterpb = { path = "common/rust/filterpb", package = "yanet-filterpb" }
 ync = { path = "cli/core", package = "yanet-cli" }
 ync-build = { path = "cli/ync-build", package = "yanet-cli-build" }
@@ -164,4 +166,5 @@ yanet-cli-route-mpls = { opt-level = "s", codegen-units = 1 }
 yanet-cli-rpc = { opt-level = "s" }
 yanet-cli-unrdup = { opt-level = "s", codegen-units = 1 }
 yanet-commonpb = { opt-level = "s" }
+yanet-filter = { opt-level = "s" }
 yanet-filterpb = { opt-level = "s" }

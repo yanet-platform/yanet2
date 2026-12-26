@@ -2,25 +2,30 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use commonpb::serde_with;
-use mirrorpb::{
-    DeleteConfigRequest, ListConfigsRequest, ShowConfigRequest, UpdateConfigRequest,
-    mirror_service_client::MirrorServiceClient, mirror_service_server::SERVICE_NAME,
-};
-use serde::{Deserializer, Serializer};
+use flatbuffers::FlatBufferBuilder;
+use rules::Config;
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
     client::{self, LayeredChannel, Service},
     completion, display,
     errors::Error,
-    output, yaml,
+    output,
+    rpc::FlatRequest,
+    yaml,
 };
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod mirrorpb {
-    tonic::include_proto!("modules.mirror.controlplane.mirrorpb.v1");
+mod config;
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/mirror_client.rs"));
 }
+
+use self::wire::{
+    common::{commonfb::v_1 as net, filterfb::v_1 as filter},
+    mirror_service_client::MirrorServiceClient,
+    mirror_service_server::SERVICE_NAME,
+    modules::mirror::controlplane::mirrorfb::v_1 as fb,
+};
 
 /// Manages mirror module configs.
 #[derive(Debug, Clone, Parser)]
@@ -75,32 +80,17 @@ pub struct UpdateCmd {
     /// The name of the module config to operate on.
     #[arg(long = "name", short = 'n', add = ArgValueCandidates::new(config_candidates))]
     pub config: String,
-    /// Path to the module config file: the update request in YAML.
+    /// Path to the module configuration in YAML.
     ///
-    /// The file spells the wire request, exactly what the generic operator
-    /// pushes and what `show` prints: rules with an `action`, `devices` as
+    /// The file uses the document that `show` prints and the generic
+    /// operator reads. Each rule has an `action`, `devices` as
     /// named objects, family-typed `sources4/6` and `destinations4/6`
-    /// networks, a mode by its declared name in any case or by its number.
-    /// An undeclared mode number, which `show` still prints raw, is
-    /// refused. The `name` may be omitted, it is then taken from `--name`,
-    /// and a file naming another config is refused.
+    /// networks, a mode by its declared name or number. An undeclared mode
+    /// number, which `show` still prints raw, is refused. The `name` may
+    /// be omitted, it is then taken from `--name`, and a file naming
+    /// another config is refused.
     #[arg(value_name = "PATH")]
     pub file: PathBuf,
-}
-
-/// Serializes a mirror mode as its declared name, an undeclared number as
-/// the number itself, so one unknown mode cannot hide the rest of a config.
-fn serialize_mirror_mode<S: Serializer>(mode: &i32, serializer: S) -> Result<S::Ok, S::Error> {
-    serde_with::declared_name(mode, serializer, mirrorpb::MirrorMode::as_str_name)
-}
-
-/// Deserializes a mirror mode from its declared name or number, a null
-/// as NONE.
-///
-/// An undeclared value is refused here, because the service would
-/// silently coerce it to NONE rather than reject it.
-fn deserialize_mirror_mode<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
-    serde_with::from_declared_name(deserializer, mirrorpb::MirrorMode::from_str_name)
 }
 
 fn client(channel: LayeredChannel) -> MirrorServiceClient<LayeredChannel> {
@@ -113,28 +103,28 @@ fn client(channel: LayeredChannel) -> MirrorServiceClient<LayeredChannel> {
 type MirrorService = Service<MirrorServiceClient<LayeredChannel>>;
 
 async fn show_config(service: &mut MirrorService, cmd: ShowCmd) -> Result<(), Error> {
-    let request = ShowConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::ShowConfigRequest::create(&mut builder, &fb::ShowConfigRequestArgs { name });
     let response = service
         .unary_with(
             "show",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("show", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.show_config(request).await,
         )
         .await?;
 
+    let response = response.root();
     output::data(
-        || &response,
+        || response,
         || {
-            // The document is printed even without rules, so a
-            // redirected show yields a file update accepts, an
-            // undeclared mode number excepted.
             print!(
                 "{}",
                 serde_yaml::to_string(&response).expect("mirror config YAML serialization must not fail")
             );
 
-            if response.rules.is_empty() {
+            if response.rules().unwrap_or_default().is_empty() {
                 output::empty_with_hint(
                     format_args!("No mirror rules found for '{}'.", cmd.config_name),
                     format_args!("create one with 'yanet-cli-mirror update --name <name> <path>'"),
@@ -146,18 +136,25 @@ async fn show_config(service: &mut MirrorService, cmd: ShowCmd) -> Result<(), Er
     Ok(())
 }
 
+fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
 async fn list_configs(service: &mut MirrorService) -> Result<(), Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
 
+    let configs = response.root().configs().unwrap_or_default();
     output::data(
-        || &response.configs,
+        || configs,
         || {
             display::print_names_with_hint(
-                &response.configs,
+                configs.iter(),
                 format_args!("No mirror configurations found."),
                 format_args!("create one with 'yanet-cli-mirror update --name <name> <path>'"),
             )
@@ -168,11 +165,13 @@ async fn list_configs(service: &mut MirrorService) -> Result<(), Error> {
 }
 
 async fn delete_config(service: &mut MirrorService, cmd: DeleteCmd) -> Result<(), Error> {
-    let request = DeleteConfigRequest { name: cmd.config.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config));
+    let root = fb::DeleteConfigRequest::create(&mut builder, &fb::DeleteConfigRequestArgs { name });
     service
         .unary_with(
             "delete",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("delete", &format!("config '{}'", cmd.config)),
             async |client, request| client.delete_config(request).await,
         )
@@ -183,7 +182,11 @@ async fn delete_config(service: &mut MirrorService, cmd: DeleteCmd) -> Result<()
     Ok(())
 }
 
-async fn update_config(service: &mut MirrorService, cmd: UpdateCmd, request: UpdateConfigRequest) -> Result<(), Error> {
+async fn update_config(
+    service: &mut MirrorService,
+    cmd: UpdateCmd,
+    request: FlatRequest<fb::UpdateConfigRequest<'static>>,
+) -> Result<(), Error> {
     service
         .unary("update", request, async |client, request| {
             client.update_config(request).await
@@ -204,11 +207,11 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
     let update = match &cmd.mode {
         ModeCmd::Update(update) => {
             let endpoint = client::resolve_label(&cmd.globals.connection, action)?;
-            let mut request: UpdateConfigRequest = yaml::load_document(&update.file)
+            let mut request: Config = yaml::load_document(&update.file)
                 .map_err(|err| Error::invalid_argument("update", endpoint.clone(), err.to_string()))?;
             yaml::bind_name(&mut request.name, &update.config)
                 .map_err(|err| Error::invalid_argument("update", endpoint, err))?;
-            Some(request)
+            Some(config::pack(&request))
         }
         _ => None,
     };
@@ -232,75 +235,13 @@ fn main() -> std::process::ExitCode {
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        let response = client.list_configs(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
-}
-
-#[cfg(test)]
-mod test {
-    use commonpb::pb::{IPv4Network, IPv6Network};
-
-    use super::*;
-
-    #[test]
-    fn test_shown_config_round_trips_into_the_update_request() {
-        let shown = mirrorpb::ShowConfigResponse {
-            name: "mirror0".to_string(),
-            rules: vec![mirrorpb::Rule {
-                action: Some(mirrorpb::Action {
-                    target: "target-out".to_string(),
-                    mode: mirrorpb::MirrorMode::Out as i32,
-                    counter: "counter-out".to_string(),
-                }),
-                devices: vec![filterpb::pb::Device { name: "eth0".to_string() }],
-                vlan_ranges: vec![filterpb::pb::VlanRange { from: 10, to: 20 }],
-                sources4: vec!["10.0.0.0/8".parse::<IPv4Network>().unwrap()],
-                // The mask hole sits exactly at the /64 boundary, which the
-                // filter compiler accepts.
-                sources6: vec!["2001:db8::/ffff:ffff:ffff:0:ffff::".parse::<IPv6Network>().unwrap()],
-                destinations4: vec![],
-                destinations6: vec![],
-            }],
-        };
-
-        let yaml = serde_yaml::to_string(&shown).expect("shown config must serialize");
-        let parsed: UpdateConfigRequest = serde_yaml::from_str(&yaml).expect("shown config must parse back");
-
-        assert_eq!(shown.name, parsed.name);
-        assert_eq!(shown.rules, parsed.rules);
-    }
-
-    #[test]
-    fn test_null_fields_read_as_zero_values() {
-        let yaml = "name: mirror0\nrules:\n  - action:\n      target: t\n      mode: OUT\n      counter: c\n    devices: null\n    sources4: null\n";
-
-        let request: UpdateConfigRequest = serde_yaml::from_str(yaml).expect("null fields must load");
-
-        assert_eq!(1, request.rules.len());
-        assert!(request.rules[0].devices.is_empty());
-        assert!(request.rules[0].sources4.is_empty());
-    }
-
-    #[test]
-    fn test_mode_accepts_the_legacy_pascal_case_spelling() {
-        let action: mirrorpb::Action = serde_yaml::from_str("mode: Out\n").expect("a legacy spelling must parse");
-
-        assert_eq!(mirrorpb::MirrorMode::Out as i32, action.mode);
-    }
-
-    #[test]
-    fn test_an_undeclared_mode_is_shown_but_refused_by_update() {
-        let action = mirrorpb::Action {
-            target: "t".to_string(),
-            mode: 99,
-            counter: String::new(),
-        };
-
-        assert!(
-            serde_yaml::to_string(&action)
-                .expect("must serialize")
-                .contains("mode: 99")
-        );
-        assert!(serde_yaml::from_str::<mirrorpb::Action>("mode: 99\n").is_err());
-    }
 }

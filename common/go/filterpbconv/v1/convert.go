@@ -15,18 +15,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/filter"
 )
 
-// ToDevices converts protobuf Device messages to filter Devices.
-func ToDevices(pb []*filterpb.Device) (filter.Devices, error) {
-	out := make(filter.Devices, len(pb))
-	for idx := range pb {
-		out[idx] = filter.Device{
-			Name: pb[idx].Name,
-		}
-	}
-
-	return out, nil
-}
-
 // ToNet4sFromNetworks converts family-typed IPv4 network messages to
 // contiguous IPv4 filter networks, enforcing the compiler's mask class.
 func ToNet4sFromNetworks(pb []*commonpb.IPv4Network) ([]xnetip.Contiguous[xnetip.Network4], error) {
@@ -138,35 +126,6 @@ func ToProtoRanges(pb []*filterpb.ProtoRange) (filter.ProtoRanges, error) {
 		}
 
 		out[idx] = filter.ProtoRange{
-			From: uint16(pb[idx].From),
-			To:   uint16(pb[idx].To),
-		}
-	}
-
-	return out, nil
-}
-
-// ToVlanRanges converts protobuf VlanRange messages to filter VlanRanges.
-func ToVlanRanges(pb []*filterpb.VlanRange) (filter.VlanRanges, error) {
-	out := make(filter.VlanRanges, len(pb))
-
-	for idx := range pb {
-		if pb[idx].From > 4095 {
-			return nil, status.Errorf(
-				codes.InvalidArgument,
-				"VLAN 'from' value %d exceeds maximum 4095",
-				pb[idx].From,
-			)
-		}
-		if pb[idx].To > 4095 {
-			return nil, status.Errorf(
-				codes.InvalidArgument,
-				"VLAN 'to' value %d exceeds maximum 4095",
-				pb[idx].To,
-			)
-		}
-
-		out[idx] = filter.VlanRange{
 			From: uint16(pb[idx].From),
 			To:   uint16(pb[idx].To),
 		}

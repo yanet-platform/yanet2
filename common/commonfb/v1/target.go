@@ -8,6 +8,7 @@ import (
 
 // Native names include the terminating NUL.
 const (
+	MaxCounterNameLen  = 128
 	MaxDeviceNameLen   = 80
 	MaxFunctionNameLen = 80
 	MaxPipelineNameLen = 80

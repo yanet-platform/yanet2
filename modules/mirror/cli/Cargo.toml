@@ -10,14 +10,17 @@ workspace = true
 
 [dependencies]
 ync.workspace = true
-commonpb.workspace = true
-filterpb.workspace = true
+netip.workspace = true
+rules.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
-prost.workspace = true
-serde = { workspace = true, features = ["derive"] }
+flatbuffers = { workspace = true, features = ["serialize"] }
+serde.workspace = true
 tonic.workspace = true
 serde_yaml.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [build-dependencies]
 ync-build.workspace = true

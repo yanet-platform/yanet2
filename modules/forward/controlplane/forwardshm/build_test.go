@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
@@ -29,7 +30,7 @@ import (
 // Test_ForwardRule_WireLimits verifies that the accepted names and modes
 // fit the representation used by the native builder.
 func Test_ForwardRule_WireLimits(t *testing.T) {
-	require.Equal(t, len(layout.Counter{}.Name), forwardfb.MaxCounterNameLen)
+	require.Equal(t, len(layout.Counter{}.Name), commonfb.MaxCounterNameLen)
 	require.Equal(t, forwardshm.ModeNone, forwardshm.ForwardMode(forwardfb.ForwardModeNONE))
 	require.Equal(t, forwardshm.ModeIn, forwardshm.ForwardMode(forwardfb.ForwardModeIN))
 	require.Equal(t, forwardshm.ModeOut, forwardshm.ForwardMode(forwardfb.ForwardModeOUT))

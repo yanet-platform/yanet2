@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use flatbuffers::FlatBufferBuilder;
+use rules::Config;
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
@@ -19,14 +20,11 @@ mod wire {
     include!(concat!(env!("OUT_DIR"), "/forward_client.rs"));
 }
 
-use self::{
-    config::Config,
-    wire::{
-        common::{commonfb::v_1 as net, filterfb::v_1 as filter},
-        forward_service_client::ForwardServiceClient,
-        forward_service_server::SERVICE_NAME,
-        modules::forward::controlplane::forwardfb::v_1 as fb,
-    },
+use self::wire::{
+    common::{commonfb::v_1 as net, filterfb::v_1 as filter},
+    forward_service_client::ForwardServiceClient,
+    forward_service_server::SERVICE_NAME,
+    modules::forward::controlplane::forwardfb::v_1 as fb,
 };
 
 /// Manages forward module configs.
@@ -216,7 +214,7 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
                 .map_err(|err| Error::invalid_argument("update", endpoint.clone(), err.to_string()))?;
             yaml::bind_name(&mut request.name, &update.config)
                 .map_err(|err| Error::invalid_argument("update", endpoint, err))?;
-            Some(request.pack())
+            Some(config::pack(&request))
         }
         _ => None,
     };

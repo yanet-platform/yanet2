@@ -20,7 +20,7 @@ import (
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
-	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
+	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
@@ -83,16 +83,11 @@ var moduleKinds = Modules{
 		Order:       orderForward,
 		FlatBuffers: forwardModule{},
 	},
-	"mirror": showUpdate(
-		mirrorpb.MirrorService_ServiceDesc.ServiceName, orderMirror, "name",
-		func(name string) *mirrorpb.ShowConfigRequest { return &mirrorpb.ShowConfigRequest{Name: name} },
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *mirrorpb.ShowConfigRequest) (*mirrorpb.ShowConfigResponse, error) {
-			return mirrorpb.NewMirrorServiceClient(connection).ShowConfig(ctx, request)
-		},
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *mirrorpb.UpdateConfigRequest) (*mirrorpb.UpdateConfigResponse, error) {
-			return mirrorpb.NewMirrorServiceClient(connection).UpdateConfig(ctx, request)
-		},
-	),
+	"mirror": {
+		Service:     mirrorfb.MirrorService_ServiceDesc.ServiceName,
+		Order:       orderMirror,
+		FlatBuffers: mirrorModule{},
+	},
 	"nat64": showUpdate(
 		nat64pb.NAT64Service_ServiceDesc.ServiceName, orderNAT64, "name",
 		func(name string) *nat64pb.ShowConfigRequest { return &nat64pb.ShowConfigRequest{Name: name} },

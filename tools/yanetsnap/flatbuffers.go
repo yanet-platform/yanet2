@@ -18,6 +18,7 @@ import (
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
+	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 )
 
 // FlatBuffersModule captures a verified response and decodes a file into
@@ -162,6 +163,47 @@ func (m forwardConfig) Restore(ctx context.Context, connection grpc.ClientConnIn
 
 func (m forwardConfig) Equal(other BinaryConfig) bool {
 	config, ok := other.(forwardConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+type mirrorModule struct{}
+
+func (m mirrorModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := mirrorfb.NewMirrorServiceClient(connection).ShowConfig(ctx, mirrorfb.NewShowConfigRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	if string(response.Name()) != name {
+		return nil, fmt.Errorf("received mirror %q, expected %q", response.Name(), name)
+	}
+	return response.Table().Bytes, nil
+}
+
+func (m mirrorModule) Load(name string, data []byte) (BinaryConfig, error) {
+	var request mirrorfb.UpdateConfigRequest
+	if !request.InitFlatBuffer(data) {
+		return nil, fmt.Errorf("invalid mirror FlatBuffer")
+	}
+	if err := request.Validate(); err != nil {
+		return nil, err
+	}
+	if string(request.Name()) != name {
+		return nil, fmt.Errorf("file contains mirror %q, expected %q", request.Name(), name)
+	}
+	return mirrorConfig(data), nil
+}
+
+type mirrorConfig []byte
+
+func (m mirrorConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := mirrorfb.NewMirrorServiceClient(connection).UpdateConfig(
+		ctx, xgrpc.WrapFlatBuffer[mirrorfb.UpdateConfigRequest](m),
+	)
+	return err
+}
+
+func (m mirrorConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(mirrorConfig)
 	return ok && bytes.Equal(m, config)
 }
 

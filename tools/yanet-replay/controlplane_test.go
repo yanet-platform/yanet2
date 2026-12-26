@@ -44,7 +44,7 @@ import (
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane"
-	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
+	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane"
 	nat64pb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64pb/v1"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
@@ -188,8 +188,8 @@ var moduleBuilders = map[string]moduleBuilder{
 	"mirror": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := mirror.NewMirrorService(mirror.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("mirror",
-			registration{mirrorpb.MirrorService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				mirrorpb.RegisterMirrorServiceServer(server, service)
+			registration{mirrorfb.MirrorService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				mirrorfb.RegisterMirrorServiceServer(server, service)
 			}},
 		)
 	},
