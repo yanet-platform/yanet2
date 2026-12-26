@@ -16,25 +16,22 @@ export const DeviceWall: React.FC<DeviceWallProps> = ({
     rateCounters,
     absoluteCounters,
 }) => {
-    const devices = instance.devices ?? [];
-
     const rxTrend = useDeviceTrendSeries(rateCounters, 'inputRx');
-
-    const phyCount = useMemo(
-        () => devices.filter((d) => d.type === 'plain').length,
-        [devices],
-    );
-    const vlanCount = useMemo(
-        () => devices.filter((d) => d.type !== 'plain').length,
-        [devices],
-    );
+    const phyCount = useMemo(() => {
+        let count = 0;
+        for (let idx = 0; idx < instance.devicesLength(); idx++) {
+            if (instance.devices(idx)!.type() === 'plain') count++;
+        }
+        return count;
+    }, [instance]);
+    const vlanCount = instance.devicesLength() - phyCount;
 
     return (
         <div id="iv-section-devices" className="iv-device-wall">
             <div className="iv-device-wall__header">
                 <span className="iv-label">
                     DEVICES{' '}
-                    <span className="iv-label__count">{devices.length}</span>
+                    <span className="iv-label__count">{instance.devicesLength()}</span>
                     <span className="iv-label__plain"> ◼ plain ·</span>
                     <span className="iv-label__vlan"> ◆ vlan</span>
                 </span>
@@ -43,8 +40,9 @@ export const DeviceWall: React.FC<DeviceWallProps> = ({
                 </span>
             </div>
             <div className="iv-device-wall__grid iv-scroll">
-                {devices.map((device, idx) => {
-                    const name = device.name ?? `device-${idx}`;
+                {Array.from({ length: instance.devicesLength() }, (_, idx) => {
+                    const device = instance.devices(idx)!;
+                    const name = device.name() ?? `device-${idx}`;
                     return (
                         <DeviceTile
                             key={name}

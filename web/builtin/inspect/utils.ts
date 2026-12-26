@@ -1,4 +1,4 @@
-import type { AgentInfo, InstanceInfo } from '@yanet/core/api/inspect';
+import type { InstanceInfo } from '@yanet/core/api/inspect';
 
 /** Per-module deep-link route. Modules without a dedicated page are absent. */
 export const MODULE_ROUTES: Record<string, string> = {
@@ -33,59 +33,24 @@ export const getModuleDescription = (name: string): string => (
     MODULE_DESCRIPTIONS[normalizeModuleName(name)] ?? ''
 );
 
-/**
- * Count how many dataplane modules are actively used by at least one
- * config or pipeline function chain.
- */
-export const computeModulesInUse = (instance: InstanceInfo): number => {
-    const configs = instance.cp_configs ?? [];
-    const pipelines = instance.pipelines ?? [];
-    const functions = instance.functions ?? [];
-    const modules = instance.dp_modules ?? [];
-
-    const used = new Set<string>();
-    for (const cfg of configs) {
-        const t = cfg.type?.toLowerCase();
-        if (t) used.add(t);
-    }
-    const funcByName = new Map(functions.map((f) => [f.name ?? '', f]));
-    for (const pipe of pipelines) {
-        for (const fname of pipe.functions ?? []) {
-            const fn = funcByName.get(fname);
-            for (const ch of fn?.chains ?? []) {
-                for (const m of ch.modules ?? []) {
-                    const t = m.type?.toLowerCase();
-                    if (t) used.add(t);
-                }
-            }
-        }
-    }
-    let count = 0;
-    for (const m of modules) {
-        const t = m.name?.toLowerCase() ?? '';
-        if (used.has(t)) count += 1;
-    }
-    return count;
-};
-
 export type AgentKind = 'module' | 'system' | 'meta';
 
 /** Aggregated memory and generation metrics for one named agent. */
 export interface AgentUsage {
     name: string;
     kind: AgentKind;
-    used: number;
-    limit: number;
-    free: number;
+    used: bigint;
+    limit: bigint;
+    free: bigint;
     pct: number;
-    gen: number;
+    gen: bigint;
     instances: number;
 }
 
 /** Instance-level memory totals derived from all agent usages. */
 export interface MemoryTotals {
-    memUsed: number;
-    memLimit: number;
+    memUsed: bigint;
+    memLimit: bigint;
     agents: number;
     agentsActive: number;
     hot: AgentUsage | null;
@@ -135,23 +100,23 @@ export const getModuleCardAgentUsage = (
 };
 
 /**
- * Classify and aggregate per-agent memory metrics from instance.agents.
+ * Classify and aggregate per-agent memory metrics.
  *
  * Classification priority: meta (function/pipeline) > module (dp_module name
  * match) > system (everything else — plain, vlan, and any future device-type
  * agents regardless of whether devices of that type are present).
  */
 export const computeAgentUsage = (instance: InstanceInfo): Map<string, AgentUsage> => {
-    const moduleNameByKey = new Map(
-        (instance.dp_modules ?? [])
-            .map((m) => m.name ?? '')
-            .filter(Boolean)
-            .map((name) => [normalizeModuleName(name), name]),
-    );
+    const moduleNameByKey = new Map<string, string>();
+    for (let idx = 0; idx < instance.dpModulesLength(); idx++) {
+        const name = instance.dpModules(idx)!.name();
+        if (name) moduleNameByKey.set(normalizeModuleName(name), name);
+    }
 
     const result = new Map<string, AgentUsage>();
-    for (const agent of (instance.agents ?? []) as AgentInfo[]) {
-        const name = agent.name ?? '';
+    for (let idx = 0; idx < instance.agentsLength(); idx++) {
+        const agent = instance.agents(idx)!;
+        const name = agent.name() ?? '';
         const moduleName = moduleNameByKey.get(normalizeModuleName(name));
         const resultName = moduleName ?? name;
         let kind: AgentKind;
@@ -163,33 +128,28 @@ export const computeAgentUsage = (instance: InstanceInfo): Map<string, AgentUsag
             kind = 'system';
         }
 
-        let limit = 0;
-        let free = 0;
-        let maxGen = 0;
-        const instanceList = agent.instances ?? [];
-        for (const inst of instanceList) {
-            limit += Number(inst.memory_limit ?? 0);
-            free += Number(inst.free_bytes ?? 0);
-            const g = Number(inst.generation ?? 0);
-            if (g > maxGen) maxGen = g;
-        }
-        const used = Math.max(0, limit - free);
-
         const prev = result.get(resultName);
+        let limit = 0n;
+        let free = 0n;
+        let gen = prev?.gen ?? 0n;
+        for (let attachment = 0; attachment < agent.instancesLength(); attachment++) {
+            const inst = agent.instances(attachment)!;
+            limit += inst.memoryLimit();
+            free += inst.freeBytes();
+            if (inst.generation() > gen) gen = inst.generation();
+        }
+        const used = (prev?.used ?? 0n) + (limit > free ? limit - free : 0n);
+        limit += prev?.limit ?? 0n;
         result.set(resultName, {
             name: resultName,
             kind,
-            used: (prev?.used ?? 0) + used,
-            limit: (prev?.limit ?? 0) + limit,
-            free: (prev?.free ?? 0) + free,
-            pct: 0,
-            gen: Math.max(prev?.gen ?? 0, maxGen),
-            instances: (prev?.instances ?? 0) + instanceList.length,
+            used,
+            limit,
+            free: (prev?.free ?? 0n) + free,
+            pct: limit > 0n ? Number(used) / Number(limit) : 0,
+            gen,
+            instances: (prev?.instances ?? 0) + agent.instancesLength(),
         });
-        const current = result.get(resultName);
-        if (current) {
-            current.pct = current.limit > 0 ? current.used / current.limit : 0;
-        }
     }
     return result;
 };
@@ -198,8 +158,8 @@ export const computeAgentUsage = (instance: InstanceInfo): Map<string, AgentUsag
  * Compute instance-level memory totals from a pre-built agent usage map.
  */
 export const computeMemoryTotals = (usage: Map<string, AgentUsage>): MemoryTotals => {
-    let memUsed = 0;
-    let memLimit = 0;
+    let memUsed = 0n;
+    let memLimit = 0n;
     let agents = 0;
     let agentsActive = 0;
     let hot: AgentUsage | null = null;
@@ -218,31 +178,31 @@ export const computeMemoryTotals = (usage: Map<string, AgentUsage>): MemoryTotal
     return { memUsed, memLimit, agents, agentsActive, hot };
 };
 
-/**
- * Return a map of module name -> number of pipelines that use that module
- * (via any function chain).
- */
+/** Each pipeline counts once per module, even when several chains reference it. */
 export const computeModulePipelineUsage = (instance: InstanceInfo): Map<string, number> => {
-    const pipelines = instance.pipelines ?? [];
-    const functions = instance.functions ?? [];
-
-    const result = new Map<string, number>();
-    const funcByName = new Map(functions.map((f) => [f.name ?? '', f]));
-
-    for (const pipe of pipelines) {
-        const seen = new Set<string>();
-        for (const fname of pipe.functions ?? []) {
-            const fn = funcByName.get(fname);
-            for (const ch of fn?.chains ?? []) {
-                for (const m of ch.modules ?? []) {
-                    const t = m.type?.toLowerCase();
-                    if (t && !seen.has(t)) {
-                        seen.add(t);
-                        result.set(t, (result.get(t) ?? 0) + 1);
-                    }
-                }
+    const modulesByFunction = new Map<string, Set<string>>();
+    for (let idx = 0; idx < instance.functionsLength(); idx++) {
+        const fn = instance.functions(idx)!;
+        const types = new Set<string>();
+        for (let chainIdx = 0; chainIdx < fn.chainsLength(); chainIdx++) {
+            const chain = fn.chains(chainIdx)!;
+            for (let moduleIdx = 0; moduleIdx < chain.modulesLength(); moduleIdx++) {
+                const type = chain.modules(moduleIdx)!.type();
+                if (type) types.add(normalizeModuleName(type));
             }
         }
+        modulesByFunction.set(fn.name() ?? '', types);
+    }
+
+    const result = new Map<string, number>();
+    for (let idx = 0; idx < instance.pipelinesLength(); idx++) {
+        const pipeline = instance.pipelines(idx)!;
+        const seen = new Set<string>();
+        for (let fn = 0; fn < pipeline.functionsLength(); fn++) {
+            const types = modulesByFunction.get(pipeline.functions(fn));
+            types?.forEach(type => seen.add(type));
+        }
+        for (const type of seen) result.set(type, (result.get(type) ?? 0) + 1);
     }
     return result;
 };

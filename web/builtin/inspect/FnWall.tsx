@@ -5,59 +5,47 @@ import { FunctionTile } from './FunctionTile';
 
 export interface FnWallProps {
     instance: InstanceInfo;
+    deviceNames: string[];
+    pipelineNames: string[];
 }
 
 /** 4-column grid of function tiles with traffic rates. */
-export const FnWall: React.FC<FnWallProps> = ({ instance }) => {
-    const devices = instance.devices ?? [];
-    const pipelines = instance.pipelines ?? [];
-    const functions = instance.functions ?? [];
-
-    const deviceNames = useMemo(
-        () => devices.map((d, idx) => d.name ?? `device-${idx}`),
-        [devices],
-    );
-    const pipelineNames = useMemo(
-        () => pipelines.map((p) => p.name ?? ''),
-        [pipelines],
-    );
-    const functionNames = useMemo(
-        () => functions.map((f) => f.name ?? ''),
-        [functions],
-    );
+export const FnWall: React.FC<FnWallProps> = ({ instance, deviceNames, pipelineNames }) => {
+    const functionNames = useMemo(() => Array.from(
+        { length: instance.functionsLength() },
+        (_, idx) => instance.functions(idx)!.name() ?? `fn-${idx}`,
+    ), [instance]);
 
     const { rates, series } = useFunctionCounters(
         deviceNames,
         pipelineNames,
         functionNames,
-        devices.length > 0 && pipelines.length > 0 && functions.length > 0,
+        deviceNames.length > 0 && pipelineNames.length > 0 && functionNames.length > 0,
     );
 
     const activeCount = useMemo(() => {
         let count = 0;
-        for (const f of functions) {
-            const name = f.name ?? '';
+        for (const name of functionNames) {
             if ((rates.get(name)?.pps ?? 0) > 0) count += 1;
         }
         return count;
-    }, [functions, rates]);
+    }, [functionNames, rates]);
 
-    const idleCount = functions.length - activeCount;
+    const idleCount = functionNames.length - activeCount;
 
     return (
         <div id="iv-section-functions" className="iv-fn-wall">
             <div className="iv-fn-wall__header iv-label">
                 <span>
                     FUNCTIONS{' '}
-                    <span className="iv-label__count">{functions.length}</span>
+                    <span className="iv-label__count">{functionNames.length}</span>
                     <span className="iv-label__sub">
                         {' '}{activeCount} active · {idleCount} idle
                     </span>
                 </span>
             </div>
             <div className="iv-fn-wall__grid iv-scroll">
-                {functions.map((f, idx) => {
-                    const name = f.name ?? `fn-${idx}`;
+                {functionNames.map((name) => {
                     const rate = rates.get(name);
                     const pps = rate?.pps ?? 0;
                     const trend = series.get(name) ?? [];

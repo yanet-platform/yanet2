@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"sort"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
@@ -192,17 +194,18 @@ func (m *Snapshot) restoreConfigs(
 		modules = moduleKinds
 	}
 	captured := indexConfigs(m)
-	configs := slices.Clone(m.Instance.GetCpConfigs())
+	configs := slices.Collect(m.Instance.AllCpConfigs())
 	sort.SliceStable(configs, func(left, right int) bool {
-		first, second := configs[left].GetType(), configs[right].GetType()
+		first, second := string(configs[left].Type()), string(configs[right].Type())
 		if leftOrder, rightOrder := modules[first].Order, modules[second].Order; leftOrder != rightOrder {
 			return leftOrder < rightOrder
 		}
 		return first < second
 	})
 	for _, published := range configs {
-		object := published.GetType() + "/" + published.GetName()
-		if options.ConfigTypes != nil && !options.ConfigTypes[published.GetType()] {
+		moduleType, name := string(published.Type()), string(published.Name())
+		object := moduleType + "/" + name
+		if options.ConfigTypes != nil && !options.ConfigTypes[moduleType] {
 			progress("skipped config " + object)
 			continue
 		}
@@ -211,10 +214,10 @@ func (m *Snapshot) restoreConfigs(
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("config %s: the capture holds no configuration", object))
 			continue
 		}
-		kind := modules[published.GetType()]
+		kind := modules[moduleType]
 		if config.Binary == nil && (kind.NewWrite == nil || kind.Write == nil) {
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf(
-				"config %s: this tool replays no configuration of module type %q", object, published.GetType(),
+				"config %s: this tool replays no configuration of module type %q", object, moduleType,
 			))
 			continue
 		}
@@ -222,7 +225,7 @@ func (m *Snapshot) restoreConfigs(
 			if config.Binary != nil {
 				return config.Binary.Restore(ctx, connection)
 			}
-			request, err := WriteRequest(config.Response, kind.NewWrite(), kind.NameField, published.GetName())
+			request, err := WriteRequest(config.Response, kind.NewWrite(), kind.NameField, name)
 			if err != nil {
 				return err
 			}
@@ -249,12 +252,12 @@ func (m *Snapshot) restoreDevices(
 	report *RestoreReport,
 	progress func(string),
 ) error {
-	infos := slices.Clone(m.Instance.GetDevices())
+	infos := slices.Collect(m.Instance.AllDevices())
 	sort.SliceStable(infos, func(left, right int) bool {
-		return infos[left].GetIndex() < infos[right].GetIndex()
+		return infos[left].Index() < infos[right].Index()
 	})
 	for _, info := range infos {
-		deviceType, name := info.GetType(), info.GetName()
+		deviceType, name := string(info.Type()), string(info.Name())
 		object := deviceType + "/" + name
 		if options.DeviceTypes != nil && !options.DeviceTypes[deviceType] {
 			progress("skipped device " + object)
@@ -314,8 +317,8 @@ func (m *Snapshot) restoreDevices(
 // The pipeline bindings come from the read of the device type wherever it
 // returns them; a type whose read leaves them out, such as the traffic
 // generator, takes them from the instance description.
-func (m *Snapshot) deviceRequest(info *ynpb.DeviceInfo, config, request proto.Message) (proto.Message, error) {
-	name := info.GetName()
+func (m *Snapshot) deviceRequest(info ynfb.DeviceInfo, config, request proto.Message) (proto.Message, error) {
+	name := string(info.Name())
 	request, err := WriteRequest(config, request, "name", name)
 	if err != nil {
 		return nil, err
@@ -421,19 +424,19 @@ func fail(report *RestoreReport, progress func(string), section, object string, 
 
 // deviceBindings is the pipeline bindings of a device as the instance
 // description lists them.
-func deviceBindings(info *ynpb.DeviceInfo) *commonpb.Device {
-	convert := func(pipelines []*ynpb.DevicePipelineInfo) []*commonpb.DevicePipeline {
-		converted := make([]*commonpb.DevicePipeline, 0, len(pipelines))
-		for _, pipeline := range pipelines {
+func deviceBindings(info ynfb.DeviceInfo) *commonpb.Device {
+	convert := func(pipelines iter.Seq[ynfb.DevicePipelineInfo]) []*commonpb.DevicePipeline {
+		var converted []*commonpb.DevicePipeline
+		for pipeline := range pipelines {
 			converted = append(converted, &commonpb.DevicePipeline{
-				Name:   pipeline.GetName(),
-				Weight: pipeline.GetWeight(),
+				Name:   string(pipeline.Name()),
+				Weight: pipeline.Weight(),
 			})
 		}
 		return converted
 	}
 	return &commonpb.Device{
-		Input:  convert(info.GetInputPipelines()),
-		Output: convert(info.GetOutputPipelines()),
+		Input:  convert(info.AllInputPipelines()),
+		Output: convert(info.AllOutputPipelines()),
 	}
 }

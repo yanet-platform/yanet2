@@ -1,0 +1,119 @@
+namespace controlplane.ynfb.v1;
+
+rpc_service InspectService {
+  /// Snapshot the configuration and memory of one dataplane instance.
+  Inspect(InspectRequest):InspectResponse;
+}
+
+table InspectRequest {}
+
+table InspectResponse {
+  instance_info:InstanceInfo;
+}
+
+table InstanceInfo {
+  instance_idx:uint;
+  numa_idx:uint;
+  dp_modules:[DPModuleInfo];
+  cp_configs:[CPConfigInfo];
+  functions:[FunctionInfo];
+  pipelines:[PipelineInfo];
+  agents:[AgentInfo];
+  devices:[DeviceInfo];
+  /// Memory contexts outside the agent arenas.
+  cp_memory:CPMemoryInfo;
+  cp_allocator:AllocatorInfo;
+}
+
+/// Each allocator is sampled independently under its own lock.
+table AllocatorInfo {
+  free_bytes:ulong;
+  largest_free_block_bytes:ulong;
+  /// Includes empty size classes.
+  pools:[AllocatorPoolInfo];
+}
+
+struct AllocatorPoolInfo {
+  block_size_bytes:ulong;
+  free_blocks:ulong;
+}
+
+table DPModuleInfo {
+  name:string;
+}
+
+/// A configuration name is unique within its module type.
+table CPConfigInfo {
+  type:string;
+  name:string;
+  generation:ulong;
+}
+
+table ChainModuleInfo {
+  type:string;
+  name:string;
+}
+
+table FunctionChainInfo {
+  name:string;
+  weight:ulong;
+  /// Module configurations in packet processing order.
+  modules:[ChainModuleInfo];
+}
+
+table FunctionInfo {
+  name:string;
+  chains:[FunctionChainInfo];
+}
+
+table PipelineInfo {
+  name:string;
+  functions:[string];
+}
+
+table AgentInfo {
+  name:string;
+  /// The live attachment comes first, followed by retired generations.
+  instances:[AgentInstanceInfo];
+}
+
+/// A memory context in a best-effort depth-first traversal.
+table MemoryNode {
+  name:string;
+  /// Index in the same vector, or UINT32_MAX for the root.
+  parent_idx:uint;
+  balloc_count:ulong;
+  bfree_count:ulong;
+  /// Total bytes allocated and freed through this context.
+  balloc_size:ulong;
+  bfree_size:ulong;
+}
+
+table AgentInstanceInfo {
+  pid:uint;
+  /// Maximum arena size in bytes.
+  memory_limit:ulong;
+  generation:ulong;
+  free_bytes:ulong;
+  memory_tree:[MemoryNode];
+  allocator:AllocatorInfo;
+}
+
+table CPMemoryInfo {
+  free_bytes:ulong;
+  memory_tree:[MemoryNode];
+}
+
+table DeviceInfo {
+  type:string;
+  name:string;
+  input_pipelines:[DevicePipelineInfo];
+  output_pipelines:[DevicePipelineInfo];
+  /// Device registry index.
+  index:uint;
+}
+
+table DevicePipelineInfo {
+  name:string;
+  weight:ulong;
+}

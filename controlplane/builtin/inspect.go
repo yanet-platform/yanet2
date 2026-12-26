@@ -2,20 +2,21 @@ package builtin
 
 import (
 	"context"
+	"slices"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Inspect is an in-process gRPC service for inspecting the dataplane
 // configuration.
 type Inspect struct {
-	ynpb.UnimplementedInspectServiceServer
-
 	instance *zone.Instance
 }
 
@@ -32,220 +33,179 @@ func (m *Inspect) Endpoint() string { return "" }
 
 // ServicesNames returns the gRPC service names served by this service.
 func (m *Inspect) ServicesNames() []string {
-	return []string{ynpb.InspectService_ServiceDesc.ServiceName}
+	return []string{ynfb.InspectService_ServiceDesc.ServiceName}
 }
 
 // RegisterService registers the service on the given gRPC server.
 func (m *Inspect) RegisterService(server *grpc.Server) {
-	ynpb.RegisterInspectServiceServer(server, m)
+	ynfb.RegisterInspectServiceServer(server, m)
 }
 
 // Inspect returns inspection data for the dataplane instance.
 func (m *Inspect) Inspect(
 	ctx context.Context,
-	request *ynpb.InspectRequest,
-) (*ynpb.InspectResponse, error) {
+	request *ynfb.InspectRequest,
+) (*xgrpc.FlatBuffer[ynfb.InspectResponse], error) {
 	generation, err := m.instance.Pin()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-
 	defer generation.Release()
 
-	instanceInfo := &ynpb.InstanceInfo{
-		InstanceIdx: uint32(m.instance.Index),
-		NumaIdx:     m.instance.Dp.NumaIdx,
-		DpModules:   m.dpModules(),
-		CpConfigs:   m.cpConfigs(generation),
-		Pipelines:   m.pipelines(generation),
-		Functions:   m.functions(generation),
-		Agents:      m.agents(),
-		Devices:     m.devices(generation),
-		CpMemory:    m.cpMemory(),
-		CpAllocator: allocatorInfo(m.instance.CPAllocatorStats()),
-	}
+	builder := flatbuffers.NewBuilder(4096)
+	modules := packTables(builder, m.instance.DataplaneModules(), packModule)
+	configs := packTables(builder, generation.Modules(), packConfig)
+	functions := packTables(builder, generation.Functions(), packFunction)
+	pipelines := packTables(builder, generation.Pipelines(), packPipeline)
+	agents := packTables(builder, m.instance.AgentMemory(), packAgent)
+	devices := packTables(builder, generation.Devices(), packDevice)
+	memory := packCPMemory(builder, m.instance.CPMemory())
+	allocator := packAllocator(builder, m.instance.CPAllocatorStats())
 
-	response := &ynpb.InspectResponse{
-		InstanceInfo: instanceInfo,
-	}
-
-	return response, nil
+	ynfb.InstanceInfoStart(builder)
+	ynfb.InstanceInfoAddInstanceIdx(builder, uint32(m.instance.Index))
+	ynfb.InstanceInfoAddNumaIdx(builder, m.instance.Dp.NumaIdx)
+	ynfb.InstanceInfoAddDpModules(builder, modules)
+	ynfb.InstanceInfoAddCpConfigs(builder, configs)
+	ynfb.InstanceInfoAddFunctions(builder, functions)
+	ynfb.InstanceInfoAddPipelines(builder, pipelines)
+	ynfb.InstanceInfoAddAgents(builder, agents)
+	ynfb.InstanceInfoAddDevices(builder, devices)
+	ynfb.InstanceInfoAddCpMemory(builder, memory)
+	ynfb.InstanceInfoAddCpAllocator(builder, allocator)
+	instance := ynfb.InstanceInfoEnd(builder)
+	ynfb.InspectResponseStart(builder)
+	ynfb.InspectResponseAddInstanceInfo(builder, instance)
+	builder.Finish(ynfb.InspectResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.InspectResponse](builder), nil
 }
 
-func (m *Inspect) dpModules() []*ynpb.DPModuleInfo {
-	modules := m.instance.DataplaneModules()
-
-	out := make([]*ynpb.DPModuleInfo, len(modules))
-	for idx, module := range modules {
-		out[idx] = &ynpb.DPModuleInfo{
-			Name: module.Name,
-		}
+// packTables writes each native entry directly into the response, keeping
+// only its offset until the vector is complete.
+func packTables[T any](
+	builder *flatbuffers.Builder,
+	entries []T,
+	pack func(*flatbuffers.Builder, T) flatbuffers.UOffsetT,
+) flatbuffers.UOffsetT {
+	if len(entries) == 0 {
+		return 0
 	}
-
-	return out
+	offsets := make([]flatbuffers.UOffsetT, len(entries))
+	for idx, entry := range entries {
+		offsets[idx] = pack(builder, entry)
+	}
+	return builder.CreateVectorOfTables(offsets)
 }
 
-func (m *Inspect) cpConfigs(generation *zone.Generation) []*ynpb.CPConfigInfo {
-	configs := generation.Modules()
-
-	out := make([]*ynpb.CPConfigInfo, len(configs))
-	for idx, config := range configs {
-		out[idx] = &ynpb.CPConfigInfo{
-			Type:       config.Type,
-			Name:       config.Name,
-			Generation: config.Generation,
-		}
-	}
-
-	return out
+func packModule(builder *flatbuffers.Builder, module zone.DataplaneModule) flatbuffers.UOffsetT {
+	info := ynfb.DPModuleInfoT{Name: module.Name}
+	return info.Pack(builder)
 }
 
-func (m *Inspect) functions(generation *zone.Generation) []*ynpb.FunctionInfo {
-	functions := generation.Functions()
-	if len(functions) == 0 {
-		return nil
-	}
-
-	out := make([]*ynpb.FunctionInfo, len(functions))
-	for idx, function := range functions {
-		functionInfo := &ynpb.FunctionInfo{
-			Name:   function.Name,
-			Chains: make([]*ynpb.FunctionChainInfo, len(function.Chains)),
-		}
-
-		for chainIdx, chain := range function.Chains {
-			modules := make([]*ynpb.ChainModuleInfo, len(chain.Modules))
-			for modIdx, module := range chain.Modules {
-				modules[modIdx] = &ynpb.ChainModuleInfo{
-					Type: module.Type,
-					Name: module.Name,
-				}
-			}
-			functionInfo.Chains[chainIdx] = &ynpb.FunctionChainInfo{
-				Name:    chain.Name,
-				Weight:  chain.Weight,
-				Modules: modules,
-			}
-		}
-
-		out[idx] = functionInfo
-	}
-
-	return out
+func packConfig(builder *flatbuffers.Builder, config zone.Module) flatbuffers.UOffsetT {
+	info := ynfb.CPConfigInfoT{Type: config.Type, Name: config.Name, Generation: config.Generation}
+	return info.Pack(builder)
 }
 
-func (m *Inspect) pipelines(generation *zone.Generation) []*ynpb.PipelineInfo {
-	pipelines := generation.Pipelines()
-
-	out := make([]*ynpb.PipelineInfo, len(pipelines))
-	for idx, pipeline := range pipelines {
-		pipelineInfo := &ynpb.PipelineInfo{
-			Name: pipeline.Name,
-		}
-
-		pipelineInfo.Functions = append(pipelineInfo.Functions, pipeline.Functions...)
-
-		out[idx] = pipelineInfo
-	}
-
-	return out
+func packFunction(builder *flatbuffers.Builder, function zone.Function) flatbuffers.UOffsetT {
+	name := builder.CreateString(function.Name)
+	chains := packTables(builder, function.Chains, packChain)
+	ynfb.FunctionInfoStart(builder)
+	ynfb.FunctionInfoAddName(builder, name)
+	ynfb.FunctionInfoAddChains(builder, chains)
+	return ynfb.FunctionInfoEnd(builder)
 }
 
-func (m *Inspect) agents() []*ynpb.AgentInfo {
-	agents := m.instance.AgentMemory()
-
-	out := make([]*ynpb.AgentInfo, len(agents))
-	for idx, agent := range agents {
-		agentInfo := &ynpb.AgentInfo{
-			Name:      agent.Name,
-			Instances: make([]*ynpb.AgentInstanceInfo, len(agent.Instances)),
-		}
-
-		for instanceIdx, instance := range agent.Instances {
-			agentInfo.Instances[instanceIdx] = &ynpb.AgentInstanceInfo{
-				Pid:         uint32(instance.Pid),
-				MemoryLimit: instance.MemoryLimit,
-				FreeBytes:   instance.FreeBytes,
-				Generation:  instance.Generation,
-				MemoryTree:  memoryTree(instance.MemoryTree),
-				Allocator:   allocatorInfo(instance.Allocator),
-			}
-		}
-
-		out[idx] = agentInfo
-	}
-
-	return out
+func packChain(builder *flatbuffers.Builder, chain zone.FunctionChain) flatbuffers.UOffsetT {
+	name := builder.CreateString(chain.Name)
+	modules := packTables(builder, chain.Modules, packChainModule)
+	ynfb.FunctionChainInfoStart(builder)
+	ynfb.FunctionChainInfoAddName(builder, name)
+	ynfb.FunctionChainInfoAddWeight(builder, chain.Weight)
+	ynfb.FunctionChainInfoAddModules(builder, modules)
+	return ynfb.FunctionChainInfoEnd(builder)
 }
 
-func (m *Inspect) cpMemory() *ynpb.CPMemoryInfo {
-	cp := m.instance.CPMemory()
-	return &ynpb.CPMemoryInfo{
-		FreeBytes:  cp.FreeBytes,
-		MemoryTree: memoryTree(cp.MemoryTree),
-	}
+func packChainModule(builder *flatbuffers.Builder, module zone.ChainModule) flatbuffers.UOffsetT {
+	info := ynfb.ChainModuleInfoT{Type: module.Type, Name: module.Name}
+	return info.Pack(builder)
 }
 
-func memoryTree(nodes []zone.MemoryNode) []*ynpb.MemoryNode {
-	out := make([]*ynpb.MemoryNode, len(nodes))
-	for idx, node := range nodes {
-		out[idx] = &ynpb.MemoryNode{
-			Name:        node.Name,
-			ParentIdx:   node.ParentIdx,
-			BallocCount: node.BAllocCount,
-			BfreeCount:  node.BFreeCount,
-			BallocSize:  node.BAllocSize,
-			BfreeSize:   node.BFreeSize,
-		}
-	}
-	return out
+func packPipeline(builder *flatbuffers.Builder, pipeline zone.Pipeline) flatbuffers.UOffsetT {
+	info := ynfb.PipelineInfoT{Name: pipeline.Name, Functions: pipeline.Functions}
+	return info.Pack(builder)
 }
 
-func allocatorInfo(stats zone.AllocatorStats) *ynpb.AllocatorInfo {
-	pools := make([]*ynpb.AllocatorPoolInfo, len(stats.Pools))
-	for idx, pool := range stats.Pools {
-		pools[idx] = &ynpb.AllocatorPoolInfo{
-			BlockSizeBytes: pool.BlockSizeBytes,
-			FreeBlocks:     pool.FreeBlocks,
-		}
-	}
-	return &ynpb.AllocatorInfo{
-		FreeBytes:             stats.FreeBytes,
-		LargestFreeBlockBytes: stats.LargestFreeBlockBytes,
-		Pools:                 pools,
-	}
+func packAgent(builder *flatbuffers.Builder, agent zone.AgentMemory) flatbuffers.UOffsetT {
+	name := builder.CreateString(agent.Name)
+	instances := packTables(builder, agent.Instances, packAgentInstance)
+	ynfb.AgentInfoStart(builder)
+	ynfb.AgentInfoAddName(builder, name)
+	ynfb.AgentInfoAddInstances(builder, instances)
+	return ynfb.AgentInfoEnd(builder)
 }
 
-// devices returns the devices one generation publishes, with their
-// pipelines.
-func (m *Inspect) devices(generation *zone.Generation) []*ynpb.DeviceInfo {
-	devices := generation.Devices()
-	if len(devices) == 0 {
-		return nil
-	}
-
-	out := make([]*ynpb.DeviceInfo, len(devices))
-	for idx, device := range devices {
-		out[idx] = &ynpb.DeviceInfo{
-			Type:            device.Type,
-			Name:            device.Name,
-			Index:           uint32(device.Index),
-			InputPipelines:  devicePipelineInfos(device.Input),
-			OutputPipelines: devicePipelineInfos(device.Output),
-		}
-	}
-
-	return out
+func packAgentInstance(builder *flatbuffers.Builder, instance zone.AgentMemoryInstance) flatbuffers.UOffsetT {
+	tree := packTables(builder, instance.MemoryTree, packMemoryNode)
+	allocator := packAllocator(builder, instance.Allocator)
+	ynfb.AgentInstanceInfoStart(builder)
+	ynfb.AgentInstanceInfoAddPid(builder, uint32(instance.Pid))
+	ynfb.AgentInstanceInfoAddMemoryLimit(builder, instance.MemoryLimit)
+	ynfb.AgentInstanceInfoAddGeneration(builder, instance.Generation)
+	ynfb.AgentInstanceInfoAddFreeBytes(builder, instance.FreeBytes)
+	ynfb.AgentInstanceInfoAddMemoryTree(builder, tree)
+	ynfb.AgentInstanceInfoAddAllocator(builder, allocator)
+	return ynfb.AgentInstanceInfoEnd(builder)
 }
 
-// devicePipelineInfos renders the pipelines a device entry runs.
-func devicePipelineInfos(pipelines []zone.DevicePipeline) []*ynpb.DevicePipelineInfo {
-	out := make([]*ynpb.DevicePipelineInfo, len(pipelines))
-	for idx, pipeline := range pipelines {
-		out[idx] = &ynpb.DevicePipelineInfo{
-			Name:   pipeline.Name,
-			Weight: pipeline.Weight,
-		}
+func packCPMemory(builder *flatbuffers.Builder, memory zone.CPMemory) flatbuffers.UOffsetT {
+	tree := packTables(builder, memory.MemoryTree, packMemoryNode)
+	ynfb.CPMemoryInfoStart(builder)
+	ynfb.CPMemoryInfoAddFreeBytes(builder, memory.FreeBytes)
+	ynfb.CPMemoryInfoAddMemoryTree(builder, tree)
+	return ynfb.CPMemoryInfoEnd(builder)
+}
+
+func packMemoryNode(builder *flatbuffers.Builder, node zone.MemoryNode) flatbuffers.UOffsetT {
+	info := ynfb.MemoryNodeT{
+		Name:        node.Name,
+		ParentIdx:   node.ParentIdx,
+		BallocCount: node.BAllocCount,
+		BfreeCount:  node.BFreeCount,
+		BallocSize:  node.BAllocSize,
+		BfreeSize:   node.BFreeSize,
 	}
-	return out
+	return info.Pack(builder)
+}
+
+func packAllocator(builder *flatbuffers.Builder, stats zone.AllocatorStats) flatbuffers.UOffsetT {
+	ynfb.AllocatorInfoStartPoolsVector(builder, len(stats.Pools))
+	for _, pool := range slices.Backward(stats.Pools) {
+		ynfb.CreateAllocatorPoolInfo(builder, pool.BlockSizeBytes, pool.FreeBlocks)
+	}
+	pools := builder.EndVector(len(stats.Pools))
+	ynfb.AllocatorInfoStart(builder)
+	ynfb.AllocatorInfoAddFreeBytes(builder, stats.FreeBytes)
+	ynfb.AllocatorInfoAddLargestFreeBlockBytes(builder, stats.LargestFreeBlockBytes)
+	ynfb.AllocatorInfoAddPools(builder, pools)
+	return ynfb.AllocatorInfoEnd(builder)
+}
+
+func packDevice(builder *flatbuffers.Builder, device zone.Device) flatbuffers.UOffsetT {
+	deviceType := builder.CreateString(device.Type)
+	name := builder.CreateString(device.Name)
+	input := packTables(builder, device.Input, packDevicePipeline)
+	output := packTables(builder, device.Output, packDevicePipeline)
+	ynfb.DeviceInfoStart(builder)
+	ynfb.DeviceInfoAddType(builder, deviceType)
+	ynfb.DeviceInfoAddName(builder, name)
+	ynfb.DeviceInfoAddInputPipelines(builder, input)
+	ynfb.DeviceInfoAddOutputPipelines(builder, output)
+	ynfb.DeviceInfoAddIndex(builder, uint32(device.Index))
+	return ynfb.DeviceInfoEnd(builder)
+}
+
+func packDevicePipeline(builder *flatbuffers.Builder, pipeline zone.DevicePipeline) flatbuffers.UOffsetT {
+	info := ynfb.DevicePipelineInfoT{Name: pipeline.Name, Weight: pipeline.Weight}
+	return info.Pack(builder)
 }

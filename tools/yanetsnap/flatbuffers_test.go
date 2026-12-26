@@ -11,7 +11,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -82,8 +82,8 @@ func aclImage(name string, action aclfb.ActionKind) []byte {
 // Test_FlatBuffers_MixedSnapshot verifies that replay applies state before
 // ACL despite the registry order and preserves every byte across replays.
 func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
-	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "edge"}, {Type: "fwstate", Name: "fw"}},
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "acl", Name: "edge"}, {Type: "fwstate", Name: "fw"}},
 	}}
 	image := aclImage("edge", aclfb.ActionKindDeny)
 	writes := make(chan string, 4)
@@ -116,7 +116,9 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 		require.Equal(t, "fw/state4", <-writes)
 		require.Equal(t, image, []byte(<-writes))
 	}
-	require.Equal(t, "acl", snapshot.Instance.GetCpConfigs()[0].GetType())
+	var config ynfb.CPConfigInfo
+	require.True(t, snapshot.Instance.CpConfigs(&config, 0))
+	require.Equal(t, "acl", string(config.Type()))
 
 	other, err := yanetsnap.Load(directory)
 	require.NoError(t, err)
@@ -131,8 +133,8 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 // Test_FlatBuffers_RejectsInvalidConfig verifies that an unreadable or
 // misnamed ACL file leaves no snapshot available for replay.
 func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
-	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "edge"}},
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "acl", Name: "edge"}},
 	}}
 	image := aclImage("edge", aclfb.ActionKindPass)
 	connection := dialFake(t, inspected, func(server *grpc.Server) {
@@ -162,8 +164,8 @@ func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
 // Test_FlatBuffers_FailedRead verifies that a wrong ACL response is recorded
 // as missing while a later protobuf config is still captured.
 func Test_FlatBuffers_FailedRead(t *testing.T) {
-	inspected := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		CpConfigs: []*ynpb.CPConfigInfo{{Type: "acl", Name: "edge"}, {Type: "fwstate", Name: "fw"}},
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "acl", Name: "edge"}, {Type: "fwstate", Name: "fw"}},
 	}}
 	connection := dialFake(t, inspected, func(server *grpc.Server) {
 		aclfb.RegisterACLServiceServer(server, &binaryACL{data: aclImage("other", aclfb.ActionKindPass)})

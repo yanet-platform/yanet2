@@ -14,9 +14,10 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -162,8 +163,7 @@ func Test_Writer_Capture_StoresNormalizedNetwork(t *testing.T) {
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
 	// A snapshot is loaded by its instance description.
-	require.NoError(t, writer.Capture(yanetsnap.Entry{Kind: yanetsnap.KindInstance, Path: "instance.json"},
-		&ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}))
+	snaptest.CaptureInstance(t, writer, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
 
 	network := &commonpb.IPv4Network{
 		Addr: &commonpb.IPv4Address{Addr: 0x0a010203},

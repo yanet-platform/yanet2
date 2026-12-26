@@ -4,9 +4,11 @@ use bytesize::ByteSize;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use ync::{display, output};
-use ynpb::pb::{AllocatorInfo, CpMemoryInfo, DevicePipelineInfo, InspectResponse, InstanceInfo, MemoryNode};
 
-use crate::memory::{MemoryTree, node_live};
+use crate::{
+    fb,
+    memory::{MemoryNodes, MemoryTree, node_live},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Style {
@@ -94,8 +96,8 @@ impl Record {
     }
 }
 
-pub fn render(response: &InspectResponse, memory: bool) {
-    let Some(info) = &response.instance_info else {
+pub fn render(response: fb::InspectResponse<'_>, memory: bool) {
+    let Some(info) = response.instance_info() else {
         output::empty(format_args!("No instance information found."));
         return;
     };
@@ -110,7 +112,7 @@ pub fn render(response: &InspectResponse, memory: bool) {
     ];
 
     let width = display::terminal_width().filter(|&width| width > 0);
-    let header = format!("YANET  instance {}  NUMA {}", info.instance_idx, info.numa_idx);
+    let header = format!("YANET  instance {}  NUMA {}", info.instance_idx(), info.numa_idx());
     let report = format_report(&header, &groups, width, colored);
     print!("{report}");
 }
@@ -134,12 +136,15 @@ fn name(value: &str) -> String {
 }
 
 fn list(values: impl IntoIterator<Item = String>, separator: &str) -> String {
-    let values: Vec<_> = values.into_iter().collect();
-    if values.is_empty() {
-        "-".into()
-    } else {
-        values.join(separator)
+    let mut values = values.into_iter();
+    let Some(mut list) = values.next() else {
+        return "-".into();
+    };
+    for value in values {
+        list.push_str(separator);
+        list.push_str(&value);
     }
+    list
 }
 
 fn nonempty(records: Vec<Record>, kind: &'static str) -> Vec<Record> {
@@ -150,17 +155,17 @@ fn nonempty(records: Vec<Record>, kind: &'static str) -> Vec<Record> {
     }
 }
 
-fn memory_records(info: &InstanceInfo, details: bool, unicode: bool) -> Vec<Record> {
-    let mut agents: Vec<_> = info.agents.iter().collect();
-    agents.sort_by_key(|agent| &agent.name);
+fn memory_records(info: fb::InstanceInfo<'_>, details: bool, unicode: bool) -> Vec<Record> {
+    let mut agents: Vec<_> = info.agents().unwrap_or_default().iter().collect();
+    agents.sort_by_key(|agent| agent.name().unwrap_or_default());
     let mut rows = Vec::new();
-    if let Some(allocator) = &info.cp_allocator {
+    if let Some(allocator) = info.cp_allocator() {
         rows.push(Record::new(
             "allocator",
             "control-plane",
             vec![
-                Field::new("free", bytes(allocator.free_bytes)),
-                Field::new("largest", bytes(allocator.largest_free_block_bytes)),
+                Field::new("free", bytes(allocator.free_bytes())),
+                Field::new("largest", bytes(allocator.largest_free_block_bytes())),
             ],
         ));
         if details {
@@ -168,22 +173,26 @@ fn memory_records(info: &InstanceInfo, details: bool, unicode: bool) -> Vec<Reco
         }
     }
     for agent in agents {
-        if agent.instances.is_empty() {
+        let agent_name = agent.name().unwrap_or_default();
+        let mut instances: Vec<_> = agent.instances().unwrap_or_default().iter().collect();
+        if instances.is_empty() {
             let mut fields = if details {
                 memory_fields("-".into(), "-".into(), false)
             } else {
                 Vec::new()
             };
             fields.push(Field::new("instances", "0"));
-            rows.push(Record::new("memory", name(&agent.name), fields));
+            rows.push(Record::new("memory", name(agent_name), fields));
         }
-        let mut instances: Vec<_> = agent.instances.iter().collect();
-        instances.sort_by_key(|instance| (instance.pid, instance.generation));
+        instances.sort_by_key(|instance| (instance.pid(), instance.generation()));
         for instance in instances {
-            let used = instance.memory_limit.saturating_sub(instance.free_bytes);
+            let limit = instance.memory_limit();
+            let free = instance.free_bytes();
+            let allocator = instance.allocator();
+            let used = limit.saturating_sub(free);
             let mut usage = Field::new("", "-");
-            if instance.memory_limit > 0 {
-                let percent = u128::from(used) * 100 / u128::from(instance.memory_limit);
+            if limit > 0 {
+                let percent = u128::from(used) * 100 / u128::from(limit);
                 usage.value = format!("{percent}%");
                 usage.style = match percent {
                     95.. => Style::Error,
@@ -196,27 +205,35 @@ fn memory_records(info: &InstanceInfo, details: bool, unicode: bool) -> Vec<Reco
             }
             let row = Record::new(
                 "memory",
-                name(&agent.name),
+                name(agent_name),
                 vec![
-                    Field::new("pid", instance.pid.to_string()),
-                    Field::new("gen", instance.generation.to_string()),
-                    Field::new("used", format!("{} / {}", bytes(used), bytes(instance.memory_limit))),
-                    Field::new("free", bytes(instance.free_bytes)),
+                    Field::new("pid", instance.pid().to_string()),
+                    Field::new("gen", instance.generation().to_string()),
+                    Field::new("used", format!("{} / {}", bytes(used), bytes(limit))),
+                    Field::new("free", bytes(free)),
                     Field::new(
                         "largest",
-                        instance
-                            .allocator
-                            .as_ref()
-                            .map(|allocator| bytes(allocator.largest_free_block_bytes))
+                        allocator
+                            .map(|allocator| bytes(allocator.largest_free_block_bytes()))
                             .unwrap_or_else(|| "n/a".into()),
                     ),
                     usage,
                 ],
             );
             if details {
-                rows.extend(memory_tree_records(row, &agent.name, &instance.memory_tree, unicode));
-                if let Some(allocator) = &instance.allocator {
-                    let owner = format!("{} pid={} gen={}", name(&agent.name), instance.pid, instance.generation);
+                rows.extend(memory_tree_records(
+                    row,
+                    agent_name,
+                    instance.memory_tree().unwrap_or_default(),
+                    unicode,
+                ));
+                if let Some(allocator) = allocator {
+                    let owner = format!(
+                        "{} pid={} gen={}",
+                        name(agent_name),
+                        instance.pid(),
+                        instance.generation()
+                    );
                     rows.extend(pool_records(&owner, allocator));
                 }
             } else {
@@ -224,14 +241,14 @@ fn memory_records(info: &InstanceInfo, details: bool, unicode: bool) -> Vec<Reco
             }
         }
     }
-    rows.extend(cp_memory_records(&info.cp_memory, details, unicode));
+    rows.extend(cp_memory_records(info.cp_memory(), details, unicode));
     nonempty(rows, "memory")
 }
 
 /// The controlplane zone backs every context that is not an agent arena;
 /// it has no pid, generation or arena limit of its own, only the zone
 /// allocator's free byte count and the context tree.
-fn cp_memory_records(cp_memory: &Option<CpMemoryInfo>, details: bool, unicode: bool) -> Vec<Record> {
+fn cp_memory_records(cp_memory: Option<fb::CPMemoryInfo<'_>>, details: bool, unicode: bool) -> Vec<Record> {
     let Some(cp_memory) = cp_memory else {
         return Vec::new();
     };
@@ -242,20 +259,20 @@ fn cp_memory_records(cp_memory: &Option<CpMemoryInfo>, details: bool, unicode: b
             Field::new("pid", "-"),
             Field::new("gen", "-"),
             Field::new("used", "-"),
-            Field::new("free", bytes(cp_memory.free_bytes)),
+            Field::new("free", bytes(cp_memory.free_bytes())),
             Field::new("", "-"),
         ],
     );
     if details {
-        memory_tree_records(row, "cp", &cp_memory.memory_tree, unicode)
+        memory_tree_records(row, "cp", cp_memory.memory_tree().unwrap_or_default(), unicode)
     } else {
         vec![row]
     }
 }
 
-fn pool_records(owner: &str, allocator: &AllocatorInfo) -> Vec<Record> {
-    let mut pools: Vec<_> = allocator.pools.iter().collect();
-    pools.sort_by_key(|pool| pool.block_size_bytes);
+fn pool_records(owner: &str, allocator: fb::AllocatorInfo<'_>) -> Vec<Record> {
+    let mut pools: Vec<_> = allocator.pools().unwrap_or_default().iter().collect();
+    pools.sort_by_key(|pool| pool.block_size_bytes());
     pools
         .into_iter()
         .map(|pool| {
@@ -263,37 +280,55 @@ fn pool_records(owner: &str, allocator: &AllocatorInfo) -> Vec<Record> {
                 "pool",
                 owner,
                 vec![
-                    Field::new("size", bytes(pool.block_size_bytes)),
-                    Field::new("blocks", pool.free_blocks.to_string()),
-                    Field::new("free", bytes(pool.block_size_bytes.saturating_mul(pool.free_blocks))),
+                    Field::new("size", bytes(pool.block_size_bytes())),
+                    Field::new("blocks", pool.free_blocks().to_string()),
+                    Field::new(
+                        "free",
+                        bytes(pool.block_size_bytes().saturating_mul(pool.free_blocks())),
+                    ),
                 ],
             )
         })
         .collect()
 }
 
-fn bindings(pipelines: &[DevicePipelineInfo]) -> String {
+fn bindings<'a>(pipelines: impl IntoIterator<Item = fb::DevicePipelineInfo<'a>>) -> String {
     list(
-        pipelines
-            .iter()
-            .map(|pipeline| format!("{} (w={})", name(&pipeline.name), pipeline.weight)),
+        pipelines.into_iter().map(|pipeline| {
+            format!(
+                "{} (w={})",
+                name(pipeline.name().unwrap_or_default()),
+                pipeline.weight()
+            )
+        }),
         ", ",
     )
 }
 
-fn device_records(info: &InstanceInfo) -> Vec<Record> {
-    let mut devices: Vec<_> = info.devices.iter().collect();
-    devices.sort_by_key(|device| (device.index, &device.r#type, &device.name));
+fn device_records(info: fb::InstanceInfo<'_>) -> Vec<Record> {
+    let mut devices: Vec<_> = info.devices().unwrap_or_default().iter().collect();
+    devices.sort_by_key(|device| {
+        (
+            device.index(),
+            device.type_().unwrap_or_default(),
+            device.name().unwrap_or_default(),
+        )
+    });
     nonempty(
         devices
             .into_iter()
             .map(|device| {
                 Record::new(
                     "device",
-                    format!("#{} {}:{}", device.index, name(&device.r#type), name(&device.name)),
+                    format!(
+                        "#{} {}:{}",
+                        device.index(),
+                        name(device.type_().unwrap_or_default()),
+                        name(device.name().unwrap_or_default())
+                    ),
                     vec![
-                        Field::new("input", bindings(&device.input_pipelines)),
-                        Field::new("output", bindings(&device.output_pipelines)),
+                        Field::new("input", bindings(device.input_pipelines().unwrap_or_default())),
+                        Field::new("output", bindings(device.output_pipelines().unwrap_or_default())),
                     ],
                 )
             })
@@ -302,17 +337,20 @@ fn device_records(info: &InstanceInfo) -> Vec<Record> {
     )
 }
 
-fn pipeline_records(info: &InstanceInfo) -> Vec<Record> {
-    let mut pipelines: Vec<_> = info.pipelines.iter().collect();
-    pipelines.sort_by_key(|pipeline| &pipeline.name);
+fn pipeline_records(info: fb::InstanceInfo<'_>) -> Vec<Record> {
+    let mut pipelines: Vec<_> = info.pipelines().unwrap_or_default().iter().collect();
+    pipelines.sort_by_key(|pipeline| pipeline.name().unwrap_or_default());
     nonempty(
         pipelines
             .into_iter()
             .map(|pipeline| {
                 Record::new(
                     "pipeline",
-                    name(&pipeline.name),
-                    vec![Field::new("", list(pipeline.functions.iter().map(|f| name(f)), " -> "))],
+                    name(pipeline.name().unwrap_or_default()),
+                    vec![Field::new(
+                        "",
+                        list(pipeline.functions().unwrap_or_default().iter().map(name), " -> "),
+                    )],
                 )
             })
             .collect(),
@@ -320,40 +358,43 @@ fn pipeline_records(info: &InstanceInfo) -> Vec<Record> {
     )
 }
 
-fn function_records(info: &InstanceInfo) -> Vec<Record> {
-    let mut functions: Vec<_> = info.functions.iter().collect();
-    functions.sort_by_key(|function| &function.name);
+fn function_records(info: fb::InstanceInfo<'_>) -> Vec<Record> {
+    let mut functions: Vec<_> = info.functions().unwrap_or_default().iter().collect();
+    functions.sort_by_key(|function| function.name().unwrap_or_default());
     let mut rows = Vec::new();
     for function in functions {
-        if function.chains.is_empty() {
+        let mut chains: Vec<_> = function.chains().unwrap_or_default().iter().collect();
+        if chains.is_empty() {
             rows.push(Record::new(
                 "function",
-                name(&function.name),
+                name(function.name().unwrap_or_default()),
                 vec![Field::new("chains", "-")],
             ));
         }
-        let mut chains: Vec<_> = function.chains.iter().collect();
-        chains.sort_by_key(|chain| &chain.name);
+        chains.sort_by_key(|chain| chain.name().unwrap_or_default());
         for chain in chains {
             let mut row = Record::new(
                 "function",
-                name(&function.name),
+                name(function.name().unwrap_or_default()),
                 vec![
-                    Field::new("chain", name(&chain.name)),
-                    Field::new("", format!("w={}", chain.weight)),
+                    Field::new("chain", name(chain.name().unwrap_or_default())),
+                    Field::new("", format!("w={}", chain.weight())),
                     Field::new(
                         "",
                         list(
-                            chain
-                                .modules
-                                .iter()
-                                .map(|module| format!("{}:{}", name(&module.r#type), name(&module.name))),
+                            chain.modules().unwrap_or_default().iter().map(|module| {
+                                format!(
+                                    "{}:{}",
+                                    name(module.type_().unwrap_or_default()),
+                                    name(module.name().unwrap_or_default())
+                                )
+                            }),
                             " -> ",
                         ),
                     ),
                 ],
             );
-            if chain.weight == 0 {
+            if chain.weight() == 0 {
                 row.dimmed = true;
                 row.fields.push(Field::new("", "[disabled]"));
             }
@@ -363,28 +404,37 @@ fn function_records(info: &InstanceInfo) -> Vec<Record> {
     nonempty(rows, "function")
 }
 
-fn module_records(info: &InstanceInfo) -> Vec<Record> {
+fn module_records(info: fb::InstanceInfo<'_>) -> Vec<Record> {
     let mut configs: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-    for config in &info.cp_configs {
-        configs.entry(&config.r#type).or_default().push(config);
+    for config in info.cp_configs().unwrap_or_default() {
+        configs
+            .entry(config.type_().unwrap_or_default())
+            .or_default()
+            .push(config);
     }
     for group in configs.values_mut() {
-        group.sort_by_key(|config| (&config.name, config.generation));
+        group.sort_by_key(|config| (config.name().unwrap_or_default(), config.generation()));
     }
-    let loaded: BTreeSet<_> = info.dp_modules.iter().map(|module| module.name.as_str()).collect();
-    let mut rows: Vec<_> = info
-        .dp_modules
+    let modules = info.dp_modules().unwrap_or_default();
+    let loaded: BTreeSet<_> = modules.iter().map(|module| module.name().unwrap_or_default()).collect();
+    let mut rows: Vec<_> = modules
         .iter()
         .enumerate()
         .map(|(idx, module)| {
             let values = configs
-                .get(module.name.as_str())
+                .get(module.name().unwrap_or_default())
                 .into_iter()
                 .flatten()
-                .map(|config| format!("{} (gen {})", name(&config.name), config.generation));
+                .map(|config| {
+                    format!(
+                        "{} (gen {})",
+                        name(config.name().unwrap_or_default()),
+                        config.generation()
+                    )
+                });
             Record::new(
                 "module",
-                name(&module.name),
+                name(module.name().unwrap_or_default()),
                 vec![
                     Field::new("id", idx.to_string()),
                     Field::new("configs", list(values, ", ")),
@@ -397,8 +447,8 @@ fn module_records(info: &InstanceInfo) -> Vec<Record> {
             for config in configs {
                 rows.push(Record::new(
                     "config",
-                    format!("{}:{}", name(kind), name(&config.name)),
-                    vec![Field::new("gen", config.generation.to_string())],
+                    format!("{}:{}", name(kind), name(config.name().unwrap_or_default())),
+                    vec![Field::new("gen", config.generation().to_string())],
                 ));
             }
         }
@@ -412,10 +462,14 @@ fn memory_fields(total: String, own: String, branch: bool) -> Vec<Field> {
     vec![total, Field::new("own", own)]
 }
 
-fn memory_tree_records(mut root: Record, agent_name: &str, nodes: &[MemoryNode], unicode: bool) -> Vec<Record> {
+fn memory_tree_records(mut root: Record, agent_name: &str, nodes: MemoryNodes<'_>, unicode: bool) -> Vec<Record> {
     let tree = MemoryTree::new(nodes);
     let folded_root = match tree.roots.as_slice() {
-        &[idx] if nodes[idx].parent_idx == u32::MAX && nodes[idx].name == agent_name => Some(idx),
+        &[idx]
+            if nodes.get(idx).parent_idx() == u32::MAX && nodes.get(idx).name().unwrap_or_default() == agent_name =>
+        {
+            Some(idx)
+        }
         _ => None,
     };
     if nodes.is_empty() {
@@ -430,7 +484,7 @@ fn memory_tree_records(mut root: Record, agent_name: &str, nodes: &[MemoryNode],
         memory_fields(
             if nodes.is_empty() { "-".into() } else { bytes(total) },
             folded_root
-                .map(|idx| bytes(node_live(&nodes[idx])))
+                .map(|idx| bytes(node_live(nodes.get(idx))))
                 .unwrap_or_else(|| "-".into()),
             true,
         ),
@@ -447,10 +501,10 @@ fn memory_tree_records(mut root: Record, agent_name: &str, nodes: &[MemoryNode],
     let mut continuation = Vec::new();
     while let Some((idx, depth, last)) = pending.pop() {
         continuation.truncate(depth);
-        let node = &nodes[idx];
-        let mut label = name(&node.name);
-        if node.parent_idx != u32::MAX && node.parent_idx as usize >= idx {
-            label.push_str(&format!(" [invalid parent #{}]", node.parent_idx));
+        let node = nodes.get(idx);
+        let mut label = name(node.name().unwrap_or_default());
+        if node.parent_idx() != u32::MAX && node.parent_idx() as usize >= idx {
+            label.push_str(&format!(" [invalid parent #{}]", node.parent_idx()));
         }
         let children = &tree.children[idx];
         let mut row = Record::new(
@@ -691,22 +745,74 @@ fn append_lines(out: &mut String, lines: Vec<Vec<Span>>, colored: bool) {
 
 #[cfg(test)]
 mod test {
-    use ynpb::pb::{AllocatorInfo, AllocatorPoolInfo};
+    use flatbuffers::FlatBufferBuilder;
 
-    use super::pool_records;
+    use super::{memory_records, pool_records};
+    use crate::fb;
 
     #[test]
     fn test_pool_records_sort_size_classes_and_preserve_empty_pools() {
-        let allocator = AllocatorInfo {
-            pools: vec![
-                AllocatorPoolInfo { block_size_bytes: 32, free_blocks: 1 },
-                AllocatorPoolInfo { block_size_bytes: 8, free_blocks: 0 },
-            ],
-            ..Default::default()
-        };
-        let rows = pool_records("control-plane", &allocator);
+        let mut builder = FlatBufferBuilder::new();
+        let pools = builder.create_vector(&[fb::AllocatorPoolInfo::new(32, 1), fb::AllocatorPoolInfo::new(8, 0)]);
+        let allocator = fb::AllocatorInfo::create(
+            &mut builder,
+            &fb::AllocatorInfoArgs {
+                pools: Some(pools),
+                ..Default::default()
+            },
+        );
+        builder.finish_minimal(allocator);
+        let allocator = flatbuffers::root::<fb::AllocatorInfo<'_>>(builder.finished_data()).unwrap();
+        let rows = pool_records("control-plane", allocator);
         assert_eq!(2, rows.len());
         assert_eq!("0", rows[0].fields[1].value);
         assert_eq!("1", rows[1].fields[1].value);
+    }
+
+    #[test]
+    fn test_memory_records_show_contexts_and_size_classes_only_with_details() {
+        let mut builder = FlatBufferBuilder::new();
+        let name = builder.create_string("child");
+        let node = fb::MemoryNode::create(
+            &mut builder,
+            &fb::MemoryNodeArgs {
+                name: Some(name),
+                parent_idx: u32::MAX,
+                balloc_size: 42,
+                ..Default::default()
+            },
+        );
+        let tree = builder.create_vector(&[node]);
+        let memory = fb::CPMemoryInfo::create(
+            &mut builder,
+            &fb::CPMemoryInfoArgs {
+                free_bytes: 12,
+                memory_tree: Some(tree),
+            },
+        );
+        let pools = builder.create_vector(&[fb::AllocatorPoolInfo::new(8, 0)]);
+        let allocator = fb::AllocatorInfo::create(
+            &mut builder,
+            &fb::AllocatorInfoArgs {
+                pools: Some(pools),
+                ..Default::default()
+            },
+        );
+        let info = fb::InstanceInfo::create(
+            &mut builder,
+            &fb::InstanceInfoArgs {
+                cp_memory: Some(memory),
+                cp_allocator: Some(allocator),
+                ..Default::default()
+            },
+        );
+        builder.finish_minimal(info);
+        let info = flatbuffers::root::<fb::InstanceInfo<'_>>(builder.finished_data()).unwrap();
+        let summary = memory_records(info, false, false);
+        assert_eq!(2, summary.len());
+        assert!(summary.iter().all(|row| !row.tree && row.kind != "pool"));
+        let detailed = memory_records(info, true, false);
+        assert!(detailed.iter().any(|row| row.tree && row.name == "child"));
+        assert!(detailed.iter().any(|row| row.kind == "pool"));
     }
 }

@@ -61,12 +61,6 @@ export const HudHero: React.FC<HudHeroProps> = ({
     sourceDeviceNames,
     memTotals,
 }) => {
-    const devices = instance.devices ?? [];
-    const pipelines = instance.pipelines ?? [];
-    const functions = instance.functions ?? [];
-    const modules = instance.dp_modules ?? [];
-    const configs = instance.cp_configs ?? [];
-
     const { aggregatePps, aggregateBps } = useAggregateThroughput(rateCounters, sourceDeviceNames);
 
     const throughputSeries = useRollingSeries(aggregatePps, 90);
@@ -80,9 +74,9 @@ export const HudHero: React.FC<HudHeroProps> = ({
             <Crosshair pos="br" />
 
             <div className="iv-hero__side iv-hero__side--left">
-                <SideKpi label="DEVICES" primary={devices.length} />
-                <SideKpi label="PIPELINES" primary={pipelines.length} />
-                <SideKpi label="FUNCTIONS" primary={functions.length} />
+                <SideKpi label="DEVICES" primary={instance.devicesLength()} />
+                <SideKpi label="PIPELINES" primary={instance.pipelinesLength()} />
+                <SideKpi label="FUNCTIONS" primary={instance.functionsLength()} />
             </div>
 
             <div className="iv-hero__center">
@@ -105,8 +99,8 @@ export const HudHero: React.FC<HudHeroProps> = ({
             </div>
 
             <div className="iv-hero__side iv-hero__side--right">
-                <SideKpi label="MODULES" primary={modules.length} />
-                <SideKpi label="CONFIGS" primary={configs.length} />
+                <SideKpi label="MODULES" primary={instance.dpModulesLength()} />
+                <SideKpi label="CONFIGS" primary={instance.cpConfigsLength()} />
                 <SideKpiMemory totals={memTotals} />
             </div>
         </div>

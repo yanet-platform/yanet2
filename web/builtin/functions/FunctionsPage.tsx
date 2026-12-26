@@ -41,28 +41,25 @@ const FunctionsPage = (): React.JSX.Element => {
     useEffect(() => {
         const fetchTypes = async (): Promise<void> => {
             try {
-                const resp = await API.inspect.inspect();
-                const moduleTypes = getAvailableModuleTypesFromInspect(resp.instance_info?.dp_modules ?? []);
-                const cpConfigs = resp.instance_info?.cp_configs ?? [];
+                const instance = (await API.inspect.inspect()).instanceInfo();
+                if (!instance) return;
+                const moduleTypes = getAvailableModuleTypesFromInspect(instance);
                 const namesByType = new Map<string, Set<string>>();
                 const allNames = new Set<string>();
 
-                cpConfigs.forEach(cfg => {
-                    const type = cfg.type?.trim() ?? '';
-                    const name = cfg.name?.trim() ?? '';
-                    if (!name) {
-                        return;
-                    }
+                for (let idx = 0; idx < instance.cpConfigsLength(); idx++) {
+                    const config = instance.cpConfigs(idx)!;
+                    const name = config.name()?.trim();
+                    if (!name) continue;
 
                     allNames.add(name);
-                    if (!type) {
-                        return;
-                    }
+                    const type = config.type()?.trim();
+                    if (!type) continue;
 
                     const names = namesByType.get(type) ?? new Set<string>();
                     names.add(name);
                     namesByType.set(type, names);
-                });
+                }
 
                 const byType: Record<string, string[]> = {};
                 namesByType.forEach((names, type) => {

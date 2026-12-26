@@ -50,8 +50,8 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -115,11 +115,11 @@ func silenceGenerators(
 	tb.Helper()
 
 	client := trafgenpb.NewTrafgenServiceClient(connection)
-	for _, info := range snapshot.Instance.GetDevices() {
-		if info.GetType() != "trafgen" {
+	for info := range snapshot.Instance.AllDevices() {
+		if string(info.Type()) != "trafgen" {
 			continue
 		}
-		name := info.GetName()
+		name := string(info.Name())
 		config, _ := snapshot.DeviceResponse("trafgen", name).(*trafgenpb.ShowConfigResponse)
 		if config == nil || config.GetRatePps() == 0 {
 			continue
@@ -159,9 +159,9 @@ func reproduce(tb testing.TB, options replayOptions, output io.Writer) (*instanc
 		// scenario. Nothing of the snapshot describes it, so the
 		// comparison leaves it out.
 		captured := map[string]bool{}
-		for _, info := range snapshot.Instance.GetDevices() {
-			if info.GetType() == "plain" {
-				captured[info.GetName()] = true
+		for info := range snapshot.Instance.AllDevices() {
+			if string(info.Type()) == "plain" {
+				captured[string(info.Name())] = true
 			}
 		}
 		for _, port := range plan.Ports {
@@ -203,13 +203,13 @@ func reproduce(tb testing.TB, options replayOptions, output io.Writer) (*instanc
 	for _, objectType := range plan.Serviced {
 		serviced[objectType] = true
 	}
-	for _, config := range snapshot.Instance.GetCpConfigs() {
-		if serviced[config.GetType()] {
+	for config := range snapshot.Instance.AllCpConfigs() {
+		if serviced[string(config.Type())] {
 			continue
 		}
-		object := config.GetType() + "/" + config.GetName()
+		object := string(config.Type()) + "/" + string(config.Name())
 		fmt.Fprintf(output, "not replayed: config %s: module type %s has no control plane in this tool\n",
-			object, config.GetType())
+			object, string(config.Type()))
 		heldOut["config "+object] = true
 	}
 	progress := func(string) {}
@@ -303,7 +303,7 @@ func whole(snapshot *yanetsnap.Snapshot) error {
 func Test_Whole_RefusesASnapshotThatMissesAnObject(t *testing.T) {
 	// The views kept as a record are missed.
 	snapshot := &yanetsnap.Snapshot{
-		Instance: &ynpb.InstanceInfo{},
+		Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
 		Manifest: yanetsnap.Manifest{Files: []yanetsnap.Entry{
 			{Kind: yanetsnap.KindServices, Path: "services.fb", Error: "services: away"},
 			{Kind: yanetsnap.KindDevices, Path: "devices.json", Error: "devices: away"},
@@ -346,16 +346,16 @@ func (m *refusedTB) Fatalf(format string, arguments ...any) {
 // countingInspect answers the instance description of an empty gateway
 // and counts the calls it is asked.
 type countingInspect struct {
-	ynpb.UnimplementedInspectServiceServer
+	ynfb.UnimplementedInspectServiceServer
 	calls atomic.Int64
 }
 
 func (m *countingInspect) Inspect(
 	ctx context.Context,
-	request *ynpb.InspectRequest,
-) (*ynpb.InspectResponse, error) {
+	request *ynfb.InspectRequest,
+) (*xgrpc.FlatBuffer[ynfb.InspectResponse], error) {
 	m.calls.Add(1)
-	return &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}, nil
+	return xgrpc.WrapFlatBuffer[ynfb.InspectResponse](snaptest.Inspect(&ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})), nil
 }
 
 // gatewayScopeName is the scope of the gateway as the gateway spells it,
@@ -480,7 +480,7 @@ func Test_NewInstance_CostsLittleHeap(t *testing.T) {
 	runtime.ReadMemStats(&before)
 
 	t.Run("instance", func(t *testing.T) {
-		instance := newInstance(t, planHarness(&yanetsnap.Snapshot{Instance: &ynpb.InstanceInfo{}}, nil, 0), "")
+		instance := newInstance(t, planHarness(&yanetsnap.Snapshot{Instance: snaptest.Instance(&ynfb.InstanceInfoT{})}, nil, 0), "")
 		_, err := yanetsnap.ReadInstance(t.Context(), instance.Connection())
 		require.NoError(t, err)
 	})
@@ -503,7 +503,7 @@ func Test_NewInstance_RefusesAnAddressAnotherServerHolds(t *testing.T) {
 	// it is asked.
 	foreign := grpc.NewServer()
 	inspected := &countingInspect{}
-	ynpb.RegisterInspectServiceServer(foreign, inspected)
+	ynfb.RegisterInspectServiceServer(foreign, inspected)
 	holding, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	served := make(chan error, 1)
@@ -531,7 +531,7 @@ func Test_NewInstance_RefusesAnAddressAnotherServerHolds(t *testing.T) {
 			go func() {
 				defer close(done)
 				created = newInstance(failed, planHarness(&yanetsnap.Snapshot{
-					Instance: &ynpb.InstanceInfo{},
+					Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
 				}, nil, 0), tc.listen)
 			}()
 			<-done
@@ -576,9 +576,9 @@ func Test_Replay_AddsAPortTheCaptureLacks(t *testing.T) {
 	for _, tc := range cases {
 		for _, verify := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, whole messages %t", tc.name, verify), func(t *testing.T) {
-				instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}}
+				instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}}
 				if len(tc.captured) > 0 {
-					instance.InstanceInfo.Devices = []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}}
+					instance.InstanceInfo.Devices = []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}}
 				}
 				snapshot := writeSnapshot(t, instance, unboundPort)
 				var output bytes.Buffer
@@ -592,9 +592,9 @@ func Test_Replay_AddsAPortTheCaptureLacks(t *testing.T) {
 				live, err := yanetsnap.ReadInstance(t.Context(), replayed.Connection())
 				require.NoError(t, err)
 				var ports []string
-				for _, device := range live.GetDevices() {
-					if device.GetType() == "plain" {
-						ports = append(ports, device.GetName())
+				for device := range live.AllDevices() {
+					if string(device.Type()) == "plain" {
+						ports = append(ports, string(device.Name()))
 					}
 				}
 				require.Equal(t, append(tc.captured, tc.added), ports)
@@ -610,10 +610,7 @@ func Test_Reproduce_RefusesASnapshotThatMissesAnObject(t *testing.T) {
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
-	require.NoError(t, writer.Capture(
-		yanetsnap.Entry{Kind: yanetsnap.KindInstance, Path: "instance.json"},
-		&ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{}},
-	))
+	snaptest.CaptureInstance(t, writer, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
 	writer.Fail(yanetsnap.Entry{
 		Kind: yanetsnap.KindRing, Name: "ring0", Path: yanetsnap.ObjectPath(yanetsnap.KindRing, "", "ring0"),
 	}, errors.New("rings ring0: away"))
@@ -986,9 +983,9 @@ func assignIngress(
 // has nowhere else to listen.
 func automaticIngress(snapshot *yanetsnap.Snapshot, registry []zone.Device) string {
 	captured := map[uint32]string{}
-	for _, info := range snapshot.Instance.GetDevices() {
-		if info.GetType() == "plain" {
-			captured[info.GetIndex()] = info.GetName()
+	for info := range snapshot.Instance.AllDevices() {
+		if string(info.Type()) == "plain" {
+			captured[info.Index()] = string(info.Name())
 		}
 	}
 	replayed := map[string]bool{}
@@ -1003,17 +1000,17 @@ func automaticIngress(snapshot *yanetsnap.Snapshot, registry []zone.Device) stri
 		}
 	}
 	var ports []string
-	for _, info := range snapshot.Instance.GetDevices() {
-		if info.GetType() == "plain" {
-			ports = append(ports, info.GetName())
+	for info := range snapshot.Instance.AllDevices() {
+		if string(info.Type()) == "plain" {
+			ports = append(ports, string(info.Name()))
 		}
 	}
 	if len(ports) == 1 {
 		return ports[0]
 	}
-	for _, info := range snapshot.Instance.GetDevices() {
-		if info.GetType() == "plain" && len(info.GetInputPipelines()) > 0 {
-			return info.GetName()
+	for info := range snapshot.Instance.AllDevices() {
+		if string(info.Type()) == "plain" && info.InputPipelinesLength() > 0 {
+			return string(info.Name())
 		}
 	}
 	return ""
@@ -1089,10 +1086,10 @@ func moduleCounters(
 	return declared, expanded, nil
 }
 
-func moduleTypesOf(instance *ynpb.InstanceInfo) []string {
-	types := make([]string, 0, len(instance.GetDpModules()))
-	for _, module := range instance.GetDpModules() {
-		types = append(types, module.GetName())
+func moduleTypesOf(instance *ynfb.InstanceInfo) []string {
+	types := make([]string, 0, instance.DpModulesLength())
+	for module := range instance.AllDpModules() {
+		types = append(types, string(module.Name()))
 	}
 	sort.Strings(types)
 	return types
@@ -1150,7 +1147,7 @@ func formatCounters(modules map[string]map[string]counterValues, withModule bool
 //
 // The rule hits are their own file in the form they are diffed in; the
 // table of every counter holds the bytes and the names of the configs.
-func writeCounters(prefix string, instance *zone.Instance, captured *ynpb.InstanceInfo) (string, error) {
+func writeCounters(prefix string, instance *zone.Instance, captured *ynfb.InstanceInfo) (string, error) {
 	var counters, rules strings.Builder
 	for _, moduleType := range moduleTypesOf(captured) {
 		module, runtime, err := moduleCounters(instance, moduleType)
@@ -1186,18 +1183,18 @@ var rewritingDevices = []string{"vlan", "vxlan"}
 
 // needsPayloadReset reports whether anything of the instance rewrites a
 // packet: a module a function runs, or a device its traffic passes.
-func needsPayloadReset(instance *ynpb.InstanceInfo) bool {
-	for _, function := range instance.GetFunctions() {
-		for _, chain := range function.GetChains() {
-			for _, module := range chain.GetModules() {
-				if slices.Contains(rewritingModules, module.GetType()) {
+func needsPayloadReset(instance *ynfb.InstanceInfo) bool {
+	for function := range instance.AllFunctions() {
+		for chain := range function.AllChains() {
+			for module := range chain.AllModules() {
+				if slices.Contains(rewritingModules, string(module.Type())) {
 					return true
 				}
 			}
 		}
 	}
-	for _, device := range instance.GetDevices() {
-		if slices.Contains(rewritingDevices, device.GetType()) {
+	for device := range instance.AllDevices() {
+		if slices.Contains(rewritingDevices, string(device.Type())) {
 			return true
 		}
 	}

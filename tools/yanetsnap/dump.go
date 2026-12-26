@@ -56,18 +56,28 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 	}
 	problems := []string{}
 
-	instanceMessage, err := capture(ctx, writer, progress, Entry{
+	inspection := Entry{
 		Kind:    KindInstance,
-		Path:    "instance.json",
-		Service: ynpb.InspectService_ServiceDesc.ServiceName,
+		Path:    "instance.fb",
+		Service: ynfb.InspectService_ServiceDesc.ServiceName,
 		Method:  "Inspect",
-	}, func(ctx context.Context) (proto.Message, error) {
-		return ynpb.NewInspectServiceClient(connection).Inspect(ctx, &ynpb.InspectRequest{})
-	})
-	if err != nil {
+	}
+	var instance *ynfb.InstanceInfo
+	if err := writer.ReadFlatBuffer(ctx, inspection, func(ctx context.Context) ([]byte, error) {
+		response, err := ynfb.NewInspectServiceClient(connection).Inspect(ctx, ynfb.NewInspectRequest())
+		if err != nil {
+			return nil, err
+		}
+		instance = response.InstanceInfo(nil)
+		if instance == nil {
+			return nil, errors.New("missing instance description")
+		}
+		return response.Table().Bytes, nil
+	}); err != nil {
+		progress("missed " + err.Error())
 		return err
 	}
-	instance := instanceMessage.(*ynpb.InspectResponse).GetInstanceInfo()
+	progress(fmt.Sprintf("captured %s %s", inspection.Kind, inspection.Path))
 
 	// The registry views cost nothing and are kept as a record of the
 	// capture beside the instance description: the devices the device
@@ -128,17 +138,17 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		progress(fmt.Sprintf("captured %s %s", services.Kind, services.Path))
 	}
 
-	for _, config := range instance.GetCpConfigs() {
+	for config := range instance.AllCpConfigs() {
 		if err := writer.ReadConfig(ctx, connection, m, config); err != nil {
 			progress("missed " + err.Error())
 			problems = append(problems, err.Error())
 			continue
 		}
-		progress(fmt.Sprintf("captured config %s/%s", config.GetType(), config.GetName()))
+		progress(fmt.Sprintf("captured config %s/%s", config.Type(), config.Name()))
 	}
 
-	for _, function := range instance.GetFunctions() {
-		name := function.GetName()
+	for function := range instance.AllFunctions() {
+		name := string(function.Name())
 		if _, err := capture(ctx, writer, progress, Entry{
 			Kind:    KindFunction,
 			Path:    ObjectPath(KindFunction, "", name),
@@ -154,8 +164,8 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		}
 	}
 
-	for _, pipeline := range instance.GetPipelines() {
-		name := pipeline.GetName()
+	for pipeline := range instance.AllPipelines() {
+		name := string(pipeline.Name())
 		if _, err := capture(ctx, writer, progress, Entry{
 			Kind:    KindPipeline,
 			Path:    ObjectPath(KindPipeline, "", name),
@@ -171,20 +181,21 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		}
 	}
 
-	for _, device := range instance.GetDevices() {
-		kind, known := deviceKinds[device.GetType()]
+	for device := range instance.AllDevices() {
+		deviceType := string(device.Type())
+		kind, known := deviceKinds[deviceType]
 		// A device type this tool knows no service for is captured by its
 		// bindings in the instance description alone.
 		if !known {
 			continue
 		}
-		name := device.GetName()
+		name := string(device.Name())
 		if _, err := capture(ctx, writer, progress, Entry{
 			Kind:    KindDevice,
-			Path:    ObjectPath(KindDevice, device.GetType(), name),
-			Type:    device.GetType(),
+			Path:    ObjectPath(KindDevice, deviceType, name),
+			Type:    deviceType,
 			Name:    name,
-			Service: deviceServiceName(device.GetType()),
+			Service: deviceServiceName(deviceType),
 			Method:  readMethod(kind.NewRead),
 		}, func(ctx context.Context) (proto.Message, error) {
 			return kind.Read(ctx, connection, name)
@@ -198,10 +209,10 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		// the gateway cut short would replay another generator.
 		if _, err := capture(ctx, writer, progress, Entry{
 			Kind:    KindFrames,
-			Path:    ObjectPath(KindFrames, device.GetType(), name),
-			Type:    device.GetType(),
+			Path:    ObjectPath(KindFrames, deviceType, name),
+			Type:    deviceType,
 			Name:    name,
-			Service: deviceServiceName(device.GetType()),
+			Service: deviceServiceName(deviceType),
 			Method:  "ShowPackets",
 		}, func(ctx context.Context) (proto.Message, error) {
 			frames, err := kind.ReadFrames(ctx, connection, name)
@@ -310,9 +321,9 @@ func (m *Writer) ReadConfig(
 	ctx context.Context,
 	connection grpc.ClientConnInterface,
 	modules Modules,
-	config *ynpb.CPConfigInfo,
+	config ynfb.CPConfigInfo,
 ) error {
-	entry := Entry{Kind: KindConfig, Type: config.GetType(), Name: config.GetName()}
+	entry := Entry{Kind: KindConfig, Type: string(config.Type()), Name: string(config.Name())}
 	entry.Path = modules.ObjectPath(entry.Kind, entry.Type, entry.Name)
 	kind, known := modules[entry.Type]
 	var err error

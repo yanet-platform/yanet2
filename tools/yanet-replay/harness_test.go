@@ -11,7 +11,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
@@ -80,17 +80,18 @@ func planHarness(
 	cpMemoryLimit uint64,
 ) harnessPlan {
 	instance := snapshot.Instance
-	infos := slices.Clone(instance.GetDevices())
-	slices.SortFunc(infos, func(left, right *ynpb.DeviceInfo) int {
-		return cmp.Compare(left.GetIndex(), right.GetIndex())
+	infos := slices.Collect(instance.AllDevices())
+	slices.SortFunc(infos, func(left, right ynfb.DeviceInfo) int {
+		return cmp.Compare(left.Index(), right.Index())
 	})
 	var ports, moduleTypes, adapters []string
 	for _, info := range infos {
-		if info.GetType() == "plain" && !slices.Contains(ports, info.GetName()) {
-			ports = append(ports, info.GetName())
+		deviceType, name := string(info.Type()), string(info.Name())
+		if deviceType == "plain" && !slices.Contains(ports, name) {
+			ports = append(ports, name)
 		}
-		if !slices.Contains(adapters, info.GetType()) {
-			adapters = append(adapters, info.GetType())
+		if !slices.Contains(adapters, deviceType) {
+			adapters = append(adapters, deviceType)
 		}
 	}
 	for _, port := range extraPorts {
@@ -98,8 +99,8 @@ func planHarness(
 			ports = append(ports, port)
 		}
 	}
-	for _, module := range instance.GetDpModules() {
-		moduleTypes = append(moduleTypes, module.GetName())
+	for module := range instance.AllDpModules() {
+		moduleTypes = append(moduleTypes, string(module.Name()))
 	}
 	// The module types say which objects their configs can link. A map
 	// the capture holds brings the object type of its kind, and a ring is
@@ -287,14 +288,14 @@ func objectsOf(moduleTypes []string) []string {
 }
 
 // agentLimit is the arena the captured instance gave an agent.
-func agentLimit(instance *ynpb.InstanceInfo, name string) uint64 {
-	for _, agent := range instance.GetAgents() {
-		if agent.GetName() != name {
+func agentLimit(instance *ynfb.InstanceInfo, name string) uint64 {
+	for agent := range instance.AllAgents() {
+		if string(agent.Name()) != name {
 			continue
 		}
 		limit := uint64(0)
-		for _, agentInstance := range agent.GetInstances() {
-			limit = max(limit, agentInstance.GetMemoryLimit())
+		for agentInstance := range agent.AllInstances() {
+			limit = max(limit, agentInstance.MemoryLimit())
 		}
 		return limit
 	}

@@ -16,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,7 +27,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -413,40 +414,47 @@ func describe(output io.Writer, snapshot *yanetsnap.Snapshot) {
 	)
 	table := tabwriter.NewWriter(output, 0, 0, 2, ' ', 0)
 
-	fmt.Fprintf(table, "instance:\t%d (numa %d)\n", instance.GetInstanceIdx(), instance.GetNumaIdx())
+	fmt.Fprintf(table, "instance:\t%d (numa %d)\n", instance.InstanceIdx(), instance.NumaIdx())
 	fmt.Fprintf(table, "modules:\t%s\n", strings.Join(moduleTypeNames(instance), ", "))
 
 	counts := map[string]int{}
-	for _, config := range instance.GetCpConfigs() {
-		counts[config.GetType()]++
+	for config := range instance.AllCpConfigs() {
+		counts[string(config.Type())]++
 	}
 	for _, moduleType := range sortedKeys(counts) {
 		fmt.Fprintf(table, "configs %s:\t%d\n", moduleType, counts[moduleType])
 	}
-	fmt.Fprintf(table, "functions:\t%d\n", len(instance.GetFunctions()))
-	for _, function := range instance.GetFunctions() {
-		fmt.Fprintf(table, "  %s:\t%s\n", function.GetName(), describeChains(function))
+	fmt.Fprintf(table, "functions:\t%d\n", instance.FunctionsLength())
+	for function := range instance.AllFunctions() {
+		fmt.Fprintf(table, "  %s:\t%s\n", string(function.Name()), describeChains(function))
 	}
-	fmt.Fprintf(table, "pipelines:\t%d\n", len(instance.GetPipelines()))
-	for _, pipeline := range instance.GetPipelines() {
-		fmt.Fprintf(table, "  %s:\t%s\n", pipeline.GetName(), strings.Join(pipeline.GetFunctions(), ", "))
+	fmt.Fprintf(table, "pipelines:\t%d\n", instance.PipelinesLength())
+	for pipeline := range instance.AllPipelines() {
+		fmt.Fprintf(table, "  %s:\t", pipeline.Name())
+		for idx := range pipeline.FunctionsLength() {
+			if idx > 0 {
+				fmt.Fprint(table, ", ")
+			}
+			table.Write(pipeline.Functions(idx))
+		}
+		fmt.Fprintln(table)
 	}
-	fmt.Fprintf(table, "devices:\t%d\n", len(instance.GetDevices()))
-	for _, device := range instance.GetDevices() {
+	fmt.Fprintf(table, "devices:\t%d\n", instance.DevicesLength())
+	for device := range instance.AllDevices() {
 		fmt.Fprintf(table, "  %s/%s:\tin [%s] out [%s]\n",
-			device.GetType(), device.GetName(),
-			describePipelines(device.GetInputPipelines()),
-			describePipelines(device.GetOutputPipelines()),
+			string(device.Type()), string(device.Name()),
+			describePipelines(device.AllInputPipelines()),
+			describePipelines(device.AllOutputPipelines()),
 		)
 	}
 	fmt.Fprintf(table, "fwstate maps:\t%d\n", len(snapshot.Maps))
 	fmt.Fprintf(table, "rings:\t%d\n", len(snapshot.Rings))
-	for _, agent := range instance.GetAgents() {
-		for _, agentInstance := range agent.GetInstances() {
+	for agent := range instance.AllAgents() {
+		for agentInstance := range agent.AllInstances() {
 			fmt.Fprintf(table, "agent %s:\tlimit %s, free %s\n",
-				agent.GetName(),
-				byteSize(agentInstance.GetMemoryLimit()),
-				byteSize(agentInstance.GetFreeBytes()),
+				string(agent.Name()),
+				byteSize(agentInstance.MemoryLimit()),
+				byteSize(agentInstance.FreeBytes()),
 			)
 		}
 	}
@@ -456,22 +464,22 @@ func describe(output io.Writer, snapshot *yanetsnap.Snapshot) {
 	}
 }
 
-func describeChains(function *ynpb.FunctionInfo) string {
-	chains := make([]string, 0, len(function.GetChains()))
-	for _, chain := range function.GetChains() {
-		modules := make([]string, 0, len(chain.GetModules()))
-		for _, module := range chain.GetModules() {
-			modules = append(modules, module.GetType()+":"+module.GetName())
+func describeChains(function ynfb.FunctionInfo) string {
+	chains := make([]string, 0, function.ChainsLength())
+	for chain := range function.AllChains() {
+		modules := make([]string, 0, chain.ModulesLength())
+		for module := range chain.AllModules() {
+			modules = append(modules, string(module.Type())+":"+string(module.Name()))
 		}
-		chains = append(chains, fmt.Sprintf("%s:%d=[%s]", chain.GetName(), chain.GetWeight(), strings.Join(modules, ", ")))
+		chains = append(chains, fmt.Sprintf("%s:%d=[%s]", chain.Name(), chain.Weight(), strings.Join(modules, ", ")))
 	}
 	return strings.Join(chains, " ")
 }
 
-func describePipelines(pipelines []*ynpb.DevicePipelineInfo) string {
-	names := make([]string, 0, len(pipelines))
-	for _, pipeline := range pipelines {
-		names = append(names, fmt.Sprintf("%s:%d", pipeline.GetName(), pipeline.GetWeight()))
+func describePipelines(pipelines iter.Seq[ynfb.DevicePipelineInfo]) string {
+	var names []string
+	for pipeline := range pipelines {
+		names = append(names, fmt.Sprintf("%s:%d", pipeline.Name(), pipeline.Weight()))
 	}
 	if len(names) == 0 {
 		return "-"
@@ -479,10 +487,10 @@ func describePipelines(pipelines []*ynpb.DevicePipelineInfo) string {
 	return strings.Join(names, ", ")
 }
 
-func moduleTypeNames(instance *ynpb.InstanceInfo) []string {
-	names := make([]string, 0, len(instance.GetDpModules()))
-	for _, module := range instance.GetDpModules() {
-		names = append(names, module.GetName())
+func moduleTypeNames(instance *ynfb.InstanceInfo) []string {
+	names := make([]string, 0, instance.DpModulesLength())
+	for module := range instance.AllDpModules() {
+		names = append(names, string(module.Name()))
 	}
 	sort.Strings(names)
 	return names

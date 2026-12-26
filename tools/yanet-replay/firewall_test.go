@@ -25,6 +25,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
@@ -38,6 +39,7 @@ import (
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -298,9 +300,9 @@ func Test_Replay_SnapshotRoundTrip_Generator(t *testing.T) {
 // its own.
 func Test_Replay_SnapshotRoundTrip_Ring(t *testing.T) {
 	ctx := t.Context()
-	instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		DpModules: []*ynpb.DPModuleInfo{{Name: "acl"}},
-		Devices:   []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}},
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		DpModules: []*ynfb.DPModuleInfoT{{Name: "acl"}},
+		Devices:   []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
 	}}
 	snapshot := writeSnapshot(t, instance, unboundPort, snapshotEntry{
 		entry:   yanetsnap.Entry{Kind: yanetsnap.KindRing, Name: "ring0", Path: "objects/ring/ring0.json"},
@@ -326,10 +328,10 @@ func Test_Replay_SnapshotRoundTrip_Ring(t *testing.T) {
 // replayed and left out of the comparison: the rest of the configuration
 // still verifies, so a capture can run through it.
 func Test_Reproduce_HoldsOutAModuleTypeItCannotServe(t *testing.T) {
-	instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		DpModules: []*ynpb.DPModuleInfo{{Name: "pdump"}},
-		CpConfigs: []*ynpb.CPConfigInfo{{Type: "pdump", Name: "capture0"}},
-		Devices:   []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}},
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		DpModules: []*ynfb.DPModuleInfoT{{Name: "pdump"}},
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "pdump", Name: "capture0"}},
+		Devices:   []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
 	}}
 	snapshot := writeSnapshot(t, instance, unboundPort, snapshotEntry{
 		entry:   yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "pdump", Name: "capture0", Path: "configs/pdump/capture0.json"},
@@ -347,7 +349,7 @@ func Test_Reproduce_HoldsOutAModuleTypeItCannotServe(t *testing.T) {
 	), output.String())
 	live, err := yanetsnap.ReadInstance(t.Context(), reproduced.Connection())
 	require.NoError(t, err)
-	require.Empty(t, live.GetCpConfigs(), "nothing serves the config of the packet dump")
+	require.Zero(t, live.CpConfigsLength(), "nothing serves the config of the packet dump")
 }
 
 // Test_Replay_Restore_FailsForAPipelineOverAHeldOutConfig verifies that
@@ -355,14 +357,14 @@ func Test_Reproduce_HoldsOutAModuleTypeItCannotServe(t *testing.T) {
 // the dataplane refuses the device, and the replay reports that instead of
 // sending the capture through a pipeline that lacks the module.
 func Test_Replay_Restore_FailsForAPipelineOverAHeldOutConfig(t *testing.T) {
-	instance := &ynpb.InspectResponse{InstanceInfo: &ynpb.InstanceInfo{
-		DpModules: []*ynpb.DPModuleInfo{{Name: "pdump"}},
-		CpConfigs: []*ynpb.CPConfigInfo{{Type: "pdump", Name: "capture0"}},
-		Functions: []*ynpb.FunctionInfo{{Name: "fn:dump"}},
-		Pipelines: []*ynpb.PipelineInfo{{Name: "in", Functions: []string{"fn:dump"}}},
-		Devices: []*ynpb.DeviceInfo{{
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		DpModules: []*ynfb.DPModuleInfoT{{Name: "pdump"}},
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "pdump", Name: "capture0"}},
+		Functions: []*ynfb.FunctionInfoT{{Name: "fn:dump"}},
+		Pipelines: []*ynfb.PipelineInfoT{{Name: "in", Functions: []string{"fn:dump"}}},
+		Devices: []*ynfb.DeviceInfoT{{
 			Type: "plain", Name: "port0", Index: 0,
-			InputPipelines: []*ynpb.DevicePipelineInfo{{Name: "in", Weight: 1}},
+			InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 1}},
 		}},
 	}}
 	function := &ynpb.GetFunctionResponse{}
@@ -427,15 +429,13 @@ var unboundPort = snapshotEntry{
 
 // writeSnapshot writes the snapshot of an instance description and of the
 // entries given, and loads it.
-func writeSnapshot(t *testing.T, instance *ynpb.InspectResponse, entries ...snapshotEntry) *yanetsnap.Snapshot {
+func writeSnapshot(t *testing.T, instance *ynfb.InspectResponseT, entries ...snapshotEntry) *yanetsnap.Snapshot {
 	t.Helper()
 
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
-	require.NoError(t, writer.Capture(
-		yanetsnap.Entry{Kind: yanetsnap.KindInstance, Path: "instance.json"}, instance,
-	))
+	snaptest.CaptureInstance(t, writer, instance)
 	for _, captured := range entries {
 		require.NoError(t, writer.Capture(captured.entry, captured.message))
 	}
@@ -462,7 +462,7 @@ func captureBytes(t *testing.T, frames [][]byte) []byte {
 }
 
 // mustReadInstance returns the registries a gateway of the test serves.
-func mustReadInstance(t *testing.T, ctx context.Context, firewall *instance) *ynpb.InstanceInfo {
+func mustReadInstance(t *testing.T, ctx context.Context, firewall *instance) *ynfb.InstanceInfo {
 	t.Helper()
 	instance, err := yanetsnap.ReadInstance(ctx, firewall.Connection())
 	require.NoError(t, err)
@@ -598,17 +598,17 @@ func Test_NeedsPayloadReset_ReadsTheDevices(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			instance := &ynpb.InstanceInfo{}
+			instance := &ynfb.InstanceInfoT{}
 			for _, deviceType := range tc.devices {
-				instance.Devices = append(instance.Devices, &ynpb.DeviceInfo{Type: deviceType})
+				instance.Devices = append(instance.Devices, &ynfb.DeviceInfoT{Type: deviceType})
 			}
 			for _, moduleType := range tc.modules {
-				module := &ynpb.ChainModuleInfo{Type: moduleType}
-				chain := &ynpb.FunctionChainInfo{Modules: []*ynpb.ChainModuleInfo{module}}
-				instance.Functions = append(instance.Functions, &ynpb.FunctionInfo{Chains: []*ynpb.FunctionChainInfo{chain}})
+				module := &ynfb.ChainModuleInfoT{Type: moduleType}
+				chain := &ynfb.FunctionChainInfoT{Modules: []*ynfb.ChainModuleInfoT{module}}
+				instance.Functions = append(instance.Functions, &ynfb.FunctionInfoT{Chains: []*ynfb.FunctionChainInfoT{chain}})
 			}
 
-			require.Equal(t, tc.want, needsPayloadReset(instance))
+			require.Equal(t, tc.want, needsPayloadReset(snaptest.Instance(instance)))
 		})
 	}
 }
@@ -689,12 +689,13 @@ func Test_Replay_Restore_RefusesAGeneratorHoldingFrames(t *testing.T) {
 	require.Zero(t, config.GetRatePps())
 	live, err := yanetsnap.ReadInstance(ctx, target.Connection())
 	require.NoError(t, err)
-	idx := slices.IndexFunc(live.GetDevices(), func(device *ynpb.DeviceInfo) bool {
-		return device.GetType() == "trafgen" && device.GetName() == "tg0"
-	})
-	require.NotEqual(t, -1, idx)
-	require.Empty(t, live.GetDevices()[idx].GetInputPipelines(),
-		"the guard ran before the write and left the generator unbound")
+	for device := range live.AllDevices() {
+		if string(device.Type()) == "trafgen" && string(device.Name()) == "tg0" {
+			require.Zero(t, device.InputPipelinesLength(), "the guard left the generator unbound")
+			return
+		}
+	}
+	t.Fatal("generator missing after refused replay")
 }
 
 // Test_PlanHarness_TurnsTheNexthopCountersOffWhereTheCaptureHeldNone
@@ -704,10 +705,10 @@ func Test_Replay_Restore_RefusesAGeneratorHoldingFrames(t *testing.T) {
 // reads, where one that counts names every nexthop. A capture without a
 // route leaves them on.
 func Test_PlanHarness_TurnsTheNexthopCountersOffWhereTheCaptureHeldNone(t *testing.T) {
-	instance := &ynpb.InstanceInfo{
-		DpModules: []*ynpb.DPModuleInfo{{Name: "route"}},
-		Devices:   []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}},
-	}
+	instance := snaptest.Instance(&ynfb.InstanceInfoT{
+		DpModules: []*ynfb.DPModuleInfoT{{Name: "route"}},
+		Devices:   []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
+	})
 	routes := func(nexthops ...*routepb.FIBNexthop) *yanetsnap.Snapshot {
 		return &yanetsnap.Snapshot{
 			Instance: instance,
@@ -786,10 +787,10 @@ func Test_Replay_SnapshotRoundTrip_RoutesWithoutNexthopCounters(t *testing.T) {
 // types link: the tables of a NAT64 map, and a ring with no packet dump.
 func Test_PlanHarness_LoadsObjectsOfTheCapture(t *testing.T) {
 	snapshot := &yanetsnap.Snapshot{
-		Instance: &ynpb.InstanceInfo{
-			DpModules: []*ynpb.DPModuleInfo{{Name: "acl"}, {Name: "forward"}},
-			Devices:   []*ynpb.DeviceInfo{{Type: "plain", Name: "port0", Index: 0}},
-		},
+		Instance: snaptest.Instance(&ynfb.InstanceInfoT{
+			DpModules: []*ynfb.DPModuleInfoT{{Name: "acl"}, {Name: "forward"}},
+			Devices:   []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
+		}),
 		Maps:  []yanetsnap.Map{{Name: "nat0", Kind: fwstatemappb.Kind_NAT64}},
 		Rings: []*ringpb.RingInfo{{Name: "ring0"}},
 	}
@@ -809,11 +810,11 @@ func Test_Replay_AutomaticIngress_FollowsTheCapturedName(t *testing.T) {
 	// The capture numbers a device of a VLAN first and the polled port
 	// last; the replay numbers its ports first.
 	snapshot := &yanetsnap.Snapshot{
-		Instance: &ynpb.InstanceInfo{Devices: []*ynpb.DeviceInfo{
+		Instance: snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{
 			{Type: "vlan", Name: "vlan100", Index: 0},
 			{Type: "plain", Name: "port0", Index: 1},
 			{Type: "plain", Name: "port1", Index: 2},
-		}},
+		}}),
 		Workers: &ynpb.WorkerCountersResponse{Workers: []*ynpb.WorkerCounter{{
 			Assignments: []*ynpb.WorkerAssignment{{DeviceId: 2, QueueId: 0, Weight: 1}},
 		}}},

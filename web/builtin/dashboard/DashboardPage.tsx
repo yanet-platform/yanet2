@@ -16,7 +16,7 @@ const DashboardPage = (): React.JSX.Element => {
     const loadInspect = useCallback(async (): Promise<void> => {
         try {
             const data = await API.inspect.inspect();
-            setInstanceInfo(data.instance_info ?? null);
+            setInstanceInfo(data.instanceInfo());
         } catch (err) {
             toaster.error('dashboard-error', 'Failed to fetch inspect data', err);
         } finally {

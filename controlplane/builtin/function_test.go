@@ -42,11 +42,12 @@ func newTopologyDataplane(t testing.TB) *nativetest.Dataplane {
 	})
 }
 
-// topologyClient connects both services through request validation.
+// topologyClient connects the topology services through request validation.
 func topologyClient(t *testing.T, dataplane *nativetest.Dataplane) *grpc.ClientConn {
 	t.Helper()
 	listener := bufconn.Listen(int(datasize.MB))
 	server := grpc.NewServer(grpc.UnaryInterceptor(xgrpc.ValidateUnaryInterceptor()))
+	builtin.NewInspect(dataplane.Instance()).RegisterService(server)
 	builtin.NewFunction(dataplane.Instance(), builtin.WithFunctionDelivery(dataplane.Deliver)).RegisterService(server)
 	builtin.NewPipeline(dataplane.Instance(), builtin.WithPipelineDelivery(dataplane.Deliver)).RegisterService(server)
 	go func() { _ = server.Serve(listener) }()

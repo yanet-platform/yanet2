@@ -20,6 +20,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
@@ -159,7 +160,7 @@ type Snapshot struct {
 	Manifest Manifest
 	// Instance is the registry view: modules, configs, functions,
 	// pipelines, agents and devices.
-	Instance *ynpb.InstanceInfo
+	Instance *ynfb.InstanceInfo
 	// Workers is nil when the worker counters were not captured.
 	Workers *ynpb.WorkerCountersResponse
 	Configs []Config
@@ -482,6 +483,24 @@ func (m *Snapshot) Missed() []string {
 }
 
 func (m *Snapshot) load(entry Entry) error {
+	if entry.Kind == KindInstance {
+		if entry.Service != ynfb.InspectService_ServiceDesc.ServiceName || entry.Method != "Inspect" {
+			return fmt.Errorf("%s: unexpected RPC %s/%s", entry.Path, entry.Service, entry.Method)
+		}
+		data, err := os.ReadFile(filepath.Join(m.Dir, entry.Path))
+		if err != nil {
+			return fmt.Errorf("read snapshot file: %w", err)
+		}
+		var response ynfb.InspectResponse
+		if !response.InitFlatBuffer(data) {
+			return fmt.Errorf("decode %s: invalid Inspect FlatBuffer", entry.Path)
+		}
+		m.Instance = response.InstanceInfo(nil)
+		if m.Instance == nil {
+			return fmt.Errorf("%s: missing instance description", entry.Path)
+		}
+		return nil
+	}
 	if kind := m.modules[entry.Type]; entry.Kind == KindConfig && kind.FlatBuffers != nil {
 		if entry.Service != kind.Service || entry.Method != "ShowConfig" {
 			return fmt.Errorf("%s: unexpected RPC %s/%s", entry.Path, entry.Service, entry.Method)
@@ -502,8 +521,6 @@ func (m *Snapshot) load(entry Entry) error {
 		return err
 	}
 	switch typed := message.(type) {
-	case *ynpb.InspectResponse:
-		m.Instance = typed.GetInstanceInfo()
 	case *ynpb.WorkerCountersResponse:
 		m.Workers = typed
 	case *ynpb.GetFunctionResponse:
@@ -534,8 +551,6 @@ func (m *Snapshot) load(entry Entry) error {
 // newMessage returns the empty message an entry holds.
 func newMessage(entry Entry, modules Modules) proto.Message {
 	switch entry.Kind {
-	case KindInstance:
-		return &ynpb.InspectResponse{}
 	case KindWorkers:
 		return &ynpb.WorkerCountersResponse{}
 	case KindFunction:
