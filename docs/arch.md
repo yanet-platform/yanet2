@@ -108,6 +108,23 @@ Run `ync function list` and `ync function show --name <name>` to check the
 chains and weights. Capture a new [snapshot](../tools/README.md) before
 replay. Keep previous snapshots with their matching tools for rollback.
 
+## Upgrading pipeline clients
+
+Upgrade the control plane, pipeline operator, CLI, web UI and snapshot
+tools together. In clients and access policies, replace
+`controlplane.ynpb.v1.PipelineService` with `controlplane.ynfb.v1.PipelineService`.
+[List, Get, Update and Delete](../controlplane/ynfb/v1/pipeline.fbs)
+require `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. The operator now registers
+`operators.pipeline.operatorfb.v1.PipelineOperatorService` in place of
+`operators.pipeline.operatorpb.v1.PipelineOperatorService`. It still has
+no RPC methods.
+
+Check the upgrade with `ync pipeline list` and `ync pipeline show --name NAME`.
+The operator YAML format is unchanged. Recapture [snapshots](../tools/README.md)
+that contain `pipelines/*.json` before replay. Keep the old snapshots and tools
+for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -122,6 +139,8 @@ rm -f controlplane/ynpb/v1/inspect.pb.go controlplane/ynpb/v1/inspect_grpc.pb.go
 rm -f controlplane/ynpb/v1/memory.pb.go controlplane/ynpb/v1/memory_grpc.pb.go
 rm -f controlplane/ynpb/v1/counters.pb.go controlplane/ynpb/v1/counters_grpc.pb.go
 rm -f controlplane/ynpb/v1/function.pb.go controlplane/ynpb/v1/function_grpc.pb.go
+rm -f controlplane/ynpb/v1/pipeline.pb.go controlplane/ynpb/v1/pipeline_grpc.pb.go
+rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```
 

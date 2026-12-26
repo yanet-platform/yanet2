@@ -204,7 +204,7 @@ ACL_FB_INPUTS := $(ACL_FB)/acl.fbs $(ACL_FB)/transport.fbs $(FILTER_FB)/filter.f
 	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv4network.fbs \
 	$(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6network.fbs common/commonfb/flatc-version Makefile
 YN_FB := controlplane/ynfb/v1
-YN_SERVICES := $(addprefix $(YN_FB)/,auth counters function gateway inspect logging memory)
+YN_SERVICES := $(addprefix $(YN_FB)/,auth counters function gateway inspect logging memory pipeline)
 YN_INPUTS := common/commonfb/flatc-version Makefile
 YN_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(YN_SERVICES)))
 METRICS_FB := common/metricsfb/v1
@@ -238,7 +238,7 @@ flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAG
 # and type parameters, while handwritten web sources forbid both.
 flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs $(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs \
-	$(FB_BUILD_DIR)/$(YN_FB)/function.bfbs $(FBGEN) | check-flatc
+	$(FB_BUILD_DIR)/$(YN_FB)/function.bfbs $(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs $(FBGEN) | check-flatc
 	flatc --ts --ts-omit-entrypoint -I . -o "$(FB_BUILD_DIR)/ts" $(FB_MESSAGES)/messages.fbs
 	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(ACL_FB)/acl.fbs
 	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(YN_FB)/web.fbs $(COMMON_FB)/all.fbs
@@ -252,12 +252,13 @@ flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs \
 	"$(FBGEN)" -ts -out "$(FB_WEB)/inspect.ts" "$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/counters.ts" "$(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/function.ts" "$(FB_BUILD_DIR)/$(YN_FB)/function.bfbs"
+	"$(FBGEN)" -ts -out "$(FB_WEB)/pipeline.ts" "$(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs"
 	$(MAKE) flatbuffers-ts-link
 
 # tsconfig.json cannot read the build directory from the environment.
 # CI also selects an existing client after restoring it from the cache.
 flatbuffers-ts-link:
-	@test -f "$(FB_WEB)/messages.ts" -a -f "$(FB_WEB)/acl.ts" -a -f "$(FB_WEB)/inspect.ts" -a -f "$(FB_WEB)/counters.ts" -a -f "$(FB_WEB)/function.ts"
+	@test -f "$(FB_WEB)/messages.ts" -a -f "$(FB_WEB)/acl.ts" -a -f "$(FB_WEB)/inspect.ts" -a -f "$(FB_WEB)/counters.ts" -a -f "$(FB_WEB)/function.ts" -a -f "$(FB_WEB)/pipeline.ts"
 	mkdir -p web/.cache
 	ln -sfnT "$(abspath $(FB_WEB))" web/.cache/flatbuffers
 
@@ -306,6 +307,7 @@ $(ACL_FB)/verify.fb.go: $(FB_BUILD_DIR)/acl.bfbs $(FBGEN)
 	"$(FBGEN)" -package aclfb -out $@ $<
 
 $(YN_FB)/function.fb.go $(FB_BUILD_DIR)/$(YN_FB)/function.bfbs: $(COMMON_FB)/target.fbs
+$(YN_FB)/pipeline.fb.go $(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs: $(COMMON_FB)/target.fbs
 
 $(addsuffix .fb.go,$(YN_SERVICES)): %.fb.go: %.fbs $(YN_INPUTS) | check-flatc
 	flatc --go --gen-onefile --gen-object-api --go-namespace ynfb --filename-suffix .fb \

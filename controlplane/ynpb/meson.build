@@ -1,13 +1,8 @@
 ynpb_gen = custom_target(
   'ynpb-protoc',
   output: 'ynpb.protoset',
-  input: [
-    meson.current_source_dir() / 'v1/pipeline.proto',
-    meson.current_source_dir() / 'v1/device.proto',
-  ],
+  input: meson.current_source_dir() / 'v1/device.proto',
   command: go_protoc + ['@INPUT@'],
-  # protoc refuses --dependency_out with several inputs, so imports from
-  # other targets are tracked through their descriptor sets instead.
   depends: [common_protoc_gen],
   build_by_default: true,
 )

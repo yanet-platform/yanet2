@@ -11,11 +11,7 @@ interface DiffModalProps {
     onApply: () => Promise<void>;
 }
 
-const toYaml = (pl: Pipeline): string =>
-    dumpYamlDoc((() => {
-        const { id, ...body } = localToApi(pl);
-        return { name: id?.name ?? '', ...body };
-    })());
+const toYaml = (pipeline: Pipeline): string => dumpYamlDoc(localToApi(pipeline));
 
 /** Modal showing a side-by-side YAML diff of server vs local pipeline edits. */
 export const DiffModal: React.FC<DiffModalProps> = ({

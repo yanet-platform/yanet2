@@ -18,7 +18,6 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
@@ -163,10 +162,12 @@ func (m *Snapshot) restoreSection(
 			}
 		}
 	case SectionPipelines:
-		for _, pipeline := range m.Pipelines {
-			request := &ynpb.UpdatePipelineRequest{Pipeline: pipeline}
-			err := m.apply(ctx, report, progress, section, pipeline.GetId().GetName(), func(ctx context.Context) error {
-				_, err := ynpb.NewPipelineServiceClient(connection).Update(ctx, request)
+		client := ynfb.NewPipelineServiceClient(connection)
+		for _, update := range m.Pipelines {
+			name := string(update.Pipeline(nil).Id(nil).Name())
+			request := xgrpc.WrapFlatBuffer[ynfb.UpdatePipelineRequest](update.Table().Bytes)
+			err := m.apply(ctx, report, progress, section, name, func(ctx context.Context) error {
+				_, err := client.Update(ctx, request)
 				return err
 			})
 			if err != nil && !options.KeepGoing {

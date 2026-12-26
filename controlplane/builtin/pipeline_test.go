@@ -4,26 +4,47 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/testing/protocmp"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/controlplane/builtin"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
-// pipelineDefinition returns an idle pipeline with ordered function names.
-func pipelineDefinition(name string) *ynpb.Pipeline {
-	return &ynpb.Pipeline{
-		Id:        &commonpb.PipelineId{Name: name},
-		Functions: []*commonpb.FunctionId{{Name: "second"}, {Name: "first"}},
+// pipelineRequest packs test inputs including deliberately absent fields.
+func pipelineRequest[Root any](request interface {
+	Pack(*flatbuffers.Builder) flatbuffers.UOffsetT
+}) *xgrpc.FlatBuffer[Root] {
+	builder := flatbuffers.NewBuilder(64)
+	builder.Finish(request.Pack(builder))
+	return xgrpc.TakeFlatBuffer[Root](builder)
+}
+
+// deletePipelineRequest addresses a single named pipeline.
+func deletePipelineRequest(name string) *xgrpc.FlatBuffer[ynfb.DeletePipelineRequest] {
+	return pipelineRequest[ynfb.DeletePipelineRequest](&ynfb.DeletePipelineRequestT{Id: &commonfb.PipelineIdT{Name: name}})
+}
+
+// pipelineMatches checks the identifier and ordered function names.
+func pipelineMatches(pipeline *ynfb.Pipeline, name string, functions ...string) bool {
+	if pipeline == nil || pipeline.Id(nil) == nil || string(pipeline.Id(nil).Name()) != name {
+		return false
 	}
+	if pipeline.FunctionsLength() != len(functions) {
+		return false
+	}
+	var function commonfb.FunctionId
+	for idx, want := range functions {
+		if !pipeline.Functions(&function, idx) || string(function.Name()) != want {
+			return false
+		}
+	}
+	return true
 }
 
 // Test_Pipeline_UpdateGet_Roundtrip verifies that a pipeline reads back as
@@ -31,19 +52,16 @@ func pipelineDefinition(name string) *ynpb.Pipeline {
 // functions, and that no read keeps a generation pinned.
 func Test_Pipeline_UpdateGet_Roundtrip(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
-	client := ynpb.NewPipelineServiceClient(topologyClient(t, dataplane))
+	client := ynfb.NewPipelineServiceClient(topologyClient(t, dataplane))
 
-	for _, definition := range []*ynpb.Pipeline{
-		pipelineDefinition("idle"),
-		{Id: &commonpb.PipelineId{Name: "idle"}},
-	} {
-		_, err := client.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: definition})
+	for _, functions := range [][]string{{"second", "first", "second"}, {}} {
+		_, err := client.Update(t.Context(), ynfb.NewUpdatePipelineRequest("idle", functions))
 		require.NoError(t, err)
-		got, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.GetPipelineResponse, error) {
-			return client.Get(t.Context(), &ynpb.GetPipelineRequest{Id: definition.Id})
+		got, err := requireReadReleasesPin(t, dataplane, func() (*ynfb.GetPipelineResponse, error) {
+			return client.Get(t.Context(), ynfb.NewGetPipelineRequest("idle"))
 		})
 		require.NoError(t, err)
-		require.Empty(t, cmp.Diff(definition, got.GetPipeline(), protocmp.Transform()))
+		require.True(t, pipelineMatches(got.Pipeline(nil), "idle", functions...))
 	}
 	require.Empty(t, dataplane.Instance().Agents())
 }
@@ -52,27 +70,29 @@ func Test_Pipeline_UpdateGet_Roundtrip(t *testing.T) {
 // registry order, a pipeline created after a delete taking the freed slot.
 func Test_Pipeline_List_ReusesDeletedSlot(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
-	client := ynpb.NewPipelineServiceClient(topologyClient(t, dataplane))
+	client := ynfb.NewPipelineServiceClient(topologyClient(t, dataplane))
 	listNames := func() []string {
-		response, err := requireReadReleasesPin(t, dataplane, func() (*ynpb.ListPipelinesResponse, error) {
-			return client.List(t.Context(), &ynpb.ListPipelinesRequest{})
+		response, err := requireReadReleasesPin(t, dataplane, func() (*ynfb.ListPipelinesResponse, error) {
+			return client.List(t.Context(), pipelineRequest[ynfb.ListPipelinesRequest](&ynfb.ListPipelinesRequestT{}))
 		})
 		require.NoError(t, err)
 		var names []string
-		for _, id := range response.GetIds() {
-			names = append(names, id.GetName())
+		var id commonfb.PipelineId
+		for idx := range response.IdsLength() {
+			response.Ids(&id, idx)
+			names = append(names, string(id.Name()))
 		}
 		return names
 	}
 
 	require.Empty(t, listNames())
 	for _, name := range []string{"first", "middle", "last"} {
-		_, err := client.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipelineDefinition(name)})
+		_, err := client.Update(t.Context(), ynfb.NewUpdatePipelineRequest(name, nil))
 		require.NoError(t, err)
 	}
-	_, err := client.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: &commonpb.PipelineId{Name: "middle"}})
+	_, err := client.Delete(t.Context(), deletePipelineRequest("middle"))
 	require.NoError(t, err)
-	_, err = client.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipelineDefinition("recreated")})
+	_, err = client.Update(t.Context(), ynfb.NewUpdatePipelineRequest("recreated", nil))
 	require.NoError(t, err)
 	require.Equal(t, []string{"first", "recreated", "last"}, listNames())
 }
@@ -81,8 +101,7 @@ func Test_Pipeline_List_ReusesDeletedSlot(t *testing.T) {
 // NotFound and a malformed request InvalidArgument.
 func Test_Pipeline_Refusals_Statuses(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
-	client := ynpb.NewPipelineServiceClient(topologyClient(t, dataplane))
-	absent := &commonpb.PipelineId{Name: "absent"}
+	client := ynfb.NewPipelineServiceClient(topologyClient(t, dataplane))
 	cases := []struct {
 		name string
 		call func() error
@@ -91,7 +110,7 @@ func Test_Pipeline_Refusals_Statuses(t *testing.T) {
 		{
 			name: "absent get",
 			call: func() error {
-				_, err := client.Get(t.Context(), &ynpb.GetPipelineRequest{Id: absent})
+				_, err := client.Get(t.Context(), ynfb.NewGetPipelineRequest("absent"))
 				return err
 			},
 			want: codes.NotFound,
@@ -99,7 +118,7 @@ func Test_Pipeline_Refusals_Statuses(t *testing.T) {
 		{
 			name: "absent delete",
 			call: func() error {
-				_, err := client.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: absent})
+				_, err := client.Delete(t.Context(), deletePipelineRequest("absent"))
 				return err
 			},
 			want: codes.NotFound,
@@ -107,7 +126,7 @@ func Test_Pipeline_Refusals_Statuses(t *testing.T) {
 		{
 			name: "missing update payload",
 			call: func() error {
-				_, err := client.Update(t.Context(), &ynpb.UpdatePipelineRequest{})
+				_, err := client.Update(t.Context(), pipelineRequest[ynfb.UpdatePipelineRequest](&ynfb.UpdatePipelineRequestT{}))
 				return err
 			},
 			want: codes.InvalidArgument,
@@ -115,7 +134,7 @@ func Test_Pipeline_Refusals_Statuses(t *testing.T) {
 		{
 			name: "missing get identity",
 			call: func() error {
-				_, err := client.Get(t.Context(), &ynpb.GetPipelineRequest{})
+				_, err := client.Get(t.Context(), pipelineRequest[ynfb.GetPipelineRequest](&ynfb.GetPipelineRequestT{}))
 				return err
 			},
 			want: codes.InvalidArgument,
@@ -123,7 +142,7 @@ func Test_Pipeline_Refusals_Statuses(t *testing.T) {
 		{
 			name: "missing delete identity",
 			call: func() error {
-				_, err := client.Delete(t.Context(), &ynpb.DeletePipelineRequest{})
+				_, err := client.Delete(t.Context(), pipelineRequest[ynfb.DeletePipelineRequest](&ynfb.DeletePipelineRequestT{}))
 				return err
 			},
 			want: codes.InvalidArgument,
@@ -143,7 +162,7 @@ func Test_Pipeline_UpdateAndDelete_Concurrent(t *testing.T) {
 	const rounds = 32
 
 	dataplane := newTopologyDataplane(t)
-	service := builtin.NewPipeline(dataplane.Instance(), builtin.WithPipelineDelivery(dataplane.Deliver))
+	service := ynfb.NewPipelineServiceClient(topologyClient(t, dataplane))
 
 	// Callers open their windows together and then repeat the round, so
 	// publications that are not serialized overlap within a single run.
@@ -152,23 +171,24 @@ func Test_Pipeline_UpdateAndDelete_Concurrent(t *testing.T) {
 	group, ctx := errgroup.WithContext(t.Context())
 	for caller := range callers {
 		group.Go(func() error {
-			definition := pipelineDefinition(fmt.Sprintf("entry%d", caller))
+			name := fmt.Sprintf("entry%d", caller)
+			update := ynfb.NewUpdatePipelineRequest(name, []string{"second", "first"})
 			<-gate
 			for range rounds {
-				if _, err := service.Update(ctx, &ynpb.UpdatePipelineRequest{Pipeline: definition}); err != nil {
+				if _, err := service.Update(ctx, update); err != nil {
 					return err
 				}
-				got, err := service.Get(ctx, &ynpb.GetPipelineRequest{Id: definition.Id})
+				got, err := service.Get(ctx, ynfb.NewGetPipelineRequest(name))
 				if err != nil {
 					return err
 				}
-				if diff := cmp.Diff(definition, got.GetPipeline(), protocmp.Transform()); diff != "" {
-					return fmt.Errorf("incomplete definition for %q: %s", definition.Id.Name, diff)
+				if !pipelineMatches(got.Pipeline(nil), name, "second", "first") {
+					return fmt.Errorf("incomplete definition for %q", name)
 				}
-				if _, err := service.List(ctx, &ynpb.ListPipelinesRequest{}); err != nil {
+				if _, err := service.List(ctx, pipelineRequest[ynfb.ListPipelinesRequest](&ynfb.ListPipelinesRequestT{})); err != nil {
 					return err
 				}
-				if _, err := service.Delete(ctx, &ynpb.DeletePipelineRequest{Id: definition.Id}); err != nil {
+				if _, err := service.Delete(ctx, deletePipelineRequest(name)); err != nil {
 					return err
 				}
 			}
@@ -178,9 +198,9 @@ func Test_Pipeline_UpdateAndDelete_Concurrent(t *testing.T) {
 	close(gate)
 	require.NoError(t, group.Wait())
 
-	response, err := service.List(t.Context(), &ynpb.ListPipelinesRequest{})
+	response, err := service.List(t.Context(), pipelineRequest[ynfb.ListPipelinesRequest](&ynfb.ListPipelinesRequestT{}))
 	require.NoError(t, err)
-	require.Empty(t, response.GetIds())
+	require.Zero(t, response.IdsLength())
 	require.Empty(t, dataplane.Instance().Agents())
 }
 
@@ -193,9 +213,10 @@ func Test_Pipeline_UpdateAndDelete_Concurrent(t *testing.T) {
 func Test_Pipeline_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
 	instance := dataplane.Instance()
-	service := builtin.NewPipeline(instance, builtin.WithPipelineDelivery(dataplane.Deliver))
-	definition := pipelineDefinition("kept")
-	_, err := service.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: definition})
+	service := ynfb.NewPipelineServiceClient(topologyClient(t, dataplane))
+	const name = "kept"
+	update := ynfb.NewUpdatePipelineRequest(name, []string{"second", "first"})
+	_, err := service.Update(t.Context(), update)
 	require.NoError(t, err)
 	agentRegistry := instance.Cp.AgentRegistry.Get()
 	published := instance.Cp.CpConfigGen.Get()
@@ -210,7 +231,7 @@ func Test_Pipeline_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 		{
 			name: "absent delete",
 			call: func() error {
-				_, err := service.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: &commonpb.PipelineId{Name: "absent"}})
+				_, err := service.Delete(t.Context(), deletePipelineRequest("absent"))
 				return err
 			},
 			want: codes.NotFound,
@@ -218,7 +239,7 @@ func Test_Pipeline_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 		{
 			name: "update without room",
 			call: func() error {
-				_, err := service.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: pipelineDefinition("new")})
+				_, err := service.Update(t.Context(), ynfb.NewUpdatePipelineRequest("new", nil))
 				return err
 			},
 			want: codes.ResourceExhausted,
@@ -230,9 +251,9 @@ func Test_Pipeline_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 			require.Same(t, published, instance.Cp.CpConfigGen.Get())
 			require.Empty(t, instance.Agents())
 			require.Same(t, agentRegistry, instance.Cp.AgentRegistry.Get())
-			got, err := service.Get(t.Context(), &ynpb.GetPipelineRequest{Id: definition.Id})
+			got, err := service.Get(t.Context(), ynfb.NewGetPipelineRequest(name))
 			require.NoError(t, err)
-			require.Empty(t, cmp.Diff(definition, got.GetPipeline(), protocmp.Transform()))
+			require.True(t, pipelineMatches(got.Pipeline(nil), name, "second", "first"))
 		})
 	}
 }
@@ -244,20 +265,21 @@ func Test_Pipeline_Exhaustion_StatusesWithoutAgents(t *testing.T) {
 func Test_Pipeline_Exhaustion_DeleteWithoutRoomRemovesInPlace(t *testing.T) {
 	dataplane := newTopologyDataplane(t)
 	instance := dataplane.Instance()
-	service := builtin.NewPipeline(instance, builtin.WithPipelineDelivery(dataplane.Deliver))
-	definition := pipelineDefinition("kept")
-	_, err := service.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: definition})
+	service := ynfb.NewPipelineServiceClient(topologyClient(t, dataplane))
+	const name = "kept"
+	update := ynfb.NewUpdatePipelineRequest(name, []string{"second", "first"})
+	_, err := service.Update(t.Context(), update)
 	require.NoError(t, err)
 	published := instance.Cp.CpConfigGen.Get()
 	restore := nativetest.LeaveOnly(t, &instance.Cp.BlockAllocator)
 	defer restore()
 
-	_, err = service.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: definition.Id})
+	_, err = service.Delete(t.Context(), deletePipelineRequest(name))
 
 	require.NoError(t, err)
 	require.Same(t, published, instance.Cp.CpConfigGen.Get(), "no generation is built")
 	require.Empty(t, instance.Agents())
-	_, err = service.Get(t.Context(), &ynpb.GetPipelineRequest{Id: definition.Id})
+	_, err = service.Get(t.Context(), ynfb.NewGetPipelineRequest(name))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -274,28 +296,20 @@ func Test_Pipeline_LiveTopology_PreservesForwarding(t *testing.T) {
 	agents := topology.Dataplane.Instance().Agents()
 	requireForwarding(t, topology, 1)
 
-	replacement := &ynpb.Pipeline{
-		Id:        &commonpb.PipelineId{Name: "live"},
-		Functions: []*commonpb.FunctionId{{Name: "live"}, {Name: "second"}},
-	}
-	_, err = topology.Pipeline.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: replacement})
+	_, err = topology.Pipeline.Update(t.Context(), ynfb.NewUpdatePipelineRequest("live", []string{"live", "second"}))
 	require.NoError(t, err)
-	response, err := topology.Pipeline.Get(t.Context(), &ynpb.GetPipelineRequest{Id: replacement.Id})
+	response, err := topology.Pipeline.Get(t.Context(), ynfb.NewGetPipelineRequest("live"))
 	require.NoError(t, err)
-	require.Empty(t, cmp.Diff(replacement, response.GetPipeline(), protocmp.Transform()))
+	require.True(t, pipelineMatches(response.Pipeline(nil), "live", "live", "second"))
 	requireForwarding(t, topology, 2)
 
 	published := topology.Dataplane.Instance().Cp.CpConfigGen.Get()
-	missing := &ynpb.Pipeline{
-		Id:        replacement.Id,
-		Functions: []*commonpb.FunctionId{{Name: "absent"}},
-	}
-	_, err = topology.Pipeline.Update(t.Context(), &ynpb.UpdatePipelineRequest{Pipeline: missing})
+	_, err = topology.Pipeline.Update(t.Context(), ynfb.NewUpdatePipelineRequest("live", []string{"absent"}))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Same(t, published, topology.Dataplane.Instance().Cp.CpConfigGen.Get())
 	requireForwarding(t, topology, 3)
 
-	_, err = topology.Pipeline.Delete(t.Context(), &ynpb.DeletePipelineRequest{Id: replacement.Id})
+	_, err = topology.Pipeline.Delete(t.Context(), deletePipelineRequest("live"))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Same(t, published, topology.Dataplane.Instance().Cp.CpConfigGen.Get())
 	requireForwarding(t, topology, 4)

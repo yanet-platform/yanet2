@@ -1,21 +1,22 @@
-import type { Pipeline, FunctionRef } from './types';
-import type { Pipeline as APIPipeline, FunctionId } from '@yanet/core/api/pipelines';
+import { Encoding } from 'flatbuffers';
+import { decodeString } from '@yanet/core/api/fb';
+import type { GetPipelineResponse, PipelineConfig } from '@yanet/core/api/pipelines';
+import type { FunctionRef, Pipeline } from './types';
 
-const makeRefId = (pipelineName: string, idx: number, fnName: string): string =>
-    `pl:${pipelineName}::ref:${idx}::${fnName}`;
-
-/** Convert an API Pipeline into the local Pipeline model. */
-export const apiToLocal = (pl: APIPipeline): Pipeline => {
-    const name = pl.id?.name ?? '';
-    const refs: FunctionRef[] = (pl.functions ?? []).map((f, idx) => ({
-        id: makeRefId(name, idx, f.name ?? ''),
-        name: f.name ?? '',
-    }));
-    return { id: name, functions: refs };
+/** Local ids keep repeated references distinct during drag and drop. */
+export const apiToLocal = (response: GetPipelineResponse): Pipeline | undefined => {
+    const pipeline = response.pipeline();
+    if (!pipeline) return undefined;
+    const id = decodeString(pipeline.id()?.name(Encoding.UTF8_BYTES));
+    const functions: FunctionRef[] = [];
+    for (let idx = 0; idx < pipeline.functionsLength(); idx++) {
+        const name = decodeString(pipeline.functions(idx)!.name(Encoding.UTF8_BYTES));
+        functions.push({ id: `pl:${id}::ref:${idx}::${name}`, name });
+    }
+    return { id, functions };
 };
 
-/** Convert the local Pipeline back into API shape for save. */
-export const localToApi = (pl: Pipeline): APIPipeline => ({
-    id: { name: pl.id },
-    functions: pl.functions.map((r): FunctionId => ({ name: r.name })),
+export const localToApi = (pipeline: Pipeline): PipelineConfig => ({
+    name: pipeline.id,
+    functions: pipeline.functions.map(({ name }) => ({ name })),
 });

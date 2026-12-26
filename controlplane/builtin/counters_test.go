@@ -17,7 +17,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/builtin"
@@ -28,7 +27,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 )
 
 // The gateway picks the services that report port metrics out of the ones
@@ -327,9 +325,7 @@ func Test_Counters_ByTagsRereadsValuesAndPublications(t *testing.T) {
 	requireForwarding(t, topology, 2)
 	require.Equal(t, uint64(2), inputPackets(read()))
 	require.Equal(t, uint64(1), inputPackets(first))
-	_, err := topology.Pipeline.Update(t.Context(), &ynpb.UpdatePipelineRequest{
-		Pipeline: &ynpb.Pipeline{Id: &commonpb.PipelineId{Name: "live"}},
-	})
+	_, err := topology.Pipeline.Update(t.Context(), ynfb.NewUpdatePipelineRequest("live", nil))
 	require.NoError(t, err)
 	require.Zero(t, read().GroupsLength())
 	require.Equal(t, uint64(1), inputPackets(first))

@@ -57,6 +57,19 @@ func (m *fakeFunctions) Get(
 	return xgrpc.TakeFlatBuffer[ynfb.GetFunctionResponse](builder), nil
 }
 
+// fakePipelines returns a complete read with repeated references.
+type fakePipelines struct {
+	ynfb.UnimplementedPipelineServiceServer
+}
+
+func (m *fakePipelines) Get(
+	ctx context.Context,
+	request *ynfb.GetPipelineRequest,
+) (*xgrpc.FlatBuffer[ynfb.GetPipelineResponse], error) {
+	image := snaptest.Pipeline(string(request.Id(nil).Name()), "route", "acl", "route")
+	return xgrpc.WrapFlatBuffer[ynfb.GetPipelineResponse](image), nil
+}
+
 // fakeForward returns the forwarding configuration it is asked
 // for, named as it is asked.
 type fakeForward struct {
@@ -282,18 +295,32 @@ func Test_Dump_RecordsWhatItCouldNotRead(t *testing.T) {
 
 	var recorded []string
 	for _, entry := range snapshot.Manifest.Files {
-		if entry.Path == "pipelines/in.json" {
+		if entry.Path == "pipelines/in.fb" {
 			recorded = append(recorded, entry.Error)
 		}
 	}
 	require.Equal(t, missed, recorded)
-	_, err := os.Stat(filepath.Join(snapshot.Dir, "pipelines/in.json"))
+	_, err := os.Stat(filepath.Join(snapshot.Dir, "pipelines/in.fb"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 
 	// What the gateway does serve is captured, before the refused read
 	// and after it.
 	require.Equal(t, "fn:route", string(snapshot.Functions[0].Function(nil).Id(nil).Name()))
 	require.Len(t, snapshot.Devices, 1)
+}
+
+// Test_Dump_CapturesPipeline verifies that capture and load preserve the
+// complete response, including the order of repeated functions.
+func Test_Dump_CapturesPipeline(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Pipelines: []*ynfb.PipelineInfoT{{Name: "main"}},
+	}}
+	snapshot, problems := captureFrom(t, inspected, func(server *grpc.Server) {
+		ynfb.RegisterPipelineServiceServer(server, &fakePipelines{})
+	})
+	require.Empty(t, problems)
+	require.Len(t, snapshot.Pipelines, 1)
+	require.Equal(t, snaptest.Pipeline("main", "route", "acl", "route"), snapshot.Pipelines[0].Table().Bytes)
 }
 
 // Test_Dump_CapturesInstance verifies that the complete wire response survives

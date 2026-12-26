@@ -9,7 +9,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	"github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 )
@@ -29,7 +29,7 @@ type GatewayActuatorMetricsObserver interface {
 type GatewayActuator struct {
 	name      string
 	conn      *grpc.ClientConn
-	pipelines ynpb.PipelineServiceClient
+	pipelines *ynfb.PipelineServiceClient
 	plain     plainpb.DevicePlainServiceClient
 	vlan      vlanpb.DeviceVlanServiceClient
 
@@ -57,7 +57,7 @@ func NewGatewayActuator(
 	return &GatewayActuator{
 		name:      cfg.Name,
 		conn:      conn,
-		pipelines: ynpb.NewPipelineServiceClient(conn),
+		pipelines: ynfb.NewPipelineServiceClient(conn),
 		plain:     plainpb.NewDevicePlainServiceClient(conn),
 		vlan:      vlanpb.NewDeviceVlanServiceClient(conn),
 		metrics:   opts.Metrics,
@@ -132,12 +132,7 @@ func (m *GatewayActuator) applyPipeline(
 		return fmt.Errorf("pipeline %q is not declared", name)
 	}
 
-	_, err := m.pipelines.Update(
-		ctx,
-		&ynpb.UpdatePipelineRequest{
-			Pipeline: pipelineToProto(pipeline),
-		},
-	)
+	_, err := m.pipelines.Update(ctx, ynfb.NewUpdatePipelineRequest(name, pipeline.Functions))
 	m.metrics.OnResourceUpdated(kindPipeline, err)
 	if err != nil {
 		return fmt.Errorf("update pipeline %q: %w", name, err)

@@ -8,3 +8,7 @@ table ModuleId {
 table FunctionId {
   name:string;
 }
+
+table PipelineId {
+  name:string;
+}

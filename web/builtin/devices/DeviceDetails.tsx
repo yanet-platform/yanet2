@@ -12,14 +12,13 @@ import { formatBps, formatPps } from '@yanet/core/utils';
 import { PipelineTable } from './PipelineTable';
 import { deviceTypeManifest } from '@yanet/core/registry';
 import type { LocalDevice } from './types';
-import type { PipelineId } from '@yanet/core/api/pipelines';
 import type { DevicePipeline } from '@yanet/core/api/devices';
 import type { DeviceCounterData } from '@yanet/core/hooks/useDeviceCounters';
 import type { CounterHistoryEntry } from '@yanet/core/hooks/useCounterHistory';
 
 export interface DeviceDetailsProps {
     device: LocalDevice | null;
-    loadPipelineList: () => Promise<PipelineId[]>;
+    loadPipelineList: () => Promise<string[]>;
     loadDeviceExt: (device: LocalDevice) => Promise<void>;
     counterData: DeviceCounterData | undefined;
     history: CounterHistoryEntry | undefined;
@@ -190,7 +189,7 @@ const DeviceMetrics = ({ deviceId, counterData, history }: DeviceMetricsProps): 
 
 interface DeviceBodyProps {
     device: LocalDevice;
-    availablePipelines: PipelineId[];
+    availablePipelines: string[];
     loadingPipelines: boolean;
     onUpdate: (updates: Partial<LocalDevice>) => void;
 }
@@ -289,7 +288,7 @@ export const DeviceDetails: React.FC<DeviceDetailsProps> = ({
 }) => {
     const [saving, setSaving] = useState(false);
     const [diffOpen, setDiffOpen] = useState(false);
-    const [availablePipelines, setAvailablePipelines] = useState<PipelineId[]>([]);
+    const [availablePipelines, setAvailablePipelines] = useState<string[]>([]);
     const [loadingPipelines, setLoadingPipelines] = useState(false);
 
     useEffect(() => {

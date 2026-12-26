@@ -9,7 +9,6 @@ import (
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	vlanpb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
@@ -251,7 +250,7 @@ func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
 			holds: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
 					Instance:  snaptest.Instance(&ynfb.InstanceInfoT{Pipelines: []*ynfb.PipelineInfoT{{Name: "in"}}}),
-					Pipelines: []*ynpb.Pipeline{{Id: &commonpb.PipelineId{Name: "in"}}},
+					Pipelines: []*ynfb.UpdatePipelineRequest{ynfb.GetRootAsUpdatePipelineRequest(snaptest.Pipeline("in"), 0)},
 				}
 			},
 			unread: func() *yanetsnap.Snapshot {

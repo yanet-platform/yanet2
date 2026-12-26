@@ -2,3 +2,4 @@
 include "counters.fbs";
 include "function.fbs";
 include "inspect.fbs";
+include "pipeline.fbs";

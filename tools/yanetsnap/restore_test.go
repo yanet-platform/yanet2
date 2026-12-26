@@ -13,7 +13,6 @@ import (
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
 	plainpb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainpb/v1"
 	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
@@ -194,10 +193,12 @@ func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 			}))
 		}
 		for _, name := range []string{"in", "out"} {
-			pipeline := &ynpb.GetPipelineResponse{Pipeline: &ynpb.Pipeline{Id: &commonpb.PipelineId{Name: name}}}
-			require.NoError(t, writer.Capture(yanetsnap.Entry{
+			require.NoError(t, writer.ReadFlatBuffer(t.Context(), yanetsnap.Entry{
 				Kind: yanetsnap.KindPipeline, Name: name, Path: yanetsnap.ObjectPath(yanetsnap.KindPipeline, "", name),
-			}, pipeline))
+				Service: ynfb.PipelineService_ServiceDesc.ServiceName, Method: "Get",
+			}, func(ctx context.Context) ([]byte, error) {
+				return snaptest.Pipeline(name), nil
+			}))
 		}
 		for _, name := range []string{"port0", "port1"} {
 			require.NoError(t, writer.Capture(yanetsnap.Entry{

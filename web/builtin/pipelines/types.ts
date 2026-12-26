@@ -4,7 +4,7 @@ export type { DragPayload } from '../_shared/lane-editor';
 export interface FunctionRef {
     /** Synthetic stable id derived from pipeline name + position + function name. */
     id: string;
-    /** The referenced function name (FunctionId.name). May be empty for a freshly-added ref. */
+    /** The function name may be empty for a new reference. */
     name: string;
 }
 
