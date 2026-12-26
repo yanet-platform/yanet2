@@ -5,15 +5,17 @@ import (
 	"errors"
 	"testing"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
@@ -45,6 +47,36 @@ func Test_Restore_LeavesADeviceWithoutACapturedConfiguration(t *testing.T) {
 	require.Zero(t, report.Applied)
 }
 
+// writeGenerator records the configuration and leaves a missed frame read to the caller.
+func writeGenerator(
+	t *testing.T,
+	writer *yanetsnap.Writer,
+	name string,
+	config *trafgenfb.ShowConfigResponseT,
+	frames *trafgenfb.ShowPacketsResponseT,
+) {
+	t.Helper()
+	entry := func(kind, method string) yanetsnap.Entry {
+		return yanetsnap.Entry{
+			Kind: kind, Type: "trafgen", Name: name,
+			Path:    yanetsnap.ObjectPath(kind, "trafgen", name),
+			Service: trafgenfb.TrafgenService_ServiceDesc.ServiceName, Method: method,
+		}
+	}
+	require.NoError(t, writer.ReadFlatBuffer(t.Context(), entry(yanetsnap.KindDevice, "ShowConfig"), func(context.Context) ([]byte, error) {
+		builder := flatbuffers.NewBuilder(64)
+		builder.Finish(config.Pack(builder))
+		return builder.FinishedBytes(), nil
+	}))
+	if frames != nil {
+		require.NoError(t, writer.ReadFlatBuffer(t.Context(), entry(yanetsnap.KindFrames, "ShowPackets"), func(context.Context) ([]byte, error) {
+			builder := flatbuffers.NewBuilder(128)
+			builder.Finish(frames.Pack(builder))
+			return builder.FinishedBytes(), nil
+		}))
+	}
+}
+
 // Test_Restore_LeavesAGeneratorWithoutCapturedFrames verifies that a
 // traffic generator whose frames the capture missed is reported as not
 // replayed with the reason and is not written: bound without its frames,
@@ -55,11 +87,9 @@ func Test_Restore_LeavesAGeneratorWithoutCapturedFrames(t *testing.T) {
 	}}
 	reason := "the gateway returns only the first frames of the generator"
 	snapshot := writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
-		require.NoError(t, writer.Capture(yanetsnap.Entry{
-			Kind: yanetsnap.KindDevice, Type: "trafgen", Name: "tg0", Path: "devices/trafgen/tg0.json",
-		}, &trafgenpb.ShowConfigResponse{RatePps: 1000}))
+		writeGenerator(t, writer, "tg0", &trafgenfb.ShowConfigResponseT{RatePps: 1000}, nil)
 		writer.Fail(yanetsnap.Entry{
-			Kind: yanetsnap.KindFrames, Type: "trafgen", Name: "tg0", Path: "frames/trafgen/tg0.json",
+			Kind: yanetsnap.KindFrames, Type: "trafgen", Name: "tg0", Path: "frames/trafgen/tg0.fb",
 		}, errors.New(reason))
 	})
 
@@ -76,7 +106,7 @@ func Test_Restore_LeavesAGeneratorWithoutCapturedFrames(t *testing.T) {
 // set. A generator the test did not load is not found, as on a target
 // that holds none of the name yet.
 type fakeTrafgen struct {
-	trafgenpb.UnimplementedTrafgenServiceServer
+	trafgenfb.UnimplementedTrafgenServiceServer
 	held    map[string][][]byte
 	updated []string
 	rates   map[string]uint64
@@ -84,29 +114,39 @@ type fakeTrafgen struct {
 
 func (m *fakeTrafgen) ShowPackets(
 	ctx context.Context,
-	request *trafgenpb.ShowPacketsRequest,
-) (*trafgenpb.ShowPacketsResponse, error) {
-	packets, loaded := m.held[request.GetName()]
+	request *trafgenfb.ShowPacketsRequest,
+) (*xgrpc.FlatBuffer[trafgenfb.ShowPacketsResponse], error) {
+	packets, loaded := m.held[string(request.Name())]
 	if !loaded {
 		return nil, status.Error(codes.NotFound, "not found")
 	}
-	return &trafgenpb.ShowPacketsResponse{Packets: packets}, nil
+	response := trafgenfb.ShowPacketsResponseT{}
+	for _, frame := range packets {
+		response.Packets = append(response.Packets, &trafgenfb.PacketT{Data: frame})
+	}
+	builder := flatbuffers.NewBuilder(128)
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[trafgenfb.ShowPacketsResponse](builder), nil
 }
 
 func (m *fakeTrafgen) UpdateDevice(
 	ctx context.Context,
-	request *trafgenpb.UpdateDeviceRequest,
-) (*trafgenpb.UpdateDeviceResponse, error) {
-	m.updated = append(m.updated, request.GetName())
-	return &trafgenpb.UpdateDeviceResponse{}, nil
+	request *trafgenfb.UpdateDeviceRequest,
+) (*xgrpc.FlatBuffer[trafgenfb.UpdateDeviceResponse], error) {
+	m.updated = append(m.updated, string(request.Name()))
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&trafgenfb.UpdateDeviceResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[trafgenfb.UpdateDeviceResponse](builder), nil
 }
 
 func (m *fakeTrafgen) SetRate(
 	ctx context.Context,
-	request *trafgenpb.SetRateRequest,
-) (*trafgenpb.SetRateResponse, error) {
-	m.rates[request.GetName()] = request.GetRatePps()
-	return &trafgenpb.SetRateResponse{}, nil
+	request *trafgenfb.SetRateRequest,
+) (*xgrpc.FlatBuffer[trafgenfb.SetRateResponse], error) {
+	m.rates[string(request.Name())] = request.RatePps()
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&trafgenfb.SetRateResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[trafgenfb.SetRateResponse](builder), nil
 }
 
 // Test_Restore_ReplaysAGeneratorHoldingNoFrame verifies that a generator
@@ -118,16 +158,11 @@ func Test_Restore_ReplaysAGeneratorHoldingNoFrame(t *testing.T) {
 		Devices: []*ynfb.DeviceInfoT{{Type: "trafgen", Name: "tg0", Index: 0}},
 	}}
 	snapshot := writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
-		require.NoError(t, writer.Capture(yanetsnap.Entry{
-			Kind: yanetsnap.KindDevice, Type: "trafgen", Name: "tg0", Path: "devices/trafgen/tg0.json",
-		}, &trafgenpb.ShowConfigResponse{RatePps: 1000}))
-		require.NoError(t, writer.Capture(yanetsnap.Entry{
-			Kind: yanetsnap.KindFrames, Type: "trafgen", Name: "tg0", Path: "frames/trafgen/tg0.json",
-		}, &trafgenpb.ShowPacketsResponse{}))
+		writeGenerator(t, writer, "tg0", &trafgenfb.ShowConfigResponseT{RatePps: 1000}, &trafgenfb.ShowPacketsResponseT{})
 	})
 	generator := &fakeTrafgen{rates: map[string]uint64{}}
 	connection := dialFake(t, instance, func(server *grpc.Server) {
-		trafgenpb.RegisterTrafgenServiceServer(server, generator)
+		trafgenfb.RegisterTrafgenServiceServer(server, generator)
 	})
 
 	report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
@@ -210,14 +245,7 @@ func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 		}
 		// The capture read both generators as holding no frame.
 		for _, name := range []string{"tg0", "tg1"} {
-			require.NoError(t, writer.Capture(yanetsnap.Entry{
-				Kind: yanetsnap.KindDevice, Type: "trafgen", Name: name,
-				Path: yanetsnap.ObjectPath(yanetsnap.KindDevice, "trafgen", name),
-			}, &trafgenpb.ShowConfigResponse{RatePps: 1000}))
-			require.NoError(t, writer.Capture(yanetsnap.Entry{
-				Kind: yanetsnap.KindFrames, Type: "trafgen", Name: name,
-				Path: yanetsnap.ObjectPath(yanetsnap.KindFrames, "trafgen", name),
-			}, &trafgenpb.ShowPacketsResponse{}))
+			writeGenerator(t, writer, name, &trafgenfb.ShowConfigResponseT{RatePps: 1000}, &trafgenfb.ShowPacketsResponseT{})
 		}
 	})
 	// The fake gateway writes nothing, so every write of the snapshot
@@ -257,7 +285,7 @@ func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 			options := yanetsnap.RestoreOptions{KeepGoing: tc.keepGoing}
 
 			report, err := snapshot.Restore(t.Context(), dialFake(t, instance, func(server *grpc.Server) {
-				trafgenpb.RegisterTrafgenServiceServer(server, generators)
+				trafgenfb.RegisterTrafgenServiceServer(server, generators)
 			}), options)
 
 			require.Error(t, err)

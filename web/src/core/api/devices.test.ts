@@ -10,7 +10,7 @@ import { decodeShowDeviceVlanRequest, decodeUpdateDeviceVlanRequest } from '@yan
 import { GetDeviceVxlanResponse, UpdateDeviceVxlanResponse } from '@yanet/flatbuffers/devices/vxlan/controlplane/vxlanfb/v1';
 import { decodeGetDeviceVxlanRequest, decodeUpdateDeviceVxlanRequest } from '@yanet/flatbuffers/vxlan';
 import { decodeString } from './fb';
-import { deviceIdentity, devices, toDevicePayload } from './devices';
+import { deviceIdentity, devices, packDevice } from './devices';
 
 /** Serve one binary response at the HTTP boundary. */
 const respond = (bytes: Uint8Array): void => {
@@ -23,20 +23,9 @@ afterEach(() => {
 });
 
 describe('Device pipeline updates', () => {
-    it('sends numeric weights in both directions and keeps omitted weights absent', () => {
-        const payload = toDevicePayload(
-            [{ name: 'disabled', weight: '0' }, { name: 'in', weight: '65535' }],
-            [{ name: 'out', weight: 1 }, { name: 'idle' }],
-        );
-        expect(payload).toStrictEqual({
-            input: [{ name: 'disabled', weight: 0 }, { name: 'in', weight: 65535 }],
-            output: [{ name: 'out', weight: 1 }, { name: 'idle' }],
-        });
-    });
-
     it.each(['', ' ', 'bad', '1e2', '1.00000000000000001', '18446744073709551615', -1, 0.5, 65536, NaN])(
         'rejects invalid weight %j before serialization',
-        weight => expect(() => toDevicePayload([], [{ name: 'out', weight }])).toThrow(RangeError),
+        weight => expect(() => packDevice(new Builder(), { output: [{ name: 'out', weight }] })).toThrow(RangeError),
     );
 });
 

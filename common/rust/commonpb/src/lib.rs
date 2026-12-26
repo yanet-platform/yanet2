@@ -15,20 +15,6 @@ pub mod pb {
     tonic::include_proto!("common.commonpb.v1");
 }
 
-impl FromStr for pb::DevicePipeline {
-    type Err = Box<dyn Error + Send + Sync>;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (name, weight) = s
-            .split_once(':')
-            .ok_or_else(|| format!("invalid pipeline format '{s}': expected 'name:weight'"))?;
-        let weight = weight
-            .parse::<u64>()
-            .map_err(|e| format!("invalid weight in '{s}': {e}"))?;
-        Ok(pb::DevicePipeline { name: name.to_string(), weight })
-    }
-}
-
 /// The wire octets of an address: four for IPv4, sixteen for IPv6.
 pub fn ip_octets(addr: IpAddr) -> Vec<u8> {
     match addr {
@@ -829,24 +815,6 @@ mod test {
     use core::assert_matches;
 
     use super::*;
-
-    #[test]
-    fn test_device_pipeline_from_str_accepts_name_and_weight() {
-        let pipeline: pb::DevicePipeline = "eth0:3".parse().expect("a valid 'name:weight' pair must parse");
-
-        assert_eq!("eth0", pipeline.name);
-        assert_eq!(3, pipeline.weight);
-    }
-
-    #[test]
-    fn test_device_pipeline_from_str_rejects_missing_weight() {
-        assert!("eth0".parse::<pb::DevicePipeline>().is_err());
-    }
-
-    #[test]
-    fn test_device_pipeline_from_str_rejects_non_numeric_weight() {
-        assert!("eth0:many".parse::<pb::DevicePipeline>().is_err());
-    }
 
     #[test]
     fn partition_prefixes_splits_by_family_preserving_order() {

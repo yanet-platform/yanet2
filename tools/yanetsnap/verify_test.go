@@ -9,7 +9,7 @@ import (
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
@@ -27,6 +27,7 @@ import (
 // comparison without touching the other.
 func capturedSnapshot(t *testing.T) *yanetsnap.Snapshot {
 	t.Helper()
+	generator := generatorSnapshot(t, 1000, 1, 2)
 	return &yanetsnap.Snapshot{
 		Instance: snaptest.Instance(&ynfb.InstanceInfoT{
 			DpModules: []*ynfb.DPModuleInfoT{{Name: "forward"}},
@@ -41,17 +42,8 @@ func capturedSnapshot(t *testing.T) *yanetsnap.Snapshot {
 				},
 			},
 		}),
-		Devices: []yanetsnap.Config{
-			vlanSnapshot(t, 100).Devices[0],
-			{
-				Type: "trafgen", Name: "tg0",
-				Response: &trafgenpb.ShowConfigResponse{RatePps: 1000, FrameCount: 2, TotalBytes: 2},
-			},
-		},
-		Frames: []yanetsnap.Frames{{
-			Type: "trafgen", Name: "tg0",
-			Response: &trafgenpb.ShowPacketsResponse{Packets: [][]byte{{1}, {2}}},
-		}},
+		Devices: []yanetsnap.Config{vlanSnapshot(t, 100).Devices[0], generator.Devices[0]},
+		Frames:  generator.Frames,
 		Maps: []yanetsnap.Map{{
 			Name: "fw4",
 			Kind: fwstatemappb.Kind_V4,
@@ -62,10 +54,20 @@ func capturedSnapshot(t *testing.T) *yanetsnap.Snapshot {
 	}
 }
 
-// generatorOf returns the message the capture holds for the configuration
-// of the generator, which the test may then change.
-func generatorOf(snapshot *yanetsnap.Snapshot) *trafgenpb.ShowConfigResponse {
-	return snapshot.DeviceResponse("trafgen", "tg0").(*trafgenpb.ShowConfigResponse)
+// generatorSnapshot loads one generator with a single-byte frame for each value.
+func generatorSnapshot(t *testing.T, rate uint64, data ...byte) *yanetsnap.Snapshot {
+	t.Helper()
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		Devices: []*ynfb.DeviceInfoT{{Type: "trafgen", Name: "tg0"}},
+	}}
+	return writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
+		config := &trafgenfb.ShowConfigResponseT{RatePps: rate, FrameCount: uint32(len(data)), TotalBytes: uint64(len(data))}
+		frames := &trafgenfb.ShowPacketsResponseT{}
+		for _, value := range data {
+			frames.Packets = append(frames.Packets, &trafgenfb.PacketT{Data: []byte{value}})
+		}
+		writeGenerator(t, writer, "tg0", config, frames)
+	})
 }
 
 // compare reports how two snapshots differ with the messages on or off.
@@ -105,7 +107,7 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 			name:     "another rate of the generator",
 			messages: true,
 			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				generatorOf(actual).RatePps = 0
+				actual.Devices[1] = generatorSnapshot(t, 0, 1, 2).Devices[0]
 			},
 			want: []string{"device trafgen/tg0 differs"},
 		},
@@ -113,7 +115,7 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 			name:     "other frames of the generator",
 			messages: true,
 			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				actual.Frames[0].Response.(*trafgenpb.ShowPacketsResponse).Packets = [][]byte{{1}}
+				actual.Frames = generatorSnapshot(t, 1000, 2, 1).Frames
 			},
 			want: []string{"frames trafgen/tg0 differs"},
 		},

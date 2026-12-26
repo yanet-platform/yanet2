@@ -102,8 +102,10 @@ For VXLAN the `GetDevice` response already contains the name, pipeline
 bindings and tunnel settings. Replay checks the name against the manifest
 and sends the verified bytes unchanged. Capture VXLAN devices before
 restarting the control plane, which keeps tunnel settings in memory.
-Recapture snapshots containing `devices/plain/*.json`, `devices/vlan/*.json`
-or `devices/vxlan/*.json`.
+For Trafgen, capture both the `ShowConfig` and `ShowPackets` responses.
+Replay reads the bindings from `instance.fb`, uploads the captured
+frames in order and sets the rate last. Recapture snapshots containing
+device or generator frame JSON files.
 
 ACL uses FlatBuffers. Verification compares its stored bytes exactly.
 Capture a new snapshot after upgrading the gateway and tools together.
@@ -116,8 +118,8 @@ instance.fb    devices.fb    services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb
-devices/vxlan/<name>.fb             devices/trafgen/<name>.json
-frames/<device type>/<name>.json
+devices/vxlan/<name>.fb             devices/trafgen/<name>.fb
+frames/trafgen/<name>.fb
 objects/fwstatemap/<name>.json      objects/ring/<name>.json
 ```
 

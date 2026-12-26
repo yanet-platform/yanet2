@@ -1,24 +1,16 @@
 package yanetsnap
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
-	"time"
 
-	"github.com/gopacket/gopacket"
-	"github.com/gopacket/gopacket/layers"
-	"github.com/gopacket/gopacket/pcapgo"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
@@ -262,23 +254,7 @@ func newMessageOf[Message proto.Message]() Message {
 type deviceKind struct {
 	Service     string
 	Method      string
-	NewWrite    func() proto.Message
 	FlatBuffers FlatBuffersModule
-	NewRead     func() proto.Message
-	Read        func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error)
-	Write       func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error
-	// NewFrames returns an empty response of the read of the frames a
-	// device holds; nil for a type whose devices hold none.
-	NewFrames  func() proto.Message
-	ReadFrames func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error)
-	// Restore writes what a read returns beyond what the write derives from
-	// it, once the device is written; nil for a type whose write carries
-	// everything.
-	Restore func(ctx context.Context, connection grpc.ClientConnInterface, name string, config, frames proto.Message) error
-	// Guard runs before the write and fails a device the target holds in a
-	// state the write keeps and the captured frames have none of; nil for a
-	// type whose write replaces everything.
-	Guard func(ctx context.Context, connection grpc.ClientConnInterface, name string, frames proto.Message) error
 }
 
 // deviceKinds maps the device type of the registry to its kind.
@@ -302,110 +278,16 @@ var deviceKinds = map[string]deviceKind{
 	// write binds the pipelines, and two reads return the frames and the
 	// rate.
 	"trafgen": {
-		Service:  trafgenpb.TrafgenService_ServiceDesc.ServiceName,
-		Method:   "ShowConfig",
-		NewWrite: func() proto.Message { return &trafgenpb.UpdateDeviceRequest{} },
-		NewRead:  func() proto.Message { return &trafgenpb.ShowConfigResponse{} },
-		Read: func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error) {
-			return trafgenpb.NewTrafgenServiceClient(connection).ShowConfig(ctx, &trafgenpb.ShowConfigRequest{Name: name})
-		},
-		Write: func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error {
-			_, err := trafgenpb.NewTrafgenServiceClient(connection).UpdateDevice(ctx, request.(*trafgenpb.UpdateDeviceRequest))
-			return err
-		},
-		NewFrames: func() proto.Message { return &trafgenpb.ShowPacketsResponse{} },
-		ReadFrames: func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error) {
-			return trafgenpb.NewTrafgenServiceClient(connection).ShowPackets(ctx, &trafgenpb.ShowPacketsRequest{Name: name})
-		},
-		Restore: restoreGenerator,
-		Guard:   guardGenerator,
+		Service:     trafgenfb.TrafgenService_ServiceDesc.ServiceName,
+		Method:      "ShowConfig",
+		FlatBuffers: generatorDevice{},
 	},
-}
-
-// guardGenerator fails a generator of the target that holds frames where
-// the capture holds none, before the write binds it to the captured
-// pipelines: the write keeps the frames, and bound and set to the captured
-// rate the generator would send them as the traffic of the capture.
-// Nothing empties a generator short of deleting its device.
-func guardGenerator(
-	ctx context.Context,
-	connection grpc.ClientConnInterface,
-	name string,
-	frames proto.Message,
-) error {
-	if len(frames.(*trafgenpb.ShowPacketsResponse).GetPackets()) > 0 {
-		// The upload replaces the frames of the target.
-		return nil
-	}
-	held, err := trafgenpb.NewTrafgenServiceClient(connection).ShowPackets(ctx,
-		&trafgenpb.ShowPacketsRequest{Name: name})
-	if status.Code(err) == codes.NotFound {
-		// The target holds no generator of the name yet: the write creates
-		// it empty.
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if len(held.GetPackets()) == 0 {
-		return nil
-	}
-	return errors.New(
-		"the target holds frames of the generator and the capture holds none; delete the device before the replay",
-	)
-}
-
-// restoreGenerator loads the frames the capture holds for a generator and
-// sets the rate it read, once the generator is bound.
-//
-// The frames go up as the capture file the service reads. A generator that
-// holds no frames takes none, as the service refuses a file without a
-// packet.
-func restoreGenerator(
-	ctx context.Context,
-	connection grpc.ClientConnInterface,
-	name string,
-	config, frames proto.Message,
-) error {
-	client := trafgenpb.NewTrafgenServiceClient(connection)
-	packets := frames.(*trafgenpb.ShowPacketsResponse).GetPackets()
-	if len(packets) > 0 {
-		capture, err := captureFile(packets)
-		if err != nil {
-			return err
-		}
-		if _, err := client.UploadPcap(ctx, &trafgenpb.UploadPcapRequest{Name: name, Pcap: capture}); err != nil {
-			return err
-		}
-	}
-	_, err := client.SetRate(ctx, &trafgenpb.SetRateRequest{
-		Name:    name,
-		RatePps: config.(*trafgenpb.ShowConfigResponse).GetRatePps(),
-	})
-	return err
-}
-
-// captureFile writes frames as a capture file of the classic format, the
-// one the generator reads.
-func captureFile(frames [][]byte) ([]byte, error) {
-	var file bytes.Buffer
-	writer := pcapgo.NewWriter(&file)
-	if err := writer.WriteFileHeader(65535, layers.LinkTypeEthernet); err != nil {
-		return nil, fmt.Errorf("write the capture header: %w", err)
-	}
-	for idx, frame := range frames {
-		info := gopacket.CaptureInfo{Timestamp: time.Unix(0, 0), CaptureLength: len(frame), Length: len(frame)}
-		if err := writer.WritePacket(info, frame); err != nil {
-			return nil, fmt.Errorf("write frame %d of %d bytes: %w", idx+1, len(frame), err)
-		}
-	}
-	return file.Bytes(), nil
 }
 
 // WriteRequest derives the write that recreates a named object from the
 // response its read returned.
 //
-// Every module and device writes what its read returns under the same
+// Each protobuf module writes what its read returns under the same
 // field names, so the request is the response with its name bound. A
 // field the write takes with a presence the read returns without is
 // written whatever the read holds: left out, such a field keeps what the

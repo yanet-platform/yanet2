@@ -25,7 +25,7 @@ import (
 	"github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
-	trafgenpb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenpb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	"github.com/yanet-platform/yanet2/devices/vlan/controlplane"
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
@@ -310,8 +310,8 @@ var moduleBuilders = map[string]moduleBuilder{
 	"trafgen": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := trafgen.NewTrafgenService(trafgen.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("trafgen",
-			registration{trafgenpb.TrafgenService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				trafgenpb.RegisterTrafgenServiceServer(server, service)
+			registration{trafgenfb.TrafgenService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				trafgenfb.RegisterTrafgenServiceServer(server, service)
 			}},
 		)
 	},

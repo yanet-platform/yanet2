@@ -9,7 +9,7 @@ export type { PacketRow };
  * mirrors the last server-confirmed values — it carries no pending/staged edits.
  */
 export interface TrafgenExt {
-    ratePps: number;
+    ratePps: string;
     framePackets: PacketRow[];
     truncated: boolean;
 }
@@ -18,7 +18,7 @@ export interface TrafgenExt {
 export const trafgenExt = (device: BaseDevice): TrafgenExt => {
     const raw = device.ext.trafgen as TrafgenExt | undefined;
     return raw ?? {
-        ratePps: 0,
+        ratePps: '0',
         framePackets: [],
         truncated: false,
     };

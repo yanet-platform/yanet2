@@ -23,6 +23,14 @@ pub mod plain {
     };
 }
 
+/// Traffic generator RPCs.
+pub mod trafgen {
+    pub use crate::wire::{
+        devices::trafgen::controlplane::trafgenfb::v_1 as fb, trafgen_service_client::TrafgenServiceClient,
+        trafgen_service_server::SERVICE_NAME,
+    };
+}
+
 /// VLAN device RPCs.
 pub mod vlan {
     pub use crate::wire::{

@@ -11,14 +11,9 @@ use core::error::Error;
 /// subtractive -- a blanket `message_attribute(".", ...)` cannot exclude
 /// a single message, so every other message is listed here individually
 /// instead.
-const SERDE_MESSAGES: &[&str] = &[
-    ".common.commonpb.v1.Device",
-    ".common.commonpb.v1.DevicePipeline",
-    ".common.commonpb.v1.IPRange",
-];
+const SERDE_MESSAGES: &[&str] = &[".common.commonpb.v1.IPRange"];
 
 fn main() -> Result<(), Box<dyn Error>> {
-    println!("cargo:rerun-if-changed=../../../common/commonpb/v1/target.proto");
     println!("cargo:rerun-if-changed=../../../common/commonpb/v1/macaddr.proto");
     println!("cargo:rerun-if-changed=../../../common/commonpb/v1/ipaddr.proto");
     println!("cargo:rerun-if-changed=../../../common/commonpb/v1/ipv4addr.proto");
@@ -43,7 +38,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     config.compile_protos(
         &[
-            "common/commonpb/v1/target.proto",
             "common/commonpb/v1/macaddr.proto",
             "common/commonpb/v1/ipaddr.proto",
             "common/commonpb/v1/ipv4addr.proto",

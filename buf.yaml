@@ -39,13 +39,14 @@ breaking:
     # under the gate.
     RPC_NO_DELETE:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
-    # Remove these exceptions once the VXLAN device migration reaches the base.
+    # Remove these exceptions once the Trafgen migration reaches the base.
     PACKAGE_NO_DELETE:
-      - devices/vxlan/controlplane/vxlanpb/v1/vxlan.proto
+      - devices/trafgen/controlplane/trafgenpb/v1/trafgen.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - devices/vxlan/controlplane/vxlanpb/v1/vxlan.proto
+      - devices/trafgen/controlplane/trafgenpb/v1/trafgen.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - devices/vxlan/controlplane/vxlanpb/v1/vxlan.proto
+      - common/commonpb/v1/target.proto
+      - devices/trafgen/controlplane/trafgenpb/v1/trafgen.proto
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto

@@ -66,15 +66,7 @@ const toPipelinePayload = ({ name, weight }: DevicePipeline) => {
     return { name, weight: value };
 };
 
-export const toDevicePayload = (
-    inputPipelines: DevicePipeline[],
-    outputPipelines: DevicePipeline[],
-): Device => ({
-    input: inputPipelines.map(toPipelinePayload),
-    output: outputPipelines.map(toPipelinePayload),
-});
-
-const packDevice = (builder: Builder, device: Device) => {
+export const packDevice = (builder: Builder, device: Device) => {
     const binding = (pipeline: DevicePipeline) => {
         const { name, weight } = toPipelinePayload(pipeline);
         return common.DevicePipeline.createDevicePipeline(builder, builder.createString(name ?? ''), BigInt(weight ?? 0));
