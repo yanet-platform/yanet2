@@ -7,6 +7,7 @@ import (
 
 	flatbuffers "github.com/google/flatbuffers/go"
 
+	"github.com/yanet-platform/xnetip"
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers"
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/reflection"
@@ -39,9 +40,11 @@ type element struct {
 	Enum        *reflection.Enum
 	Size, Align int
 	PutPrefix   func(*flatbuffers.Builder, netip.Prefix) error
+	PutNetwork  func(*flatbuffers.Builder, string) error
 }
 
-func (m *encoder) element(dataType *reflection.Type) (element, error) {
+func (m *encoder) element(field *reflection.Field) (element, error) {
+	dataType := field.Type(&reflection.Type{})
 	kind := dataType.BaseType()
 	if kind == reflection.BaseTypeVector {
 		kind = dataType.Element()
@@ -58,6 +61,7 @@ func (m *encoder) element(dataType *reflection.Type) (element, error) {
 		result.Object = &object
 		if object.IsStruct() {
 			result.Size, result.Align = int(object.Bytesize()), int(object.Minalign())
+			var attribute reflection.KeyValue
 			switch string(object.Name()) {
 			case "common.commonfb.v1.IPv4Prefix":
 				if result.Size != commonfb.IPv4PrefixSize || result.Align != 4 {
@@ -69,6 +73,22 @@ func (m *encoder) element(dataType *reflection.Type) (element, error) {
 					return element{}, fmt.Errorf("incompatible IPv6 prefix layout")
 				}
 				result.PutPrefix = commonfb.PutIPv6Prefix
+			case "common.commonfb.v1.IPv4Network":
+				if !field.AttributesByKey(&attribute, "yaml_network_string") {
+					break
+				}
+				if result.Size != 8 || result.Align != 4 {
+					return element{}, fmt.Errorf("incompatible IPv4 network layout")
+				}
+				result.PutNetwork = putNetwork4
+			case "common.commonfb.v1.IPv6Network":
+				if !field.AttributesByKey(&attribute, "yaml_network_string") {
+					break
+				}
+				if result.Size != 32 || result.Align != 8 {
+					return element{}, fmt.Errorf("incompatible IPv6 network layout")
+				}
+				result.PutNetwork = putNetwork6
 			}
 		}
 	} else if index >= 0 {
@@ -125,7 +145,7 @@ func (m encoder) Table(object *reflection.Object, input any) (flatbuffers.UOffse
 		if kind == reflection.BaseTypeUType || (value == nil && kind != reflection.BaseTypeUnion) {
 			continue
 		}
-		item, err := m.element(dataType)
+		item, err := m.element(&field)
 		if err != nil {
 			return 0, err
 		}
@@ -164,7 +184,7 @@ func (m encoder) Table(object *reflection.Object, input any) (flatbuffers.UOffse
 		if dataType.BaseType() == reflection.BaseTypeUType {
 			continue
 		}
-		item, err := m.element(dataType)
+		item, err := m.element(&field)
 		if err != nil {
 			return 0, err
 		}
@@ -232,9 +252,34 @@ func (m *encoder) vector(item element, value any) (flatbuffers.UOffsetT, error) 
 	return m.EndVector(len(list)), nil
 }
 
+func putNetwork4(builder *flatbuffers.Builder, text string) error {
+	network, err := xnetip.ParseNetwork4(text)
+	if err != nil {
+		return err
+	}
+	commonfb.PutIPv4Network(builder, network)
+	return nil
+}
+
+func putNetwork6(builder *flatbuffers.Builder, text string) error {
+	network, err := xnetip.ParseNetwork6(text)
+	if err != nil {
+		return err
+	}
+	commonfb.PutIPv6Network(builder, network)
+	return nil
+}
+
 // Reserve one aligned region so field offsets include the compiler's
 // padding, even for nested structs in a vector.
 func (m *encoder) inline(item element, value any) error {
+	if item.PutNetwork != nil {
+		text, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("expected a network string")
+		}
+		return item.PutNetwork(m.Builder, text)
+	}
 	if item.PutPrefix != nil {
 		text, ok := value.(string)
 		if !ok {
@@ -263,7 +308,7 @@ func (m *encoder) write(data []byte, item element, value any) error {
 		var field reflection.Field
 		item.Object.Fields(&field, idx)
 		dataType := field.Type(&reflection.Type{})
-		child, err := m.element(dataType)
+		child, err := m.element(&field)
 		if err != nil {
 			return err
 		}

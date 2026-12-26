@@ -9,16 +9,14 @@ import { effectiveCounterName } from './hooks';
  * Formats a mode as its declared name, an undeclared number as is, so one
  * rule from a newer module cannot hide the rest of a configuration.
  *
- * An absent mode is the zero value NONE, which the gateway omits from its
- * JSON.
+ * An absent mode has the zero value NONE.
  */
 const formatForwardMode = (mode: ForwardMode | number | undefined): ForwardMode | number => {
     return declaredForwardMode(mode) ?? (typeof mode === 'number' ? mode : ForwardMode.NONE);
 };
 
 /**
- * Serialize a rules array into the wire request YAML: the document the
- * generic operator pushes and `yanet-cli-forward update` accepts.
+ * The generic operator and CLI accept the same YAML document.
  *
  * The `counter` key mirrors the raw stored value by default. Pass
  * `showEffectiveCounter` to emit the name the server would use instead

@@ -16,7 +16,7 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -217,13 +217,13 @@ func Test_Writer_Read_RecordsAMiss(t *testing.T) {
 		},
 		{
 			name:  "the message has no document",
-			entry: yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "forward", Name: "forward0", Path: "configs/forward/forward0.json"},
+			entry: yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "mirror", Name: "mirror0", Path: "configs/mirror/mirror0.json"},
 			read: func(context.Context) (proto.Message, error) {
-				return &forwardpb.ShowConfigResponse{
-					Rules: []*forwardpb.Rule{{Sources4: []*commonpb.IPv4Network{{}}}},
+				return &mirrorpb.ShowConfigResponse{
+					Rules: []*mirrorpb.Rule{{Sources4: []*commonpb.IPv4Network{{}}}},
 				}, nil
 			},
-			missed: "config forward/forward0: encode: json:",
+			missed: "config mirror/mirror0: encode: json:",
 			reason: "missing network address",
 		},
 	}
@@ -281,8 +281,8 @@ func Test_ObjectPath_KeepsEveryNameAFileOfItsOwn(t *testing.T) {
 // and the name that reads as its escape make two file names: one file
 // for both would hold one object under the name of the other.
 func Test_ObjectPath_KeepsTheEscapeOfANameFromThatName(t *testing.T) {
-	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "forward", "a/b")
-	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/forward/"), ".json")
+	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "mirror", "a/b")
+	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/mirror/"), ".json")
 	require.NotEqual(t, "a/b", literal)
 
 	// Every name of the list makes a file name of its own, whatever the
@@ -290,7 +290,7 @@ func Test_ObjectPath_KeepsTheEscapeOfANameFromThatName(t *testing.T) {
 	names := []string{"a/b", "a b", "a_b", literal, "a-b-0123456789", "a_b-c14cddc0-01234567", "", ".", ".."}
 	paths := map[string]string{}
 	for _, name := range names {
-		path := yanetsnap.ObjectPath(yanetsnap.KindConfig, "forward", name)
+		path := yanetsnap.ObjectPath(yanetsnap.KindConfig, "mirror", name)
 		require.NotContains(t, path, " ", name)
 		first, taken := paths[path]
 		require.False(t, taken, "the names %q and %q make one file name", first, name)
@@ -306,19 +306,19 @@ func Test_Writer_RefusesTwoObjectsUnderOneFile(t *testing.T) {
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
-	first := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "forward", Name: "one", Path: "configs/forward/one.json"}
-	second := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "forward", Name: "two", Path: "configs/forward/one.json"}
+	first := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "mirror", Name: "one", Path: "configs/mirror/one.json"}
+	second := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "mirror", Name: "two", Path: "configs/mirror/one.json"}
 
-	require.NoError(t, writer.Capture(first, &forwardpb.ShowConfigResponse{Name: "one"}))
-	err = writer.Capture(second, &forwardpb.ShowConfigResponse{Name: "two"})
+	require.NoError(t, writer.Capture(first, &mirrorpb.ShowConfigResponse{Name: "one"}))
+	err = writer.Capture(second, &mirrorpb.ShowConfigResponse{Name: "two"})
 
-	require.ErrorContains(t, err, "configs/forward/one.json is the file of an object captured before")
+	require.ErrorContains(t, err, "configs/mirror/one.json is the file of an object captured before")
 	manifest, err := writer.Finish()
 	require.NoError(t, err)
 	require.Equal(t, []yanetsnap.Entry{first}, manifest.Files)
 
 	// The file still holds the first object alone.
-	stored := &forwardpb.ShowConfigResponse{}
+	stored := &mirrorpb.ShowConfigResponse{}
 	document, err := os.ReadFile(filepath.Join(directory, first.Path))
 	require.NoError(t, err)
 	require.NoError(t, yanetsnap.Decode(document, stored))

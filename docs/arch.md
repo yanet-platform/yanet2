@@ -220,6 +220,23 @@ Recapture [snapshots](../tools/README.md) containing `configs/dscp/*.json`.
 For rollback, keep the old binaries, operator configuration and snapshots
 together.
 
+## Upgrading Forward clients
+
+Upgrade the control plane, gateway, generic operator, CLI, web UI and
+snapshot tools together. Replace `modules.forward.controlplane.forwardpb.v1.ForwardService`
+with `modules.forward.controlplane.forwardfb.v1.ForwardService` in clients,
+access policies and generic operator method paths.
+[All four methods](../modules/forward/controlplane/forwardfb/v1/forward.fbs)
+use `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. Use the built-in schema or replace an external descriptor set
+with the matching `forward.bfbs`. The [rule documents](../modules/forward/README.md)
+keep their YAML and JSON format.
+
+Run `ync forward list` and `ync forward show --name <name>` to check the
+published rules and counters. Recapture [snapshots](../tools/README.md)
+containing `configs/forward/*.json`. Keep the old binaries, operator
+configuration and snapshots together for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -244,6 +261,7 @@ rm -f devices/trafgen/controlplane/trafgenpb/v1/trafgen.pb.go devices/trafgen/co
 rm -f modules/blackhole/controlplane/blackholepb/v1/blackhole.pb.go modules/blackhole/controlplane/blackholepb/v1/blackhole_grpc.pb.go
 rm -f modules/decap/controlplane/decappb/v1/decap.pb.go modules/decap/controlplane/decappb/v1/decap_grpc.pb.go
 rm -f modules/dscp/controlplane/dscppb/v1/dscp.pb.go modules/dscp/controlplane/dscppb/v1/dscp_grpc.pb.go
+rm -f modules/forward/controlplane/forwardpb/v1/forward.pb.go modules/forward/controlplane/forwardpb/v1/forward_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```

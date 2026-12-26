@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
@@ -33,7 +34,7 @@ import (
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclsnapshot"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
@@ -58,14 +59,6 @@ const (
 	seedRoute = `{"module_name":"route0","entries":[
 		{"range":{"start":"0.0.0.0","end":"255.255.255.255"},
 		 "nexthops":[{"dst_mac":"52:54:00:6b:ff:a5","src_mac":"52:54:00:6b:ff:01","device":"port0"}]}]}`
-	// split is the classifier of the port: the router hands what it
-	// finished to the port its next hop names, and untag sends what the
-	// device of VLAN 200 finished to the output of the device, which
-	// strips the tag of a device of no VLAN.
-	seedClassify = `{"name":"split","rules":[
-		{"vlan_ranges":[{"from":100,"to":100}],"action":{"target":"vlan100","mode":"IN"}},
-		{"vlan_ranges":[{"from":200,"to":200}],"action":{"target":"vlan200","mode":"IN"}}]}`
-	seedUntag = `{"name":"untag","rules":[{"vlan_ranges":[{"from":0,"to":4095}],"devices":[{"name":"vlan200"}],"action":{"target":"vlan200","mode":"OUT"}}]}`
 )
 
 // Test_Replay_SnapshotRoundTrip verifies that a configuration captured
@@ -971,13 +964,24 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 		return err
 	})
 
-	forwarding := forwardpb.NewForwardServiceClient(connection)
-	for _, document := range []string{seedClassify, seedUntag} {
-		apply(t, document, &forwardpb.UpdateConfigRequest{}, func(request *forwardpb.UpdateConfigRequest) error {
-			_, err := forwarding.UpdateConfig(ctx, request)
-			return err
-		})
-	}
+	forwarding := forwardfb.NewForwardServiceClient(connection)
+	_, err = forwarding.UpdateConfig(ctx, forwardfb.NewUpdateConfigRequest("split", []*forwardfb.RuleT{
+		{
+			Action:     &forwardfb.ActionT{Target: "vlan100", Mode: forwardfb.ForwardModeIN},
+			VlanRanges: []*filterfb.VlanRangeT{{From: 100, To: 100}},
+		},
+		{
+			Action:     &forwardfb.ActionT{Target: "vlan200", Mode: forwardfb.ForwardModeIN},
+			VlanRanges: []*filterfb.VlanRangeT{{From: 200, To: 200}},
+		},
+	}))
+	require.NoError(t, err)
+	_, err = forwarding.UpdateConfig(ctx, forwardfb.NewUpdateConfigRequest("untag", []*forwardfb.RuleT{{
+		Action:     &forwardfb.ActionT{Target: "vlan200", Mode: forwardfb.ForwardModeOUT},
+		Devices:    []*filterfb.DeviceT{{Name: "vlan200"}},
+		VlanRanges: []*filterfb.VlanRangeT{{To: 4095}},
+	}}))
+	require.NoError(t, err)
 
 	functions := ynfb.NewFunctionServiceClient(connection)
 	for _, request := range []*ynfb.UpdateFunctionRequest{

@@ -15,12 +15,13 @@ import (
 	"github.com/yanet-platform/xnetip"
 	"google.golang.org/grpc"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -29,7 +30,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
 )
@@ -249,24 +250,21 @@ func TestForward_EmptyCounterMaterializesToTarget(t *testing.T) {
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
 	svc := forward.NewForwardService(backend)
 
-	_, err := svc.UpdateConfig(t.Context(), &forwardpb.UpdateConfigRequest{
-		Name: "test",
-		Rules: []*forwardpb.Rule{
-			{
-				VlanRanges: []*filterpb.VlanRange{{To: 4095}},
-				Action: &forwardpb.Action{
-					Target: "port1",
-					Mode:   forwardpb.ForwardMode_OUT,
-				},
-				Sources4: []*commonpb.IPv4Network{
-					commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("0.0.0.0/0")),
-				},
-				Destinations4: []*commonpb.IPv4Network{
-					commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("10.0.0.0/24")),
-				},
+	_, err := svc.UpdateConfig(t.Context(), fbtest.Receive(forwardfb.NewUpdateConfigRequest("test", []*forwardfb.RuleT{
+		{
+			VlanRanges: []*filterfb.VlanRangeT{{To: 4095}},
+			Action: &forwardfb.ActionT{
+				Target: "port1",
+				Mode:   forwardfb.ForwardModeOUT,
+			},
+			Sources4: []*commonfb.IPv4NetworkT{
+				commonfb.NewIPv4Network(xnetip.MustParseNetwork4("0.0.0.0/0")),
+			},
+			Destinations4: []*commonfb.IPv4NetworkT{
+				commonfb.NewIPv4Network(xnetip.MustParseNetwork4("10.0.0.0/24")),
 			},
 		},
-	})
+	})))
 	require.NoError(t, err)
 
 	// The config is now applied and owned by the service. Wiring the
@@ -314,22 +312,22 @@ func Test_ForwardService_MetricsReadsRuleCountersAtEveryPosition(t *testing.T) {
 
 	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
 	svc := forward.NewForwardService(backend)
-	_, err := svc.UpdateConfig(t.Context(), &forwardpb.UpdateConfigRequest{
-		Name: "test",
-		Rules: []*forwardpb.Rule{
-			{
-				VlanRanges: []*filterpb.VlanRange{{To: 4095}},
-				Action:     &forwardpb.Action{Target: "port1", Mode: forwardpb.ForwardMode_OUT, Counter: "ip4"},
-				Sources4: []*commonpb.IPv4Network{
-					commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("0.0.0.0/0")),
-				},
-				Destinations4: []*commonpb.IPv4Network{
-					commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("10.0.0.0/24")),
-				},
+	_, err := svc.UpdateConfig(t.Context(), fbtest.Receive(forwardfb.NewUpdateConfigRequest("test", []*forwardfb.RuleT{
+		{
+			VlanRanges: []*filterfb.VlanRangeT{{To: 4095}},
+			Action:     &forwardfb.ActionT{Target: "port1", Mode: forwardfb.ForwardModeOUT, Counter: "ip4"},
+			Sources4: []*commonfb.IPv4NetworkT{
+				commonfb.NewIPv4Network(xnetip.MustParseNetwork4("0.0.0.0/0")),
 			},
-			{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &forwardpb.Action{Target: "port1", Mode: forwardpb.ForwardMode_OUT, Counter: "l2"}},
+			Destinations4: []*commonfb.IPv4NetworkT{
+				commonfb.NewIPv4Network(xnetip.MustParseNetwork4("10.0.0.0/24")),
+			},
 		},
-	})
+		{
+			VlanRanges: []*filterfb.VlanRangeT{{To: 4095}},
+			Action:     &forwardfb.ActionT{Target: "port1", Mode: forwardfb.ForwardModeOUT, Counter: "l2"},
+		},
+	})))
 	require.NoError(t, err)
 	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test", "port1")
 	// The second device runs the configuration as well.
@@ -384,7 +382,7 @@ func Test_ForwardService_MetricsReadsRuleCountersAtEveryPosition(t *testing.T) {
 func updateConfig(
 	t *testing.T,
 	svc *forward.ForwardService,
-	request *forwardpb.UpdateConfigRequest,
+	request *forwardfb.UpdateConfigRequest,
 ) error {
 	t.Helper()
 
@@ -393,7 +391,7 @@ func updateConfig(
 		request,
 		&grpc.UnaryServerInfo{},
 		func(ctx context.Context, message any) (any, error) {
-			return svc.UpdateConfig(ctx, message.(*forwardpb.UpdateConfigRequest))
+			return svc.UpdateConfig(ctx, message.(*forwardfb.UpdateConfigRequest))
 		},
 	)
 	return err
@@ -409,12 +407,13 @@ func Test_Forward_LongestTargetRegistersDefaultCounter(t *testing.T) {
 	h, agent, backend := setupForwardHarness(t, []string{"port0"})
 	svc := forward.NewForwardService(backend)
 
-	target := strings.Repeat("a", commonpb.MaxDeviceNameLen-1)
+	target := strings.Repeat("a", commonfb.MaxDeviceNameLen-1)
 
-	err := updateConfig(t, svc, &forwardpb.UpdateConfigRequest{
-		Name:  "test",
-		Rules: []*forwardpb.Rule{{VlanRanges: []*filterpb.VlanRange{{To: 4095}}, Action: &forwardpb.Action{Target: target}}},
-	})
+	request := forwardfb.NewUpdateConfigRequest("test", []*forwardfb.RuleT{{
+		VlanRanges: []*filterfb.VlanRangeT{{To: 4095}},
+		Action:     &forwardfb.ActionT{Target: target},
+	}})
+	err := updateConfig(t, svc, fbtest.Receive(request))
 	require.NoError(t, err)
 
 	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test")

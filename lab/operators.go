@@ -415,7 +415,7 @@ gateways: [{name: numa0, endpoint: "[::1]:8080"}]
 register: {interval: 1s}
 reconcile: {interval: 1s, initial_backoff: 100ms, max_backoff: 1s}
 configs:
-  - {name: forward0, method: modules.forward.controlplane.forwardpb.v1.ForwardService/UpdateConfig, file: /tmp/yanet/config/operators/forward-rules.yaml}
+  - {name: forward0, method: modules.forward.controlplane.forwardfb.v1.ForwardService/UpdateConfig, file: /tmp/yanet/config/operators/forward-rules.yaml}
 functions:
   - name: "fn:forward"
     chains:

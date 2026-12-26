@@ -21,7 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	mirrorpb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorpb/v1"
 	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -68,17 +68,17 @@ func (m *fakePipelines) Get(
 	return xgrpc.WrapFlatBuffer[ynfb.GetPipelineResponse](image), nil
 }
 
-// fakeForward returns the forwarding configuration it is asked
+// fakeMirror returns the mirror configuration it is asked
 // for, named as it is asked.
-type fakeForward struct {
-	forwardpb.UnimplementedForwardServiceServer
+type fakeMirror struct {
+	mirrorpb.UnimplementedMirrorServiceServer
 }
 
-func (m *fakeForward) ShowConfig(
+func (m *fakeMirror) ShowConfig(
 	ctx context.Context,
-	request *forwardpb.ShowConfigRequest,
-) (*forwardpb.ShowConfigResponse, error) {
-	return &forwardpb.ShowConfigResponse{Name: request.GetName()}, nil
+	request *mirrorpb.ShowConfigRequest,
+) (*mirrorpb.ShowConfigResponse, error) {
+	return &mirrorpb.ShowConfigResponse{Name: request.GetName()}, nil
 }
 
 // fakePorts returns a port that binds no pipeline, whatever port is asked.
@@ -475,14 +475,14 @@ func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
 // apart: each keeps its own file and its own message, where one file for
 // both would replay one under the name of the other.
 func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
-	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "forward", "a/b")
-	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/forward/"), ".json")
+	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "mirror", "a/b")
+	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/mirror/"), ".json")
 	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
-		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "forward", Name: "a/b"}, {Type: "forward", Name: literal}},
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "mirror", Name: "a/b"}, {Type: "mirror", Name: literal}},
 	}}
 
 	snapshot, problems := captureFrom(t, inspected, func(server *grpc.Server) {
-		forwardpb.RegisterForwardServiceServer(server, &fakeForward{})
+		mirrorpb.RegisterMirrorServiceServer(server, &fakeMirror{})
 	})
 
 	require.Empty(t, problems)
@@ -491,7 +491,7 @@ func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
 	var names []string
 	for _, config := range snapshot.Configs {
 		names = append(names, config.Name)
-		response, ok := config.Response.(*forwardpb.ShowConfigResponse)
+		response, ok := config.Response.(*mirrorpb.ShowConfigResponse)
 		require.True(t, ok)
 		require.Equal(t, config.Name, response.GetName(), "each configuration reads back under its own name")
 	}

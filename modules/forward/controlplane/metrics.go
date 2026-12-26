@@ -9,7 +9,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
+	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
 // metricsSource provides the module's metrics, filtered by tags.
@@ -68,7 +68,7 @@ func (m *ForwardService) collectDataplaneMetrics(tags []metrics.Label) ([]metric
 		if !ok {
 			continue
 		}
-		names, read := metrics.Query(tags, metrics.WithEntryCounters(ruleCounterNames(ruleSet.Rules)))
+		names, read := metrics.Query(tags, metrics.WithEntryCounters(ruleCounterNames(ruleSet.Compiled)))
 		if !read {
 			continue
 		}
@@ -107,11 +107,11 @@ func (m *ForwardService) collectDataplaneMetrics(tags []metrics.Label) ([]metric
 	return result, nil
 }
 
-func ruleCounterNames(rules []*forwardpb.Rule) []string {
+func ruleCounterNames(rules []forwardshm.ForwardRule) []string {
 	seen := make(map[string]struct{}, len(rules))
 	names := make([]string, 0, len(rules))
-	for _, rule := range rules {
-		name := rule.Action.Counter
+	for idx := range rules {
+		name := rules[idx].Counter
 		if _, ok := seen[name]; ok {
 			continue
 		}

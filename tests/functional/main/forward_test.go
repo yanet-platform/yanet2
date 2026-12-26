@@ -323,6 +323,50 @@ func testForward(t *testing.T, fw *framework.TestFramework) {
 		assert.Equal(t, 4, cntICMP, "four ICMP replies are expected")
 	})
 
+	fw.Run("Configuration_round_trip", func(fw *framework.TestFramework, t *testing.T) {
+		run := func(args string) string {
+			t.Helper()
+			output, err := fw.ExecuteCommand(fw.Paths.CLI("yanet-cli-forward") + " " + args)
+			require.NoError(t, err, "%s", output)
+			return output
+		}
+		list := func() []string {
+			t.Helper()
+			var names []string
+			require.NoError(t, json.Unmarshal([]byte(run("list --format json")), &names))
+			return names
+		}
+
+		require.NoError(t, fw.CreateConfigFile("forward-roundtrip.yaml", `
+defaults: &action {target: "01:00.0", mode: out}
+rules:
+  - action: {<<: *action}
+    devices: [{name: "01:00.0"}]
+    vlan_ranges: [{from: 0, to: 4095}]
+    sources4: [192.0.2.0/255.255.255.0]
+    destinations4: [0.0.0.0/0]
+`))
+		run("update --name=edge /mnt/config/forward-roundtrip.yaml")
+		require.Contains(t, list(), "edge")
+
+		shown := run("show --name=edge --format json")
+		require.JSONEq(t, `{
+			"name":"edge",
+			"rules":[{
+				"action":{"target":"01:00.0","mode":"OUT","counter":"to_01:00.0"},
+				"devices":[{"name":"01:00.0"}],
+				"vlan_ranges":[{"from":0,"to":4095}],
+				"sources4":["192.0.2.0/24"],"destinations4":["0.0.0.0/0"],
+				"sources6":[],"destinations6":[]
+			}]
+		}`, shown)
+		require.NoError(t, fw.CreateConfigFile("forward-shown.yaml", run("show --name=edge")))
+		run("update --name=edge /mnt/config/forward-shown.yaml")
+		require.JSONEq(t, shown, run("show --name=edge --format json"))
+
+		run("delete --name=edge")
+		require.NotContains(t, list(), "edge")
+	})
 }
 
 // counterDelta subtracts two counter snapshots of packet and byte values

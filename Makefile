@@ -200,9 +200,10 @@ FB_MESSAGES := common/go/xflatbuffers/testdata/messages
 FB_MESSAGE_INPUTS := $(FB_MESSAGES)/messages.fbs $(COMMON_FB)/ipv4addr.fbs common/commonfb/flatc-version Makefile
 FILTER_FB := common/filterfb/v1
 ACL_FB := modules/acl/controlplane/aclfb/v1
-ACL_FB_INPUTS := $(ACL_FB)/acl.fbs $(ACL_FB)/transport.fbs $(FILTER_FB)/filter.fbs \
+FILTER_FB_INPUTS := $(FILTER_FB)/filter.fbs \
 	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv4network.fbs \
 	$(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6network.fbs common/commonfb/flatc-version Makefile
+ACL_FB_INPUTS := $(ACL_FB)/acl.fbs $(ACL_FB)/transport.fbs $(FILTER_FB_INPUTS)
 YN_FB := controlplane/ynfb/v1
 PLAIN_FB := devices/plain/controlplane/plainfb/v1
 VLAN_FB := devices/vlan/controlplane/vlanfb/v1
@@ -211,13 +212,14 @@ TRAFGEN_FB := devices/trafgen/controlplane/trafgenfb/v1
 BLACKHOLE_FB := modules/blackhole/controlplane/blackholefb/v1
 DECAP_FB := modules/decap/controlplane/decapfb/v1
 DSCP_FB := modules/dscp/controlplane/dscpfb/v1
+FORWARD_FB := modules/forward/controlplane/forwardfb/v1
 FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
 	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
-	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp
+	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward
 FB_INPUTS := common/commonfb/flatc-version Makefile
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
 METRICS_FB := common/metricsfb/v1
-METRICS_SERVICES := controlplane/ynfb/v1 $(ACL_FB) modules/forward/controlplane/forwardfb/v1 \
+METRICS_SERVICES := controlplane/ynfb/v1 $(ACL_FB) $(FORWARD_FB) \
 	modules/fwstate/controlplane/fwstatefb/v1 modules/route/controlplane/routefb/v1 \
 	operators/pipeline/operatorfb/v1 operators/route/operatorfb/v1
 METRICS_INPUTS := $(METRICS_FB)/metric.fbs common/commonfb/flatc-version Makefile
@@ -246,13 +248,14 @@ flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAG
 # Compile flatc output separately. Its union helpers include unused imports
 # and type parameters, while handwritten web sources forbid both.
 flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_BUILD_DIR)/$(DECAP_FB)/decap.bfbs \
+	$(FB_BUILD_DIR)/$(FORWARD_FB)/forward.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs $(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs \
 	$(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs $(FB_BUILD_DIR)/$(VLAN_FB)/vlan.bfbs \
 	$(FB_BUILD_DIR)/$(VXLAN_FB)/vxlan.bfbs $(FB_BUILD_DIR)/$(TRAFGEN_FB)/trafgen.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/function.bfbs $(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs $(FBGEN) | check-flatc
 	flatc --ts --ts-omit-entrypoint -I . -o "$(FB_BUILD_DIR)/ts" $(FB_MESSAGES)/messages.fbs
-	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(ACL_FB)/acl.fbs
+	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(ACL_FB)/acl.fbs $(FORWARD_FB)/forward.fbs
 	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(YN_FB)/web.fbs $(PLAIN_FB)/plain.fbs $(VLAN_FB)/vlan.fbs \
 		$(VXLAN_FB)/vxlan.fbs $(TRAFGEN_FB)/trafgen.fbs $(DECAP_FB)/decap.fbs $(COMMON_FB)/all.fbs
 	node_modules/.bin/tsc --target es2020 --module esnext --moduleResolution bundler --baseUrl node_modules \
@@ -260,11 +263,12 @@ flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_BUIL
 		"$(FB_BUILD_DIR)/ts/common/commonfb/v1.ts" "$(FB_BUILD_DIR)/ts/common/filterfb/v1.ts" \
 		"$(FB_BUILD_DIR)/ts/modules/acl/controlplane/aclfb/v1.ts" "$(FB_BUILD_DIR)/ts/$(YN_FB).ts" \
 		"$(FB_BUILD_DIR)/ts/$(PLAIN_FB).ts" "$(FB_BUILD_DIR)/ts/$(VLAN_FB).ts" "$(FB_BUILD_DIR)/ts/$(VXLAN_FB).ts" \
-		"$(FB_BUILD_DIR)/ts/$(TRAFGEN_FB).ts" "$(FB_BUILD_DIR)/ts/$(DECAP_FB).ts" \
+		"$(FB_BUILD_DIR)/ts/$(TRAFGEN_FB).ts" "$(FB_BUILD_DIR)/ts/$(DECAP_FB).ts" "$(FB_BUILD_DIR)/ts/$(FORWARD_FB).ts" \
 		"$(FB_BUILD_DIR)/ts/messages/v1/request.ts" "$(FB_BUILD_DIR)/ts/messages/v1/response.ts"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/messages.ts" "$<"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/acl.ts" "$(FB_BUILD_DIR)/acl.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/decap.ts" "$(FB_BUILD_DIR)/$(DECAP_FB)/decap.bfbs"
+	"$(FBGEN)" -ts -out "$(FB_WEB)/forward.ts" "$(FB_BUILD_DIR)/$(FORWARD_FB)/forward.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/inspect.ts" "$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/counters.ts" "$(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/device.ts" "$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs"
@@ -282,6 +286,7 @@ flatbuffers-ts-link:
 	@test -f "$(FB_WEB)/messages.ts" && \
 		test -f "$(FB_WEB)/acl.ts" && \
 		test -f "$(FB_WEB)/decap.ts" && \
+		test -f "$(FB_WEB)/forward.ts" && \
 		test -f "$(FB_WEB)/inspect.ts" && \
 		test -f "$(FB_WEB)/counters.ts" && \
 		test -f "$(FB_WEB)/device.ts" && \
@@ -323,7 +328,7 @@ $(FB_REFLECTION)/reflection.fb.go: go.mod common/commonfb/flatc-version Makefile
 		-o $(FB_REFLECTION) "$$module/reflection/reflection.fbs"
 
 $(FILTER_FB)/filter.fb.go: $(FILTER_FB)/filter.fbs common/commonfb/flatc-version Makefile | check-flatc
-	flatc --go --gen-onefile --go-namespace filterfb --filename-suffix .fb \
+	flatc --go --gen-onefile --gen-object-api --go-namespace filterfb --filename-suffix .fb \
 		--go-module-name github.com/yanet-platform/yanet2 -I . -o $(@D) $<
 
 $(ACL_FB)/transport.fb.go: $(ACL_FB)/transport.fbs common/commonfb/flatc-version Makefile | check-flatc
@@ -341,6 +346,7 @@ $(ACL_FB)/verify.fb.go: $(FB_BUILD_DIR)/acl.bfbs $(FBGEN)
 $(DECAP_FB)/decap.fb.go $(FB_BUILD_DIR)/$(DECAP_FB)/decap.bfbs \
 $(DSCP_FB)/dscp.fb.go $(FB_BUILD_DIR)/$(DSCP_FB)/dscp.bfbs: \
 	$(COMMON_FB)/ipv4addr.fbs $(COMMON_FB)/ipv4prefix.fbs $(COMMON_FB)/ipv6addr.fbs $(COMMON_FB)/ipv6prefix.fbs
+$(FORWARD_FB)/forward.fb.go $(FB_BUILD_DIR)/$(FORWARD_FB)/forward.bfbs: $(FILTER_FB_INPUTS)
 $(PLAIN_FB)/plain.fb.go $(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs: $(COMMON_FB)/target.fbs
 $(VLAN_FB)/vlan.fb.go $(FB_BUILD_DIR)/$(VLAN_FB)/vlan.bfbs: $(COMMON_FB)/target.fbs
 $(TRAFGEN_FB)/trafgen.fb.go $(FB_BUILD_DIR)/$(TRAFGEN_FB)/trafgen.bfbs: $(COMMON_FB)/target.fbs

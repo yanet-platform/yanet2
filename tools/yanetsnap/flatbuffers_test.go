@@ -20,6 +20,7 @@ import (
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
+	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -46,6 +47,32 @@ func (m *binaryACL) UpdateConfig(
 	aclfb.UpdateConfigResponseStart(builder)
 	builder.Finish(aclfb.UpdateConfigResponseEnd(builder))
 	return xgrpc.TakeFlatBuffer[aclfb.UpdateConfigResponse](builder), nil
+}
+
+// binaryForward echoes a rule with an explicit counter and records replays.
+type binaryForward struct {
+	forwardfb.UnimplementedForwardServiceServer
+	writes chan<- string
+}
+
+func (m *binaryForward) ShowConfig(
+	ctx context.Context, request *forwardfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[forwardfb.ShowConfigResponse], error) {
+	builder := flatbuffers.NewBuilder(128)
+	response := forwardfb.ShowConfigResponseT{Name: string(request.Name()), Rules: []*forwardfb.RuleT{
+		{Action: &forwardfb.ActionT{Target: "port1", Mode: forwardfb.ForwardModeOUT, Counter: "to_port1"}},
+	}}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[forwardfb.ShowConfigResponse](builder), nil
+}
+
+func (m *binaryForward) UpdateConfig(
+	ctx context.Context, request *forwardfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[forwardfb.UpdateConfigResponse], error) {
+	m.writes <- string(request.Table().Bytes)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&forwardfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[forwardfb.UpdateConfigResponse](builder), nil
 }
 
 // snapshotFWState records the map link that must precede the ACL update.
@@ -91,12 +118,15 @@ func aclImage(name string, action aclfb.ActionKind) []byte {
 // ACL despite the registry order and preserves every byte across replays.
 func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
-		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "acl", Name: "edge"}, {Type: "fwstate", Name: "fw"}},
+		CpConfigs: []*ynfb.CPConfigInfoT{
+			{Type: "acl", Name: "edge"}, {Type: "forward", Name: "out"}, {Type: "fwstate", Name: "fw"},
+		},
 	}}
 	image := aclImage("edge", aclfb.ActionKindDeny)
 	writes := make(chan string, 4)
 	connection := dialFake(t, inspected, func(server *grpc.Server) {
 		aclfb.RegisterACLServiceServer(server, &binaryACL{data: image, writes: writes})
+		forwardfb.RegisterForwardServiceServer(server, &binaryForward{writes: writes})
 		fwstatepb.RegisterFWStateServiceServer(server, &snapshotFWState{writes: writes})
 	})
 	directory := t.TempDir()
@@ -108,6 +138,9 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	stored, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, image, stored)
+	forwardPath := filepath.Join(directory, "configs/forward/out.fb")
+	forwardImage, err := os.ReadFile(forwardPath)
+	require.NoError(t, err)
 	document, err := os.ReadFile(filepath.Join(directory, "configs/fwstate/fw.json"))
 	require.NoError(t, err)
 	require.JSONEq(t, `{"name":"fw","map_name_v4":"state4"}`, string(document))
@@ -119,10 +152,11 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	for range 2 {
 		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
 		require.NoError(t, err)
-		require.Equal(t, 2, report.Applied)
-		require.Len(t, writes, 2)
+		require.Equal(t, 3, report.Applied)
+		require.Len(t, writes, 3)
 		require.Equal(t, "fw/state4", <-writes)
 		require.Equal(t, image, []byte(<-writes))
+		require.Equal(t, forwardImage, []byte(<-writes))
 	}
 	var config ynfb.CPConfigInfo
 	require.True(t, snapshot.Instance.CpConfigs(&config, 0))
@@ -136,6 +170,23 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	other, err = yanetsnap.Load(directory)
 	require.NoError(t, err)
 	require.Equal(t, []string{"config acl/edge differs"}, yanetsnap.Compare(snapshot, other, options))
+
+	builder := flatbuffers.NewBuilder(64)
+	builder.Finish((&forwardfb.ShowConfigResponseT{Name: "other"}).Pack(builder))
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated forward rule", forwardImage[:len(forwardImage)/2]},
+		{"different forward name", builder.FinishedBytes()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(forwardPath, tc.data, 0o600))
+			snapshot, err := yanetsnap.Load(directory)
+			require.ErrorContains(t, err, "configs/forward/out.fb")
+			require.Nil(t, snapshot)
+		})
+	}
 }
 
 // Test_FlatBuffers_RejectsInvalidConfig verifies that an unreadable or

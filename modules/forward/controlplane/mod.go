@@ -8,7 +8,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
-	forwardpb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardpb/v1"
 )
 
 const moduleType = "forward"
@@ -41,8 +40,8 @@ func NewForwardModule(cfg *Config, options ...Option) (*ForwardModule, error) {
 
 	forwardService := NewForwardService(NewBackend(base.NativeAgent()))
 	metricsService := NewMetricsService(forwardService)
-	base.AddService(forwardpb.ForwardService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		forwardpb.RegisterForwardServiceServer(server, forwardService)
+	base.AddService(forwardfb.ForwardService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		forwardfb.RegisterForwardServiceServer(server, forwardService)
 	})
 	base.AddService(forwardfb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		forwardfb.RegisterMetricsServiceServer(server, metricsService)

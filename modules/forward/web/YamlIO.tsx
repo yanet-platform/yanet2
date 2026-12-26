@@ -118,12 +118,10 @@ const networkList = (value: unknown, where: string, isValid: (net: string) => bo
 };
 
 /**
- * Parse a YAML string as the wire update request: the document the
- * generic operator pushes and `yanet-cli-forward` prints and accepts.
+ * Import a YAML rule document from the CLI or generic operator.
  *
- * A null field reads as its zero value and an unknown key is refused,
- * as the other readers of the format do. Throws with a descriptive
- * message on failure.
+ * The editor rejects unknown keys to avoid dropping fields on save.
+ * A null field reads as its zero value.
  */
 export const parseYamlToRules = (text: string): ParsedRulesDoc => {
     let documents: unknown[];
