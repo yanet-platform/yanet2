@@ -25,7 +25,7 @@ import (
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
-	unrduppb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
+	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 )
 
 // The replay positions of the module types. A config links the objects and
@@ -93,16 +93,11 @@ var moduleKinds = Modules{
 		Order:       orderNAT64,
 		FlatBuffers: nat64Module{},
 	},
-	"unrdup": showUpdate(
-		unrduppb.UnrdupService_ServiceDesc.ServiceName, orderUnrdup, "name",
-		func(name string) *unrduppb.ShowConfigRequest { return &unrduppb.ShowConfigRequest{Name: name} },
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *unrduppb.ShowConfigRequest) (*unrduppb.ShowConfigResponse, error) {
-			return unrduppb.NewUnrdupServiceClient(connection).ShowConfig(ctx, request)
-		},
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *unrduppb.UpdateConfigRequest) (*unrduppb.UpdateConfigResponse, error) {
-			return unrduppb.NewUnrdupServiceClient(connection).UpdateConfig(ctx, request)
-		},
-	),
+	"unrdup": {
+		Service:     unrdupfb.UnrdupService_ServiceDesc.ServiceName,
+		Order:       orderUnrdup,
+		FlatBuffers: unrdupModule{},
+	},
 	"dscp": {
 		Service:     dscpfb.DscpService_ServiceDesc.ServiceName,
 		Order:       orderDSCP,

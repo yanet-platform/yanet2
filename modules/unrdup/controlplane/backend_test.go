@@ -14,6 +14,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
@@ -23,11 +24,11 @@ func Test_Unrdup_RefusesInvalidUpdates(t *testing.T) {
 	cases := []struct {
 		name     string
 		config   string
-		services []unrdupshm.Service
+		services []unrdupconfig.Service
 		want     error
 	}{
-		{name: "vip of no family", services: []unrdupshm.Service{{Peers: []netip.Addr{netip.MustParseAddr("10.0.0.10")}}}, want: unrdupshm.ErrInvalidService},
-		{name: "peer of no family", services: []unrdupshm.Service{{VIP: netip.MustParseAddr("192.0.2.1"), Peers: []netip.Addr{{}}}}, want: unrdupshm.ErrInvalidService},
+		{name: "vip of no family", services: []unrdupconfig.Service{{Peers: []netip.Addr{netip.MustParseAddr("10.0.0.10")}}}, want: unrdupshm.ErrInvalidService},
+		{name: "peer of no family", services: []unrdupconfig.Service{{VIP: netip.MustParseAddr("192.0.2.1"), Peers: []netip.Addr{{}}}}, want: unrdupshm.ErrInvalidService},
 		{
 			name:   "module name without room for its terminator",
 			config: strings.Repeat("n", len(layout.CpModule{}.Name)),
@@ -38,7 +39,7 @@ func Test_Unrdup_RefusesInvalidUpdates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := unrdup.NewBackend(nativetest.NewModuleAgent("unrdup", 16<<20))
 
-			_, err := backend.Update(cmp.Or(tc.config, "test"), &unrdup.ModuleConfig{Services: tc.services})
+			_, err := backend.Update(cmp.Or(tc.config, "test"), &unrdupconfig.Config{Services: tc.services})
 
 			require.ErrorIs(t, err, tc.want)
 		})

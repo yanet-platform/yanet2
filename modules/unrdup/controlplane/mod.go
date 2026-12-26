@@ -7,7 +7,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
+	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 )
 
 // Option configures the UnrdupModule constructor.
@@ -36,8 +36,8 @@ func NewUnrdupModule(cfg *Config, options ...Option) (*UnrdupModule, error) {
 	}
 
 	unrdupService := NewUnrdupService(NewBackend(base.NativeAgent()))
-	base.AddService(unrduppb.UnrdupService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		unrduppb.RegisterUnrdupServiceServer(server, unrdupService)
+	base.AddService(unrdupfb.UnrdupService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		unrdupfb.RegisterUnrdupServiceServer(server, unrdupService)
 	})
 
 	return &UnrdupModule{Base: base}, nil

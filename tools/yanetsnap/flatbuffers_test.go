@@ -9,6 +9,8 @@ import (
 
 	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
+	"github.com/yanet-platform/xnetip"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
@@ -25,6 +27,8 @@ import (
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64config"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
+	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -619,6 +623,106 @@ func Test_FlatBuffers_NAT64(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
 			snapshot, err := yanetsnap.Load(directory)
 			require.ErrorContains(t, err, "configs/nat64/edge.fb")
+			require.Nil(t, snapshot)
+		})
+	}
+}
+
+// binaryUnrdup serves one named configuration and records replayed writes.
+type binaryUnrdup struct {
+	unrdupfb.UnimplementedUnrdupServiceServer
+	settings unrdupconfig.Config
+	writes   chan *unrdupfb.UpdateConfigRequest
+}
+
+func (m *binaryUnrdup) ShowConfig(
+	ctx context.Context, request *unrdupfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[unrdupfb.ShowConfigResponse], error) {
+	return unrdupfb.NewShowConfigResponse(string(request.Name()), &m.settings), nil
+}
+
+func (m *binaryUnrdup) UpdateConfig(
+	ctx context.Context, request *unrdupfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[unrdupfb.UpdateConfigResponse], error) {
+	m.writes <- request
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&unrdupfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[unrdupfb.UpdateConfigResponse](builder), nil
+}
+
+// Test_FlatBuffers_Unrdup verifies that the named configuration replays
+// byte for byte and that corrupt or misnamed files block the entire load.
+func Test_FlatBuffers_Unrdup(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "unrdup", Name: "edge"}},
+	}}
+	settings := unrdupconfig.Config{
+		SourceV4: xnetip.MustParseNetwork4("10.0.0.0/30"),
+		SourceV6: xnetip.MustParseNetwork6("2001:db8:a::/96"),
+		Services: []unrdupconfig.Service{{
+			VIP:       netip.MustParseAddr("192.0.2.1"),
+			Peers:     []netip.Addr{netip.MustParseAddr("2001:db8:b::11"), netip.MustParseAddr("10.0.0.10")},
+			Endpoints: []unrdupconfig.Endpoint{{Port: 443, Proto: unix.IPPROTO_TCP}, {Port: 443, Proto: unix.IPPROTO_UDP}},
+		}},
+	}
+	service := &binaryUnrdup{settings: settings, writes: make(chan *unrdupfb.UpdateConfigRequest, 1)}
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		unrdupfb.RegisterUnrdupServiceServer(server, service)
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	snapshot, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	path := filepath.Join(directory, "configs/unrdup/edge.fb")
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	for range 2 {
+		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
+		require.NoError(t, err)
+		require.Equal(t, 1, report.Applied)
+		require.Len(t, service.writes, 1)
+		request := <-service.writes
+		require.Equal(t, stored, request.Table().Bytes)
+		require.Equal(t, "edge", string(request.Name()))
+		got, err := unrdupfb.ReadConfig(request.Config(nil))
+		require.NoError(t, err)
+		require.Equal(t, &settings, got)
+	}
+
+	var response unrdupfb.ShowConfigResponse
+	require.True(t, response.InitFlatBuffer(stored))
+	var first unrdupfb.Service
+	require.True(t, response.Config(nil).Services(&first, 0))
+	var endpoint unrdupfb.Endpoint
+	require.True(t, first.Endpoints(&endpoint, 0))
+	require.True(t, endpoint.MutatePort(80))
+	require.NoError(t, os.WriteFile(path, stored, 0o600))
+	other, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	require.Equal(t, []string{"config unrdup/edge differs"},
+		yanetsnap.Compare(snapshot, other, yanetsnap.CompareOptions{Messages: true}),
+	)
+	misnamed := append([]byte(nil), stored...)
+	copy(unrdupfb.GetRootAsShowConfigResponse(misnamed, 0).Name(), "west")
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&unrdupfb.ShowConfigResponseT{Name: "edge"}).Pack(builder))
+	require.True(t, endpoint.MutateProtocol(unrdupfb.ProtocolPROTOCOL_UNSPECIFIED))
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated response", stored[:len(stored)/2]},
+		{"different configuration name", misnamed},
+		{"missing configuration", builder.FinishedBytes()},
+		{"missing transport", stored},
+		{"obsolete protobuf document", []byte(`{"name":"edge","config":{}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			snapshot, err := yanetsnap.Load(directory)
+			require.ErrorContains(t, err, "configs/unrdup/edge.fb")
 			require.Nil(t, snapshot)
 		})
 	}

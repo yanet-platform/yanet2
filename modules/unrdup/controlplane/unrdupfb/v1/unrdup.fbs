@@ -1,0 +1,67 @@
+include "common/commonfb/v1/ipaddr.fbs";
+include "common/commonfb/v1/ipv4network.fbs";
+include "common/commonfb/v1/ipv6network.fbs";
+
+namespace modules.unrdup.controlplane.unrdupfb.v1;
+
+attribute "yaml_address_string";
+attribute "yaml_network_string";
+
+/// Redistribute ICMP errors to peer balancers.
+rpc_service UnrdupService {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+}
+
+enum Protocol:int {
+  PROTOCOL_UNSPECIFIED = 0,
+  PROTOCOL_TCP = 1,
+  PROTOCOL_UDP = 2
+}
+
+/// The port is in host byte order. TCP and UDP can share a port within
+/// one service.
+struct Endpoint {
+  port:uint;
+  protocol:Protocol;
+}
+
+/// One service owns each VIP and port pair across both transports.
+table Service {
+  vip:common.commonfb.v1.IPAddress (yaml_address_string);
+  peers:[common.commonfb.v1.IPAddress] (yaml_address_string);
+  endpoints:[Endpoint];
+}
+
+/// Each peer requires a source network of its own family.
+table Config {
+  source_v4:common.commonfb.v1.IPv4Network (yaml_network_string);
+  source_v6:common.commonfb.v1.IPv6Network (yaml_network_string);
+  services:[Service];
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table ShowConfigRequest { name:string; }
+
+/// The update has the same layout so a snapshot can be replayed directly.
+table ShowConfigResponse {
+  name:string;
+  config:Config;
+}
+
+table UpdateConfigRequest {
+  name:string;
+  /// An empty configuration clears the services. A missing one is invalid.
+  config:Config;
+}
+
+table UpdateConfigResponse {}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}

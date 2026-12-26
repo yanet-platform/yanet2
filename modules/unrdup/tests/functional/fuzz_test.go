@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
-	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
 )
 
 // FuzzUnrdup verifies that the unrdup module puts out or drops every frame
@@ -18,8 +18,8 @@ import (
 func FuzzUnrdup(f *testing.F) {
 	vip6 := netip.MustParseAddr("2001:db8::1")
 	peers := []netip.Addr{peerV4, peerV6}
-	endpoints := []unrdupshm.Endpoint{{Port: servicePort, Proto: ipprotoTCP}}
-	harness := setupServices(f, bothSources(), []unrdupshm.Service{
+	endpoints := []unrdupconfig.Endpoint{{Port: servicePort, Proto: ipprotoTCP}}
+	harness := setupServices(f, bothSources(), []unrdupconfig.Service{
 		{VIP: vip, Peers: peers, Endpoints: endpoints},
 		{VIP: vip6, Peers: peers, Endpoints: endpoints},
 	})

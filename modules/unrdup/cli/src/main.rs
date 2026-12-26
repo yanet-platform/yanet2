@@ -1,26 +1,33 @@
-use core::{error::Error as StdError, net::IpAddr};
 use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use commonpb::pb::{IPv4Network, IPv6Network, IpAddress};
-use serde::{Deserialize, Serialize};
+use flatbuffers::FlatBufferBuilder;
 use tonic::codec::CompressionEncoding;
-use unrduppb::{
-    Config, DeleteConfigRequest, Endpoint, ListConfigsRequest, Protocol, Service, ShowConfigRequest,
-    UpdateConfigRequest, unrdup_service_client::UnrdupServiceClient, unrdup_service_server::SERVICE_NAME,
-};
 use ync::{
     GlobalArgs,
-    client::{LayeredChannel, Service as GrpcService, resolve_label},
+    client::{self, LayeredChannel, Service},
     completion, display,
     errors::Error,
-    output, yaml,
+    output,
+    rpc::FlatRequest,
 };
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod unrduppb {
-    tonic::include_proto!("modules.unrdup.controlplane.unrduppb.v1");
+mod config;
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/unrdup_client.rs"));
+}
+
+use self::wire::{
+    common::commonfb::v_1 as net, modules::unrdup::controlplane::unrdupfb::v_1 as fb,
+    unrdup_service_client::UnrdupServiceClient, unrdup_service_server::SERVICE_NAME,
+};
+
+fn client(channel: LayeredChannel) -> UnrdupServiceClient<LayeredChannel> {
+    UnrdupServiceClient::new(channel)
+        .send_compressed(CompressionEncoding::Zstd)
+        .accept_compressed(CompressionEncoding::Zstd)
+        .accept_compressed(CompressionEncoding::Gzip)
 }
 
 /// Manages unrdup module configs.
@@ -81,140 +88,6 @@ pub struct DeleteConfigCmd {
     pub config_name: String,
 }
 
-/// Transport a virtual service serves.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TransportProto {
-    Tcp,
-    Udp,
-}
-
-impl From<TransportProto> for Protocol {
-    fn from(value: TransportProto) -> Self {
-        match value {
-            TransportProto::Tcp => Protocol::Tcp,
-            TransportProto::Udp => Protocol::Udp,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EndpointConfig {
-    pub port: u16,
-    pub proto: TransportProto,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServiceConfig {
-    pub vip: IpAddr,
-    pub peers: Vec<IpAddr>,
-    pub endpoints: Vec<EndpointConfig>,
-}
-
-/// The YAML form of a whole module configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnrdupConfig {
-    #[serde(default)]
-    pub source_v4: Option<IPv4Network>,
-    #[serde(default)]
-    pub source_v6: Option<IPv6Network>,
-    #[serde(default)]
-    pub services: Vec<ServiceConfig>,
-}
-
-impl From<UnrdupConfig> for Config {
-    fn from(value: UnrdupConfig) -> Self {
-        Self {
-            source_v4: value.source_v4,
-            source_v6: value.source_v6,
-            services: value.services.into_iter().map(Service::from).collect(),
-        }
-    }
-}
-
-impl From<ServiceConfig> for Service {
-    fn from(value: ServiceConfig) -> Self {
-        Self {
-            vip: Some(IpAddress::from(value.vip)),
-            peers: value.peers.into_iter().map(IpAddress::from).collect(),
-            endpoints: value.endpoints.into_iter().map(Endpoint::from).collect(),
-        }
-    }
-}
-
-impl From<EndpointConfig> for Endpoint {
-    fn from(value: EndpointConfig) -> Self {
-        Self {
-            port: u32::from(value.port),
-            protocol: Protocol::from(value.proto) as i32,
-        }
-    }
-}
-
-impl TryFrom<Config> for UnrdupConfig {
-    type Error = Box<dyn StdError>;
-
-    fn try_from(value: Config) -> Result<Self, Self::Error> {
-        Ok(Self {
-            source_v4: value.source_v4,
-            source_v6: value.source_v6,
-            services: value
-                .services
-                .into_iter()
-                .map(ServiceConfig::try_from)
-                .collect::<Result<_, _>>()?,
-        })
-    }
-}
-
-impl TryFrom<Service> for ServiceConfig {
-    type Error = Box<dyn StdError>;
-
-    fn try_from(value: Service) -> Result<Self, Self::Error> {
-        let vip = value.vip.as_ref().ok_or("service carries no vip")?;
-
-        Ok(Self {
-            vip: IpAddr::try_from(vip)?,
-            peers: value.peers.iter().map(IpAddr::try_from).collect::<Result<_, _>>()?,
-            endpoints: value
-                .endpoints
-                .into_iter()
-                .map(EndpointConfig::try_from)
-                .collect::<Result<_, _>>()?,
-        })
-    }
-}
-
-impl TryFrom<Endpoint> for EndpointConfig {
-    type Error = Box<dyn StdError>;
-
-    fn try_from(value: Endpoint) -> Result<Self, Self::Error> {
-        Ok(Self {
-            port: u16::try_from(value.port)?,
-            proto: TransportProto::try_from(value.protocol())?,
-        })
-    }
-}
-
-impl TryFrom<Protocol> for TransportProto {
-    type Error = Box<dyn StdError>;
-
-    fn try_from(value: Protocol) -> Result<Self, Self::Error> {
-        match value {
-            Protocol::Tcp => Ok(Self::Tcp),
-            Protocol::Udp => Ok(Self::Udp),
-            Protocol::Unspecified => Err("endpoint protocol is unspecified".into()),
-        }
-    }
-}
-
-fn client(channel: LayeredChannel) -> UnrdupServiceClient<LayeredChannel> {
-    UnrdupServiceClient::new(channel)
-        .send_compressed(CompressionEncoding::Zstd)
-        .accept_compressed(CompressionEncoding::Zstd)
-        .accept_compressed(CompressionEncoding::Gzip)
-}
-
 fn main() -> std::process::ExitCode {
     ync::entrypoint(|cmd: &Cmd| cmd.globals.options(), run)
 }
@@ -222,45 +95,51 @@ fn main() -> std::process::ExitCode {
 async fn run(cmd: Cmd) -> Result<(), Error> {
     let action = cmd.mode.action();
 
-    // The update file is read before the connection, so bad local input
-    // fails the same with or without a reachable gateway.
+    // Bad local input fails before opening a connection.
     let update = match &cmd.mode {
         ModeCmd::Update(update) => {
-            let endpoint = resolve_label(&cmd.globals.connection, action)?;
-            let config: UnrdupConfig =
-                yaml::load(&update.file).map_err(|err| Error::invalid_argument("update", endpoint, err.to_string()))?;
-            Some(config)
+            let endpoint = client::resolve_label(&cmd.globals.connection, action)?;
+            let request = config::load(&update.file, &update.config_name)
+                .map_err(|err| Error::invalid_argument("update", endpoint, err.to_string()))?;
+            Some(request)
         }
         _ => None,
     };
 
-    let mut service = GrpcService::connect_for(&cmd.globals.connection, action, SERVICE_NAME, client).await?;
+    let mut service = Service::connect_for(&cmd.globals.connection, action, SERVICE_NAME, client).await?;
 
     match cmd.mode {
         ModeCmd::List => list_configs(&mut service).await,
         ModeCmd::Show(cmd) => show_config(&mut service, cmd).await,
         ModeCmd::Update(cmd) => {
-            let config = update.expect("prepared for the update mode");
-            update_config(&mut service, cmd, config).await
+            let request = update.expect("prepared for the update mode");
+            update_config(&mut service, cmd, request).await
         }
         ModeCmd::Delete(cmd) => delete_config(&mut service, cmd).await,
     }
 }
 
-type UnrdupService = GrpcService<UnrdupServiceClient<LayeredChannel>>;
+type UnrdupService = Service<UnrdupServiceClient<LayeredChannel>>;
+
+fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
 
 async fn list_configs(service: &mut UnrdupService) -> Result<(), Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
 
+    let configs = response.root().configs().unwrap_or_default();
     output::data(
-        || &response.configs,
+        || configs,
         || {
             display::print_names_with_hint(
-                &response.configs,
+                configs.iter(),
                 format_args!("No unrdup configurations found."),
                 format_args!("create one with 'yanet-cli-unrdup update --name <name> <path>'"),
             )
@@ -271,28 +150,29 @@ async fn list_configs(service: &mut UnrdupService) -> Result<(), Error> {
 }
 
 async fn show_config(service: &mut UnrdupService, cmd: ShowConfigCmd) -> Result<(), Error> {
-    let request = ShowConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::ShowConfigRequest::create(&mut builder, &fb::ShowConfigRequestArgs { name });
     let response = service
         .unary_with(
             "show",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("show", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.show_config(request).await,
         )
         .await?;
 
     let config = response
-        .config
+        .root()
+        .config()
         .ok_or_else(|| service.invalid("show", "response carries no config"))?;
-
-    let rendered = UnrdupConfig::try_from(config.clone()).map_err(|err| service.invalid("show", err.to_string()))?;
-
+    config::validate(config).map_err(|err| service.invalid("show", err))?;
     output::data(
-        || &config,
+        || config,
         || {
             println!(
                 "{}",
-                serde_yaml::to_string(&rendered).expect("unrdup config YAML serialization must not fail")
+                serde_yaml::to_string(&config::yaml(config)).expect("unrdup config YAML serialization must not fail")
             );
         },
     );
@@ -300,11 +180,11 @@ async fn show_config(service: &mut UnrdupService, cmd: ShowConfigCmd) -> Result<
     Ok(())
 }
 
-async fn update_config(service: &mut UnrdupService, cmd: UpdateConfigCmd, config: UnrdupConfig) -> Result<(), Error> {
-    let request = UpdateConfigRequest {
-        name: cmd.config_name.clone(),
-        config: Some(Config::from(config)),
-    };
+async fn update_config(
+    service: &mut UnrdupService,
+    cmd: UpdateConfigCmd,
+    request: FlatRequest<fb::UpdateConfigRequest<'static>>,
+) -> Result<(), Error> {
     service
         .unary("update", request, async |client, request| {
             client.update_config(request).await
@@ -317,11 +197,13 @@ async fn update_config(service: &mut UnrdupService, cmd: UpdateConfigCmd, config
 }
 
 async fn delete_config(service: &mut UnrdupService, cmd: DeleteConfigCmd) -> Result<(), Error> {
-    let request = DeleteConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::DeleteConfigRequest::create(&mut builder, &fb::DeleteConfigRequestArgs { name });
     service
         .unary_with(
             "delete",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("delete", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.delete_config(request).await,
         )
@@ -334,89 +216,13 @@ async fn delete_config(service: &mut UnrdupService, cmd: DeleteConfigCmd) -> Res
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        let response = client.list_configs(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SAMPLE: &str = r#"
-source_v4: "10.0.0.0/30"
-source_v6: "2001:db8:a::/96"
-services:
-  - vip: "192.0.2.1"
-    peers:
-      - "10.0.0.10"
-      - "2001:db8:b::11"
-    endpoints:
-      - { port: 443, proto: tcp }
-      - { port: 53, proto: udp }
-"#;
-
-    #[test]
-    fn yaml_becomes_a_request() {
-        let parsed: UnrdupConfig = serde_yaml::from_str(SAMPLE).expect("sample must parse");
-        let config = Config::from(parsed);
-
-        let source_v4 = config.source_v4.expect("source_v4 must be set");
-        assert_eq!("10.0.0.0/30", source_v4.to_string());
-
-        let source_v6 = config.source_v6.expect("source_v6 must be set");
-        assert_eq!("2001:db8:a::/96", source_v6.to_string());
-
-        assert_eq!(1, config.services.len());
-        let service = &config.services[0];
-
-        assert_eq!(vec![192, 0, 2, 1], service.vip.as_ref().expect("vip").addr);
-        assert_eq!(2, service.peers.len());
-        assert_eq!(4, service.peers[0].addr.len());
-        assert_eq!(16, service.peers[1].addr.len());
-
-        assert_eq!(443, service.endpoints[0].port);
-        assert_eq!(Protocol::Tcp as i32, service.endpoints[0].protocol);
-        assert_eq!(53, service.endpoints[1].port);
-        assert_eq!(Protocol::Udp as i32, service.endpoints[1].protocol);
-    }
-
-    #[test]
-    fn a_response_round_trips_into_the_input_form() {
-        let parsed: UnrdupConfig = serde_yaml::from_str(SAMPLE).expect("sample must parse");
-        let rendered = serde_yaml::to_string(&parsed).expect("must serialize");
-
-        let wire = Config::from(parsed);
-        let back = UnrdupConfig::try_from(wire).expect("wire form must convert back");
-
-        assert_eq!(rendered, serde_yaml::to_string(&back).expect("must serialize"));
-
-        let reparsed: UnrdupConfig = serde_yaml::from_str(&rendered).expect("printed output must parse as input");
-        assert_eq!(rendered, serde_yaml::to_string(&reparsed).expect("must serialize"));
-    }
-
-    #[test]
-    fn an_unspecified_protocol_is_rejected() {
-        let endpoint = Endpoint {
-            port: 443,
-            protocol: Protocol::Unspecified as i32,
-        };
-
-        assert!(EndpointConfig::try_from(endpoint).is_err());
-    }
-
-    #[test]
-    fn a_family_may_have_no_source() {
-        let parsed: UnrdupConfig = serde_yaml::from_str("services: []").expect("an empty config must parse");
-        let config = Config::from(parsed);
-
-        assert!(config.source_v4.is_none());
-        assert!(config.source_v6.is_none());
-    }
-
-    #[test]
-    fn an_invalid_prefix_is_rejected() {
-        let result: Result<UnrdupConfig, _> = serde_yaml::from_str("source_v4: \"10.0.0.1/33\"");
-
-        assert!(result.is_err());
-    }
 }

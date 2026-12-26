@@ -1,3 +1,4 @@
+include "ipaddr.fbs";
 include "ipv4network.fbs";
 include "ipv4prefix.fbs";
 include "ipv6network.fbs";

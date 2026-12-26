@@ -25,6 +25,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
@@ -50,12 +51,12 @@ const protoICMP = 1
 // another VIP without peers. The IPv6 service has an IPv4 peer, and the
 // last service serves another port of the first VIP through its
 // IPv4-mapped form.
-func mixedServices() []unrdupshm.Service {
-	return []unrdupshm.Service{
+func mixedServices() []unrdupconfig.Service {
+	return []unrdupconfig.Service{
 		{
 			VIP:   vip4,
 			Peers: []netip.Addr{peer4, peer6},
-			Endpoints: []unrdupshm.Endpoint{
+			Endpoints: []unrdupconfig.Endpoint{
 				{Port: 443, Proto: unix.IPPROTO_TCP},
 				{Port: 443, Proto: unix.IPPROTO_UDP},
 				{Port: 0, Proto: unix.IPPROTO_TCP},
@@ -63,12 +64,12 @@ func mixedServices() []unrdupshm.Service {
 				{Port: 80, Proto: protoICMP},
 			},
 		},
-		{VIP: otherVIP4, Endpoints: []unrdupshm.Endpoint{{Port: 53, Proto: unix.IPPROTO_UDP}}},
-		{VIP: vip6, Peers: []netip.Addr{peer4}, Endpoints: []unrdupshm.Endpoint{{Port: 443, Proto: unix.IPPROTO_TCP}}},
+		{VIP: otherVIP4, Endpoints: []unrdupconfig.Endpoint{{Port: 53, Proto: unix.IPPROTO_UDP}}},
+		{VIP: vip6, Peers: []netip.Addr{peer4}, Endpoints: []unrdupconfig.Endpoint{{Port: 443, Proto: unix.IPPROTO_TCP}}},
 		{
 			VIP:       netip.AddrFrom16(vip4.As16()),
 			Peers:     []netip.Addr{peer6},
-			Endpoints: []unrdupshm.Endpoint{{Port: 8443, Proto: unix.IPPROTO_UDP}},
+			Endpoints: []unrdupconfig.Endpoint{{Port: 8443, Proto: unix.IPPROTO_UDP}},
 		},
 	}
 }
@@ -107,11 +108,16 @@ func configOf(module *layout.CpModule) *layout.UnrdupModuleConfig {
 	return (*layout.UnrdupModuleConfig)(unsafe.Pointer(module))
 }
 
+// withSources configures a source network for each family used by the tests.
+func withSources(services []unrdupconfig.Service) unrdupconfig.Config {
+	return unrdupconfig.Config{SourceV4: source4, SourceV6: source6, Services: services}
+}
+
 // newConfig returns the configuration unrdup0 the owner built of both
 // sources and the services, freed when the test ends.
-func newConfig(t *testing.T, services []unrdupshm.Service) *layout.UnrdupModuleConfig {
+func newConfig(t *testing.T, services []unrdupconfig.Service) *layout.UnrdupModuleConfig {
 	t.Helper()
-	module, err := unrdupshm.NewConfig(newOwner(), "unrdup0", source4, source6, services)
+	module, err := unrdupshm.NewConfig(newOwner(), "unrdup0", withSources(services))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, unrdupshm.FreeConfig(module)) })
 	return configOf(module)
@@ -134,7 +140,7 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 	cases := []struct {
 		name     string
 		config   string
-		services []unrdupshm.Service
+		services []unrdupconfig.Service
 		want     error
 	}{
 		{
@@ -146,12 +152,12 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 		{name: "module name with a NUL byte", config: "unrdup\x000", services: mixedServices(), want: cpconfig.ErrInvalidName},
 		{
 			name:     "vip of no family",
-			services: append(mixedServices(), unrdupshm.Service{Peers: []netip.Addr{peer4}}),
+			services: append(mixedServices(), unrdupconfig.Service{Peers: []netip.Addr{peer4}}),
 			want:     unrdupshm.ErrInvalidService,
 		},
 		{
 			name:     "peer of no family",
-			services: append(mixedServices(), unrdupshm.Service{VIP: vip4, Peers: []netip.Addr{peer4, {}}}),
+			services: append(mixedServices(), unrdupconfig.Service{VIP: vip4, Peers: []netip.Addr{peer4, {}}}),
 			want:     unrdupshm.ErrInvalidService,
 		},
 	}
@@ -159,7 +165,7 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			config := cmp.Or(tc.config, "unrdup0")
 
-			_, err := unrdupshm.NewConfig(&agent.Agent{}, config, source4, source6, tc.services)
+			_, err := unrdupshm.NewConfig(&agent.Agent{}, config, withSources(tc.services))
 
 			require.ErrorIs(t, err, tc.want)
 		})
@@ -176,7 +182,7 @@ func Test_NewConfig_ExhaustionFreesEverything(t *testing.T) {
 	allocator := &owner.Agent.BlockAllocator
 
 	nativetest.FailEachAllocation(t, allocator, func() error {
-		module, err := unrdupshm.NewConfig(owner, "unrdup0", source4, source6, mixedServices())
+		module, err := unrdupshm.NewConfig(owner, "unrdup0", withSources(mixedServices()))
 		if err == nil {
 			err = unrdupshm.FreeConfig(module)
 		}
@@ -243,7 +249,9 @@ func Test_NewConfig_WritesSources(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			module, err := unrdupshm.NewConfig(newOwner(), "unrdup0", tc.source4, tc.source6, mixedServices())
+			module, err := unrdupshm.NewConfig(newOwner(), "unrdup0", unrdupconfig.Config{
+				SourceV4: tc.source4, SourceV6: tc.source6, Services: mixedServices(),
+			})
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, unrdupshm.FreeConfig(module)) })
 			config := configOf(module)
@@ -377,13 +385,13 @@ func Test_NewConfig_ClassifiesEndpoints(t *testing.T) {
 func Test_NewConfig_LeavesFamilyWithoutEndpointsUnclassified(t *testing.T) {
 	cases := []struct {
 		name     string
-		services []unrdupshm.Service
+		services []unrdupconfig.Service
 	}{
 		{name: "no services"},
-		{name: "services without endpoints", services: []unrdupshm.Service{{VIP: vip6, Peers: []netip.Addr{peer4}}}},
+		{name: "services without endpoints", services: []unrdupconfig.Service{{VIP: vip6, Peers: []netip.Addr{peer4}}}},
 		{
 			name:     "endpoints of another transport",
-			services: []unrdupshm.Service{{VIP: vip6, Endpoints: []unrdupshm.Endpoint{{Port: 443, Proto: protoICMP}}}},
+			services: []unrdupconfig.Service{{VIP: vip6, Endpoints: []unrdupconfig.Endpoint{{Port: 443, Proto: protoICMP}}}},
 		},
 	}
 	for _, tc := range cases {
@@ -433,17 +441,17 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 
 // benchmarkServices returns that many services, half of each family, each
 // serving two ports over both transports to two peers.
-func benchmarkServices(count int) []unrdupshm.Service {
-	services := make([]unrdupshm.Service, 0, count)
+func benchmarkServices(count int) []unrdupconfig.Service {
+	services := make([]unrdupconfig.Service, 0, count)
 	for idx := range count {
 		vip := netip.AddrFrom4([4]byte{10, byte(idx >> 16), byte(idx >> 8), byte(idx)})
 		if idx%2 == 1 {
 			vip = netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 14: byte(idx >> 8), 15: byte(idx)})
 		}
-		services = append(services, unrdupshm.Service{
+		services = append(services, unrdupconfig.Service{
 			VIP:   vip,
 			Peers: []netip.Addr{peer4, peer6},
-			Endpoints: []unrdupshm.Endpoint{
+			Endpoints: []unrdupconfig.Endpoint{
 				{Port: 443, Proto: unix.IPPROTO_TCP},
 				{Port: 443, Proto: unix.IPPROTO_UDP},
 				{Port: uint16(1024 + idx), Proto: unix.IPPROTO_TCP},
@@ -459,7 +467,7 @@ func Benchmark_NewConfig(b *testing.B) {
 	services := benchmarkServices(1024)
 	owner := newOwner()
 	for b.Loop() {
-		module, err := unrdupshm.NewConfig(owner, "unrdup0", source4, source6, services)
+		module, err := unrdupshm.NewConfig(owner, "unrdup0", withSources(services))
 		require.NoError(b, err)
 		b.StopTimer()
 		require.NoError(b, unrdupshm.FreeConfig(module))

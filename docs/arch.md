@@ -278,6 +278,24 @@ Recapture [snapshots](../tools/README.md) containing `configs/nat64/*.json`.
 Keep the old binaries, operator configuration and snapshots together
 for rollback.
 
+## Upgrading UNRDUP clients
+
+Upgrade the control plane, gateway, generic operator, CLI and snapshot
+tools together. In clients, access policies and generic operator method
+paths, replace `modules.unrdup.controlplane.unrduppb.v1.UnrdupService`
+with `modules.unrdup.controlplane.unrdupfb.v1.UnrdupService`.
+[All four methods](../modules/unrdup/controlplane/unrdupfb/v1/unrdup.fbs)
+use `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. Use the built-in schema or replace an external descriptor set
+with the matching `unrdup.bfbs`.
+
+Keep the [CLI YAML format](../modules/unrdup/README.md#configuration)
+and pass the configuration name separately with `--name`. Check the
+published services with `ync unrdup list` and `ync unrdup show --name <name>`.
+Recapture [snapshots](../tools/README.md) containing `configs/unrdup/*.json`.
+Keep the old binaries, operator configuration and snapshots together
+for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -305,6 +323,7 @@ rm -f modules/dscp/controlplane/dscppb/v1/dscp.pb.go modules/dscp/controlplane/d
 rm -f modules/forward/controlplane/forwardpb/v1/forward.pb.go modules/forward/controlplane/forwardpb/v1/forward_grpc.pb.go
 rm -f modules/mirror/controlplane/mirrorpb/v1/mirror.pb.go modules/mirror/controlplane/mirrorpb/v1/mirror_grpc.pb.go
 rm -f modules/nat64/controlplane/nat64pb/v1/nat64.pb.go modules/nat64/controlplane/nat64pb/v1/nat64_grpc.pb.go
+rm -f modules/unrdup/controlplane/unrduppb/v1/unrdup.pb.go modules/unrdup/controlplane/unrduppb/v1/unrdup_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```

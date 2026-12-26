@@ -9,25 +9,26 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/yanet-platform/xnetip"
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	unrduppb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrduppb/v1"
+	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
-// unrdupResponse covers a network, a port, a declared protocol and an
-// unknown protocol number in one document.
-func unrdupResponse() *unrduppb.ShowConfigResponse {
-	return &unrduppb.ShowConfigResponse{Name: "unrdup0", Config: &unrduppb.Config{
-		SourceV4: commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("10.0.0.0/8")),
-		Services: []*unrduppb.Service{{Endpoints: []*unrduppb.Endpoint{
-			{Port: 6, Protocol: unrduppb.Protocol_PROTOCOL_UDP},
-			{Protocol: unrduppb.Protocol(99)},
-		}}},
+// routeMPLSResponse covers a prefix, a label, a declared action and an
+// unknown action number in one document.
+func routeMPLSResponse() *routemplspb.ShowConfigResponse {
+	return &routemplspb.ShowConfigResponse{Name: "mpls0", Rules: []*routemplspb.Rule{
+		{
+			Prefix: &commonpb.IPPrefix{Prefix: &commonpb.IPPrefix_V4{V4: &commonpb.IPv4Prefix{
+				Addr: &commonpb.IPv4Address{Addr: 0x0a000000}, PrefixLen: 8,
+			}}},
+			Nexthop: &routemplspb.NextHop{Kind: routemplspb.ActionKind_ACTION_KIND_TUNNEL, Label: 6},
+		},
+		{Nexthop: &routemplspb.NextHop{Kind: routemplspb.ActionKind(99)}},
 	}}
 }
 
@@ -35,15 +36,15 @@ func unrdupResponse() *unrduppb.ShowConfigResponse {
 // by its name, an enum number no build declares as the number, and a
 // network as its text, with one member per line.
 func Test_Encode_DocumentForm(t *testing.T) {
-	document, err := yanetsnap.Encode(unrdupResponse())
+	document, err := yanetsnap.Encode(routeMPLSResponse())
 	require.NoError(t, err)
 
 	for _, fragment := range []string{
-		"{\n  \"name\": \"unrdup0\",\n  \"config\": {",
-		"\"protocol\": \"PROTOCOL_UDP\"",
-		"\"protocol\": 99",
-		"\"source_v4\": \"10.0.0.0/8\"",
-		"\"port\": 6",
+		"{\n  \"name\": \"mpls0\",\n  \"rules\": [",
+		"\"kind\": \"ACTION_KIND_TUNNEL\"",
+		"\"kind\": 99",
+		"\"prefix\": \"10.0.0.0/8\"",
+		"\"label\": 6",
 	} {
 		require.Contains(t, string(document), fragment)
 	}
@@ -53,13 +54,13 @@ func Test_Encode_DocumentForm(t *testing.T) {
 // Test_EncodeCompact_SingleLine verifies that the compact form holds the
 // same members on one line.
 func Test_EncodeCompact_SingleLine(t *testing.T) {
-	document, err := yanetsnap.EncodeCompact(unrdupResponse())
+	document, err := yanetsnap.EncodeCompact(routeMPLSResponse())
 	require.NoError(t, err)
 
 	lines := strings.Split(strings.TrimSpace(string(document)), "\n")
 	require.Len(t, lines, 1)
-	require.Contains(t, lines[0], `"protocol":"PROTOCOL_UDP"`)
-	require.Contains(t, lines[0], `"source_v4":"10.0.0.0/8"`)
+	require.Contains(t, lines[0], `"kind":"ACTION_KIND_TUNNEL"`)
+	require.Contains(t, lines[0], `"prefix":"10.0.0.0/8"`)
 }
 
 // Test_RoundTrip_Message verifies that a document reads back as the
@@ -68,7 +69,7 @@ func Test_EncodeCompact_SingleLine(t *testing.T) {
 func Test_RoundTrip_Message(t *testing.T) {
 	prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.1.2.0/24"))
 	require.NoError(t, err)
-	messages := []proto.Message{unrdupResponse(), prefix}
+	messages := []proto.Message{routeMPLSResponse(), prefix}
 	for _, message := range messages {
 		for _, encode := range []func(proto.Message) ([]byte, error){yanetsnap.Encode, yanetsnap.EncodeCompact} {
 			document, err := encode(message)
@@ -85,11 +86,11 @@ func Test_RoundTrip_Message(t *testing.T) {
 // which the Go encoder and the decoder refuse, is an empty object both
 // ways and takes no member.
 func Test_RoundTrip_FieldlessMessage(t *testing.T) {
-	document, err := yanetsnap.Encode(&unrduppb.UpdateConfigResponse{})
+	document, err := yanetsnap.Encode(&routemplspb.CreateConfigResponse{})
 	require.NoError(t, err)
 	require.Equal(t, "{}", strings.TrimSpace(string(document)))
 
-	target := &unrduppb.UpdateConfigResponse{}
+	target := &routemplspb.CreateConfigResponse{}
 	require.NoError(t, yanetsnap.Decode([]byte(`{}`), target))
 	require.ErrorContains(t, yanetsnap.Decode([]byte(`{"member": 1}`), target), "takes an empty object")
 }
@@ -101,40 +102,40 @@ func Test_Decode_Enum(t *testing.T) {
 	cases := []struct {
 		name      string
 		document  string
-		want      unrduppb.Protocol
+		want      routemplspb.ActionKind
 		wantError string
 	}{
 		{
 			name:     "declared name",
-			document: `{"protocol": "PROTOCOL_TCP"}`,
-			want:     unrduppb.Protocol_PROTOCOL_TCP,
+			document: `{"kind": "ACTION_KIND_TUNNEL"}`,
+			want:     routemplspb.ActionKind_ACTION_KIND_TUNNEL,
 		},
 		{
 			name:     "number",
-			document: `{"protocol": 2}`,
-			want:     unrduppb.Protocol_PROTOCOL_UDP,
+			document: `{"kind": 1}`,
+			want:     routemplspb.ActionKind_ACTION_KIND_TUNNEL,
 		},
 		{
 			name:     "number no build declares",
-			document: `{"protocol": 77}`,
-			want:     unrduppb.Protocol(77),
+			document: `{"kind": 77}`,
+			want:     routemplspb.ActionKind(77),
 		},
 		{
 			name:      "misspelled name",
-			document:  `{"protocol": "NOPE"}`,
+			document:  `{"kind": "NOPE"}`,
 			wantError: `"NOPE" is not a value of`,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			target := &unrduppb.Endpoint{}
+			target := &routemplspb.NextHop{}
 			err := yanetsnap.Decode([]byte(tc.document), target)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, target.GetProtocol())
+			require.Equal(t, tc.want, target.GetKind())
 		})
 	}
 }
@@ -142,8 +143,8 @@ func Test_Decode_Enum(t *testing.T) {
 // Test_Decode_UnknownMember verifies that a member the type does not
 // declare fails the read and names its place in the document.
 func Test_Decode_UnknownMember(t *testing.T) {
-	err := yanetsnap.Decode([]byte(`{"name": "unrdup0", "config": {"services": [{"nmae": "server"}]}}`), &unrduppb.ShowConfigResponse{})
-	require.ErrorContains(t, err, `unknown object member name "nmae" within "/config/services/0"`)
+	err := yanetsnap.Decode([]byte(`{"name": "mpls0", "rules": [{"nmae": "server"}]}`), &routemplspb.ShowConfigResponse{})
+	require.ErrorContains(t, err, `unknown object member name "nmae" within "/rules/0"`)
 }
 
 // Test_Writer_Capture_StoresNormalizedNetwork verifies that a network the
@@ -156,22 +157,21 @@ func Test_Writer_Capture_StoresNormalizedNetwork(t *testing.T) {
 	// A snapshot is loaded by its instance description.
 	snaptest.CaptureInstance(t, writer, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
 
-	network := &commonpb.IPv4Network{
-		Addr: &commonpb.IPv4Address{Addr: 0x0a010203},
-		Mask: &commonpb.IPv4Address{Addr: 0xffffff00},
-	}
-	message := &unrduppb.ShowConfigResponse{Name: "unrdup0", Config: &unrduppb.Config{SourceV4: network}}
+	prefix := &commonpb.IPv4Prefix{Addr: &commonpb.IPv4Address{Addr: 0x0a010203}, PrefixLen: 24}
+	message := &routemplspb.ShowConfigResponse{Name: "mpls0", Rules: []*routemplspb.Rule{{
+		Prefix: &commonpb.IPPrefix{Prefix: &commonpb.IPPrefix_V4{V4: prefix}},
+	}}}
 	require.NoError(t, writer.Capture(yanetsnap.Entry{
-		Kind: yanetsnap.KindConfig, Type: "unrdup", Name: "unrdup0", Path: "configs/unrdup/unrdup0.json",
+		Kind: yanetsnap.KindConfig, Type: "route-mpls", Name: "mpls0", Path: "configs/route-mpls/mpls0.json",
 	}, message))
 	_, err = writer.Finish()
 	require.NoError(t, err)
 
 	snapshot, err := yanetsnap.Load(directory)
 	require.NoError(t, err)
-	stored := snapshot.ConfigResponse("unrdup", "unrdup0").(*unrduppb.ShowConfigResponse).GetConfig().GetSourceV4()
+	stored := snapshot.ConfigResponse("route-mpls", "mpls0").(*routemplspb.ShowConfigResponse).GetRules()[0].GetPrefix().GetV4()
 	require.Equal(t, uint32(0x0a010200), stored.GetAddr().GetAddr())
-	require.Equal(t, uint32(0xffffff00), stored.GetMask().GetAddr())
+	require.Equal(t, uint32(24), stored.GetPrefixLen())
 }
 
 // Test_Writer_Capture_RefusesWhatDoesNotEncode verifies that a message
@@ -181,10 +181,10 @@ func Test_Writer_Capture_RefusesWhatDoesNotEncode(t *testing.T) {
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
 
-	entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "unrdup", Name: "unrdup0", Path: "configs/unrdup/unrdup0.json"}
-	message := &unrduppb.ShowConfigResponse{Config: &unrduppb.Config{SourceV4: &commonpb.IPv4Network{}}}
+	entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "route-mpls", Name: "mpls0", Path: "configs/route-mpls/mpls0.json"}
+	message := &routemplspb.ShowConfigResponse{Rules: []*routemplspb.Rule{{Prefix: &commonpb.IPPrefix{}}}}
 	err = writer.Capture(entry, message)
-	require.ErrorContains(t, err, "config unrdup/unrdup0: encode")
+	require.ErrorContains(t, err, "config route-mpls/mpls0: encode")
 	manifest, err := writer.Finish()
 	require.NoError(t, err)
 	require.Empty(t, manifest.Files)
@@ -193,17 +193,17 @@ func Test_Writer_Capture_RefusesWhatDoesNotEncode(t *testing.T) {
 }
 
 // Test_Encode_KeepsASetEmptyMessage verifies that an explicitly present
-// empty config survives JSON encoding and decoding.
+// empty next hop survives JSON encoding and decoding.
 func Test_Encode_KeepsASetEmptyMessage(t *testing.T) {
-	message := &unrduppb.ShowConfigResponse{Config: &unrduppb.Config{}}
+	message := &routemplspb.Rule{Nexthop: &routemplspb.NextHop{}}
 
 	document, err := yanetsnap.Encode(message)
 	require.NoError(t, err)
-	require.Equal(t, "{\n  \"config\": {}\n}", string(document))
+	require.Equal(t, "{\n  \"nexthop\": {}\n}", string(document))
 
-	fresh := &unrduppb.ShowConfigResponse{}
+	fresh := &routemplspb.Rule{}
 	require.NoError(t, yanetsnap.Decode(document, fresh))
-	require.NotNil(t, fresh.GetConfig())
+	require.NotNil(t, fresh.GetNexthop())
 	require.True(t, proto.Equal(message, fresh))
 }
 
@@ -233,7 +233,7 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 		{
 			name: "at the top",
 			message: func(t *testing.T) proto.Message {
-				response := &unrduppb.ShowConfigResponse{Name: "unrdup0"}
+				response := &routemplspb.ShowConfigResponse{Name: "mpls0"}
 				withUnknownField(t, response)
 				return response
 			},
@@ -241,23 +241,17 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 		{
 			name: "inside a list",
 			message: func(t *testing.T) proto.Message {
-				service := &unrduppb.Service{}
-				withUnknownField(t, service)
-				return &unrduppb.ShowConfigResponse{Name: "unrdup0", Config: &unrduppb.Config{Services: []*unrduppb.Service{service}}}
+				rule := &routemplspb.Rule{}
+				withUnknownField(t, rule)
+				return &routemplspb.ShowConfigResponse{Name: "mpls0", Rules: []*routemplspb.Rule{rule}}
 			},
 		},
 		{
 			name: "inside a message that spells itself as text",
 			message: func(t *testing.T) proto.Message {
-				network := &commonpb.IPv4Network{
-					Addr: &commonpb.IPv4Address{Addr: 0x0a010200},
-					Mask: &commonpb.IPv4Address{Addr: 0xffffff00},
-				}
-				withUnknownField(t, network)
-				return &unrduppb.ShowConfigResponse{
-					Name:   "unrdup0",
-					Config: &unrduppb.Config{SourceV4: network},
-				}
+				response := routeMPLSResponse()
+				withUnknownField(t, response.Rules[0].Prefix)
+				return response
 			},
 		},
 	}
@@ -266,11 +260,11 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 			directory := t.TempDir()
 			writer, err := yanetsnap.NewWriter(directory, "test")
 			require.NoError(t, err)
-			entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "unrdup", Name: "unrdup0", Path: "configs/unrdup/unrdup0.json"}
+			entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "route-mpls", Name: "mpls0", Path: "configs/route-mpls/mpls0.json"}
 
 			err = writer.Capture(entry, tc.message(t))
 
-			require.ErrorContains(t, err, "config unrdup/unrdup0: encode: the document does not read back as the same message")
+			require.ErrorContains(t, err, "config route-mpls/mpls0: encode: the document does not read back as the same message")
 			manifest, err := writer.Finish()
 			require.NoError(t, err)
 			require.Empty(t, manifest.Files)

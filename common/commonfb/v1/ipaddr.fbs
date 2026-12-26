@@ -1,0 +1,7 @@
+namespace common.commonfb.v1;
+
+/// The length selects the family. IPv4 uses four octets and IPv6 uses
+/// sixteen, both in network order. No other length is valid.
+table IPAddress {
+  addr:[ubyte];
+}

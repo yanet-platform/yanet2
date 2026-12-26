@@ -3,12 +3,11 @@ package unrdup
 import (
 	"fmt"
 
-	"github.com/yanet-platform/xnetip"
-
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 )
 
@@ -34,18 +33,8 @@ func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 	}
 }
 
-func (m *backend) Update(name string, payload *ModuleConfig) (crud.Handle, error) {
-	var source4 xnetip.Network4
-	var source6 xnetip.Network6
-	for _, source := range payload.Sources() {
-		if network, ok := source.IPv4(); ok {
-			source4 = network
-		} else if network, ok := source.IPv6(); ok {
-			source6 = network
-		}
-	}
-
-	module, err := unrdupshm.NewConfig(m.agent, name, source4, source6, payload.Services)
+func (m *backend) Update(name string, payload *unrdupconfig.Config) (crud.Handle, error) {
+	module, err := unrdupshm.NewConfig(m.agent, name, *payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create module config: %w", err)
 	}

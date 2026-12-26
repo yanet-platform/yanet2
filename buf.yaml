@@ -32,13 +32,15 @@ breaking:
     # under the gate.
     RPC_NO_DELETE:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
-    # Remove these exceptions once the NAT64 migration reaches the base.
+    # Remove these exceptions once the UNRDUP migration reaches the base.
     PACKAGE_NO_DELETE:
-      - modules/nat64/controlplane/nat64pb/v1/nat64.proto
+      - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
+    PACKAGE_ENUM_NO_DELETE:
+      - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - modules/nat64/controlplane/nat64pb/v1/nat64.proto
+      - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - modules/nat64/controlplane/nat64pb/v1/nat64.proto
+      - modules/unrdup/controlplane/unrduppb/v1/unrdup.proto
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto
