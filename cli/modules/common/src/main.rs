@@ -1,35 +1,42 @@
 //! CLI for the YANET core services.
 
+use core::cmp::Reverse;
+
 use bytesize::ByteSize;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use flatbuffers::FlatBufferBuilder;
 use serde::Serialize;
-use tabled::Tabled;
+use tabled::builder::Builder;
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
     client::{ConnectionArgs, LayeredChannel, Service},
-    completion,
-    display::{self, print_table_from_entries},
+    completion, display,
     errors::Error,
     output,
     rpc::FlatRequest,
 };
-use ynpb::pb::{
-    ArenaInfo, ExtendAgentRequest, ListArenasRequest, memory_service_client::MemoryServiceClient,
-    memory_service_server::SERVICE_NAME as MEMORY_SERVICE,
-};
 
-mod wire {
+mod logging_wire {
     include!(concat!(env!("OUT_DIR"), "/logging_client.rs"));
 }
 
-use self::wire::{
-    controlplane::ynfb::v_1 as fb, logging_client::LoggingClient, logging_server::SERVICE_NAME as LOGGING_SERVICE,
+mod memory_wire {
+    include!(concat!(env!("OUT_DIR"), "/memory_client.rs"));
+}
+
+use self::{
+    logging_wire::{
+        controlplane::ynfb::v_1 as fb, logging_client::LoggingClient, logging_server::SERVICE_NAME as LOGGING_SERVICE,
+    },
+    memory_wire::{
+        controlplane::ynfb::v_1 as memory, memory_service_client::MemoryServiceClient,
+        memory_service_server::SERVICE_NAME as MEMORY_SERVICE,
+    },
 };
 
-fn memory_client(channel: LayeredChannel) -> MemoryServiceClient<LayeredChannel> {
+fn memory_client(channel: LayeredChannel) -> MemoryServiceClient {
     MemoryServiceClient::new(channel)
         .send_compressed(CompressionEncoding::Zstd)
         .accept_compressed(CompressionEncoding::Zstd)
@@ -215,34 +222,39 @@ async fn run_memory(connection: &ConnectionArgs, mode: MemoryCmd) -> Result<(), 
     match mode {
         MemoryCmd::List => {
             let response = service
-                .unary(action, ListArenasRequest {}, async |client, request| {
-                    client.list_arenas(request).await
+                .unary(action, (), async |client, ()| {
+                    client.list_arenas(list_arenas_request()).await
                 })
                 .await?;
 
+            let arenas = response.root().arenas().unwrap_or_default();
             output::data(
-                || &response.arenas,
+                || arenas,
                 || {
-                    if response.arenas.is_empty() {
+                    if arenas.is_empty() {
                         output::empty(format_args!("No agents found."));
                         return;
                     }
 
-                    print_table_from_entries(arena_rows(&response.arenas));
+                    print_arenas(arenas.iter().collect());
                 },
             );
         }
         MemoryCmd::Extend(cmd) => {
-            let request = ExtendAgentRequest {
-                agent: cmd.agent.clone(),
-                size: cmd.size.as_u64(),
-            };
             let response = service
                 .unary_with(
                     action,
-                    request,
+                    &cmd,
                     service.not_found(action, &format!("agent '{}'", cmd.agent)),
-                    async |client, request| client.extend_agent(request).await,
+                    async |client, cmd| {
+                        let mut builder = FlatBufferBuilder::new();
+                        let args = memory::ExtendAgentRequestArgs {
+                            agent: Some(builder.create_string(&cmd.agent)),
+                            size: cmd.size.as_u64(),
+                        };
+                        let root = memory::ExtendAgentRequest::create(&mut builder, &args);
+                        client.extend_agent(FlatRequest::finish(builder, root)).await
+                    },
                 )
                 .await?;
 
@@ -251,7 +263,7 @@ async fn run_memory(connection: &ConnectionArgs, mode: MemoryCmd) -> Result<(), 
                 format_args!(
                     "Agent '{}' now holds {}.",
                     cmd.agent,
-                    ByteSize::b(response.memory_limit)
+                    ByteSize::b(response.root().memory_limit())
                 ),
             );
         }
@@ -260,68 +272,99 @@ async fn run_memory(connection: &ConnectionArgs, mode: MemoryCmd) -> Result<(), 
     Ok(())
 }
 
-/// Orders each agent's generations newest first; a tie keeps the order the
-/// service sent, so the live arena stays ahead of the ones it replaced.
-fn arena_rows(arenas: &[ArenaInfo]) -> Vec<ArenaRow> {
-    let mut rows: Vec<ArenaRow> = arenas.iter().map(ArenaRow::from).collect();
-    rows.sort_by(|left, right| {
-        left.agent
-            .cmp(&right.agent)
-            .then(right.generation.cmp(&left.generation))
-    });
-    rows
+fn list_arenas_request() -> FlatRequest<memory::ListArenasRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = memory::ListArenasRequest::create(&mut builder, &memory::ListArenasRequestArgs {});
+    FlatRequest::finish(builder, root)
 }
 
-#[derive(Debug, Tabled)]
-struct ArenaRow {
-    #[tabled(rename = "Agent")]
-    agent: String,
-    #[tabled(rename = "Generation")]
-    generation: u64,
-    #[tabled(rename = "PID")]
-    pid: u32,
-    #[tabled(rename = "Limit")]
-    limit: String,
-    #[tabled(rename = "Free")]
-    free: String,
-    #[tabled(rename = "Retired")]
-    retired: String,
-}
+/// Preserve registry order for equal generations so the live arena stays first.
+fn print_arenas(mut arenas: Vec<memory::ArenaInfo<'_>>) {
+    arenas.sort_by_key(|arena| (arena.agent().unwrap_or_default(), Reverse(arena.generation())));
 
-impl From<&ArenaInfo> for ArenaRow {
-    fn from(arena: &ArenaInfo) -> Self {
-        Self {
-            agent: arena.agent.clone(),
-            generation: arena.generation,
-            pid: arena.pid,
-            limit: ByteSize::b(arena.memory_limit).to_string(),
-            free: ByteSize::b(arena.free_bytes).to_string(),
-            retired: if arena.retired { "yes" } else { "no" }.to_owned(),
-        }
+    let headers = ["Agent", "Generation", "PID", "Limit", "Free", "Retired"];
+    let mut builder = Builder::with_capacity(arenas.len() + 1, headers.len());
+    builder.push_record(headers);
+    for arena in arenas {
+        builder.push_record([
+            arena.agent().unwrap_or_default().to_owned(),
+            arena.generation().to_string(),
+            arena.pid().to_string(),
+            ByteSize::b(arena.memory_limit()).to_string(),
+            ByteSize::b(arena.free_bytes()).to_string(),
+            if arena.retired() { "yes" } else { "no" }.to_owned(),
+        ]);
     }
+    display::print_table(builder.build());
 }
 
 fn agent_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, memory_client, async move |mut client| {
-        let mut names: Vec<String> = client
-            .list_arenas(ListArenasRequest {})
-            .await?
-            .into_inner()
-            .arenas
-            .into_iter()
-            .filter(|arena| !arena.retired)
-            .map(|arena| arena.agent)
-            .collect();
-        names.sort();
-        names.dedup();
-
-        Ok(names)
+        let response = client.list_arenas(list_arenas_request()).await?.into_inner();
+        Ok(live_agent_names(response.root()))
     })
+}
+
+fn live_agent_names(response: memory::ListArenasResponse<'_>) -> Vec<String> {
+    let mut names: Vec<_> = response
+        .arenas()
+        .unwrap_or_default()
+        .iter()
+        .filter(|arena| !arena.retired())
+        .map(|arena| arena.agent().unwrap_or_default().to_owned())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use ync::rpc::{Decode, FlatResponse};
+
     use super::*;
+
+    /// Builds a verified listing with counters beyond exact floating-point
+    /// range.
+    fn arena_response(agents: &[(&str, bool)]) -> FlatResponse<memory::ListArenasResponse<'static>> {
+        let mut builder = FlatBufferBuilder::new();
+        let mut offsets = Vec::with_capacity(agents.len());
+        for &(name, retired) in agents {
+            let args = memory::ArenaInfoArgs {
+                agent: Some(builder.create_string(name)),
+                generation: u64::MAX,
+                pid: 0,
+                memory_limit: u64::MAX - 7,
+                free_bytes: (1 << 53) + 1,
+                retired,
+            };
+            offsets.push(memory::ArenaInfo::create(&mut builder, &args));
+        }
+        let arenas = builder.create_vector(&offsets);
+        let root =
+            memory::ListArenasResponse::create(&mut builder, &memory::ListArenasResponseArgs { arenas: Some(arenas) });
+        builder.finish_minimal(root);
+        FlatResponse::decode_message(builder.finished_data().to_vec().into()).unwrap()
+    }
+
+    #[test]
+    fn test_arena_json_preserves_full_width_counters_and_defaults() {
+        let response = arena_response(&[("route", false)]);
+        assert_eq!(
+            json!([{
+                "agent": "route", "generation": u64::MAX, "pid": 0, "memory_limit": u64::MAX - 7,
+                "free_bytes": 9_007_199_254_740_993_u64, "retired": false
+            }]),
+            serde_json::to_value(response.root().arenas().unwrap_or_default()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_live_agent_names_sorts_deduplicates_and_skips_retired_arenas() {
+        let response = arena_response(&[("route", false), ("forward", true), ("acl", false), ("route", false)]);
+        assert_eq!(["acl", "route"], *live_agent_names(response.root()));
+    }
 
     #[test]
     fn test_log_level_report_known_values() {

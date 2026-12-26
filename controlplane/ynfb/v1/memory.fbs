@@ -1,0 +1,37 @@
+namespace controlplane.ynfb.v1;
+
+rpc_service MemoryService {
+  /// Report every agent generation in registry order.
+  ListArenas(ListArenasRequest):ListArenasResponse;
+  /// Grow the live agent by an increment. After a timeout, check the
+  /// current limit before retrying because each call adds space.
+  ExtendAgent(ExtendAgentRequest):ExtendAgentResponse;
+}
+
+table ListArenasRequest {}
+
+table ListArenasResponse {
+  /// Each agent's live generation precedes its retired generations.
+  arenas:[ArenaInfo];
+}
+
+table ArenaInfo {
+  agent:string;
+  generation:ulong;
+  pid:uint;
+  memory_limit:ulong;
+  free_bytes:ulong;
+  /// A superseded generation still holding its arena.
+  retired:bool;
+}
+
+table ExtendAgentRequest {
+  agent:string;
+  /// Bytes to add, rounded up to the allocator's granularity.
+  size:ulong;
+}
+
+table ExtendAgentResponse {
+  /// Total arena size in bytes after rounding and growth.
+  memory_limit:ulong;
+}

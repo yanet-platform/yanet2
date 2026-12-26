@@ -4,23 +4,24 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"unicode/utf8"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ynpb "github.com/yanet-platform/yanet2/controlplane/ynpb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Memory is an in-process gRPC service for reporting per-agent
 // shared-memory arena utilization and for growing an agent's arena.
 type Memory struct {
-	ynpb.UnimplementedMemoryServiceServer
-
 	instance *zone.Instance
 }
 
@@ -37,48 +38,56 @@ func (m *Memory) Endpoint() string { return "" }
 
 // ServicesNames returns the gRPC service names served by this service.
 func (m *Memory) ServicesNames() []string {
-	return []string{ynpb.MemoryService_ServiceDesc.ServiceName}
+	return []string{ynfb.MemoryService_ServiceDesc.ServiceName}
 }
 
 // RegisterService registers the service on the given gRPC server.
 func (m *Memory) RegisterService(server *grpc.Server) {
-	ynpb.RegisterMemoryServiceServer(server, m)
+	ynfb.RegisterMemoryServiceServer(server, m)
 }
 
 // ListArenas returns arena utilization for every agent generation.
 func (m *Memory) ListArenas(
 	ctx context.Context,
-	request *ynpb.ListArenasRequest,
-) (*ynpb.ListArenasResponse, error) {
+	request *ynfb.ListArenasRequest,
+) (*xgrpc.FlatBuffer[ynfb.ListArenasResponse], error) {
 	agents := m.instance.Agents()
-
-	arenas := make([]*ynpb.ArenaInfo, 0)
+	builder := flatbuffers.NewBuilder(64 + 80*len(agents))
+	offsets := make([]flatbuffers.UOffsetT, 0, len(agents))
 	for _, agent := range agents {
-		for genIdx, instance := range agent.Instances {
-			arenas = append(arenas, &ynpb.ArenaInfo{
-				Agent:       agent.Name,
-				Generation:  instance.Generation,
-				Pid:         uint32(instance.Pid),
-				MemoryLimit: instance.MemoryLimit,
-				FreeBytes:   instance.FreeBytes,
-				Retired:     genIdx > 0,
-			})
+		if !utf8.ValidString(agent.Name) {
+			return nil, status.Error(codes.Internal, "agent name is not valid UTF-8")
+		}
+		name := builder.CreateString(agent.Name)
+		for idx, instance := range agent.Instances {
+			ynfb.ArenaInfoStart(builder)
+			ynfb.ArenaInfoAddAgent(builder, name)
+			ynfb.ArenaInfoAddGeneration(builder, instance.Generation)
+			ynfb.ArenaInfoAddPid(builder, uint32(instance.Pid))
+			ynfb.ArenaInfoAddMemoryLimit(builder, instance.MemoryLimit)
+			ynfb.ArenaInfoAddFreeBytes(builder, instance.FreeBytes)
+			ynfb.ArenaInfoAddRetired(builder, idx > 0)
+			offsets = append(offsets, ynfb.ArenaInfoEnd(builder))
 		}
 	}
 
-	return &ynpb.ListArenasResponse{Arenas: arenas}, nil
+	arenas := builder.CreateVectorOfTables(offsets)
+	ynfb.ListArenasResponseStart(builder)
+	ynfb.ListArenasResponseAddArenas(builder, arenas)
+	builder.Finish(ynfb.ListArenasResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.ListArenasResponse](builder), nil
 }
 
 // ExtendAgent grows the arena of a live agent by the requested size.
 //
-// The size is a lower bound: the allocator rounds it up to its own
+// The size is a lower bound. The allocator rounds it up to its own
 // granularity, so the reported limit may exceed what was asked for.
 func (m *Memory) ExtendAgent(
 	ctx context.Context,
-	request *ynpb.ExtendAgentRequest,
-) (*ynpb.ExtendAgentResponse, error) {
-	name := request.GetAgent()
-	memoryLimit, err := agent.Extend(m.instance, name, request.GetSize())
+	request *ynfb.ExtendAgentRequest,
+) (*xgrpc.FlatBuffer[ynfb.ExtendAgentResponse], error) {
+	name := string(request.Agent())
+	memoryLimit, err := agent.Extend(m.instance, name, request.Size())
 	switch {
 	case errors.Is(err, zone.ErrNotReady):
 		return nil, status.Error(codes.Unavailable, "dataplane instance is not ready")
@@ -94,9 +103,10 @@ func (m *Memory) ExtendAgent(
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	return &ynpb.ExtendAgentResponse{
-		MemoryLimit: memoryLimit,
-	}, nil
+	builder := flatbuffers.NewBuilder(32)
+	response := ynfb.ExtendAgentResponseT{MemoryLimit: memoryLimit}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[ynfb.ExtendAgentResponse](builder), nil
 }
 
 // Collect returns shared and per-agent allocator capacity, arena occupancy

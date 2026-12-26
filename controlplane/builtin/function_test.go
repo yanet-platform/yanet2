@@ -48,6 +48,7 @@ func topologyClient(t *testing.T, dataplane *nativetest.Dataplane) *grpc.ClientC
 	listener := bufconn.Listen(int(datasize.MB))
 	server := grpc.NewServer(grpc.UnaryInterceptor(xgrpc.ValidateUnaryInterceptor()))
 	builtin.NewInspect(dataplane.Instance()).RegisterService(server)
+	builtin.NewMemory(dataplane.Instance()).RegisterService(server)
 	builtin.NewFunction(dataplane.Instance(), builtin.WithFunctionDelivery(dataplane.Deliver)).RegisterService(server)
 	builtin.NewPipeline(dataplane.Instance(), builtin.WithPipelineDelivery(dataplane.Deliver)).RegisterService(server)
 	go func() { _ = server.Serve(listener) }()

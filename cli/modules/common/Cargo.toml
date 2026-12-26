@@ -9,15 +9,14 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-ynpb.workspace = true
 ync.workspace = true
-flatbuffers.workspace = true
+flatbuffers = { workspace = true, features = ["serialize"] }
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tonic.workspace = true
 bytesize.workspace = true
-tabled = { workspace = true, features = ["derive"] }
+tabled.workspace = true
 
 [build-dependencies]
 ync-build.workspace = true
