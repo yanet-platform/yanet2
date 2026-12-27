@@ -479,7 +479,7 @@ export function getPrefixLength(prefix: string): number | null {
  * @param bytes - Array of 4 bytes representing IPv4 address
  * @returns IPv4 address string (e.g., "192.168.1.1")
  */
-export const formatIPv4FromBytes = (bytes: number[]): string => {
+export const formatIPv4FromBytes = (bytes: number[] | Uint8Array): string => {
     if (bytes.length !== 4) return '';
     return bytes.join('.');
 };
@@ -489,7 +489,7 @@ export const formatIPv4FromBytes = (bytes: number[]): string => {
  * @param bytes - Array of 16 bytes representing IPv6 address
  * @returns IPv6 address string with :: compression
  */
-export const formatIPv6FromBytes = (bytes: number[]): string => {
+export const formatIPv6FromBytes = (bytes: number[] | Uint8Array): string => {
     if (bytes.length !== 16) return '';
 
     // Build array of 16-bit parts
@@ -558,7 +558,7 @@ export const formatIPv6FromBytes = (bytes: number[]): string => {
  * @param bytes - Array of 4 or 16 bytes
  * @returns IP address string
  */
-export const formatIPFromBytes = (bytes: number[]): string => {
+export const formatIPFromBytes = (bytes: number[] | Uint8Array): string => {
     if (bytes.length === 4) {
         return formatIPv4FromBytes(bytes);
     }

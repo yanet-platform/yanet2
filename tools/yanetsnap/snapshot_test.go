@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -17,7 +18,7 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -150,6 +151,28 @@ func Test_Load_RejectsInvalidPipeline(t *testing.T) {
 	}
 }
 
+// mapStats builds the head-layer sizing used to recreate a captured map.
+func mapStats(indexSize, extraBucketCount uint32) *fwstatemapfb.GetMapStatsResponse {
+	builder := flatbuffers.NewBuilder(128)
+	response := fwstatemapfb.GetMapStatsResponseT{
+		Stats: &fwstatemapfb.MapStatsT{IndexSize: indexSize, ExtraBucketCount: extraBucketCount},
+	}
+	builder.Finish(response.Pack(builder))
+	return fwstatemapfb.GetRootAsGetMapStatsResponse(builder.FinishedBytes(), 0)
+}
+
+// captureMap writes one map with its kind in the manifest and sizing in the file.
+func captureMap(t *testing.T, writer *yanetsnap.Writer, name, kind string) {
+	t.Helper()
+	require.NoError(t, writer.ReadFlatBuffer(t.Context(), yanetsnap.Entry{
+		Kind: yanetsnap.KindMap, Name: name, Path: yanetsnap.ObjectPath(yanetsnap.KindMap, "fwstatemap", name),
+		Attributes: map[string]string{"kind": kind},
+		Service:    fwstatemapfb.FWStateMapService_ServiceDesc.ServiceName, Method: "GetMapStats",
+	}, func(ctx context.Context) ([]byte, error) {
+		return mapStats(1024, 64).Table().Bytes, nil
+	}))
+}
+
 // loadMapSnapshot writes a snapshot of one map whose manifest entry names
 // the kind given, and loads it back.
 func loadMapSnapshot(t *testing.T, kind string) (*yanetsnap.Snapshot, error) {
@@ -160,10 +183,7 @@ func loadMapSnapshot(t *testing.T, kind string) (*yanetsnap.Snapshot, error) {
 	require.NoError(t, err)
 	// A snapshot is loaded by its instance description.
 	snaptest.CaptureInstance(t, writer, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
-	require.NoError(t, writer.Capture(yanetsnap.Entry{
-		Kind: yanetsnap.KindMap, Name: "state0", Path: "objects/fwstatemap/state0.json",
-		Attributes: map[string]string{"kind": kind},
-	}, &fwstatemappb.GetMapStatsResponse{}))
+	captureMap(t, writer, "state0", kind)
 	_, err = writer.Finish()
 	require.NoError(t, err)
 	return yanetsnap.Load(directory)
@@ -173,12 +193,37 @@ func loadMapSnapshot(t *testing.T, kind string) (*yanetsnap.Snapshot, error) {
 // enum declares loads with its kind, so a snapshot of a gateway that holds
 // a kind of table this tool has no case for is still replayed as captured.
 func Test_Load_ReadsEveryDeclaredMapKind(t *testing.T) {
-	for name, number := range fwstatemappb.Kind_value {
+	for name, kind := range fwstatemapfb.EnumValuesKind {
 		t.Run(name, func(t *testing.T) {
 			snapshot, err := loadMapSnapshot(t, name)
 			require.NoError(t, err)
 			require.Len(t, snapshot.Maps, 1)
-			require.Equal(t, fwstatemappb.Kind(number), snapshot.Maps[0].Kind)
+			require.Equal(t, kind, snapshot.Maps[0].Kind)
+		})
+	}
+}
+
+// Test_Load_RejectsInvalidMapStats verifies that corrupt statistics cannot
+// silently select the default table dimensions during replay.
+func Test_Load_RejectsInvalidMapStats(t *testing.T) {
+	snapshot, err := loadMapSnapshot(t, "V4")
+	require.NoError(t, err)
+	path := filepath.Join(snapshot.Dir, "objects/fwstatemap/state0.fb")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, data, snapshot.Maps[0].Stats.Table().Bytes)
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated statistics", data[:len(data)/2]},
+		{"protobuf document", []byte(`{"stats":{"index_size":1024}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			loaded, err := yanetsnap.Load(snapshot.Dir)
+			require.ErrorContains(t, err, "state0.fb")
+			require.Nil(t, loaded)
 		})
 	}
 }

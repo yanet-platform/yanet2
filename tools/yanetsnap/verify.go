@@ -434,8 +434,8 @@ func indexMaps(snapshot *Snapshot, sized bool) map[string]string {
 	for _, captured := range snapshot.Maps {
 		description := captured.Kind.String()
 		if sized && captured.Stats != nil {
-			description = fmt.Sprintf("%s/%d/%d", description,
-				captured.Stats.GetStats().GetIndexSize(), captured.Stats.GetStats().GetExtraBucketCount())
+			indexSize, extraBucketCount := mapSizing(captured.Stats)
+			description = fmt.Sprintf("%s/%d/%d", description, indexSize, extraBucketCount)
 		}
 		maps[captured.Name] = description
 	}

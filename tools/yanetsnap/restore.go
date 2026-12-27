@@ -16,7 +16,7 @@ import (
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
@@ -102,18 +102,18 @@ func (m *Snapshot) restoreSection(
 			// The sizing of the table is what the statistics return; the
 			// worker count and the stash size stay unset, which resolves
 			// to the dataplane's own choice.
-			statistics := captured.Stats.GetStats()
-			request := &fwstatemappb.CreateMapRequest{
+			indexSize, extraBucketCount := mapSizing(captured.Stats)
+			request := &fwstatemapfb.CreateMapRequestT{
 				Name:             captured.Name,
 				Kind:             captured.Kind,
-				IndexSize:        statistics.GetIndexSize(),
-				ExtraBucketCount: statistics.GetExtraBucketCount(),
+				IndexSize:        indexSize,
+				ExtraBucketCount: extraBucketCount,
 			}
-			client := fwstatemappb.NewFWStateMapServiceClient(connection)
+			client := fwstatemapfb.NewFWStateMapServiceClient(connection)
 			err := m.apply(ctx, report, progress, section, captured.Name, func(ctx context.Context) error {
 				return create(ctx,
 					func(ctx context.Context) error {
-						_, err := client.CreateMap(ctx, request)
+						_, err := client.CreateMap(ctx, fwstatemapfb.NewCreateMapRequest(request))
 						return err
 					},
 					func(ctx context.Context) (bool, error) { return sameMap(ctx, client, request) },
@@ -330,21 +330,32 @@ func create(
 // the request creates: of the family and the sizing captured.
 func sameMap(
 	ctx context.Context,
-	client fwstatemappb.FWStateMapServiceClient,
-	request *fwstatemappb.CreateMapRequest,
+	client *fwstatemapfb.FWStateMapServiceClient,
+	request *fwstatemapfb.CreateMapRequestT,
 ) (bool, error) {
-	maps, err := client.ListMaps(ctx, &fwstatemappb.ListMapsRequest{})
+	maps, err := client.ListMaps(ctx, fwstatemapfb.NewListMapsRequest())
 	if err != nil {
 		return false, err
 	}
-	response, err := client.GetMapStats(ctx, &fwstatemappb.GetMapStatsRequest{Name: request.GetName()})
-	if err != nil {
+	if err := maps.Validate(); err != nil {
 		return false, err
 	}
-	statistics := response.GetStats()
-	return maps.GetKinds()[request.GetName()] == request.GetKind() &&
-		statistics.GetIndexSize() == request.GetIndexSize() &&
-		statistics.GetExtraBucketCount() == request.GetExtraBucketCount(), nil
+	for idx := range maps.MapsLength() {
+		if string(maps.Maps(idx)) != request.Name {
+			continue
+		}
+		if maps.Kinds(idx) != request.Kind {
+			return false, nil
+		}
+		response, err := client.GetMapStats(ctx, fwstatemapfb.NewGetMapStatsRequest(request.Name))
+		if err != nil {
+			return false, err
+		}
+		statistics := response.Stats(nil)
+		return statistics != nil && statistics.IndexSize() == request.IndexSize &&
+			statistics.ExtraBucketCount() == request.ExtraBucketCount, nil
+	}
+	return false, nil
 }
 
 // sameRing reports whether the ring of a request a target holds is the

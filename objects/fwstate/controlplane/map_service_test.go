@@ -18,12 +18,13 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
 	fwstatemap "github.com/yanet-platform/yanet2/objects/fwstate/controlplane"
-	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
 
@@ -46,6 +47,21 @@ func newMapServiceSized(t *testing.T, agentMemory datasize.ByteSize, options ...
 	require.NoError(t, err)
 	options = append(options, fwstatemap.WithUpdateOptions(cpconfig.WithDelivery(dataplane.Deliver)))
 	return fwstatemap.NewFWStateMapService(owner, options...), dataplane
+}
+
+// createRequest returns the map settings as decoded by the gRPC codec.
+func createRequest(request *fwstatemapfb.CreateMapRequestT) *fwstatemapfb.CreateMapRequest {
+	return fbtest.Receive(fwstatemapfb.NewCreateMapRequest(request))
+}
+
+// insertRequest returns the layer settings as decoded by the gRPC codec.
+func insertRequest(request *fwstatemapfb.InsertLayerRequestT) *fwstatemapfb.InsertLayerRequest {
+	return fbtest.Receive(fwstatemapfb.NewInsertLayerRequest(request))
+}
+
+// entriesRequest returns the page cursor as decoded by the gRPC codec.
+func entriesRequest(request *fwstatemapfb.ListEntriesRequestT) *fwstatemapfb.ListEntriesRequest {
+	return fbtest.Receive(fwstatemapfb.NewListEntriesRequest(request))
 }
 
 // TestValidateWorkerCount verifies that effective zero worker counts are
@@ -164,34 +180,12 @@ func TestResolveCreateWorkerCount(t *testing.T) {
 	}
 }
 
-// TestMapStatsToProto verifies that MapStats are correctly converted to
-// the proto representation.
-func TestMapStatsToProto(t *testing.T) {
-	stats := fwstatemapshm.Stats{
-		IndexSize:        1024,
-		ExtraBucketCount: 512,
-		MaxChainLength:   4,
-		LayerCount:       2,
-		TotalElements:    1000,
-		MaxDeadline:      99999,
-		MemoryUsed:       4096,
-	}
-	pb := fwstatemap.MapStatsToProto(stats)
-	require.Equal(t, uint32(1024), pb.GetIndexSize())
-	require.Equal(t, uint32(512), pb.GetExtraBucketCount())
-	require.Equal(t, uint32(4), pb.GetMaxChainLength())
-	require.Equal(t, uint32(2), pb.GetLayerCount())
-	require.Equal(t, uint64(1000), pb.GetTotalElements())
-	require.Equal(t, uint64(99999), pb.GetMaxDeadline())
-	require.Equal(t, uint64(4096), pb.GetMemoryUsed())
-}
-
 // Test_FWStateMapSizingLimits_MatchDataplane verifies that request sizing
 // limits equal the bounds the map build takes.
 func Test_FWStateMapSizingLimits_MatchDataplane(t *testing.T) {
-	require.Equal(t, uint64(fwstatemapshm.MinStashSize), uint64(fwstatemappb.MinStashSize))
-	require.Equal(t, uint64(fwstatemapshm.MaxStashSize), uint64(fwstatemappb.MaxStashSize))
-	require.Equal(t, uint32(statemap.MaxIndexSize), fwstatemappb.MaxIndexSize)
+	require.Equal(t, uint64(fwstatemapshm.MinStashSize), uint64(fwstatemapfb.MinStashSize))
+	require.Equal(t, uint64(fwstatemapshm.MaxStashSize), uint64(fwstatemapfb.MaxStashSize))
+	require.Equal(t, uint32(statemap.MaxIndexSize), fwstatemapfb.MaxIndexSize)
 }
 
 // Test_FWStateMapService_CreateMap_AcceptsStashSizeBounds verifies that the
@@ -202,34 +196,39 @@ func Test_FWStateMapService_CreateMap_AcceptsStashSizeBounds(t *testing.T) {
 	svc, _ := newMapService(t)
 	cases := []struct {
 		name string
-		kind fwstatemappb.Kind
+		kind fwstatemapfb.Kind
 		size uint64
 	}{
-		{name: "zero selects the default", kind: fwstatemappb.Kind_V4, size: 0},
-		{name: "one record", kind: fwstatemappb.Kind_V6, size: fwstatemappb.MinStashSize},
-		{name: "maximum", kind: fwstatemappb.Kind_V4, size: fwstatemappb.MaxStashSize},
+		{name: "zero selects the default", kind: fwstatemapfb.KindV4, size: 0},
+		{name: "one record", kind: fwstatemapfb.KindV6, size: fwstatemapfb.MinStashSize},
+		{name: "maximum", kind: fwstatemapfb.KindV4, size: fwstatemapfb.MaxStashSize},
 	}
 	for idx, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+			_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
 				Name:      fmt.Sprintf("stash-%d", idx),
 				Kind:      tc.kind,
 				IndexSize: 1024,
 				StashSize: tc.size,
-			})
+			}))
 			require.NoError(t, err)
 		})
 	}
 }
 
-// TestMapLabeler verifies that the gRPC metrics labeler extracts the map
-// name for the relevant request types.
-func TestMapLabeler(t *testing.T) {
-	require.Equal(t, metrics.Labels{"map": "m1"}, fwstatemap.MapLabeler("", &fwstatemappb.CreateMapRequest{Name: "m1"}))
-	require.Equal(t, metrics.Labels{"map": "m2"}, fwstatemap.MapLabeler("", &fwstatemappb.DeleteMapRequest{Name: "m2"}))
-	require.Equal(t, metrics.Labels{"map": "m3"}, fwstatemap.MapLabeler("", &fwstatemappb.GetMapStatsRequest{Name: "m3"}))
-	require.Equal(t, metrics.Labels{"map": "m4"}, fwstatemap.MapLabeler("", &fwstatemappb.InsertLayerRequest{Name: "m4"}))
-	require.Nil(t, fwstatemap.MapLabeler("", &fwstatemappb.ListMapsRequest{}))
+// Test_MapLabeler_MapRequests verifies that the cursor and management
+// operations label the same map while a listing remains unscoped.
+func Test_MapLabeler_MapRequests(t *testing.T) {
+	for _, request := range []any{
+		createRequest(&fwstatemapfb.CreateMapRequestT{Name: "edge"}),
+		fbtest.Receive(fwstatemapfb.NewDeleteMapRequest("edge")),
+		fbtest.Receive(fwstatemapfb.NewGetMapStatsRequest("edge")),
+		insertRequest(&fwstatemapfb.InsertLayerRequestT{Name: "edge"}),
+		entriesRequest(&fwstatemapfb.ListEntriesRequestT{MapName: "edge"}),
+	} {
+		require.Equal(t, metrics.Labels{"map": "edge"}, fwstatemap.MapLabeler("", request))
+	}
+	require.Nil(t, fwstatemap.MapLabeler("", fbtest.Receive(fwstatemapfb.NewListMapsRequest())))
 }
 
 // recordingReclaimer is a MapLayerReclaimer test double that records
@@ -386,9 +385,9 @@ func TestReclaimStaleLayersBarrierFailureRetainsLayers(t *testing.T) {
 func TestListMapsEmpty(t *testing.T) {
 	svc := fwstatemap.NewFWStateMapServiceForTest(nil)
 
-	resp, err := svc.ListMaps(t.Context(), &fwstatemappb.ListMapsRequest{})
+	resp, err := svc.ListMaps(t.Context(), fbtest.Receive(fwstatemapfb.NewListMapsRequest()))
 	require.NoError(t, err)
-	require.Empty(t, resp.GetMaps())
+	require.Zero(t, fbtest.Receive(resp).MapsLength())
 }
 
 // TestDeleteMapNotFound verifies that deleting a missing map returns
@@ -396,7 +395,7 @@ func TestListMapsEmpty(t *testing.T) {
 func TestDeleteMapNotFound(t *testing.T) {
 	svc := fwstatemap.NewFWStateMapServiceForTest(nil)
 
-	_, err := svc.DeleteMap(t.Context(), &fwstatemappb.DeleteMapRequest{Name: "absent"})
+	_, err := svc.DeleteMap(t.Context(), fbtest.Receive(fwstatemapfb.NewDeleteMapRequest("absent")))
 	require.Error(t, err)
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
@@ -409,11 +408,11 @@ func TestListMapsConcurrent(t *testing.T) {
 	group := errgroup.Group{}
 	for range 50 {
 		group.Go(func() error {
-			resp, err := svc.ListMaps(t.Context(), &fwstatemappb.ListMapsRequest{})
+			resp, err := svc.ListMaps(t.Context(), fbtest.Receive(fwstatemapfb.NewListMapsRequest()))
 			if err != nil {
 				return err
 			}
-			require.Empty(t, resp.GetMaps())
+			require.Zero(t, fbtest.Receive(resp).MapsLength())
 			return nil
 		})
 	}
@@ -424,37 +423,38 @@ func TestListMapsConcurrent(t *testing.T) {
 // on an empty map and that a zero backward cursor starts at the upper bound.
 func TestListEntriesEmptyMapTerminates(t *testing.T) {
 	svc, _ := newMapService(t)
-	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
 		Name:             "empty-v4",
-		Kind:             fwstatemappb.Kind_V4,
+		Kind:             fwstatemapfb.KindV4,
 		IndexSize:        1024,
 		ExtraBucketCount: 64,
-	})
+	}))
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
 		name      string
-		direction fwstatemappb.Direction
+		direction fwstatemapfb.Direction
 		wantIndex int64
 	}{
 		{
 			name:      "backward starts at upper cursor bound",
-			direction: fwstatemappb.Direction_BACKWARD,
+			direction: fwstatemapfb.DirectionBACKWARD,
 			wantIndex: math.MaxInt64,
 		},
-		{name: "forward starts at zero", direction: fwstatemappb.Direction_FORWARD},
+		{name: "forward starts at zero", direction: fwstatemapfb.DirectionFORWARD},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, err := svc.ListEntries(t.Context(), &fwstatemappb.ListEntriesRequest{
+			resp, err := svc.ListEntries(t.Context(), entriesRequest(&fwstatemapfb.ListEntriesRequestT{
 				MapName:   "empty-v4",
 				Direction: tc.direction,
 				BatchSize: 10,
 				Index:     0,
-			})
+			}))
 			require.NoError(t, err)
-			require.Empty(t, resp.GetEntries())
-			require.False(t, resp.GetHasMore())
-			require.Equal(t, tc.wantIndex, resp.GetIndex())
+			batch := fbtest.Receive(resp)
+			require.Zero(t, batch.EntriesLength())
+			require.False(t, batch.HasMore())
+			require.Equal(t, tc.wantIndex, batch.Index())
 		})
 	}
 }
@@ -464,26 +464,31 @@ func TestListEntriesEmptyMapTerminates(t *testing.T) {
 // without a per-map lookup.
 func Test_FWStateMapService_ListMaps_CarriesEachMapsKind(t *testing.T) {
 	svc, _ := newMapService(t)
-	for name, kind := range map[string]fwstatemappb.Kind{
-		"kinds-v4":    fwstatemappb.Kind_V4,
-		"kinds-v6":    fwstatemappb.Kind_V6,
-		"kinds-nat64": fwstatemappb.Kind_NAT64,
-	} {
-		_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	expected := map[string]fwstatemapfb.Kind{
+		"kinds-v4":    fwstatemapfb.KindV4,
+		"kinds-v6":    fwstatemapfb.KindV6,
+		"kinds-nat64": fwstatemapfb.KindNAT64,
+	}
+	for name, kind := range expected {
+		_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
 			Name:             name,
 			Kind:             kind,
 			IndexSize:        1024,
 			ExtraBucketCount: 64,
-		})
+		}))
 		require.NoError(t, err)
 	}
 
-	resp, err := svc.ListMaps(t.Context(), &fwstatemappb.ListMapsRequest{})
+	resp, err := svc.ListMaps(t.Context(), fbtest.Receive(fwstatemapfb.NewListMapsRequest()))
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"kinds-v4", "kinds-v6", "kinds-nat64"}, resp.GetMaps())
-	require.Equal(t, fwstatemappb.Kind_V4, resp.GetKinds()["kinds-v4"])
-	require.Equal(t, fwstatemappb.Kind_V6, resp.GetKinds()["kinds-v6"])
-	require.Equal(t, fwstatemappb.Kind_NAT64, resp.GetKinds()["kinds-nat64"])
+	listing := fbtest.Receive(resp)
+	require.NoError(t, listing.Validate())
+	require.Equal(t, len(expected), listing.MapsLength())
+	actual := map[string]fwstatemapfb.Kind{}
+	for idx := range listing.MapsLength() {
+		actual[string(listing.Maps(idx))] = listing.Kinds(idx)
+	}
+	require.Equal(t, expected, actual)
 }
 
 // Test_FWStateMapService_MetricsExposesGRPCSeries verifies that the map
@@ -501,9 +506,9 @@ func Test_FWStateMapService_MetricsExposesGRPCSeries(t *testing.T) {
 		FullMethod: "/" + fwstatemap.ServiceName + "/ListMaps",
 	}
 	handler := func(ctx context.Context, req any) (any, error) {
-		return &fwstatemappb.ListMapsResponse{}, nil
+		return svc.ListMaps(ctx, req.(*fwstatemapfb.ListMapsRequest))
 	}
-	_, err := interceptor(t.Context(), &fwstatemappb.ListMapsRequest{}, info, handler)
+	_, err := interceptor(t.Context(), fbtest.Receive(fwstatemapfb.NewListMapsRequest()), info, handler)
 	require.NoError(t, err)
 
 	collected, err := svc.Metrics()
@@ -537,19 +542,19 @@ func Test_FWStateMapService_ListEntriesWithoutInstanceTime(t *testing.T) {
 	// Wind the instance back to where a worker that has never run leaves
 	// it, which is how it reports having no time at all.
 	require.NoError(t, dataplane.SetTime(time.Unix(0, 0)))
-	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
 		Name:             "no-time-list-v4",
-		Kind:             fwstatemappb.Kind_V4,
+		Kind:             fwstatemapfb.KindV4,
 		IndexSize:        1024,
 		ExtraBucketCount: 64,
-	})
+	}))
 	require.NoError(t, err)
 
-	_, err = svc.ListEntries(t.Context(), &fwstatemappb.ListEntriesRequest{
+	_, err = svc.ListEntries(t.Context(), entriesRequest(&fwstatemapfb.ListEntriesRequestT{
 		MapName:   "no-time-list-v4",
-		Direction: fwstatemappb.Direction_FORWARD,
+		Direction: fwstatemapfb.DirectionFORWARD,
 		BatchSize: 10,
-	})
+	}))
 	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
@@ -565,12 +570,12 @@ func Test_FWStateMapService_MetricsOmitLifetimeWithoutInstanceTime(t *testing.T)
 	// Wind the instance back to where a worker that has never run leaves
 	// it, which is how it reports having no time at all.
 	require.NoError(t, dataplane.SetTime(time.Unix(0, 0)))
-	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
 		Name:             "no-time-v4",
-		Kind:             fwstatemappb.Kind_V4,
+		Kind:             fwstatemapfb.KindV4,
 		IndexSize:        1024,
 		ExtraBucketCount: 64,
-	})
+	}))
 	require.NoError(t, err)
 
 	collected, err := svc.Metrics()
@@ -592,12 +597,12 @@ func Test_FWStateMapService_MetricsOmitLifetimeWithoutInstanceTime(t *testing.T)
 // table's address family.
 func Test_FWStateMapService_MetricsEmitPerMapGauges(t *testing.T) {
 	svc, _ := newMapService(t)
-	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
 		Name:             "gauges-v4",
-		Kind:             fwstatemappb.Kind_V4,
+		Kind:             fwstatemapfb.KindV4,
 		IndexSize:        1024,
 		ExtraBucketCount: 64,
-	})
+	}))
 	require.NoError(t, err)
 
 	collected, err := svc.Metrics()
@@ -634,9 +639,9 @@ func Test_FWStateMapService_MetricsEmitPerMapGauges(t *testing.T) {
 // exhausted agent as exhausted resources.
 func Test_FWStateMapService_ReportsRefusalStatuses(t *testing.T) {
 	svc, _ := newMapServiceSized(t, 4*datasize.MB)
-	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
-		Name: "kept", Kind: fwstatemappb.Kind_V4, IndexSize: 1024, ExtraBucketCount: 64,
-	})
+	_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
+		Name: "kept", Kind: fwstatemapfb.KindV4, IndexSize: 1024, ExtraBucketCount: 64,
+	}))
 	require.NoError(t, err)
 
 	cases := []struct {
@@ -647,9 +652,9 @@ func Test_FWStateMapService_ReportsRefusalStatuses(t *testing.T) {
 		{
 			name: "create with overflow buckets beyond a chunk",
 			call: func() error {
-				_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
-					Name: "refused", Kind: fwstatemappb.Kind_V4, IndexSize: 1024, ExtraBucketCount: 1<<20 + 1,
-				})
+				_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
+					Name: "refused", Kind: fwstatemapfb.KindV4, IndexSize: 1024, ExtraBucketCount: 1<<20 + 1,
+				}))
 				return err
 			},
 			code: codes.InvalidArgument,
@@ -657,7 +662,9 @@ func Test_FWStateMapService_ReportsRefusalStatuses(t *testing.T) {
 		{
 			name: "create beyond the agent's memory",
 			call: func() error {
-				_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{Name: "refused", Kind: fwstatemappb.Kind_V6})
+				_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
+					Name: "refused", Kind: fwstatemapfb.KindV6,
+				}))
 				return err
 			},
 			code: codes.ResourceExhausted,
@@ -665,7 +672,9 @@ func Test_FWStateMapService_ReportsRefusalStatuses(t *testing.T) {
 		{
 			name: "insert with overflow buckets beyond a chunk",
 			call: func() error {
-				_, err := svc.InsertLayer(t.Context(), &fwstatemappb.InsertLayerRequest{Name: "kept", IndexSize: 1024, ExtraBucketCount: 1<<20 + 1})
+				_, err := svc.InsertLayer(t.Context(), insertRequest(&fwstatemapfb.InsertLayerRequestT{
+					Name: "kept", IndexSize: 1024, ExtraBucketCount: 1<<20 + 1,
+				}))
 				return err
 			},
 			code: codes.InvalidArgument,
@@ -673,7 +682,7 @@ func Test_FWStateMapService_ReportsRefusalStatuses(t *testing.T) {
 		{
 			name: "insert beyond the agent's memory",
 			call: func() error {
-				_, err := svc.InsertLayer(t.Context(), &fwstatemappb.InsertLayerRequest{Name: "kept"})
+				_, err := svc.InsertLayer(t.Context(), insertRequest(&fwstatemapfb.InsertLayerRequestT{Name: "kept"}))
 				return err
 			},
 			code: codes.ResourceExhausted,
@@ -681,9 +690,9 @@ func Test_FWStateMapService_ReportsRefusalStatuses(t *testing.T) {
 		{
 			name: "entries of a layer the map does not have",
 			call: func() error {
-				_, err := svc.ListEntries(t.Context(), &fwstatemappb.ListEntriesRequest{
-					MapName: "kept", Direction: fwstatemappb.Direction_FORWARD, LayerIndex: 1,
-				})
+				_, err := svc.ListEntries(t.Context(), entriesRequest(&fwstatemapfb.ListEntriesRequestT{
+					MapName: "kept", Direction: fwstatemapfb.DirectionFORWARD, LayerIndex: 1,
+				}))
 				return err
 			},
 			code: codes.InvalidArgument,
@@ -693,12 +702,14 @@ func Test_FWStateMapService_ReportsRefusalStatuses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.code, status.Code(tc.call()))
 
-			maps, err := svc.ListMaps(t.Context(), &fwstatemappb.ListMapsRequest{})
+			maps, err := svc.ListMaps(t.Context(), fbtest.Receive(fwstatemapfb.NewListMapsRequest()))
 			require.NoError(t, err)
-			require.Equal(t, []string{"kept"}, maps.GetMaps())
-			stats, err := svc.GetMapStats(t.Context(), &fwstatemappb.GetMapStatsRequest{Name: "kept"})
+			listing := fbtest.Receive(maps)
+			require.Equal(t, 1, listing.MapsLength())
+			require.Equal(t, "kept", string(listing.Maps(0)))
+			stats, err := svc.GetMapStats(t.Context(), fbtest.Receive(fwstatemapfb.NewGetMapStatsRequest("kept")))
 			require.NoError(t, err)
-			require.Equal(t, uint32(1), stats.GetStats().GetLayerCount())
+			require.Equal(t, uint32(1), fbtest.Receive(stats).Stats(nil).LayerCount())
 		})
 	}
 }
@@ -709,7 +720,7 @@ func Test_FWStateMapService_ReportsRefusalStatuses(t *testing.T) {
 func createMapAsServed(
 	t *testing.T,
 	svc *fwstatemap.FWStateMapService,
-	request *fwstatemappb.CreateMapRequest,
+	request *fwstatemapfb.CreateMapRequest,
 ) error {
 	t.Helper()
 
@@ -718,7 +729,7 @@ func createMapAsServed(
 		request,
 		&grpc.UnaryServerInfo{},
 		func(ctx context.Context, message any) (any, error) {
-			return svc.CreateMap(ctx, message.(*fwstatemappb.CreateMapRequest))
+			return svc.CreateMap(ctx, message.(*fwstatemapfb.CreateMapRequest))
 		},
 	)
 	return err
@@ -731,17 +742,17 @@ func createMapAsServed(
 func Test_FWStateMapService_CreateMap_NAT64KindPassesRequestValidation(t *testing.T) {
 	svc, _ := newMapService(t)
 
-	require.NoError(t, createMapAsServed(t, svc, &fwstatemappb.CreateMapRequest{
+	require.NoError(t, createMapAsServed(t, svc, createRequest(&fwstatemapfb.CreateMapRequestT{
 		Name:             "sessions",
-		Kind:             fwstatemappb.Kind_NAT64,
+		Kind:             fwstatemapfb.KindNAT64,
 		IndexSize:        1024,
 		ExtraBucketCount: 64,
-	}))
+	})))
 
-	err := createMapAsServed(t, svc, &fwstatemappb.CreateMapRequest{
+	err := createMapAsServed(t, svc, createRequest(&fwstatemapfb.CreateMapRequestT{
 		Name: "another",
-		Kind: fwstatemappb.Kind(3),
-	})
+		Kind: fwstatemapfb.Kind(3),
+	}))
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
 
@@ -753,16 +764,16 @@ func Test_FWStateMapService_CreateMap_OutOfMemoryIsResourceExhausted(t *testing.
 	// An index of so many buckets outgrows the agent's zone.
 	svc, _ := newMapServiceSized(t, 16*datasize.MB)
 
-	for _, kind := range []fwstatemappb.Kind{
-		fwstatemappb.Kind_V4,
-		fwstatemappb.Kind_V6,
-		fwstatemappb.Kind_NAT64,
+	for _, kind := range []fwstatemapfb.Kind{
+		fwstatemapfb.KindV4,
+		fwstatemapfb.KindV6,
+		fwstatemapfb.KindNAT64,
 	} {
-		err := createMapAsServed(t, svc, &fwstatemappb.CreateMapRequest{
+		err := createMapAsServed(t, svc, createRequest(&fwstatemapfb.CreateMapRequestT{
 			Name:      "huge-" + kind.String(),
 			Kind:      kind,
 			IndexSize: 1 << 24,
-		})
+		}))
 		require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", kind)
 	}
 }
@@ -774,12 +785,12 @@ func newNAT64MapService(t *testing.T) (*fwstatemap.FWStateMapService, *nativetes
 
 	svc, dataplane := newMapService(t)
 	require.NoError(t, dataplane.SetTime(time.Unix(1, 0)))
-	require.NoError(t, createMapAsServed(t, svc, &fwstatemappb.CreateMapRequest{
+	require.NoError(t, createMapAsServed(t, svc, createRequest(&fwstatemapfb.CreateMapRequestT{
 		Name:             "sessions",
-		Kind:             fwstatemappb.Kind_NAT64,
+		Kind:             fwstatemapfb.KindNAT64,
 		IndexSize:        1024,
 		ExtraBucketCount: 64,
-	}))
+	})))
 	return svc, dataplane
 }
 
@@ -794,27 +805,26 @@ func newNAT64MapService(t *testing.T) (*fwstatemap.FWStateMapService, *nativetes
 func Test_FWStateMapService_GetMapStats_ReportsBothTablesOfANAT64Map(t *testing.T) {
 	svc, _ := newNAT64MapService(t)
 
-	_, err := svc.InsertLayer(t.Context(), &fwstatemappb.InsertLayerRequest{
+	_, err := svc.InsertLayer(t.Context(), insertRequest(&fwstatemapfb.InsertLayerRequestT{
 		Name:             "sessions",
 		IndexSize:        2048,
 		ExtraBucketCount: 128,
-	})
+	}))
 	require.NoError(t, err)
 
-	resp, err := svc.GetMapStats(t.Context(), &fwstatemappb.GetMapStatsRequest{
-		Name: "sessions",
-	})
+	resp, err := svc.GetMapStats(t.Context(), fbtest.Receive(fwstatemapfb.NewGetMapStatsRequest("sessions")))
 	require.NoError(t, err)
-	for name, stats := range map[string]*fwstatemappb.MapStats{
-		"stats": resp.GetStats(), "wan_stats": resp.GetWanStats(),
+	response := fbtest.Receive(resp)
+	for name, stats := range map[string]*fwstatemapfb.MapStats{
+		"stats": response.Stats(nil), "wan_stats": response.WanStats(nil),
 	} {
-		require.Equal(t, uint32(2048), stats.GetIndexSize(), name)
-		require.Equal(t, uint32(1), stats.GetLayerCount(), name)
+		require.Equal(t, uint32(2048), stats.IndexSize(), name)
+		require.Equal(t, uint32(1), stats.LayerCount(), name)
 	}
 	require.Greater(
 		t,
-		resp.GetStats().GetMemoryUsed(),
-		resp.GetWanStats().GetMemoryUsed(),
+		response.Stats(nil).MemoryUsed(),
+		response.WanStats(nil).MemoryUsed(),
 		"stats must describe the lan table and wan_stats the wan one",
 	)
 }
@@ -823,20 +833,27 @@ func Test_FWStateMapService_GetMapStats_ReportsBothTablesOfANAT64Map(t *testing.
 // verifies that a map of one address family reports no wan table.
 func Test_FWStateMapService_GetMapStats_LeavesTheSecondTableUnsetForOneFamily(t *testing.T) {
 	svc, _ := newMapService(t)
-	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
 		Name:             "states-v4",
-		Kind:             fwstatemappb.Kind_V4,
+		Kind:             fwstatemapfb.KindV4,
 		IndexSize:        1024,
 		ExtraBucketCount: 64,
-	})
+	}))
 	require.NoError(t, err)
 
-	resp, err := svc.GetMapStats(t.Context(), &fwstatemappb.GetMapStatsRequest{
-		Name: "states-v4",
-	})
+	resp, err := svc.GetMapStats(t.Context(), fbtest.Receive(fwstatemapfb.NewGetMapStatsRequest("states-v4")))
 	require.NoError(t, err)
-	require.Equal(t, uint32(1024), resp.GetStats().GetIndexSize())
-	require.Nil(t, resp.GetWanStats())
+	response := fbtest.Receive(resp)
+	stats := response.Stats(nil)
+	require.Equal(t, uint32(1024), stats.IndexSize())
+	require.Equal(t, uint32(64), stats.ExtraBucketCount())
+	require.Equal(t, uint32(1), stats.LayerCount())
+	require.Zero(t, stats.StaleLayerCount())
+	require.Zero(t, stats.TotalElements())
+	require.Zero(t, stats.MaxDeadline())
+	require.Positive(t, stats.MemoryUsed())
+	require.NotEmpty(t, stats.Note())
+	require.Nil(t, response.WanStats(nil))
 }
 
 // Test_FWStateMapService_ListEntries_RefusesANAT64Map verifies that the
@@ -845,11 +862,11 @@ func Test_FWStateMapService_GetMapStats_LeavesTheSecondTableUnsetForOneFamily(t 
 func Test_FWStateMapService_ListEntries_RefusesANAT64Map(t *testing.T) {
 	svc, _ := newNAT64MapService(t)
 
-	_, err := svc.ListEntries(t.Context(), &fwstatemappb.ListEntriesRequest{
+	_, err := svc.ListEntries(t.Context(), entriesRequest(&fwstatemapfb.ListEntriesRequestT{
 		MapName:   "sessions",
-		Direction: fwstatemappb.Direction_FORWARD,
+		Direction: fwstatemapfb.DirectionFORWARD,
 		BatchSize: 10,
-	})
+	}))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Contains(t, status.Convert(err).Message(), "sessions")
 }
@@ -865,11 +882,11 @@ func Test_FWStateMapService_ListEntries_RefusesANAT64MapWithoutInstanceTime(t *t
 	// it, which is how it reports having no time at all.
 	require.NoError(t, dataplane.SetTime(time.Unix(0, 0)))
 
-	_, err := svc.ListEntries(t.Context(), &fwstatemappb.ListEntriesRequest{
+	_, err := svc.ListEntries(t.Context(), entriesRequest(&fwstatemapfb.ListEntriesRequestT{
 		MapName:   "sessions",
-		Direction: fwstatemappb.Direction_FORWARD,
+		Direction: fwstatemapfb.DirectionFORWARD,
 		BatchSize: 10,
-	})
+	}))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 }
 
@@ -882,11 +899,11 @@ func Test_FWStateMapService_ListEntries_UnknownMap(t *testing.T) {
 	// it, which is how it reports having no time at all.
 	require.NoError(t, dataplane.SetTime(time.Unix(0, 0)))
 
-	_, err := svc.ListEntries(t.Context(), &fwstatemappb.ListEntriesRequest{
+	_, err := svc.ListEntries(t.Context(), entriesRequest(&fwstatemapfb.ListEntriesRequestT{
 		MapName:   "no-such-map",
-		Direction: fwstatemappb.Direction_FORWARD,
+		Direction: fwstatemapfb.DirectionFORWARD,
 		BatchSize: 10,
-	})
+	}))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -918,12 +935,12 @@ func Test_FWStateMapService_MetricsEmitBothTablesOfANAT64Map(t *testing.T) {
 // of the IPv6 family exports its gauges under that family.
 func Test_FWStateMapService_MetricsNameTheFamilyOfAV6Map(t *testing.T) {
 	svc, _ := newMapService(t)
-	_, err := svc.CreateMap(t.Context(), &fwstatemappb.CreateMapRequest{
+	_, err := svc.CreateMap(t.Context(), createRequest(&fwstatemapfb.CreateMapRequestT{
 		Name:             "gauges-v6",
-		Kind:             fwstatemappb.Kind_V6,
+		Kind:             fwstatemapfb.KindV6,
 		IndexSize:        1024,
 		ExtraBucketCount: 64,
-	})
+	}))
 	require.NoError(t, err)
 
 	collected, err := svc.Metrics()

@@ -1,0 +1,124 @@
+include "common/commonfb/v1/ipaddr.fbs";
+
+namespace objects.fwstate.controlplane.fwstatemapfb.v1;
+
+attribute "yaml_address_string";
+
+/// ACL and firewall sync link a named map for each address family.
+/// A stateful NAT64 instance links one map holding both session tables.
+rpc_service FWStateMapService {
+  CreateMap(CreateMapRequest):CreateMapResponse;
+  /// A map linked by a published module cannot be removed.
+  DeleteMap(DeleteMapRequest):DeleteMapResponse;
+  ListMaps(ListMapsRequest):ListMapsResponse;
+  GetMapStats(GetMapStatsRequest):GetMapStatsResponse;
+  /// Insert a new active layer in every table of the map.
+  InsertLayer(InsertLayerRequest):InsertLayerResponse;
+  /// NAT64 maps hold sessions and return FailedPrecondition.
+  ListEntries(ListEntriesRequest):ListEntriesResponse;
+}
+
+enum Kind:int { V4 = 0, V6 = 1, NAT64 = 2 }
+
+enum Direction:int { FORWARD = 0, BACKWARD = 1 }
+
+table MapStats {
+  index_size:uint;
+  extra_bucket_count:uint;
+  max_chain_length:uint;
+  layer_count:uint;
+  total_elements:ulong;
+  max_deadline:ulong;
+  memory_used:ulong;
+  note:string;
+  stale_layer_count:uint;
+}
+
+table FwStateKey {
+  proto:uint;
+  src_port:uint;
+  dst_port:uint;
+  src_addr:common.commonfb.v1.IPAddress (yaml_address_string);
+  dst_addr:common.commonfb.v1.IPAddress (yaml_address_string);
+}
+
+/// Timestamps are Unix nanoseconds. Each direction occupies four flag bits.
+struct FwStateValue {
+  external:bool;
+  flags:uint;
+  created_at:ulong;
+  updated_at:ulong;
+  packets_backward:ulong;
+  packets_forward:ulong;
+}
+
+table FwStateEntry {
+  key:FwStateKey;
+  value:FwStateValue;
+  /// Index within the selected layer.
+  idx:uint;
+  expired:bool;
+}
+
+table CreateMapRequest {
+  name:string;
+  kind:Kind;
+  index_size:uint;
+  extra_bucket_count:uint;
+  /// Zero selects the dataplane worker count.
+  worker_count:uint;
+  /// Bytes per worker, 57 through 1 MiB. Zero selects 64 sync records.
+  stash_size:ulong;
+}
+
+table CreateMapResponse {}
+
+table DeleteMapRequest { name:string; }
+
+table DeleteMapResponse {}
+
+table ListMapsRequest {}
+
+/// The vectors have equal length. Each position pairs a name with its kind.
+table ListMapsResponse {
+  maps:[string];
+  kinds:[Kind];
+}
+
+table GetMapStatsRequest { name:string; }
+
+/// NAT64 reports the LAN table first. Single-family maps omit WAN statistics.
+table GetMapStatsResponse {
+  stats:MapStats;
+  wan_stats:MapStats;
+}
+
+table InsertLayerRequest {
+  name:string;
+  /// The registered map determines which tables grow.
+  kind:Kind;
+  index_size:uint;
+  extra_bucket_count:uint;
+  worker_count:uint;
+}
+
+table InsertLayerResponse {}
+
+table ListEntriesRequest {
+  map_name:string;
+  /// Zero selects the active layer.
+  layer_index:uint;
+  include_expired:bool;
+  direction:Direction;
+  batch_size:uint;
+  /// Zero starts a walk. Supply the returned index to continue.
+  index:long;
+}
+
+table ListEntriesResponse {
+  entries:[FwStateEntry];
+  has_more:bool;
+  index:long;
+  /// A change during a walk means that layers were relinked.
+  generation:ulong;
+}

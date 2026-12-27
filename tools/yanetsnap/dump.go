@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"google.golang.org/grpc"
@@ -16,7 +15,7 @@ import (
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
@@ -233,30 +232,37 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 	// The maps and the rings belong to the module types that link them,
 	// so a gateway that loads none of those types serves neither service
 	// and holds neither object.
-	mapService := fwstatemappb.NewFWStateMapServiceClient(connection)
+	mapService := fwstatemapfb.NewFWStateMapServiceClient(connection)
 	var mapTrailer metadata.MD
-	maps, err := mapService.ListMaps(ctx, &fwstatemappb.ListMapsRequest{}, grpc.Trailer(&mapTrailer))
+	maps, err := mapService.ListMaps(ctx, fwstatemapfb.NewListMapsRequest(), grpc.Trailer(&mapTrailer))
+	if err == nil {
+		err = maps.Validate()
+	}
 	switch {
 	case notServed(err, mapTrailer):
 		progress("the gateway serves no fwstate map service")
 	case err != nil:
 		listingMissed(writer, &problems, Entry{Kind: KindMap, Path: "objects/fwstatemap"}, ClassMaps, err)
 	default:
-		names := append([]string{}, maps.GetMaps()...)
-		sort.Strings(names)
-		for _, name := range names {
-			if _, err := capture(ctx, writer, progress, Entry{
-				Kind: KindMap,
-				Path: ObjectPath(KindMap, "fwstatemap", name),
-				Name: name,
-				// The kind of tables is no message of its own: it
-				// rides as an attribute, which is what the create
-				// needs.
-				Attributes: map[string]string{"kind": maps.GetKinds()[name].String()},
-				Service:    fwstatemappb.FWStateMapService_ServiceDesc.ServiceName,
+		listed := make([]Map, maps.MapsLength())
+		for idx := range listed {
+			listed[idx] = Map{Name: string(maps.Maps(idx)), Kind: maps.Kinds(idx)}
+		}
+		slices.SortFunc(listed, func(left, right Map) int { return strings.Compare(left.Name, right.Name) })
+		for _, item := range listed {
+			if err := captureBinary(Entry{
+				Kind:       KindMap,
+				Path:       ObjectPath(KindMap, "fwstatemap", item.Name),
+				Name:       item.Name,
+				Attributes: map[string]string{"kind": item.Kind.String()},
+				Service:    fwstatemapfb.FWStateMapService_ServiceDesc.ServiceName,
 				Method:     "GetMapStats",
-			}, func(ctx context.Context) (proto.Message, error) {
-				return mapService.GetMapStats(ctx, &fwstatemappb.GetMapStatsRequest{Name: name})
+			}, func(ctx context.Context) ([]byte, error) {
+				response, err := mapService.GetMapStats(ctx, fwstatemapfb.NewGetMapStatsRequest(item.Name))
+				if err != nil {
+					return nil, err
+				}
+				return response.Table().Bytes, nil
 			}); err != nil {
 				problems = append(problems, err.Error())
 			}

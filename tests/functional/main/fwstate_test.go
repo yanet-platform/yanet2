@@ -198,7 +198,6 @@ func testFWStateMapListEntries(t *testing.T, fw *framework.TestFramework) {
 		// 0x01 FIN, 0x02 SYN, 0x04 RST, 0x08 ACK. SYN-only forward is 0x02.
 		const flagsSYNForward = 2
 
-		// The CLI serializes the FwStateEntry proto message as-is.
 		type jsonEntry struct {
 			Idx int `json:"idx"`
 			Key struct {

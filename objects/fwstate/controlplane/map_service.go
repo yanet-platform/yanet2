@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -23,11 +24,12 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	fwstatemappb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemappb/v1"
+	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
 
@@ -54,9 +56,6 @@ func ClampBatchSize(n uint32) uint32 {
 	}
 	return n
 }
-
-// mapStats is the stats shape a map reports.
-type mapStats = fwstatemapshm.Stats
 
 // MapLayerReclaimer parks and releases a fwtable's stale layers around
 // the generation barrier.
@@ -128,17 +127,17 @@ func NewMetricsFactory(extra ...grpcmetrics.Option) grpcmetrics.Factory {
 // MapLabeler extracts the map name from map-scoped requests for gRPC
 // metrics labeling.
 func MapLabeler(fullMethod string, req any) metrics.Labels {
-	switch r := req.(type) {
-	case *fwstatemappb.CreateMapRequest:
-		return metrics.Labels{"map": r.GetName()}
-	case *fwstatemappb.DeleteMapRequest:
-		return metrics.Labels{"map": r.GetName()}
-	case *fwstatemappb.GetMapStatsRequest:
-		return metrics.Labels{"map": r.GetName()}
-	case *fwstatemappb.ListEntriesRequest:
-		return metrics.Labels{"map": r.GetMapName()}
-	case *fwstatemappb.InsertLayerRequest:
-		return metrics.Labels{"map": r.GetName()}
+	switch request := req.(type) {
+	case *fwstatemapfb.CreateMapRequest:
+		return metrics.Labels{"map": string(request.Name())}
+	case *fwstatemapfb.DeleteMapRequest:
+		return metrics.Labels{"map": string(request.Name())}
+	case *fwstatemapfb.GetMapStatsRequest:
+		return metrics.Labels{"map": string(request.Name())}
+	case *fwstatemapfb.ListEntriesRequest:
+		return metrics.Labels{"map": string(request.MapName())}
+	case *fwstatemapfb.InsertLayerRequest:
+		return metrics.Labels{"map": string(request.Name())}
 	default:
 		return nil
 	}
@@ -160,7 +159,7 @@ func (m *FWStateMap) Config() *fwstatemapshm.Map { return m.config }
 // FWStateMapService implements the gRPC service for standalone named
 // fwstate-map management.
 type FWStateMapService struct {
-	fwstatemappb.UnimplementedFWStateMapServiceServer
+	fwstatemapfb.UnimplementedFWStateMapServiceServer
 
 	mu sync.Mutex
 	// deferred holds deleted map objects whose free a live configuration
@@ -275,7 +274,7 @@ func (m *FWStateMapService) collectMapStats() []metrics.Sample {
 // before the maps became standalone objects, so existing dashboards keep
 // working with the map and af labels in place of the config label.
 func mapStatsGauges(
-	mapName, af string, now uint64, haveNow bool, stats mapStats,
+	mapName, af string, now uint64, haveNow bool, stats fwstatemapshm.Stats,
 ) []metrics.Sample {
 	labels := []metrics.Label{
 		{Name: "map", Value: mapName},
@@ -327,12 +326,12 @@ func (m *FWStateMapService) mapRetention() func(metrics.MetricID) bool {
 // publishes it to the dataplane.
 func (m *FWStateMapService) CreateMap(
 	ctx context.Context,
-	req *fwstatemappb.CreateMapRequest,
-) (*fwstatemappb.CreateMapResponse, error) {
-	name := req.GetName()
-	kind := kindFromProto(req.GetKind())
+	req *fwstatemapfb.CreateMapRequest,
+) (*xgrpc.FlatBuffer[fwstatemapfb.CreateMapResponse], error) {
+	name := string(req.Name())
+	kind := mapKind(req.Kind())
 	workerCount, err := ResolveCreateWorkerCount(
-		req.GetWorkerCount(), m.dpWorkerCountOf(),
+		req.WorkerCount(), m.dpWorkerCountOf(),
 	)
 	if err != nil {
 		return nil, err
@@ -355,10 +354,10 @@ func (m *FWStateMapService) CreateMap(
 	}
 
 	mapConfig, err := fwstatemapshm.NewMap(m.agent, name, kind, fwstatemapshm.Config{
-		IndexSize:        req.GetIndexSize(),
-		ExtraBucketCount: req.GetExtraBucketCount(),
+		IndexSize:        req.IndexSize(),
+		ExtraBucketCount: req.ExtraBucketCount(),
 		WorkerCount:      workerCount,
-		StashSize:        req.GetStashSize(),
+		StashSize:        req.StashSize(),
 	})
 	if err != nil {
 		m.log.Error("failed to create fwstate-map",
@@ -382,7 +381,9 @@ func (m *FWStateMapService) CreateMap(
 		zap.String("map", name),
 		zap.String("kind", kind.String()),
 	)
-	return &fwstatemappb.CreateMapResponse{}, nil
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&fwstatemapfb.CreateMapResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatemapfb.CreateMapResponse](builder), nil
 }
 
 // DeleteMap removes a named fwstate-map.
@@ -395,9 +396,9 @@ func (m *FWStateMapService) CreateMap(
 // which deletion succeeds.
 func (m *FWStateMapService) DeleteMap(
 	ctx context.Context,
-	req *fwstatemappb.DeleteMapRequest,
-) (*fwstatemappb.DeleteMapResponse, error) {
-	name := req.GetName()
+	req *fwstatemapfb.DeleteMapRequest,
+) (*xgrpc.FlatBuffer[fwstatemapfb.DeleteMapResponse], error) {
+	name := string(req.Name())
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -439,35 +440,39 @@ func (m *FWStateMapService) DeleteMap(
 	delete(m.maps, name)
 
 	m.log.Info("successfully deleted fwstate-map", zap.String("map", name))
-	return &fwstatemappb.DeleteMapResponse{}, nil
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&fwstatemapfb.DeleteMapResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatemapfb.DeleteMapResponse](builder), nil
 }
 
 // ListMaps returns the names of all registered fwstate-map objects,
 // with each map's kind alongside its name.
 func (m *FWStateMapService) ListMaps(
 	ctx context.Context,
-	req *fwstatemappb.ListMapsRequest,
-) (*fwstatemappb.ListMapsResponse, error) {
+	req *fwstatemapfb.ListMapsRequest,
+) (*xgrpc.FlatBuffer[fwstatemapfb.ListMapsResponse], error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	response := &fwstatemappb.ListMapsResponse{
+	response := fwstatemapfb.ListMapsResponseT{
 		Maps:  make([]string, 0, len(m.maps)),
-		Kinds: make(map[string]fwstatemappb.Kind, len(m.maps)),
+		Kinds: make([]fwstatemapfb.Kind, 0, len(m.maps)),
 	}
 	for name, fwMap := range m.maps {
 		response.Maps = append(response.Maps, name)
-		response.Kinds[name] = kindToProto(fwMap.Config().Kind())
+		response.Kinds = append(response.Kinds, wireKind(fwMap.Config().Kind()))
 	}
-	return response, nil
+	builder := flatbuffers.NewBuilder(64 + 32*len(m.maps))
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatemapfb.ListMapsResponse](builder), nil
 }
 
 // GetMapStats returns statistics for the tables of a named fwstate-map.
 func (m *FWStateMapService) GetMapStats(
 	ctx context.Context,
-	req *fwstatemappb.GetMapStatsRequest,
-) (*fwstatemappb.GetMapStatsResponse, error) {
-	name := req.GetName()
+	req *fwstatemapfb.GetMapStatsRequest,
+) (*xgrpc.FlatBuffer[fwstatemapfb.GetMapStatsResponse], error) {
+	name := string(req.Name())
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -478,14 +483,16 @@ func (m *FWStateMapService) GetMapStats(
 	}
 
 	tables := fwMap.Config().TablesStats()
-	response := &fwstatemappb.GetMapStatsResponse{
-		Stats: MapStatsToProto(tables[0].Stats),
+	response := fwstatemapfb.GetMapStatsResponseT{
+		Stats: wireStats(tables[0].Stats),
 	}
 	// The second table is a nat64 map's wan one.
 	if len(tables) == 2 {
-		response.WanStats = MapStatsToProto(tables[1].Stats)
+		response.WanStats = wireStats(tables[1].Stats)
 	}
-	return response, nil
+	builder := flatbuffers.NewBuilder(256)
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatemapfb.GetMapStatsResponse](builder), nil
 }
 
 // InsertLayer inserts a new layer into every table chain of a named
@@ -499,11 +506,11 @@ func (m *FWStateMapService) GetMapStats(
 // unlinked layers. mu stays held across both.
 func (m *FWStateMapService) InsertLayer(
 	ctx context.Context,
-	req *fwstatemappb.InsertLayerRequest,
-) (*fwstatemappb.InsertLayerResponse, error) {
-	name := req.GetName()
+	req *fwstatemapfb.InsertLayerRequest,
+) (*xgrpc.FlatBuffer[fwstatemapfb.InsertLayerResponse], error) {
+	name := string(req.Name())
 	workerCount, err := ResolveCreateWorkerCount(
-		req.GetWorkerCount(), m.dpWorkerCountOf(),
+		req.WorkerCount(), m.dpWorkerCountOf(),
 	)
 	if err != nil {
 		return nil, err
@@ -520,8 +527,8 @@ func (m *FWStateMapService) InsertLayer(
 	}
 
 	if err := fwMap.Config().InsertLayer(
-		req.GetIndexSize(),
-		req.GetExtraBucketCount(),
+		req.IndexSize(),
+		req.ExtraBucketCount(),
 		workerCount,
 	); err != nil {
 		m.log.Error("failed to insert fwstate-map layer",
@@ -538,7 +545,9 @@ func (m *FWStateMapService) InsertLayer(
 	}
 
 	m.log.Info("successfully inserted fwstate-map layer", zap.String("map", name))
-	return &fwstatemappb.InsertLayerResponse{}, nil
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&fwstatemapfb.InsertLayerResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatemapfb.InsertLayerResponse](builder), nil
 }
 
 // ListEntries reads one cursor batch of entries from a named
@@ -550,12 +559,12 @@ func (m *FWStateMapService) InsertLayer(
 // sessions, not firewall state.
 func (m *FWStateMapService) ListEntries(
 	ctx context.Context,
-	req *fwstatemappb.ListEntriesRequest,
-) (*fwstatemappb.ListEntriesResponse, error) {
-	mapName := req.GetMapName()
-	count := ClampBatchSize(req.GetBatchSize())
-	backward := req.GetDirection() == fwstatemappb.Direction_BACKWARD
-	index := req.GetIndex()
+	req *fwstatemapfb.ListEntriesRequest,
+) (*xgrpc.FlatBuffer[fwstatemapfb.ListEntriesResponse], error) {
+	mapName := string(req.MapName())
+	count := ClampBatchSize(req.BatchSize())
+	backward := req.Direction() == fwstatemapfb.DirectionBACKWARD
+	index := req.Index()
 	if backward && index == 0 {
 		index = math.MaxInt64
 	}
@@ -565,17 +574,7 @@ func (m *FWStateMapService) ListEntries(
 		return nil, err
 	}
 
-	pbEntries := make([]*fwstatemappb.FwStateEntry, 0, len(batch.Entries))
-	for idx := range batch.Entries {
-		pbEntries = append(pbEntries, fromCursorEntry(batch.Entries[idx]))
-	}
-
-	return &fwstatemappb.ListEntriesResponse{
-		Entries:    pbEntries,
-		HasMore:    batch.HasMore,
-		Index:      batch.NewIndex,
-		Generation: batch.Generation,
-	}, nil
+	return encodeEntries(batch), nil
 }
 
 // entriesBatch is one cursor batch as a listing read it.
@@ -593,7 +592,7 @@ type entriesBatch struct {
 // A missing map, a kind the cursor does not read, an instance without a
 // clock and a failed read come back as status errors.
 func (m *FWStateMapService) readEntries(
-	req *fwstatemappb.ListEntriesRequest,
+	req *fwstatemapfb.ListEntriesRequest,
 	mapName string,
 	count uint32,
 	backward bool,
@@ -638,14 +637,14 @@ func (m *FWStateMapService) readEntries(
 
 	if backward {
 		batch.Entries, batch.NewIndex, batch.HasMore, err = mapCfg.ReadBackward(
-			req.GetLayerIndex(),
-			index, req.GetIncludeExpired(),
+			req.LayerIndex(),
+			index, req.IncludeExpired(),
 			now, count,
 		)
 	} else {
 		batch.Entries, batch.NewIndex, batch.HasMore, err = mapCfg.ReadForward(
-			req.GetLayerIndex(),
-			index, req.GetIncludeExpired(),
+			req.LayerIndex(),
+			index, req.IncludeExpired(),
 			now, count,
 		)
 	}
@@ -653,8 +652,8 @@ func (m *FWStateMapService) readEntries(
 	if err == nil && backward && batch.NewIndex == 0 {
 		var tail []fwstatemapshm.CursorEntry
 		tail, batch.NewIndex, batch.HasMore, err = mapCfg.ReadBackward(
-			req.GetLayerIndex(),
-			0, req.GetIncludeExpired(),
+			req.LayerIndex(),
+			0, req.IncludeExpired(),
 			now, 1,
 		)
 		batch.Entries = append(batch.Entries, tail...)
@@ -851,11 +850,11 @@ func ValidateWorkerCount(workerCount uint32) error {
 	if workerCount == 0 {
 		return status.Error(codes.InvalidArgument, "worker_count must be greater than zero")
 	}
-	if workerCount > fwstatemappb.MaxWorkerCount {
+	if workerCount > fwstatemapfb.MaxWorkerCount {
 		return status.Errorf(
 			codes.InvalidArgument,
 			"worker_count %d exceeds maximum %d",
-			workerCount, fwstatemappb.MaxWorkerCount,
+			workerCount, fwstatemapfb.MaxWorkerCount,
 		)
 	}
 	return nil
@@ -901,15 +900,10 @@ func ResolveCreateWorkerCount(
 	return uint16(workerCount), nil
 }
 
-// MapStatsToProto converts one table's stats into the proto form.
-//
-// The values here describe the active head layer only (one layer is
-// walked for them; only the layer count spans the chain), so the note
-// says so — they must not be presented as map totals after a rotation.
-// The count of layers parked awaiting a release belongs to neither, and
-// is carried through unchanged.
-func MapStatsToProto(stats mapStats) *fwstatemappb.MapStats {
-	return &fwstatemappb.MapStats{
+// A rotation leaves older layers in the chain, but only the head layer
+// contributes to the entry counts and memory use.
+func wireStats(stats fwstatemapshm.Stats) *fwstatemapfb.MapStatsT {
+	return &fwstatemapfb.MapStatsT{
 		IndexSize:        stats.IndexSize,
 		ExtraBucketCount: stats.ExtraBucketCount,
 		MaxChainLength:   stats.MaxChainLength,
@@ -922,27 +916,25 @@ func MapStatsToProto(stats mapStats) *fwstatemappb.MapStats {
 	}
 }
 
-// kindFromProto converts a validated proto Kind to the map's kind.
-func kindFromProto(kind fwstatemappb.Kind) fwstatemapshm.Kind {
+func mapKind(kind fwstatemapfb.Kind) fwstatemapshm.Kind {
 	switch kind {
-	case fwstatemappb.Kind_V6:
+	case fwstatemapfb.KindV6:
 		return fwstatemapshm.KindV6
-	case fwstatemappb.Kind_NAT64:
+	case fwstatemapfb.KindNAT64:
 		return fwstatemapshm.KindNAT64
 	default:
 		return fwstatemapshm.KindV4
 	}
 }
 
-// kindToProto converts a map's kind to its wire form.
-func kindToProto(kind fwstatemapshm.Kind) fwstatemappb.Kind {
+func wireKind(kind fwstatemapshm.Kind) fwstatemapfb.Kind {
 	switch kind {
 	case fwstatemapshm.KindV6:
-		return fwstatemappb.Kind_V6
+		return fwstatemapfb.KindV6
 	case fwstatemapshm.KindNAT64:
-		return fwstatemappb.Kind_NAT64
+		return fwstatemapfb.KindNAT64
 	default:
-		return fwstatemappb.Kind_V4
+		return fwstatemapfb.KindV4
 	}
 }
 
