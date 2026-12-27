@@ -433,6 +433,23 @@ recreates its named table after a restart and retries the full observation.
 An empty observation clears only that table. Keep the previous binaries
 and configurations together for rollback.
 
+## Upgrading BIRD adapter clients
+
+Upgrade the [BIRD adapter](../operators/bird-adapter/cmd/yanet-bird-adapter/README.md)
+server and all its clients together. Replace
+`operators.bird_adapter.adapterpb.v1.AdapterService` with
+`operators.bird_adapter.adapterfb.v1.AdapterService` in clients and access
+policies. Send [`SetupConfig` and `ListSessions`](../operators/bird-adapter/adapterfb/v1/bird_import.fbs)
+to the adapter's `listen_addr` with `application/grpc+flatbuffers`. Omit the
+obsolete MPLS source addresses. The route operator supplies them. The BIRD
+export protocol and the protobuf `FeedRIB` stream are unchanged.
+
+Keep the startup YAML and any runtime overrides. Reapply overrides with
+`yanet-bird-adapter client` and check the active sockets and connection with
+`yanet-bird-adapter list-sessions --server-config <path>`. During replacement,
+the pending session lists the previous holder until it stops. For rollback,
+restore the previous server and clients together and reapply the same imports.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -469,6 +486,7 @@ rm -f modules/route/controlplane/routepb/v1/route.pb.go modules/route/controlpla
 rm -f objects/ring/controlplane/ringpb/v1/ring.pb.go objects/ring/controlplane/ringpb/v1/ring_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 rm -f operators/route/operatorpb/v1/neighbour.pb.go operators/route/operatorpb/v1/neighbour_grpc.pb.go
+rm -f operators/bird-adapter/adapterpb/v1/bird_import.pb.go operators/bird-adapter/adapterpb/v1/bird_import_grpc.pb.go
 make proto-go flatbuffers-go
 ```
 

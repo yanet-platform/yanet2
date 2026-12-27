@@ -8,7 +8,8 @@ import (
 	"github.com/cenkalti/backoff/v5"
 	"go.uber.org/zap"
 
-	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	adapterfb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterfb/v1"
 )
 
 // importState is the step of its lifecycle an import has reached.
@@ -67,7 +68,6 @@ type lifecycleImport struct {
 	// prepared import waiting for this one to exit.
 	Predecessor *lifecycleImport
 	Successor   *lifecycleImport
-	Log         *zap.Logger
 }
 
 // Holding returns the import that holds the name while this one waits to
@@ -93,9 +93,7 @@ type setupRequest struct {
 }
 
 // listRequest asks the control loop for the listed sessions.
-type listRequest struct {
-	Reply chan []*adapterpb.SessionInfo
-}
+type listRequest chan *xgrpc.FlatBuffer[adapterfb.ListSessionsResponse]
 
 // importEventKind names the task an event reports the end of.
 type importEventKind int
@@ -129,12 +127,13 @@ type importEvent struct {
 func (m *AdapterService) run() {
 	defer close(m.stopped)
 
+	var sessions adapterfb.SessionListBuilder
 	for !m.closing || len(m.live) > 0 {
 		select {
 		case request := <-m.setups:
 			m.onSetup(request)
-		case request := <-m.lists:
-			request.Reply <- m.sessions()
+		case reply := <-m.lists:
+			reply <- m.sessions(&sessions)
 		case <-m.closes:
 			m.onClose()
 		case event := <-m.events:
@@ -207,16 +206,17 @@ func (m *AdapterService) onClose() {
 
 // sessions returns the newest import of every name, each with the import
 // that still holds the name while it waits.
-func (m *AdapterService) sessions() []*adapterpb.SessionInfo {
-	sessions := make([]*adapterpb.SessionInfo, 0, len(m.imports))
-	for name, imp := range m.imports {
-		session := imp.Holder.ToSessionInfo(name)
+func (m *AdapterService) sessions(builder *adapterfb.SessionListBuilder) *xgrpc.FlatBuffer[adapterfb.ListSessionsResponse] {
+	builder.Start(len(m.imports))
+	for _, imp := range m.imports {
+		session := imp.Holder.SessionInfo()
 		if holding := imp.Holding(); holding != nil {
-			session.Replacing = holding.Holder.ToSessionInfo(name)
+			previous := holding.Holder.SessionInfo()
+			session.Replacing = &previous
 		}
-		sessions = append(sessions, session)
+		builder.Add(&session)
 	}
-	return sessions
+	return builder.Finish()
 }
 
 // onEvent passes the end of a task to the import it belongs to.
@@ -254,7 +254,6 @@ func (m *AdapterService) startPrepare(request setupRequest) {
 		Ctx:    ctx,
 		Cancel: cancel,
 		Setup:  request.Reply,
-		Log:    m.log.With(zap.String("config", request.Params.Name)),
 	}
 	m.live[imp.Gen] = imp
 
@@ -315,7 +314,7 @@ func (m *AdapterService) start(imp *lifecycleImport, replaced bool) {
 	m.replyReady(imp, replaced)
 
 	if imp.Attempt == nil {
-		imp.Log.Info("bird import is disabled, no sockets configured")
+		imp.Holder.Log.Info("bird import is disabled, no sockets configured")
 		m.release(imp)
 		return
 	}
@@ -331,12 +330,12 @@ func (m *AdapterService) runAttempt(imp *lifecycleImport) {
 	imp.State = importRunning
 	imp.StartedAt = time.Now()
 
-	gen, ctx, holder, attempt, log := imp.Gen, imp.Ctx, imp.Holder, imp.Attempt, imp.Log
+	gen, ctx, holder, attempt := imp.Gen, imp.Ctx, imp.Holder, imp.Attempt
 	imp.Attempt = nil
 	go func() {
 		err := holder.RunAttempt(attempt)
 		if ctx.Err() != nil {
-			log.Info("stopped BIRD import")
+			holder.Log.Info("stopped BIRD import")
 		}
 		m.events <- importEvent{Gen: gen, Kind: eventAttemptEnded, Err: err}
 	}()
@@ -354,11 +353,11 @@ func (m *AdapterService) onAttemptEnded(imp *lifecycleImport, err error) {
 	// of the same RIB has taken the session over, so that ending never
 	// counts as a healthy run.
 	if errors.Is(err, errFeedRIBClosedByServer) {
-		imp.Log.Warn("route operator closed the BIRD import stream, another writer of the same RIB likely superseded it",
+		imp.Holder.Log.Warn("route operator closed the BIRD import stream, another writer of the same RIB likely superseded it",
 			zap.Error(err),
 		)
 	} else {
-		imp.Log.Warn("bird import attempt ended, restarting",
+		imp.Holder.Log.Warn("bird import attempt ended, restarting",
 			zap.Error(err),
 		)
 		if time.Since(imp.StartedAt) >= importHealthyUptime {
@@ -412,7 +411,7 @@ func (m *AdapterService) onReopened(imp *lifecycleImport, event importEvent) {
 		// context derives from.
 		m.release(imp)
 	case event.Err != nil:
-		imp.Log.Warn("failed to open the BIRD import stream",
+		imp.Holder.Log.Warn("failed to open the BIRD import stream",
 			zap.Error(event.Err),
 		)
 		m.waitRetry(imp)
@@ -475,9 +474,7 @@ func (m *AdapterService) onReleased(imp *lifecycleImport) {
 // replyReady answers the setup of imp once nothing it replaces runs.
 func (m *AdapterService) replyReady(imp *lifecycleImport, replaced bool) {
 	if replaced && imp.Setup != nil {
-		m.log.Info("replaced existing BIRD import",
-			zap.String("config", imp.Name),
-		)
+		imp.Holder.Log.Info("replaced existing BIRD import")
 	}
 	m.reply(imp, nil)
 }

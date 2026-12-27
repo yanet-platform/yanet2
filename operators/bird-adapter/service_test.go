@@ -27,46 +27,23 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	birdadapter "github.com/yanet-platform/yanet2/operators/bird-adapter"
-	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
+	adapterfb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterfb/v1"
 	routepb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
-// Test_AdapterService_SetupConfig_Codes verifies that SetupConfig reports an
-// unreachable route operator as Unavailable, and that the deprecated MPLS
-// source addresses, even an IPv4-mapped v6 one, no longer fail a setup.
-func Test_AdapterService_SetupConfig_Codes(t *testing.T) {
-	mappedV6 := commonpb.NewIPv6Address(netip.MustParseAddr("::ffff:192.0.2.1").As16())
+// Test_AdapterService_SetupConfig_UnreachableOperator verifies that a client
+// can retry setup when the route operator is unavailable.
+func Test_AdapterService_SetupConfig_UnreachableOperator(t *testing.T) {
+	endpoint := "unix://" + filepath.Join(t.TempDir(), "route-operator.sock")
+	service := birdadapter.NewAdapterService(endpoint)
+	t.Cleanup(func() { require.NoError(t, service.Close(context.WithoutCancel(t.Context()))) })
 
-	cases := []struct {
-		name     string
-		sourceV6 *commonpb.IPv6Address
-	}{
-		{
-			name: "unreachable route operator",
-		},
-		{
-			name:     "deprecated IPv4-mapped v6 source is ignored",
-			sourceV6: mappedV6,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			endpoint := "unix://" + filepath.Join(t.TempDir(), "route-operator.sock")
-			svc := birdadapter.NewAdapterService(endpoint)
-
-			_, err := svc.SetupConfig(t.Context(), &adapterpb.SetupConfigRequest{
-				Name:     "bird0",
-				Config:   &adapterpb.ImportConfig{Sockets: []string{filepath.Join(t.TempDir(), "bird.sock")}},
-				SourceV6: tc.sourceV6,
-			})
-			require.Equal(t, codes.Unavailable, status.Code(err))
-		})
-	}
+	_, err := service.SetupConfig(t.Context(), newImportRequest(t, "bird.sock"))
+	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
 // Test_AdapterService_SetupConfig_DialOptionsKeepCredentials verifies that
@@ -119,9 +96,11 @@ func Test_AdapterService_Batching(t *testing.T) {
 		})
 		receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.FeedRIBRequest, 4)}
 		serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
-		request := newImportRequest(t, "bird.sock")
-		request.Config.DumpThreshold = 3
-		startMemoryImport(t, network, request)
+		request := adapterfb.NewSetupConfigRequest("bird0", &adapterfb.ImportConfigT{
+			Sockets:       []string{"bird.sock"},
+			DumpThreshold: 3,
+		})
+		startMemoryImport(t, network, fbtest.Receive(request))
 		updates := receiveEvent(t, receiver.Committed)
 		require.Len(t, updates, 2)
 		require.Len(t, updates[0].GetUpdates(), 3)
@@ -152,9 +131,11 @@ func Test_AdapterService_Batching_SplitsLargeBatch(t *testing.T) {
 		})
 		receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.FeedRIBRequest, 4)}
 		serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
-		request := newImportRequest(t, "bird.sock")
-		request.Config.DumpThreshold = routes
-		startMemoryImport(t, network, request)
+		request := adapterfb.NewSetupConfigRequest("bird0", &adapterfb.ImportConfigT{
+			Sockets:       []string{"bird.sock"},
+			DumpThreshold: routes,
+		})
+		startMemoryImport(t, network, fbtest.Receive(request))
 
 		updates := receiveEvent(t, receiver.Committed)
 		received := 0
@@ -613,21 +594,17 @@ func Test_AdapterService_SetupConfig_FailedReplacementKeepsImport(t *testing.T) 
 		serveRouteService(t, gated, recorder)
 		service := startMemoryImport(t, network, newImportRequest(t, "bird.sock"))
 		require.Equal(t, 0, receiveOpened(t, commits))
-		before, err := service.ListSessions(t.Context(), &adapterpb.ListSessionsRequest{})
-		require.NoError(t, err)
+		before := onlySession(t, service)
 
 		gated.Refuse.Store(true)
-		_, err = service.SetupConfig(t.Context(), newImportRequest(t, "bird.sock"))
+		_, err := service.SetupConfig(t.Context(), newImportRequest(t, "bird.sock"))
 		require.Equal(t, codes.Unavailable, status.Code(err))
 
 		synctest.Wait()
 		streams := recorder.Streams()
 		require.Len(t, streams, 1)
 		require.NoError(t, streams[0].Err(), "the failed replacement ended the running stream")
-		after, err := service.ListSessions(t.Context(), &adapterpb.ListSessionsRequest{})
-		require.NoError(t, err)
-		require.Len(t, after.GetSessions(), 1)
-		require.Equal(t, before.GetSessions()[0].GetCreatedAt(), after.GetSessions()[0].GetCreatedAt())
+		require.Equal(t, before, onlySession(t, service))
 	})
 }
 
@@ -720,13 +697,7 @@ func Test_AdapterService_SetupConfig_NoSocketsStartsNoStream(t *testing.T) {
 		service := startMemoryImport(t, network, newImportRequest(t))
 
 		synctest.Wait()
-		sessions, err := service.ListSessions(t.Context(), &adapterpb.ListSessionsRequest{})
-		require.NoError(t, err)
-		require.Len(t, sessions.GetSessions(), 1)
-		require.Equal(t,
-			adapterpb.ConnectionState_CONNECTION_STATE_SHUTDOWN,
-			sessions.GetSessions()[0].GetConnectionState(),
-		)
+		require.Equal(t, adapterfb.ConnectionStateSHUTDOWN, onlySession(t, service).ConnectionState)
 		require.Empty(t, recorder.Streams())
 	})
 }
@@ -796,9 +767,12 @@ func assertIdleHeartbeats(t *testing.T, dumpTimeout time.Duration, interval time
 		}
 	}}
 	serveRouteService(t, network.Listen(memoryRouteOperator), recorder)
-	request := newImportRequest(t, "bird.sock")
-	request.Config.DumpTimeout = int64(dumpTimeout)
-	startMemoryImport(t, network, request)
+	request := adapterfb.NewSetupConfigRequest("bird0", &adapterfb.ImportConfigT{
+		Sockets:       []string{"bird.sock"},
+		DumpTimeout:   int64(dumpTimeout),
+		DumpThreshold: 1,
+	})
+	startMemoryImport(t, network, fbtest.Receive(request))
 
 	start := receiveEvent(t, committed)
 	for idx := range 3 {
@@ -838,9 +812,12 @@ func Test_AdapterService_FailedHeartbeatReplaysOnNewStream(t *testing.T) {
 			}
 		}}
 		serveRouteService(t, network.Listen(memoryRouteOperator), recorder)
-		request := newImportRequest(t, "bird.sock")
-		request.Config.DumpTimeout = int64(20 * time.Millisecond)
-		startMemoryImport(t, network, request)
+		request := adapterfb.NewSetupConfigRequest("bird0", &adapterfb.ImportConfigT{
+			Sockets:       []string{"bird.sock"},
+			DumpTimeout:   int64(20 * time.Millisecond),
+			DumpThreshold: 1,
+		})
+		startMemoryImport(t, network, fbtest.Receive(request))
 
 		replayed := receiveEvent(t, commits)
 		require.Len(t, replayed, 2)
@@ -1054,15 +1031,24 @@ func Test_AdapterService_Close_DuringPendingReplacement(t *testing.T) {
 	})
 }
 
+// onlySession returns the single import visible through the adapter API.
+func onlySession(t *testing.T, service *birdadapter.AdapterService) *adapterfb.SessionInfoT {
+	t.Helper()
+	response, err := service.ListSessions(t.Context(), fbtest.Receive(adapterfb.NewListSessionsRequest()))
+	require.NoError(t, err)
+	sessions := fbtest.Receive(response).UnPack().Sessions
+	require.Len(t, sessions, 1)
+	return sessions[0]
+}
+
 // requireImportSockets waits until every goroutine of the bubble blocks and
 // requires the only import of the service to read socket then.
-func requireImportSockets(t *testing.T, service *birdadapter.AdapterService, socket string) {
+func requireImportSockets(t *testing.T, service *birdadapter.AdapterService, socket string) *adapterfb.SessionInfoT {
 	t.Helper()
 	synctest.Wait()
-	sessions, err := service.ListSessions(t.Context(), &adapterpb.ListSessionsRequest{})
-	require.NoError(t, err)
-	require.Len(t, sessions.GetSessions(), 1)
-	require.Equal(t, []string{socket}, sessions.GetSessions()[0].GetSockets())
+	session := onlySession(t, service)
+	require.Equal(t, []string{socket}, session.Sockets)
+	return session
 }
 
 // blockingLogCore discards every log entry except the first one with
@@ -1184,15 +1170,12 @@ func fixedFlowControlWindows() []grpc.ServerOption {
 
 // newImportRequest returns the setup request of the import bird0 reading
 // sockets and dumping every route as soon as it arrives.
-func newImportRequest(t *testing.T, sockets ...string) *adapterpb.SetupConfigRequest {
+func newImportRequest(t *testing.T, sockets ...string) *adapterfb.SetupConfigRequest {
 	t.Helper()
-	return &adapterpb.SetupConfigRequest{
-		Name: "bird0",
-		Config: &adapterpb.ImportConfig{
-			Sockets:       sockets,
-			DumpThreshold: 1,
-		},
-	}
+	return fbtest.Receive(adapterfb.NewSetupConfigRequest("bird0", &adapterfb.ImportConfigT{
+		Sockets:       sockets,
+		DumpThreshold: 1,
+	}))
 }
 
 // receiveOpened waits five seconds for the ordinal of the next stream a
@@ -1312,7 +1295,7 @@ func newMemoryService(
 func startMemoryImport(
 	t *testing.T,
 	network *memnet.Network,
-	request *adapterpb.SetupConfigRequest,
+	request *adapterfb.SetupConfigRequest,
 	options ...birdadapter.AdapterServiceOption,
 ) *birdadapter.AdapterService {
 	t.Helper()
@@ -1424,10 +1407,12 @@ func Test_AdapterService_SetupConfig_OtherNameNotDelayed(t *testing.T) {
 		receiveEvent(t, stalling.Parked)
 		stalling.Stall.Store(false)
 
-		other := newImportRequest(t, "bird.sock")
-		other.Name = "bird1"
+		other := adapterfb.NewSetupConfigRequest("bird1", &adapterfb.ImportConfigT{
+			Sockets:       []string{"bird.sock"},
+			DumpThreshold: 1,
+		})
 		started := time.Now()
-		_, err := service.SetupConfig(t.Context(), other)
+		_, err := service.SetupConfig(t.Context(), fbtest.Receive(other))
 		require.NoError(t, err)
 		require.Zero(t, time.Since(started), "the setup of another name waited for the stuck one")
 		require.Error(t, stuck.Wait())
@@ -1458,6 +1443,8 @@ func Test_AdapterService_ListSessions_ShowsPendingReplacement(t *testing.T) {
 			birdadapter.WithAdapterServiceLog(zap.New(holdExit)),
 		)
 		t.Cleanup(holdExit.Unblock)
+		holder := requireImportSockets(t, service, "first.sock")
+		require.Equal(t, adapterfb.ConnectionStateREADY, holder.ConnectionState)
 
 		var setups errgroup.Group
 		setups.Go(func() error {
@@ -1465,36 +1452,18 @@ func Test_AdapterService_ListSessions_ShowsPendingReplacement(t *testing.T) {
 			return err
 		})
 		receiveEvent(t, holdExit.Blocked)
-		requirePendingReplacement(t, service, "second.sock", "first.sock")
+		require.Equal(t, holder, requireImportSockets(t, service, "second.sock").Replacing)
 
 		setups.Go(func() error {
 			_, err := service.SetupConfig(t.Context(), newImportRequest(t, "third.sock"))
 			return err
 		})
-		requirePendingReplacement(t, service, "third.sock", "first.sock")
+		require.Equal(t, holder, requireImportSockets(t, service, "third.sock").Replacing)
 
 		holdExit.Unblock()
 		require.NoError(t, setups.Wait())
-		requirePendingReplacement(t, service, "third.sock", "")
+		require.Nil(t, requireImportSockets(t, service, "third.sock").Replacing)
 	})
-}
-
-// requirePendingReplacement waits until every goroutine of the bubble blocks
-// and requires the only listed import to read socket and to replace the one
-// reading holding, or nothing when holding is empty.
-func requirePendingReplacement(t *testing.T, service *birdadapter.AdapterService, socket string, holding string) {
-	t.Helper()
-	requireImportSockets(t, service, socket)
-	sessions, err := service.ListSessions(t.Context(), &adapterpb.ListSessionsRequest{})
-	require.NoError(t, err)
-	replacing := sessions.GetSessions()[0].GetReplacing()
-	if holding == "" {
-		require.Nil(t, replacing)
-		return
-	}
-	require.NotNil(t, replacing, "the pending replacement is listed without the import holding the name")
-	require.Equal(t, []string{holding}, replacing.GetSockets())
-	require.Nil(t, replacing.GetReplacing())
 }
 
 // stallingListener hands out connections, except that while Stall is set it

@@ -16,21 +16,21 @@ lint:
     - RPC_REQUEST_RESPONSE_UNIQUE
     - SERVICE_SUFFIX
   ignore_only:
-    PACKAGE_DIRECTORY_MATCH:
-      - operators/bird-adapter
     ENUM_VALUE_UPPER_SNAKE_CASE:
       - common/filterpb
 breaking:
   use:
     - PACKAGE
   ignore_only:
-    # Remove these exceptions once the neighbour migration reaches the base.
+    # Remove these exceptions once the BIRD adapter migration reaches the base.
+    PACKAGE_NO_DELETE:
+      - operators/bird-adapter/adapterpb/v1/bird_import.proto
     PACKAGE_ENUM_NO_DELETE:
-      - operators/route/operatorpb/v1/neighbour.proto
+      - operators/bird-adapter/adapterpb/v1/bird_import.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - operators/route/operatorpb/v1/neighbour.proto
+      - operators/bird-adapter/adapterpb/v1/bird_import.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - operators/route/operatorpb/v1/neighbour.proto
+      - operators/bird-adapter/adapterpb/v1/bird_import.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto
     RPC_SAME_REQUEST_TYPE:

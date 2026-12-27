@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"golang.org/x/sync/errgroup"
@@ -24,7 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
+	adapterfb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterfb/v1"
 	"github.com/yanet-platform/yanet2/operators/bird-adapter/internal/bird"
 	"github.com/yanet-platform/yanet2/operators/bird-adapter/internal/rib"
 	routepb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
@@ -88,7 +89,7 @@ func (m *levelFilterCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *za
 // One control loop owns every import; the calls reach it by request and
 // reply, so none of them waits on a lock.
 type AdapterService struct {
-	adapterpb.UnimplementedAdapterServiceServer
+	adapterfb.UnimplementedAdapterServiceServer
 
 	// setups, lists and closes carry the calls to the control loop, and
 	// events the reports of its tasks.
@@ -112,10 +113,7 @@ type AdapterService struct {
 	closing bool
 	lastGen uint64
 
-	routeOperatorEndpoint    string                           // gRPC endpoint of the route operator's RouteService for RIB updates
-	routeOperatorCredentials credentials.TransportCredentials // Transport credentials for that endpoint
-	// routeOperatorDialOptions follow the adapter's own options for that
-	// endpoint, so they override them, and precede the credentials.
+	routeOperatorEndpoint    string
 	routeOperatorDialOptions []grpc.DialOption
 	// birdDialer connects to the BIRD export sockets in place of the Unix
 	// socket dialer when set.
@@ -138,6 +136,33 @@ func newAdapterServiceOptions() *adapterServiceOptions {
 		RouteOperatorCredentials: insecure.NewCredentials(),
 		Log:                      zap.NewNop(),
 	}
+}
+
+func (m *adapterServiceOptions) DialOptions() []grpc.DialOption {
+	// gRPC jitters the reconnect delay after capping it, so the cap leaves
+	// room for the jitter.
+	reconnect := grpcbackoff.DefaultConfig
+	reconnect.MaxDelay = time.Duration(float64(importRetryMaxDelay) / (1 + reconnect.Jitter))
+	dialOptions := []grpc.DialOption{
+		grpc.WithDefaultCallOptions(grpc.UseCompressor(xgrpc.ZstdName)),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           reconnect,
+			MinConnectTimeout: routeOperatorMinConnectTimeout,
+		}),
+		// Pings and the TCP user timeout find a dead connection to the
+		// gateway; the heartbeats of a quiet import feed the latter.
+		//
+		// They cover only the hop to the gateway and only while a stream is
+		// open, so they shorten the detection of some failures but guarantee
+		// no recovery: the import restarts its attempts on its own.
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                routeOperatorKeepaliveTime,
+			Timeout:             routeOperatorKeepaliveTimeout,
+			PermitWithoutStream: false,
+		}),
+	}
+	dialOptions = append(dialOptions, m.RouteOperatorDialOptions...)
+	return append(dialOptions, grpc.WithTransportCredentials(m.RouteOperatorCredentials))
 }
 
 // WithAdapterServiceLog sets the logger for the adapter service.
@@ -197,8 +222,7 @@ func NewAdapterService(
 		live:                     map[uint64]*lifecycleImport{},
 		queue:                    map[string][]setupRequest{},
 		routeOperatorEndpoint:    routeOperatorEndpoint,
-		routeOperatorCredentials: opts.RouteOperatorCredentials,
-		routeOperatorDialOptions: opts.RouteOperatorDialOptions,
+		routeOperatorDialOptions: opts.DialOptions(),
 		birdDialer:               opts.BIRDDialer,
 		log:                      opts.Log,
 	}
@@ -235,33 +259,36 @@ func (m *AdapterService) Close(ctx context.Context) error {
 // It fails with Unavailable once the service has closed.
 func (m *AdapterService) ListSessions(
 	ctx context.Context,
-	req *adapterpb.ListSessionsRequest,
-) (*adapterpb.ListSessionsResponse, error) {
-	request := listRequest{Reply: make(chan []*adapterpb.SessionInfo, 1)}
+	req *adapterfb.ListSessionsRequest,
+) (*xgrpc.FlatBuffer[adapterfb.ListSessionsResponse], error) {
+	reply := make(listRequest, 1)
 	select {
-	case m.lists <- request:
+	case m.lists <- reply:
 	case <-m.stopped:
 		return nil, status.Error(codes.Unavailable, errServiceClosed.Error())
 	case <-ctx.Done():
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
 
-	return &adapterpb.ListSessionsResponse{
-		Sessions: <-request.Reply,
-	}, nil
+	return <-reply, nil
 }
+
+var setupConfigResponse = func() *xgrpc.FlatBuffer[adapterfb.SetupConfigResponse] {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&adapterfb.SetupConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[adapterfb.SetupConfigResponse](builder)
+}()
 
 func (m *AdapterService) SetupConfig(
 	ctx context.Context,
-	req *adapterpb.SetupConfigRequest,
-) (*adapterpb.SetupConfigResponse, error) {
-	cfg := bird.DefaultConfig()
-	req.GetConfig().ToConfig(cfg)
-
+	req *adapterfb.SetupConfigRequest,
+) (*xgrpc.FlatBuffer[adapterfb.SetupConfigResponse], error) {
+	var config adapterfb.ImportConfig
+	req.Config(&config)
 	params := ImportParams{
-		Name:     req.GetName(),
-		Config:   cfg,
-		LogLevel: req.GetConfig().GetLogLevel(),
+		Name:     string(req.Name()),
+		Config:   config.ToConfig(),
+		LogLevel: string(config.LogLevel()),
 	}
 	if err := m.setupImport(ctx, params); err != nil {
 		code := codes.Internal
@@ -277,7 +304,7 @@ func (m *AdapterService) SetupConfig(
 		return nil, status.Error(code, err.Error())
 	}
 
-	return &adapterpb.SetupConfigResponse{}, nil
+	return setupConfigResponse, nil
 }
 
 // ImportParams describes a single BIRD import to set up.
@@ -287,8 +314,8 @@ type ImportParams struct {
 	LogLevel string
 }
 
-// SetupImport configures and starts a BIRD import, bypassing SetupConfig's
-// protobuf decoding, and waits until the setup completes.
+// SetupImport starts a BIRD import from the startup configuration and
+// waits until setup completes.
 //
 // The import replaces the one of the same name only once it has its
 // connection and its first stream, so a failed setup leaves the running
@@ -333,11 +360,13 @@ func (m *AdapterService) setupImport(ctx context.Context, params ImportParams) e
 	}
 }
 
+var disabledRouteLog = zap.NewNop()
+
 // routeLog returns the logger for an import's routes, filtered by the
 // level the import asks for and silent when it asks for none.
 func (m *AdapterService) routeLog(params ImportParams) *zap.Logger {
 	if params.LogLevel == "" {
-		return zap.NewNop()
+		return disabledRouteLog
 	}
 
 	var level zapcore.Level
@@ -347,7 +376,7 @@ func (m *AdapterService) routeLog(params ImportParams) *zap.Logger {
 			zap.String("log_level", params.LogLevel),
 			zap.Error(err),
 		)
-		return zap.NewNop()
+		return disabledRouteLog
 	}
 
 	// Wrap the base core with the requested level filter.
@@ -367,42 +396,20 @@ func (m *AdapterService) prepareImport(
 	ctx context.Context,
 	params ImportParams,
 ) (*importHolder, *importAttempt, error) {
-	// gRPC jitters the reconnect delay after capping it, so the cap leaves
-	// room for the jitter.
-	reconnect := grpcbackoff.DefaultConfig
-	reconnect.MaxDelay = time.Duration(float64(importRetryMaxDelay) / (1 + reconnect.Jitter))
-	dialOptions := []grpc.DialOption{
-		grpc.WithDefaultCallOptions(grpc.UseCompressor(xgrpc.ZstdName)),
-		grpc.WithConnectParams(grpc.ConnectParams{
-			Backoff:           reconnect,
-			MinConnectTimeout: routeOperatorMinConnectTimeout,
-		}),
-		// Pings and the TCP user timeout find a dead connection to the
-		// gateway; the heartbeats of a quiet import feed the latter.
-		//
-		// They cover only the hop to the gateway and only while a stream is
-		// open, so they shorten the detection of some failures but guarantee
-		// no recovery: the import restarts its attempts on its own.
-		grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time:                routeOperatorKeepaliveTime,
-			Timeout:             routeOperatorKeepaliveTimeout,
-			PermitWithoutStream: false,
-		}),
-	}
-	dialOptions = append(dialOptions, m.routeOperatorDialOptions...)
-	dialOptions = append(dialOptions, grpc.WithTransportCredentials(m.routeOperatorCredentials))
-	conn, err := grpc.NewClient(m.routeOperatorEndpoint, dialOptions...)
+	conn, err := grpc.NewClient(m.routeOperatorEndpoint, m.routeOperatorDialOptions...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to connect to the route operator endpoint: %w", err)
 	}
 
-	holder := newImportHolder(
-		conn,
-		params,
-		withImportHolderRouteLog(m.routeLog(params)),
-		withImportHolderBIRDDialer(m.birdDialer),
-		withImportHolderLog(m.log.With(zap.String("config", params.Name))),
-	)
+	holder := &importHolder{
+		Name:       params.Name,
+		config:     params.Config,
+		createdAt:  time.Now(),
+		conn:       conn,
+		birdDialer: m.birdDialer,
+		routeLog:   m.routeLog(params),
+		Log:        m.log.With(zap.String("config", params.Name)),
+	}
 	attempt, err := holder.Open(ctx)
 	if err != nil {
 		return holder, nil, fmt.Errorf("failed to setup initial BIRD import stream: %w", err)
@@ -421,67 +428,8 @@ type importHolder struct {
 	conn      *grpc.ClientConn // gRPC connection to the route operator's RouteService
 	// birdDialer connects to the BIRD export sockets when set.
 	birdDialer bird.Dialer
-	// routeLog reports single routes at the level the import asks for, and
-	// log reports the import itself.
-	routeLog, log *zap.Logger
-}
-
-type importHolderOption func(*importHolderOptions)
-
-type importHolderOptions struct {
-	BIRDDialer    bird.Dialer
-	RouteLog, Log *zap.Logger
-}
-
-func newImportHolderOptions() *importHolderOptions {
-	return &importHolderOptions{
-		RouteLog: zap.NewNop(),
-		Log:      zap.NewNop(),
-	}
-}
-
-// withImportHolderRouteLog sets the logger for single routes.
-func withImportHolderRouteLog(log *zap.Logger) importHolderOption {
-	return func(o *importHolderOptions) {
-		o.RouteLog = log
-	}
-}
-
-// withImportHolderBIRDDialer sets the function that connects to the BIRD
-// export sockets, the reader's own dialer when nil.
-func withImportHolderBIRDDialer(dial bird.Dialer) importHolderOption {
-	return func(o *importHolderOptions) {
-		o.BIRDDialer = dial
-	}
-}
-
-// withImportHolderLog sets the logger for the import itself.
-func withImportHolderLog(log *zap.Logger) importHolderOption {
-	return func(o *importHolderOptions) {
-		o.Log = log
-	}
-}
-
-// newImportHolder builds an import that owns conn from now on.
-func newImportHolder(
-	conn *grpc.ClientConn,
-	params ImportParams,
-	options ...importHolderOption,
-) *importHolder {
-	opts := newImportHolderOptions()
-	for _, o := range options {
-		o(opts)
-	}
-
-	return &importHolder{
-		Name:       params.Name,
-		config:     params.Config,
-		createdAt:  time.Now(),
-		conn:       conn,
-		birdDialer: opts.BIRDDialer,
-		routeLog:   opts.RouteLog,
-		log:        opts.Log,
-	}
+	// Only the per-route log follows the level selected by this import.
+	routeLog, Log *zap.Logger
 }
 
 // Open opens the stream of the first attempt under ctx, sending nothing on
@@ -501,25 +449,24 @@ func (m *importHolder) Close() error {
 	return m.conn.Close()
 }
 
-// ToSessionInfo builds the public session summary for this import, keyed
-// by name.
-func (m *importHolder) ToSessionInfo(name string) *adapterpb.SessionInfo {
-	connState := adapterpb.ConnectionState_CONNECTION_STATE_UNKNOWN
+// SessionInfo captures the connection state at the time of the listing.
+func (m *importHolder) SessionInfo() adapterfb.SessionInfoT {
+	connState := adapterfb.ConnectionStateUNKNOWN
 	switch m.conn.GetState() {
 	case connectivity.Idle:
-		connState = adapterpb.ConnectionState_CONNECTION_STATE_IDLE
+		connState = adapterfb.ConnectionStateIDLE
 	case connectivity.Connecting:
-		connState = adapterpb.ConnectionState_CONNECTION_STATE_CONNECTING
+		connState = adapterfb.ConnectionStateCONNECTING
 	case connectivity.Ready:
-		connState = adapterpb.ConnectionState_CONNECTION_STATE_READY
+		connState = adapterfb.ConnectionStateREADY
 	case connectivity.TransientFailure:
-		connState = adapterpb.ConnectionState_CONNECTION_STATE_TRANSIENT_FAILURE
+		connState = adapterfb.ConnectionStateTRANSIENT_FAILURE
 	case connectivity.Shutdown:
-		connState = adapterpb.ConnectionState_CONNECTION_STATE_SHUTDOWN
+		connState = adapterfb.ConnectionStateSHUTDOWN
 	}
 
-	return &adapterpb.SessionInfo{
-		Name:            name,
+	return adapterfb.SessionInfoT{
+		Name:            m.Name,
 		Sockets:         m.config.Sockets,
 		CreatedAt:       m.createdAt.UnixNano(),
 		ConnectionState: connState,
@@ -585,7 +532,7 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 			return nil
 		}
 
-		m.log.Debug("processing BIRD routes",
+		m.Log.Debug("processing BIRD routes",
 			zap.Int("count", len(routes)),
 		)
 
