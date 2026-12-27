@@ -56,7 +56,7 @@ jobs:
 
   modernize:
     name: golangci-lint modernize
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     container: ghcr.io/yanet-platform/yanet2-ci@sha256:76666050878acd610e80b3f1357288db0968372277448532badbc973c24b2f0c
     defaults:
