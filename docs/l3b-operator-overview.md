@@ -57,7 +57,10 @@ publisher consume the same snapshot. They do not exchange files.
 A Service reference defaults to `slb/<service name>`. A missing policy
 in a complete rules snapshot installs protective deny. Invalid or incomplete
 input does not replace the previous policy. A policy write uses the Service
-incarnation, Service token and policy token. Confirm its revision, digest
+incarnation, Service token and policy token. The revision identifies input.
+A fresh conditional write can replace translated rules at the same revision.
+`ListServices` lists published Services even while workers are catching up.
+Confirm each policy's revision, digest
 and publication against the worker cohort with `BatchGetServicePolicies`.
 A receipt alone does not establish adoption. Policy diagnostics do not
 change a Monalive vote.

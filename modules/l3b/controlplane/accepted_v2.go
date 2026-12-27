@@ -199,7 +199,11 @@ func (m *ModulePublisher) listAccepted(ctx context.Context, kind pb.Kind, parent
 	}
 	release := sync.OnceFunc(m.release)
 	defer release()
-	generation, err := m.pin(ctx, false)
+	pin := m.pin
+	if kind == pb.KindService {
+		pin = m.pinPublished
+	}
+	generation, err := pin(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -644,12 +648,20 @@ func (m *ModulePublisher) publishService(ctx context.Context, generation *zone.G
 		return nil, status.Error(codes.Unavailable, "missing policy root")
 	}
 	record.PolicyRoot.Set(root)
-	var revision policyRevision
-	policyWrite := state.Policy != nil
-	if policyWrite {
-		revision, err = m.checkRevision(ctx, state.Policy)
+	revision := policyRevision{Ref: state.PolicyRef, Kind: pb.PolicyKindUnbound}
+	if policy := state.Policy; policy != nil {
+		revision.Digest, err = policy.Digest()
 		if err != nil {
-			return nil, err
+			return nil, publicationError(err)
+		}
+		revision.Revision = policy.Revision
+		switch {
+		case policy.Protective():
+			revision.Kind = pb.PolicyKindProtective
+		case pb.Value(policy.DenyAll):
+			revision.Kind = pb.PolicyKindDenyAll
+		default:
+			revision.Kind = pb.PolicyKindRules
 		}
 	}
 	if err = m.buildPolicy(record, key, state.Policy); err != nil {
@@ -659,13 +671,9 @@ func (m *ModulePublisher) publishService(ctx context.Context, generation *zone.G
 	candidate.Options = append(candidate.Options, cpconfig.WithInstall(func() {
 		root.CurrentPolicy.Store(record)
 	}))
-	candidate.KeepToken = policyWrite
+	candidate.KeepToken = state.Policy != nil
 	accepted, err := m.installRecord(generation, pb.KindService, name, incarnation, body, record, candidate)
 	if err == nil {
-		revision.Ref = state.PolicyRef
-		if !policyWrite {
-			revision.Kind = pb.PolicyKindUnbound
-		}
 		m.policies[&record.CpObject] = revision
 	}
 	return accepted, err
