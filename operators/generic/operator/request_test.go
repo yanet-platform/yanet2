@@ -15,6 +15,7 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	commonoperator "github.com/yanet-platform/yanet2/common/go/operator"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
@@ -149,22 +150,25 @@ nexthop_addrs: [192.0.2.1, "2001:db8::1"]
 // decoders ignore an unknown key without dropping its neighbouring fields.
 func Test_LoadRequest_NestedUnknownKeys(t *testing.T) {
 	path := writeModuleConfig(t, `
-table: local
-entries:
-  - next_hop: 192.0.2.1
-    future: true
-    priority: 17
+config:
+  name: local
+  destination_filter_rules:
+    - net4s: [192.0.2.0/24]
+      future: true
+      service: frontend
 `)
-	const method = operatorpb.NeighbourService_UpdateNeighbours_FullMethodName
-	module := protodesc.ToFileDescriptorProto((&operatorpb.UpdateNeighboursRequest{}).ProtoReflect().Descriptor().ParentFile())
+	const method = l3bpb.L3BService_UpdateModuleConfig_FullMethodName
+	module := protodesc.ToFileDescriptorProto((&l3bpb.UpdateModuleConfigRequest{}).ProtoReflect().Descriptor().ParentFile())
 	linked, err := operator.LoadRequest(method, path, nil)
 	require.NoError(t, err)
 	described, err := operator.LoadRequest(method, path, loadDescriptorSet(t, module))
 	require.NoError(t, err)
 
-	entries := linked.(*operatorpb.UpdateNeighboursRequest).GetEntries()
-	require.Len(t, entries, 1)
-	require.Equal(t, uint32(17), entries[0].GetPriority())
+	rules := linked.(*l3bpb.UpdateModuleConfigRequest).GetConfig().GetDestinationFilterRules()
+	require.Len(t, rules, 1)
+	require.Len(t, rules[0].GetNet4S(), 1)
+	require.Equal(t, "192.0.2.0/24", rules[0].GetNet4S()[0].AsLogValue())
+	require.Equal(t, "frontend", rules[0].GetService())
 	require.Equal(t, deterministic(t, linked), deterministic(t, described))
 }
 

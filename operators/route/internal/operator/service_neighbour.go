@@ -1,20 +1,40 @@
 package operator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/netip"
-	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
-	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
+	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
 )
 
 const defaultStaticTable = "static"
+
+// Every successful mutation of a given kind has the same empty reply.
+var (
+	tableCreated      = neighbourReply[operatorfb.CreateNeighbourTableResponse](&operatorfb.CreateNeighbourTableResponseT{})
+	tableUpdated      = neighbourReply[operatorfb.UpdateNeighbourTableResponse](&operatorfb.UpdateNeighbourTableResponseT{})
+	tableRemoved      = neighbourReply[operatorfb.RemoveNeighbourTableResponse](&operatorfb.RemoveNeighbourTableResponseT{})
+	neighboursUpdated = neighbourReply[operatorfb.UpdateNeighboursResponse](&operatorfb.UpdateNeighboursResponseT{})
+	neighboursRemoved = neighbourReply[operatorfb.RemoveNeighboursResponse](&operatorfb.RemoveNeighboursResponseT{})
+	neighboursSwapped = neighbourReply[operatorfb.SwapNeighboursResponse](&operatorfb.SwapNeighboursResponseT{})
+)
+
+func neighbourReply[Root any](message interface {
+	Pack(*flatbuffers.Builder) flatbuffers.UOffsetT
+}) *xgrpc.FlatBuffer[Root] {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish(message.Pack(builder))
+	return xgrpc.TakeFlatBuffer[Root](builder)
+}
 
 // NeighbourService implements the operator-owned NeighbourService
 // surface.
@@ -22,7 +42,7 @@ const defaultStaticTable = "static"
 // Mutations reach the reconcile loop through the neighbour table, which
 // wakes it only when the merged forwarding information changes.
 type NeighbourService struct {
-	operatorpb.UnimplementedNeighbourServiceServer
+	operatorfb.UnimplementedNeighbourServiceServer
 
 	neighTable *neigh.NeighTable
 	onSnapshot func()
@@ -54,81 +74,57 @@ func NewNeighbourService(neighTable *neigh.NeighTable, options ...NeighbourServi
 
 func (m *NeighbourService) List(
 	ctx context.Context,
-	req *operatorpb.ListNeighboursRequest,
-) (*operatorpb.ListNeighboursResponse, error) {
-	table := req.GetTable()
+	req *operatorfb.ListNeighboursRequest,
+) (*xgrpc.FlatBuffer[operatorfb.ListNeighboursResponse], error) {
+	table := string(req.TableName())
 
 	var view neigh.NexthopCacheView
 	if table == "" {
 		view = m.neighTable.View()
 	} else {
-		v, ok := m.neighTable.SourceView(table)
+		var ok bool
+		view, ok = m.neighTable.SourceView(table)
 		if !ok {
 			return nil, status.Errorf(codes.NotFound, "table %q not found", table)
 		}
-		view = v
 	}
 
-	neighbours := make([]*operatorpb.NeighbourEntry, 0, view.Len())
-	for entry := range view.Entries() {
-		source := entry.Source
-		if source == "" {
-			source = table
-		}
-
-		neighbours = append(
-			neighbours,
-			&operatorpb.NeighbourEntry{
-				NextHop:      commonpb.NewIPAddressFromAddr(entry.NextHop),
-				LinkAddr:     commonpb.NewMACAddressEUI48(entry.HardwareRoute.DestinationMAC),
-				HardwareAddr: commonpb.NewMACAddressEUI48(entry.HardwareRoute.SourceMAC),
-				State:        operatorpb.NeighbourState(entry.State),
-				UpdatedAt:    entry.UpdatedAt.Unix(),
-				Source:       source,
-				Priority:     entry.Priority,
-				Device:       entry.HardwareRoute.Device,
-			},
-		)
-	}
-
-	return &operatorpb.ListNeighboursResponse{
-		Neighbours: neighbours,
-	}, nil
+	return operatorfb.NewListNeighboursResponse(table, view), nil
 }
 
 func (m *NeighbourService) CreateTable(
 	ctx context.Context,
-	req *operatorpb.CreateNeighbourTableRequest,
-) (*operatorpb.CreateNeighbourTableResponse, error) {
-	if _, err := m.neighTable.CreateSource(req.GetName(), req.GetDefaultPriority(), false); err != nil {
+	req *operatorfb.CreateNeighbourTableRequest,
+) (*xgrpc.FlatBuffer[operatorfb.CreateNeighbourTableResponse], error) {
+	if _, err := m.neighTable.CreateSource(string(req.Name()), req.DefaultPriority(), false); err != nil {
 		code := codes.Internal
 		if errors.Is(err, neigh.ErrSourceExists) {
 			code = codes.AlreadyExists
 		}
 		return nil, status.Errorf(code, "failed to create neighbour table: %v", err)
 	}
-	return &operatorpb.CreateNeighbourTableResponse{}, nil
+	return tableCreated, nil
 }
 
 func (m *NeighbourService) UpdateTable(
 	ctx context.Context,
-	req *operatorpb.UpdateNeighbourTableRequest,
-) (*operatorpb.UpdateNeighbourTableResponse, error) {
-	if err := m.neighTable.UpdateSource(req.GetName(), req.GetDefaultPriority()); err != nil {
+	req *operatorfb.UpdateNeighbourTableRequest,
+) (*xgrpc.FlatBuffer[operatorfb.UpdateNeighbourTableResponse], error) {
+	if err := m.neighTable.UpdateSource(string(req.Name()), req.DefaultPriority()); err != nil {
 		code := codes.Internal
 		if errors.Is(err, neigh.ErrSourceNotFound) {
 			code = codes.NotFound
 		}
 		return nil, status.Errorf(code, "failed to update neighbour table: %v", err)
 	}
-	return &operatorpb.UpdateNeighbourTableResponse{}, nil
+	return tableUpdated, nil
 }
 
 func (m *NeighbourService) RemoveTable(
 	ctx context.Context,
-	req *operatorpb.RemoveNeighbourTableRequest,
-) (*operatorpb.RemoveNeighbourTableResponse, error) {
-	if err := m.neighTable.DeleteSource(req.GetName()); err != nil {
+	req *operatorfb.RemoveNeighbourTableRequest,
+) (*xgrpc.FlatBuffer[operatorfb.RemoveNeighbourTableResponse], error) {
+	if err := m.neighTable.DeleteSource(string(req.Name())); err != nil {
 		code := codes.Internal
 		switch {
 		case errors.Is(err, neigh.ErrSourceNotFound):
@@ -138,59 +134,43 @@ func (m *NeighbourService) RemoveTable(
 		}
 		return nil, status.Errorf(code, "failed to remove neighbour table: %v", err)
 	}
-	return &operatorpb.RemoveNeighbourTableResponse{}, nil
+	return tableRemoved, nil
 }
 
 func (m *NeighbourService) ListTables(
 	ctx context.Context,
-	req *operatorpb.ListNeighbourTablesRequest,
-) (*operatorpb.ListNeighbourTablesResponse, error) {
+	req *operatorfb.ListNeighbourTablesRequest,
+) (*xgrpc.FlatBuffer[operatorfb.ListNeighbourTablesResponse], error) {
 	sources := m.neighTable.ListSources()
 
-	tables := make([]*operatorpb.NeighbourTableInfo, 0, len(sources))
-	for _, src := range sources {
-		tables = append(tables, &operatorpb.NeighbourTableInfo{
-			Name:            src.Name,
-			DefaultPriority: src.DefaultPriority,
-			EntryCount:      int64(src.EntryCount),
-			BuiltIn:         src.BuiltIn,
-		})
+	builder := flatbuffers.NewBuilder(0)
+	tables := make([]flatbuffers.UOffsetT, 0, len(sources))
+	for _, source := range sources {
+		name := builder.CreateString(source.Name)
+		operatorfb.NeighbourTableInfoStart(builder)
+		operatorfb.NeighbourTableInfoAddName(builder, name)
+		operatorfb.NeighbourTableInfoAddDefaultPriority(builder, source.DefaultPriority)
+		operatorfb.NeighbourTableInfoAddEntryCount(builder, int64(source.EntryCount))
+		operatorfb.NeighbourTableInfoAddBuiltIn(builder, source.BuiltIn)
+		tables = append(tables, operatorfb.NeighbourTableInfoEnd(builder))
 	}
-
-	return &operatorpb.ListNeighbourTablesResponse{
-		Tables: tables,
-	}, nil
+	offset := builder.CreateVectorOfTables(tables)
+	operatorfb.ListNeighbourTablesResponseStart(builder)
+	operatorfb.ListNeighbourTablesResponseAddTables(builder, offset)
+	builder.Finish(operatorfb.ListNeighbourTablesResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[operatorfb.ListNeighbourTablesResponse](builder), nil
 }
 
 func (m *NeighbourService) UpdateNeighbours(
 	ctx context.Context,
-	req *operatorpb.UpdateNeighboursRequest,
-) (*operatorpb.UpdateNeighboursResponse, error) {
-	table := req.GetTable()
-	if table == "" {
-		table = defaultStaticTable
+	req *operatorfb.UpdateNeighboursRequest,
+) (*xgrpc.FlatBuffer[operatorfb.UpdateNeighboursResponse], error) {
+	table := cmp.Or(string(req.TableName()), defaultStaticTable)
+
+	entries, err := req.ToNeighbourEntries()
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-
-	entries := make([]neigh.NeighbourEntry, 0, len(req.GetEntries()))
-	for _, e := range req.GetEntries() {
-		addr, err := e.GetNextHop().ToAddr()
-		if err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "invalid nexthop (bytes=%x): %v", e.GetNextHop().GetAddr(), err)
-		}
-
-		entries = append(entries, neigh.NeighbourEntry{
-			NextHop: addr,
-			HardwareRoute: neigh.HardwareRoute{
-				SourceMAC:      e.GetHardwareAddr().EUI48(),
-				DestinationMAC: e.GetLinkAddr().EUI48(),
-				Device:         e.GetDevice(),
-			},
-			UpdatedAt: time.Now(),
-			State:     neigh.NeighbourStatePermanent,
-			Priority:  e.GetPriority(),
-		})
-	}
-
 	if err := m.neighTable.Add(table, entries); err != nil {
 		code := codes.Internal
 		if errors.Is(err, neigh.ErrSourceNotFound) {
@@ -199,28 +179,27 @@ func (m *NeighbourService) UpdateNeighbours(
 		return nil, status.Errorf(code, "failed to add neighbours: %v", err)
 	}
 
-	return &operatorpb.UpdateNeighboursResponse{}, nil
+	return neighboursUpdated, nil
 }
 
 func (m *NeighbourService) RemoveNeighbours(
 	ctx context.Context,
-	req *operatorpb.RemoveNeighboursRequest,
-) (*operatorpb.RemoveNeighboursResponse, error) {
-	table := req.GetTable()
-	if table == "" {
-		table = defaultStaticTable
-	}
+	req *operatorfb.RemoveNeighboursRequest,
+) (*xgrpc.FlatBuffer[operatorfb.RemoveNeighboursResponse], error) {
+	table := cmp.Or(string(req.TableName()), defaultStaticTable)
 
-	addrs := make([]netip.Addr, 0, len(req.GetNextHops()))
-	for _, hop := range req.GetNextHops() {
-		addr, err := hop.ToAddr()
+	addresses := make([]netip.Addr, req.NextHopsLength())
+	var nextHop commonfb.IPAddress
+	for idx := range addresses {
+		req.NextHops(&nextHop, idx)
+		address, err := nextHop.ToAddr()
 		if err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "invalid next_hop (bytes=%x): %v", hop.GetAddr(), err)
+			return nil, status.Errorf(codes.InvalidArgument, "next_hops[%d]: %v", idx, err)
 		}
-		addrs = append(addrs, addr)
+		addresses[idx] = address
 	}
 
-	if err := m.neighTable.Remove(table, addrs); err != nil {
+	if err := m.neighTable.Remove(table, addresses); err != nil {
 		code := codes.Internal
 		if errors.Is(err, neigh.ErrSourceNotFound) {
 			code = codes.NotFound
@@ -228,7 +207,7 @@ func (m *NeighbourService) RemoveNeighbours(
 		return nil, status.Errorf(code, "failed to remove neighbours: %v", err)
 	}
 
-	return &operatorpb.RemoveNeighboursResponse{}, nil
+	return neighboursRemoved, nil
 }
 
 // SwapNeighbours validates a complete observation before replacing its table.
@@ -237,13 +216,13 @@ func (m *NeighbourService) RemoveNeighbours(
 // asynchronously when the merged forwarding information changes.
 func (m *NeighbourService) SwapNeighbours(
 	ctx context.Context,
-	req *operatorpb.SwapNeighboursRequest,
-) (*operatorpb.SwapNeighboursResponse, error) {
+	req *operatorfb.SwapNeighboursRequest,
+) (*xgrpc.FlatBuffer[operatorfb.SwapNeighboursResponse], error) {
 	entries, err := req.ToNeighbourEntries()
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if err := m.neighTable.SwapSourceContext(ctx, req.GetTable(), entries); err != nil {
+	if err := m.neighTable.SwapSourceContext(ctx, string(req.TableName()), entries); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, status.FromContextError(err).Err()
 		}
@@ -252,5 +231,5 @@ func (m *NeighbourService) SwapNeighbours(
 	if m.onSnapshot != nil {
 		m.onSnapshot()
 	}
-	return &operatorpb.SwapNeighboursResponse{}, nil
+	return neighboursSwapped, nil
 }

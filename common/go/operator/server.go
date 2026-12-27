@@ -49,10 +49,14 @@ func NewGRPCServer(
 		o(opts)
 	}
 
-	server := grpc.NewServer(
+	serverOptions := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(xgrpc.ResponseCompressionUnaryInterceptor(), xgrpc.ValidateUnaryInterceptor()),
 		grpc.ChainStreamInterceptor(xgrpc.ResponseCompressionStreamInterceptor(), xgrpc.ValidateStreamInterceptor()),
-	)
+	}
+	if cfg.MaxReceiveMessageSize > 0 {
+		serverOptions = append(serverOptions, grpc.MaxRecvMsgSize(cfg.MaxReceiveMessageSize))
+	}
+	server := grpc.NewServer(serverOptions...)
 	serviceNames := make([]string, len(services))
 	for idx, register := range services {
 		serviceNames[idx] = register(server)

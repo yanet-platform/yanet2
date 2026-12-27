@@ -1,0 +1,106 @@
+include "common/commonfb/v1/ipaddr.fbs";
+include "common/commonfb/v1/macaddr.fbs";
+
+namespace operators.route.operatorfb.v1;
+
+attribute "yaml_address_string";
+attribute "yaml_mac_string";
+
+rpc_service NeighbourService {
+  /// An absent or empty table name selects the merged view.
+  List(ListNeighboursRequest):ListNeighboursResponse;
+  CreateTable(CreateNeighbourTableRequest):CreateNeighbourTableResponse;
+  UpdateTable(UpdateNeighbourTableRequest):UpdateNeighbourTableResponse;
+  RemoveTable(RemoveNeighbourTableRequest):RemoveNeighbourTableResponse;
+  ListTables(ListNeighbourTablesRequest):ListNeighbourTablesResponse;
+  /// Install permanent entries with the current timestamp.
+  UpdateNeighbours(UpdateNeighboursRequest):UpdateNeighboursResponse;
+  RemoveNeighbours(RemoveNeighboursRequest):RemoveNeighboursResponse;
+  /// Replace one existing table, preserving observed states and timestamps.
+  /// An empty observation clears that table.
+  SwapNeighbours(SwapNeighboursRequest):SwapNeighboursResponse;
+}
+
+table ListNeighboursRequest { table_name:string; }
+
+table ListNeighboursResponse { neighbours:[NeighbourEntry]; }
+
+enum NeighbourState:int {
+  NUD_NONE = 0,
+  NUD_INCOMPLETE = 1,
+  NUD_REACHABLE = 2,
+  NUD_STALE = 4,
+  NUD_DELAY = 8,
+  NUD_PROBE = 16,
+  NUD_FAILED = 32,
+  NUD_NOARP = 64,
+  NUD_PERMANENT = 128,
+  NUD_UNKNOWN = 255
+}
+
+table NeighbourEntry {
+  next_hop:common.commonfb.v1.IPAddress (yaml_address_string);
+  link_addr:common.commonfb.v1.MACAddress (yaml_mac_string);
+  hardware_addr:common.commonfb.v1.MACAddress (yaml_mac_string);
+  state:NeighbourState;
+  /// Unix seconds.
+  updated_at:long;
+  /// On reads, the table that supplied this entry.
+  source:string;
+  /// Lower values win. Zero on input selects the table default.
+  priority:uint;
+  device:string;
+}
+
+table CreateNeighbourTableRequest {
+  name:string;
+  default_priority:uint;
+}
+
+table CreateNeighbourTableResponse {}
+
+table UpdateNeighbourTableRequest {
+  name:string;
+  default_priority:uint;
+}
+
+table UpdateNeighbourTableResponse {}
+
+table RemoveNeighbourTableRequest { name:string; }
+
+table RemoveNeighbourTableResponse {}
+
+table ListNeighbourTablesRequest {}
+
+table ListNeighbourTablesResponse { tables:[NeighbourTableInfo]; }
+
+table NeighbourTableInfo {
+  name:string;
+  default_priority:uint;
+  entry_count:long;
+  built_in:bool;
+}
+
+/// An absent or empty table name selects the static table.
+table UpdateNeighboursRequest {
+  table_name:string;
+  entries:[NeighbourEntry];
+}
+
+table UpdateNeighboursResponse {}
+
+/// An absent or empty table name selects the static table.
+table RemoveNeighboursRequest {
+  table_name:string;
+  next_hops:[common.commonfb.v1.IPAddress] (yaml_address_string);
+}
+
+table RemoveNeighboursResponse {}
+
+/// The table name is mandatory. The last entry for each next hop wins.
+table SwapNeighboursRequest {
+  table_name:string;
+  entries:[NeighbourEntry];
+}
+
+table SwapNeighboursResponse {}

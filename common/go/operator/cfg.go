@@ -25,6 +25,9 @@ type GRPCServerConfig struct {
 	// Empty uses the bound address. Set it for an unreachable wildcard or
 	// loopback bind.
 	AdvertiseEndpoint string `yaml:"advertise_endpoint"`
+	// MaxReceiveMessageSize bounds a request in bytes. Zero keeps the gRPC
+	// default for operators that do not receive whole tables.
+	MaxReceiveMessageSize int `yaml:"-"`
 }
 
 // Validate checks the advertised endpoint without resolving its host.

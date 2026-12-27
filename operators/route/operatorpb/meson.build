@@ -4,7 +4,6 @@ route_operator_protoc_gen = custom_target(
   input: [
     meson.current_source_dir() / 'v1/operator.proto',
     meson.current_source_dir() / 'v1/route.proto',
-    meson.current_source_dir() / 'v1/neighbour.proto',
   ],
   command: go_protoc + ['@INPUT@'],
   # protoc refuses --dependency_out with several inputs, so imports from

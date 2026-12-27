@@ -34,6 +34,11 @@ discovery is delegated to the sidecar. Static neighbour tables remain separate.
 
 ## Publication
 
+The sidecar and route operator use
+[`operators.route.operatorfb.v1.NeighbourService`](../route/operatorfb/v1/neighbour.fbs)
+over gRPC with FlatBuffers. [Upgrade them together](../../docs/arch.md#upgrading-neighbour-clients)
+and update any gateway access policies before restarting discovery.
+
 The monitor's existing full-dump, MAC filtering and event policy determine the
 contents: additions trigger a dump, deletion events alone are ignored, and periodic
 dumps observe removals. Publication starts after the first successful dump. The

@@ -24,13 +24,13 @@ breaking:
   use:
     - PACKAGE
   ignore_only:
-    # Remove these exceptions once the route migration reaches the base.
-    PACKAGE_NO_DELETE:
-      - modules/route/controlplane/routepb/v1/route.proto
+    # Remove these exceptions once the neighbour migration reaches the base.
+    PACKAGE_ENUM_NO_DELETE:
+      - operators/route/operatorpb/v1/neighbour.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - modules/route/controlplane/routepb/v1/route.proto
+      - operators/route/operatorpb/v1/neighbour.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - modules/route/controlplane/routepb/v1/route.proto
+      - operators/route/operatorpb/v1/neighbour.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto
     RPC_SAME_REQUEST_TYPE:

@@ -12,11 +12,13 @@ on:
     paths:
       - ".github/workflows/**"
       - ".github/actions/**"
+      - "deploy/yanet-neighbour-sidecar.Dockerfile"
   push:
     branches: [main]
     paths:
       - ".github/workflows/**"
       - ".github/actions/**"
+      - "deploy/yanet-neighbour-sidecar.Dockerfile"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -44,7 +46,7 @@ jobs:
       - name: Compare the image references of the workflows
         run: |
           set -euo pipefail
-          refs=$(grep -rnoE 'ghcr\.io/yanet-platform/yanet2-ci[:@][A-Za-z0-9_.:@-]+' .github/workflows .github/actions || true)
+          refs=$(grep -rnoE 'ghcr\.io/yanet-platform/yanet2-ci[:@][A-Za-z0-9_.:@-]+' .github/workflows .github/actions deploy/yanet-neighbour-sidecar.Dockerfile || true)
           if [[ -z $refs ]]; then
             echo "::error::no workflow references the CI image"
             exit 1

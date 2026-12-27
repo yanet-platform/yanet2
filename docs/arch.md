@@ -416,6 +416,23 @@ Recapture [snapshots](../tools/README.md) containing `configs/route/*.json`.
 Keep the old binaries, operator configuration and snapshots together
 for rollback.
 
+## Upgrading neighbour clients
+
+Upgrade the route operator, [neighbour sidecar](../operators/neighbour-sidecar/README.md),
+gateway, CLI and web UI together. Replace
+`operators.route.operatorpb.v1.NeighbourService` with
+`operators.route.operatorfb.v1.NeighbourService` in clients and access policies.
+[All eight methods](../operators/route/operatorfb/v1/neighbour.fbs) use
+`application/grpc+flatbuffers` over gRPC and `application/flatbuffers` over HTTP.
+Use `table_name` in place of `table` when selecting a neighbour table.
+
+Check the merged view with `yanet-cli-operator-neighbour show` and individual
+sources with `yanet-cli-operator-neighbour show --table <name>`. Omitting the
+table on an incremental update or withdrawal selects `static`. The sidecar
+recreates its named table after a restart and retries the full observation.
+An empty observation clears only that table. Keep the previous binaries
+and configurations together for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -451,6 +468,7 @@ rm -f modules/route-mpls/controlplane/routemplspb/v1/routempls.pb.go modules/rou
 rm -f modules/route/controlplane/routepb/v1/route.pb.go modules/route/controlplane/routepb/v1/route_grpc.pb.go
 rm -f objects/ring/controlplane/ringpb/v1/ring.pb.go objects/ring/controlplane/ringpb/v1/ring_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
+rm -f operators/route/operatorpb/v1/neighbour.pb.go operators/route/operatorpb/v1/neighbour_grpc.pb.go
 make proto-go flatbuffers-go
 ```
 
