@@ -23,8 +23,6 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
@@ -54,44 +52,14 @@ func admitAll(_ *http.Request, _ string) (httpproxy.Admission, error) {
 	return httpproxy.Admission{MaxBodySize: math.MaxInt64, Release: func() {}}, nil
 }
 
-// TestServeHTTP_UnknownService verifies that a registry miss is answered
-// with 503, not 404, on both the unary and server-streaming request paths.
-func TestServeHTTP_UnknownService(t *testing.T) {
-	t.Parallel()
-
-	testCases := []struct {
-		name string
-		path string
-		// rationale documents why this case exercises the registry-miss
-		// branch rather than a genuine NotFound from a backend.
-		rationale string
-	}{
-		{
-			name:      "unary",
-			path:      "/api/some.unknown.Service/Method",
-			rationale: "the service name matches nothing in the registry or the proto registry",
-		},
-		{
-			name:      "streaming",
-			path:      "/api" + healthpb.Health_Watch_FullMethodName,
-			rationale: "the method resolves in the proto registry but the backend is still missing",
-		},
+// probeRequest selects the response framing of the requested probe method.
+func probeRequest(method string, body io.Reader) *http.Request {
+	request := httptest.NewRequest(http.MethodPost, "/api"+method, body)
+	request.Header.Set("Content-Type", "application/flatbuffers")
+	if method == messages.Probe_Watch_FullMethodName {
+		request.Header.Set("Accept", "application/x-flatbuffers-stream")
 	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			handler := httpproxy.NewHTTPHandler(nil, emptyRegistry{}, admitAll)
-
-			req := httptest.NewRequest(http.MethodPost, testCase.path, strings.NewReader("{}"))
-			recorder := httptest.NewRecorder()
-
-			handler.ServeHTTP(recorder, req)
-
-			require.Equal(t, http.StatusServiceUnavailable, recorder.Code, testCase.rationale)
-		})
-	}
+	return request
 }
 
 // explodingBody is an io.Reader that fails the test if it is ever read.
@@ -107,37 +75,25 @@ func (m explodingBody) Read(_ []byte) (int, error) {
 	return 0, nil
 }
 
-// TestServeHTTP_UnknownService_DoesNotReadBody verifies that a registry miss
-// is answered without the handler ever consuming the request body, on both
-// the unary and server-streaming request paths.
-func TestServeHTTP_UnknownService_DoesNotReadBody(t *testing.T) {
+// Test_ServeHTTP_UnknownService verifies that a registry miss returns 503
+// before reading the body of a unary or streaming call.
+func Test_ServeHTTP_UnknownService(t *testing.T) {
 	t.Parallel()
 
-	testCases := []struct {
-		name string
-		path string
+	for _, tc := range []struct {
+		name   string
+		method string
 	}{
-		{
-			name: "unary",
-			path: "/api/some.unknown.Service/Method",
-		},
-		{
-			name: "streaming",
-			path: "/api" + healthpb.Health_Watch_FullMethodName,
-		},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
+		{name: "unary", method: messages.Probe_Lookup_FullMethodName},
+		{name: "streaming", method: messages.Probe_Watch_FullMethodName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			handler := httpproxy.NewHTTPHandler(nil, emptyRegistry{}, admitAll)
-
-			req := httptest.NewRequest(http.MethodPost, testCase.path, explodingBody{t: t})
+			request := probeRequest(tc.method, explodingBody{t: t})
 			recorder := httptest.NewRecorder()
-
-			handler.ServeHTTP(recorder, req)
-
+			handler.ServeHTTP(recorder, request)
 			require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
 		})
 	}
@@ -159,80 +115,32 @@ func (m unreachableBackend) GetConnection(_ context.Context, _ string) (context.
 	return nil, nil, m.err
 }
 
-// TestServeHTTP_BackendUnreachable verifies that a GetConnection failure is
-// answered with 503, not 500, on both the unary and server-streaming
-// request paths, and that the failing backend was actually reached.
-func TestServeHTTP_BackendUnreachable(t *testing.T) {
+// Test_ServeHTTP_BackendUnreachable verifies that a failed connection
+// to a registered service returns 503 for both response formats.
+func Test_ServeHTTP_BackendUnreachable(t *testing.T) {
 	t.Parallel()
 
-	testCases := []struct {
-		name string
-		path string
+	for _, tc := range []struct {
+		name   string
+		method string
 	}{
-		{
-			name: "unary",
-			path: "/api" + healthpb.Health_Check_FullMethodName,
-		},
-		{
-			name: "streaming",
-			path: "/api" + healthpb.Health_Watch_FullMethodName,
-		},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
+		{name: "unary", method: messages.Probe_Lookup_FullMethodName},
+		{name: "streaming", method: messages.Probe_Watch_FullMethodName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			called := false
 			backend := unreachableBackend{err: errors.New("connection refused"), called: &called}
 			handler := httpproxy.NewHTTPHandler(backend, everyServiceRegistry{}, admitAll)
-
-			req := httptest.NewRequest(http.MethodPost, testCase.path, strings.NewReader("{}"))
+			request := probeRequest(tc.method, bytes.NewReader(binaryRequest("edge")))
 			recorder := httptest.NewRecorder()
-
-			handler.ServeHTTP(recorder, req)
+			handler.ServeHTTP(recorder, request)
 
 			require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
 			require.True(t, called, "GetConnection was never invoked")
 		})
 	}
-}
-
-// Test_Health_WatchIsServerStreaming verifies that the fixture
-// selected for streaming calls exercises a server stream.
-func Test_Health_WatchIsServerStreaming(t *testing.T) {
-	t.Parallel()
-
-	serviceDesc, err := protoregistry.GlobalFiles.FindDescriptorByName("grpc.health.v1.Health")
-	require.NoError(t, err)
-
-	svcDesc, ok := serviceDesc.(protoreflect.ServiceDescriptor)
-	require.True(t, ok)
-
-	methodDesc := svcDesc.Methods().ByName("Watch")
-	require.NotNil(t, methodDesc)
-	require.True(t, methodDesc.IsStreamingServer())
-}
-
-// healthRecorder records incoming metadata for unary and streaming calls.
-type healthRecorder struct {
-	healthpb.UnimplementedHealthServer
-	calls chan metadata.MD
-}
-
-func (m *healthRecorder) Check(
-	ctx context.Context,
-	request *healthpb.HealthCheckRequest,
-) (*healthpb.HealthCheckResponse, error) {
-	incoming, _ := metadata.FromIncomingContext(ctx)
-	m.calls <- incoming
-	return &healthpb.HealthCheckResponse{}, nil
-}
-
-func (m *healthRecorder) Watch(request *healthpb.HealthCheckRequest, stream healthpb.Health_WatchServer) error {
-	md, _ := metadata.FromIncomingContext(stream.Context())
-	m.calls <- md
-	return nil
 }
 
 // binaryRecorder reports the request name length and can fail after a reply.
@@ -271,9 +179,8 @@ func (m binaryRecorder) Watch(
 	return nil
 }
 
-// newRecordingProxy returns the URL of a proxy in front of the recorders.
-//
-// Every call the recorders receive is published on the returned channel.
+// newRecordingProxy publishes the metadata of each proxied call on the
+// returned channel.
 func newRecordingProxy(t *testing.T) (string, chan metadata.MD) {
 	t.Helper()
 
@@ -283,7 +190,6 @@ func newRecordingProxy(t *testing.T) (string, chan metadata.MD) {
 	calls := make(chan metadata.MD, 1)
 	grpcServer := grpc.NewServer()
 	messages.RegisterProbeServer(grpcServer, binaryRecorder{calls: calls})
-	healthpb.RegisterHealthServer(grpcServer, &healthRecorder{calls: calls})
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
 
@@ -304,67 +210,6 @@ func newRecordingProxy(t *testing.T) (string, chan metadata.MD) {
 	return server.URL, calls
 }
 
-// postWithHeaders sends an empty JSON body to the given URL with the given
-// headers and returns the response status once the body is drained.
-func postWithHeaders(t *testing.T, url string, headers map[string]string) int {
-	t.Helper()
-
-	request, err := http.NewRequest(http.MethodPost, url, strings.NewReader("{}"))
-	require.NoError(t, err)
-	for key, value := range headers {
-		request.Header.Set(key, value)
-	}
-
-	client := &http.Client{Timeout: 5 * time.Second}
-	response, err := client.Do(request)
-	require.NoError(t, err)
-	_, err = io.ReadAll(response.Body)
-	require.NoError(t, err)
-	require.NoError(t, response.Body.Close())
-
-	return response.StatusCode
-}
-
-// Test_TransparentWebGRPCProxy_ForwardsOnlyAdmissionMetadata verifies that a
-// call carries to its backend its admission's metadata, no request header.
-//
-// A header gRPC metadata cannot carry, such as a UTF-8 cookie, therefore
-// does not fail the call.
-func Test_TransparentWebGRPCProxy_ForwardsOnlyAdmissionMetadata(t *testing.T) {
-	t.Parallel()
-
-	for _, tc := range []struct {
-		name   string
-		method string
-	}{
-		{name: "unary call", method: healthpb.Health_Check_FullMethodName},
-		{name: "server-streaming call", method: healthpb.Health_Watch_FullMethodName},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			url, calls := newRecordingProxy(t)
-			statusCode := postWithHeaders(t, url+"/api"+tc.method, map[string]string{
-				"X-Yanet-Authentication": "basic dXNlcjpwYXNz",
-				"Cookie":                 "name=Иван",
-				"X-Custom":               "value",
-			})
-			require.Equal(t, http.StatusOK, statusCode)
-
-			var md metadata.MD
-			select {
-			case md = <-calls:
-			case <-time.After(5 * time.Second):
-				t.Fatal("backend was never called")
-			}
-			require.Equal(t, []string{"admitted"}, md.Get("x-test-admission"))
-			require.Empty(t, md.Get("x-yanet-authentication"))
-			require.Empty(t, md.Get("cookie"))
-			require.Empty(t, md.Get("x-custom"))
-		})
-	}
-}
-
 // Test_TransparentWebGRPCProxy_RefusedCallReadsNoBody verifies that a call
 // its admitter refuses gets the refusal's status before any body is read.
 //
@@ -381,19 +226,19 @@ func Test_TransparentWebGRPCProxy_RefusedCallReadsNoBody(t *testing.T) {
 	}{
 		{
 			name:   "unary call of an unauthenticated caller",
-			method: healthpb.Health_Check_FullMethodName,
+			method: messages.Probe_Lookup_FullMethodName,
 			code:   codes.Unauthenticated,
 			status: http.StatusUnauthorized,
 		},
 		{
 			name:   "streaming call of a caller without permission",
-			method: healthpb.Health_Watch_FullMethodName,
+			method: messages.Probe_Watch_FullMethodName,
 			code:   codes.PermissionDenied,
 			status: http.StatusForbidden,
 		},
 		{
 			name:     "compressed call of a caller without permission",
-			method:   healthpb.Health_Check_FullMethodName,
+			method:   messages.Probe_Lookup_FullMethodName,
 			encoding: "gzip",
 			code:     codes.PermissionDenied,
 			status:   http.StatusForbidden,
@@ -407,7 +252,7 @@ func Test_TransparentWebGRPCProxy_RefusedCallReadsNoBody(t *testing.T) {
 			}
 			handler := httpproxy.GzipMiddleware(httpproxy.NewHTTPHandler(nil, everyServiceRegistry{}, refuse))
 
-			request := httptest.NewRequest(http.MethodPost, "/api"+tc.method, explodingBody{t: t})
+			request := probeRequest(tc.method, explodingBody{t: t})
 			if tc.encoding != "" {
 				request.Header.Set("Content-Encoding", tc.encoding)
 			}
@@ -427,12 +272,12 @@ func Test_TransparentWebGRPCProxy_RefusedCallReadsNoBody(t *testing.T) {
 func Test_TransparentWebGRPCProxy_BoundsBodyByAdmission(t *testing.T) {
 	t.Parallel()
 
-	const bound = 1024
-	// A JSON object padded with spaces stays valid at any size.
-	padded := "{}" + strings.Repeat(" ", bound-2)
+	payload := binaryRequest(strings.Repeat("a", 1024))
+	bound := len(payload)
+	oversized := append(payload, 0)
 	var compressed bytes.Buffer
 	writer := gzip.NewWriter(&compressed)
-	_, err := writer.Write([]byte(padded + " "))
+	_, err := writer.Write(oversized)
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
 	require.Less(t, compressed.Len(), bound, "the compressed body alone must stay within the bound")
@@ -440,35 +285,35 @@ func Test_TransparentWebGRPCProxy_BoundsBodyByAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		method   string
-		body     string
+		body     []byte
 		encoding string
 		status   int
 		reached  bool
 	}{
 		{
 			name:    "unary call with a body at the bound",
-			method:  healthpb.Health_Check_FullMethodName,
-			body:    padded,
+			method:  messages.Probe_Lookup_FullMethodName,
+			body:    payload,
 			status:  http.StatusServiceUnavailable,
 			reached: true,
 		},
 		{
 			name:   "unary call with a body past the bound",
-			method: healthpb.Health_Check_FullMethodName,
-			body:   padded + " ",
+			method: messages.Probe_Lookup_FullMethodName,
+			body:   oversized,
 			status: http.StatusRequestEntityTooLarge,
 		},
 		{
 			name:     "unary call with a gzip body past the bound once decompressed",
-			method:   healthpb.Health_Check_FullMethodName,
-			body:     compressed.String(),
+			method:   messages.Probe_Lookup_FullMethodName,
+			body:     compressed.Bytes(),
 			encoding: "gzip",
 			status:   http.StatusRequestEntityTooLarge,
 		},
 		{
 			name:   "server-streaming call with a body past the bound",
-			method: healthpb.Health_Watch_FullMethodName,
-			body:   padded + " ",
+			method: messages.Probe_Watch_FullMethodName,
+			body:   oversized,
 			status: http.StatusRequestEntityTooLarge,
 		},
 	} {
@@ -478,11 +323,11 @@ func Test_TransparentWebGRPCProxy_BoundsBodyByAdmission(t *testing.T) {
 			reached := false
 			backend := unreachableBackend{err: errors.New("connection refused"), called: &reached}
 			admit := func(_ *http.Request, _ string) (httpproxy.Admission, error) {
-				return httpproxy.Admission{MaxBodySize: bound, Release: func() {}}, nil
+				return httpproxy.Admission{MaxBodySize: int64(bound), Release: func() {}}, nil
 			}
 			handler := httpproxy.GzipMiddleware(httpproxy.NewHTTPHandler(backend, everyServiceRegistry{}, admit))
 
-			request := httptest.NewRequest(http.MethodPost, "/api"+tc.method, strings.NewReader(tc.body))
+			request := probeRequest(tc.method, bytes.NewReader(tc.body))
 			if tc.encoding != "" {
 				request.Header.Set("Content-Encoding", tc.encoding)
 			}
@@ -502,29 +347,29 @@ func Test_TransparentWebGRPCProxy_BoundsBodyByAdmission(t *testing.T) {
 func Test_TransparentWebGRPCProxy_ReleasesAdmission(t *testing.T) {
 	t.Parallel()
 
+	payload := binaryRequest("edge")
 	for _, tc := range []struct {
-		name string
-		body string
+		name    string
+		limit   int
+		reached bool
 	}{
-		{name: "call that reached its backend", body: "{}"},
-		{name: "call refused for its size", body: "{}" + strings.Repeat(" ", 64)},
+		{name: "call that reached its backend", limit: len(payload), reached: true},
+		{name: "call refused for its size", limit: len(payload) - 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			released := 0
 			admit := func(_ *http.Request, _ string) (httpproxy.Admission, error) {
-				return httpproxy.Admission{MaxBodySize: 32, Release: func() { released++ }}, nil
+				return httpproxy.Admission{MaxBodySize: int64(tc.limit), Release: func() { released++ }}, nil
 			}
 			called := false
 			backend := unreachableBackend{err: errors.New("connection refused"), called: &called}
 			handler := httpproxy.NewHTTPHandler(backend, everyServiceRegistry{}, admit)
-
-			request := httptest.NewRequest(
-				http.MethodPost, "/api"+healthpb.Health_Check_FullMethodName, strings.NewReader(tc.body),
-			)
+			request := probeRequest(messages.Probe_Lookup_FullMethodName, bytes.NewReader(payload))
 			handler.ServeHTTP(httptest.NewRecorder(), request)
 
+			require.Equal(t, tc.reached, called)
 			require.Equal(t, 1, released)
 		})
 	}
@@ -578,7 +423,7 @@ func Test_TransparentWebGRPCProxy_PreflightAllowsRequestHeaders(t *testing.T) {
 		name   string
 		header string
 	}{
-		{name: "json body", header: "Content-Type"},
+		{name: "binary body", header: "Content-Type"},
 		{name: "gzip body", header: "Content-Encoding"},
 		{name: "gateway token", header: auth.TokenMetadataKey},
 		{name: "authorization header", header: "Authorization"},
@@ -645,6 +490,8 @@ func Test_TransparentWebGRPCProxy_FlatBuffers(t *testing.T) {
 			require.NoError(t, err)
 			request.Header.Set("Content-Type", "application/flatbuffers")
 			request.Header.Set("Accept", tc.accept)
+			request.Header.Set("X-Yanet-Authentication", "basic dXNlcjpwYXNz")
+			request.Header.Set("Cookie", "name=Иван")
 			request.Header.Set("x-test-injected", "ignored")
 			response, err := client.Do(request)
 			require.NoError(t, err)
@@ -657,6 +504,8 @@ func Test_TransparentWebGRPCProxy_FlatBuffers(t *testing.T) {
 			incoming := <-calls
 			require.Equal(t, []string{"application/grpc+flatbuffers"}, incoming.Get("content-type"))
 			require.Equal(t, []string{"admitted"}, incoming.Get("x-test-admission"))
+			require.Empty(t, incoming.Get(auth.TokenMetadataKey))
+			require.Empty(t, incoming.Get("cookie"))
 			require.Empty(t, incoming.Get("x-test-injected"))
 			if tc.terminal != nil {
 				require.GreaterOrEqual(t, len(data), 5)
@@ -673,14 +522,31 @@ func Test_TransparentWebGRPCProxy_FlatBuffers(t *testing.T) {
 	}
 }
 
-// Test_TransparentWebGRPCProxy_ProtobufMethodRejectsBinary verifies that
-// binary content cannot bypass a registered method's JSON contract.
-func Test_TransparentWebGRPCProxy_ProtobufMethodRejectsBinary(t *testing.T) {
+// Test_TransparentWebGRPCProxy_UnsupportedMediaType verifies that unsupported
+// media types and known protobuf methods are rejected before the body is read.
+func Test_TransparentWebGRPCProxy_UnsupportedMediaType(t *testing.T) {
 	t.Parallel()
-	handler := httpproxy.NewHTTPHandler(nil, everyServiceRegistry{}, admitAll)
-	request := httptest.NewRequest(http.MethodPost, "/api"+healthpb.Health_Check_FullMethodName, nil)
-	request.Header.Set("Content-Type", "application/flatbuffers")
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, request)
-	require.Equal(t, http.StatusUnsupportedMediaType, recorder.Code)
+
+	for _, tc := range []struct {
+		name        string
+		method      string
+		contentType string
+	}{
+		{name: "JSON for a FlatBuffers method", method: messages.Probe_Lookup_FullMethodName, contentType: "application/json"},
+		{name: "JSON for a protobuf method", method: healthpb.Health_Check_FullMethodName, contentType: "application/json"},
+		{name: "missing content type", method: messages.Probe_Lookup_FullMethodName},
+		{name: "invalid media type", method: messages.Probe_Lookup_FullMethodName, contentType: "application/flatbuffers; ="},
+		{name: "protobuf method", method: healthpb.Health_Check_FullMethodName, contentType: "application/flatbuffers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			handler := httpproxy.NewHTTPHandler(nil, everyServiceRegistry{}, admitAll)
+			request := httptest.NewRequest(http.MethodPost, "/api"+tc.method, explodingBody{t: t})
+			request.Header.Set("Content-Type", tc.contentType)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusUnsupportedMediaType, recorder.Code)
+		})
+	}
 }

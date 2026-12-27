@@ -978,8 +978,7 @@ func (m *Gateway) runRegistrySweeper(ctx context.Context) error {
 // makes while authentication is enforced.
 const maxAnonymousBodySize = 1 << 20
 
-// maxBodySize bounds the body of every other HTTP call, at as many bytes of
-// JSON as the gRPC servers accept for one protobuf message.
+// maxBodySize matches the gRPC message size limit for every other HTTP call.
 const maxBodySize = 256 << 20
 
 // httpReadHeaderTimeout bounds how long a client of the HTTP server may take

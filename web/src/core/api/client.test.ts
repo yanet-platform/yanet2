@@ -1,48 +1,26 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { createService, createStreamingService, ApiError, loadKnownConfigs } from './client';
+import { ApiError, loadKnownConfigs, post } from './client';
 
 describe('ApiError', () => {
     beforeEach(() => {
         vi.unstubAllGlobals();
     });
 
-    it('carries the numeric status for a 404 response', async () => {
+    it.each([
+        [404, 'Not Found'],
+        [500, 'Internal Server Error'],
+    ] as const)('preserves HTTP status %i on an API error', async (status, statusText) => {
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
             ok: false,
-            status: 404,
-            statusText: 'Not Found',
+            status,
+            statusText,
             text: async () => '',
         }));
-        const service = createService('test.Service');
-        await expect(service.call('Method')).rejects.toMatchObject({ status: 404 });
-    });
 
-    it('carries the numeric status for a 500 response', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-            ok: false,
-            status: 500,
-            statusText: 'Internal Server Error',
-            text: async () => '',
-        }));
-        const service = createService('test.Service');
-        await expect(service.call('Method')).rejects.toMatchObject({ status: 500 });
-    });
-
-    it('is an instance of both ApiError and Error', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-            ok: false,
-            status: 404,
-            statusText: 'Not Found',
-            text: async () => '',
-        }));
-        const service = createService('test.Service');
-        try {
-            await service.call('Method');
-            expect.unreachable();
-        } catch (err) {
-            expect(err).toBeInstanceOf(ApiError);
-            expect(err).toBeInstanceOf(Error);
-        }
+        const response = post('test.Service/Method', new Uint8Array(), 'application/flatbuffers');
+        await expect(response).rejects.toBeInstanceOf(ApiError);
+        await expect(response).rejects.toBeInstanceOf(Error);
+        await expect(response).rejects.toMatchObject({ status, statusText });
     });
 });
 
@@ -167,34 +145,5 @@ describe('loadKnownConfigs', () => {
                 ),
             ])
         ).rejects.toBe(serverError);
-    });
-});
-
-describe('API calls', () => {
-    beforeEach(() => {
-        vi.unstubAllGlobals();
-    });
-
-    it('carry the browser credentials, so a gateway on another origin receives the client certificate', async () => {
-        const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
-        vi.stubGlobal('fetch', fetchMock);
-
-        await createService('test.Service').call('Method');
-
-        expect(fetchMock.mock.calls[0][1]).toMatchObject({ credentials: 'include' });
-    });
-
-    it('carry the browser credentials on a streaming call too', () => {
-        const fetchMock = vi.fn().mockResolvedValue({
-            ok: false,
-            status: 500,
-            statusText: 'Internal Server Error',
-            text: async () => '',
-        });
-        vi.stubGlobal('fetch', fetchMock);
-
-        createStreamingService('test.Service').stream('Method', {}, { onMessage: () => {}, onError: () => {} });
-
-        expect(fetchMock.mock.calls[0][1]).toMatchObject({ credentials: 'include' });
     });
 });

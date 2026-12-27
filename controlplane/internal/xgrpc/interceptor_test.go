@@ -1,96 +1,57 @@
 package xgrpc
 
 import (
-	"bytes"
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-type testProtoLogValue struct {
-	wrapperspb.StringValue
-	logValue any
-}
-
-func (m *testProtoLogValue) AsLogValue() any {
-	return m.logValue
-}
-
-var (
-	_ proto.Message = (*testProtoLogValue)(nil)
-	_ ProtoLogValue = (*testProtoLogValue)(nil)
-)
-
-// Test_AccessLogInterceptor_Request verifies that request-specific loggers
-// can limit logged fields without changing protobuf serialization.
+// Test_AccessLogInterceptor_Request verifies that request fields appear in
+// debug logs only when the request provides its own log representation.
 func Test_AccessLogInterceptor_Request(t *testing.T) {
-	tests := []struct {
-		name        string
-		req         any
-		wantContain string
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		request any
+		want    map[string]any
 	}{
 		{
-			name: "non-protobuf request",
-			req: zapcore.ObjectMarshalerFunc(func(enc zapcore.ObjectEncoder) error {
-				enc.AddInt("rules_count", 42)
+			name: "request with a log representation",
+			request: zapcore.ObjectMarshalerFunc(func(encoder zapcore.ObjectEncoder) error {
+				encoder.AddInt("rules_count", 42)
 				return nil
 			}),
-			wantContain: `"request":{"rules_count":42}`,
+			want: map[string]any{"rules_count": 42},
 		},
 		{
-			name: "ObjectMarshalerFunc",
-			req: &testProtoLogValue{
-				logValue: zapcore.ObjectMarshalerFunc(func(enc zapcore.ObjectEncoder) error {
-					enc.AddString("name", "test-config")
-					enc.AddString("rules", "<redacted>")
-					enc.AddInt("rules_count", 1000)
-					return nil
-				}),
-			},
-			wantContain: `"rules_count":1000`,
+			name:    "protobuf request without a log representation",
+			request: wrapperspb.String("private"),
 		},
-		{
-			name: "string value",
-			req: &testProtoLogValue{
-				logValue: "192.168.1.0/24",
-			},
-			wantContain: `"value":"192.168.1.0/24"`,
-		},
-		{
-			name:        "regular proto.Message",
-			req:         wrapperspb.String("hello"),
-			wantContain: `"value":"hello"`,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			buf := new(bytes.Buffer)
-			logger := zap.New(zapcore.NewCore(
-				zapcore.NewJSONEncoder(zapcore.EncoderConfig{
-					MessageKey:  "msg",
-					LevelKey:    "level",
-					EncodeLevel: zapcore.LowercaseLevelEncoder,
-				}),
-				zapcore.AddSync(buf),
-				zap.DebugLevel,
-			))
-
-			interceptor := AccessLogInterceptor(logger)
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zap.DebugLevel)
+			interceptor := AccessLogInterceptor(zap.New(core))
 			info := &grpc.UnaryServerInfo{FullMethod: "/test.Service/Method"}
-
-			_, _ = interceptor(t.Context(), tt.req, info, func(ctx context.Context, req any) (any, error) {
+			_, err := interceptor(t.Context(), tc.request, info, func(ctx context.Context, request any) (any, error) {
 				return nil, nil
 			})
-			_ = logger.Sync()
+			require.NoError(t, err)
 
-			if !bytes.Contains(buf.Bytes(), []byte(tt.wantContain)) {
-				t.Errorf("log output = %q, want to contain %q", buf.String(), tt.wantContain)
+			entries := logs.FilterMessage("started gRPC execution").All()
+			require.Len(t, entries, 1)
+			fields := entries[0].ContextMap()
+			require.Equal(t, info.FullMethod, fields["method"])
+			if tc.want == nil {
+				require.NotContains(t, fields, "request")
+			} else {
+				require.Equal(t, tc.want, fields["request"])
 			}
 		})
 	}
