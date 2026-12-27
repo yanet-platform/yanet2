@@ -10,6 +10,6 @@ if yanet_go_binaries and native_layout_enabled and host_machine.cpu_family() == 
     env: l3b_guest_env,
     build_by_default: true,
     build_always_stale: true,
-    depends: go_proto_targets,
+    depends: go_codegen_targets,
   )
 endif
