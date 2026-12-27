@@ -25,20 +25,12 @@ breaking:
   use:
     - PACKAGE
   ignore_only:
-    # TODO: drop once the ring read removal (#3804) reaches main; a ring is
-    # read through its own service, RingService.ReadRecords, so the pdump
-    # service lost ReadDump and its record messages. A client that still
-    # calls ReadDump gets Unimplemented. The file's other declarations stay
-    # under the gate.
-    RPC_NO_DELETE:
-      - modules/pdump/controlplane/pdumppb/v1/pdump.proto
-    # Remove these exceptions once the ring migration reaches the base.
+    # Remove these exceptions once the pdump migration reaches the base.
     PACKAGE_NO_DELETE:
-      - objects/ring/controlplane/ringpb/v1/ring.proto
+      - modules/pdump/controlplane/pdumppb/v1/pdump.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - objects/ring/controlplane/ringpb/v1/ring.proto
+      - modules/pdump/controlplane/pdumppb/v1/pdump.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - objects/ring/controlplane/ringpb/v1/ring.proto
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto

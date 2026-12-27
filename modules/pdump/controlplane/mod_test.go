@@ -12,7 +12,9 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
@@ -24,7 +26,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpftest"
-	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
@@ -65,7 +67,7 @@ func (m *recordingBase) Close() error {
 
 // serve serves the services added to the base on a local gRPC server until
 // the test ends, and returns their clients.
-func (m *recordingBase) serve(t *testing.T) (*ringfb.RingServiceClient, pdumppb.PdumpServiceClient) {
+func (m *recordingBase) serve(t *testing.T) (*ringfb.RingServiceClient, *pdumpfb.PdumpServiceClient) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -82,7 +84,7 @@ func (m *recordingBase) serve(t *testing.T) (*ringfb.RingServiceClient, pdumppb.
 		server.Stop()
 		require.NoError(t, group.Wait())
 	})
-	return ringfb.NewRingServiceClient(conn), pdumppb.NewPdumpServiceClient(conn)
+	return ringfb.NewRingServiceClient(conn), pdumpfb.NewPdumpServiceClient(conn)
 }
 
 // moduleDataplane is a dataplane of one worker that loads pdump, forward,
@@ -231,9 +233,9 @@ func Test_PdumpModule_StartupClearsPredecessors(t *testing.T) {
 			Name: "live", Capacity: uint64(pdumpshm.MinRingCapacity),
 		}))
 		require.NoError(t, err)
-		_, err = captures.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-			Name: "live", Config: &pdumppb.Config{RingName: new("live")},
-		})
+		_, err = captures.SetConfig(t.Context(), pdumpfb.NewSetConfigRequest("live", pdumpfb.Patch{
+			RingName: []byte("live"),
+		}))
 		require.NoError(t, err)
 		require.Zero(t, base.closes)
 	}
@@ -408,4 +410,40 @@ func Test_PdumpModule_FailedCleanupClosesBase(t *testing.T) {
 	require.Equal(t, 1, base.closes)
 	require.Empty(t, base.services)
 	require.True(t, dataplane.published(t, "stale"))
+}
+
+// Test_PdumpModule_RoundTrip verifies that both services share one
+// connection and rejected patches leave the published capture intact.
+func Test_PdumpModule_RoundTrip(t *testing.T) {
+	cbpftest.Preload(t)
+	dataplane := newModuleDataplane(t)
+	base, _ := dataplane.start(t, zap.NewNop())
+	rings, captures := base.serve(t)
+	_, err := rings.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
+		Name: "ring", Capacity: uint64(pdumpshm.MinRingCapacity),
+	}))
+	require.NoError(t, err)
+	_, err = captures.SetConfig(t.Context(), pdumpfb.NewSetConfigRequest("capture", pdumpfb.Patch{
+		Filter: []byte("tcp"), RingName: []byte("ring"),
+	}))
+	require.NoError(t, err)
+	list, err := captures.ListConfigs(t.Context(), pdumpfb.NewListConfigsRequest())
+	require.NoError(t, err)
+	require.Equal(t, 1, list.ConfigsLength())
+	require.Equal(t, "capture", string(list.Configs(0)))
+
+	for _, patch := range []pdumpfb.Patch{{RingName: []byte("")}, {Snaplen: new(uint32(0))}} {
+		_, err = captures.SetConfig(t.Context(), pdumpfb.NewSetConfigRequest("capture", patch))
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+	}
+	show, err := captures.ShowConfig(t.Context(), pdumpfb.NewShowConfigRequest("capture"))
+	require.NoError(t, err)
+	config := show.Config(nil)
+	require.Equal(t, "tcp", string(config.Filter()))
+	require.Equal(t, "ring", string(config.RingName()))
+	require.Equal(t, new(pdumpshm.DefaultSnaplen), config.Snaplen())
+	_, err = captures.DeleteConfig(t.Context(), pdumpfb.NewDeleteConfigRequest("capture"))
+	require.NoError(t, err)
+	_, err = rings.ShowRing(t.Context(), ringfb.NewShowRingRequest("ring"))
+	require.NoError(t, err)
 }

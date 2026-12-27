@@ -1,11 +1,6 @@
-use args::{DeleteCmd, ModeCmd, SetConfigCmd, ShowConfigCmd};
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::CompletionCandidate;
 use flatbuffers::FlatBufferBuilder;
-use pdumppb::{
-    DeleteConfigRequest, ListConfigsRequest, ShowConfigRequest, ShowConfigResponse,
-    pdump_service_client::PdumpServiceClient, pdump_service_server::SERVICE_NAME,
-};
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
@@ -16,21 +11,25 @@ use ync::{
     rpc::FlatRequest,
 };
 
-use crate::pdumppb::SetConfigRequest;
-
 mod args;
 mod dump_mode;
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod pdumppb {
-    tonic::include_proto!("modules.pdump.controlplane.pdumppb.v1");
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/pdump_client.rs"));
 }
 
-mod wire {
+mod ring_wire {
     include!(concat!(env!("OUT_DIR"), "/ring_client.rs"));
 }
 
-use self::wire::{objects::ring::controlplane::ringfb::v_1 as ringfb, ring_service_client::RingServiceClient};
+use self::{
+    args::{DeleteCmd, ModeCmd, SetConfigCmd, ShowConfigCmd},
+    ring_wire::{objects::ring::controlplane::ringfb::v_1 as ringfb, ring_service_client::RingServiceClient},
+    wire::{
+        modules::pdump::controlplane::pdumpfb::v_1 as fb, pdump_service_client::PdumpServiceClient,
+        pdump_service_server::SERVICE_NAME,
+    },
+};
 
 /// How to create a config: every config captures into a ring that must
 /// already exist.
@@ -77,30 +76,25 @@ fn ring_client(channel: LayeredChannel) -> RingServiceClient<LayeredChannel> {
 
 type PdumpService = Service<PdumpServiceClient<LayeredChannel>>;
 
-async fn get_config(service: &mut PdumpService, name: &str, action: &'static str) -> Result<ShowConfigResponse, Error> {
-    let request = ShowConfigRequest { name: name.to_owned() };
-    service
-        .unary_with(
-            action,
-            request,
-            service.not_found(action, &format!("config '{name}'")),
-            async |client, request| client.show_config(request).await,
-        )
-        .await
+fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    FlatRequest::finish(builder, root)
 }
 
 async fn list_configs(service: &mut PdumpService) -> Result<(), Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
 
+    let configs = response.root().configs().unwrap_or_default();
     output::data(
-        || &response.configs,
+        || configs,
         || {
             display::print_names_with_hint(
-                &response.configs,
+                configs.iter(),
                 format_args!("No pdump configurations found."),
                 format_args!("{CREATE_CONFIG_HINT}"),
             )
@@ -111,12 +105,23 @@ async fn list_configs(service: &mut PdumpService) -> Result<(), Error> {
 }
 
 async fn show_config(service: &mut PdumpService, cmd: ShowConfigCmd) -> Result<(), Error> {
-    let response = get_config(service, &cmd.config_name, "show").await?;
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::ShowConfigRequest::create(&mut builder, &fb::ShowConfigRequestArgs { name });
+    let response = service
+        .unary_with(
+            "show",
+            FlatRequest::finish(builder, root),
+            service.not_found("show", &format!("config '{}'", cmd.config_name)),
+            async |client, request| client.show_config(request).await,
+        )
+        .await?;
 
+    let response = response.root();
     output::data(
-        || &response,
+        || response,
         || {
-            let Some(config) = &response.config else {
+            let Some(config) = response.config() else {
                 output::empty_with_hint(
                     format_args!("No pdump configuration found for '{}'.", cmd.config_name),
                     format_args!("{CREATE_CONFIG_HINT}"),
@@ -131,19 +136,28 @@ async fn show_config(service: &mut PdumpService, cmd: ShowConfigCmd) -> Result<(
     Ok(())
 }
 
-async fn set_config(service: &mut PdumpService, cmd: SetConfigCmd) -> Result<(), Error> {
-    let request = SetConfigRequest {
-        name: cmd.config_name.clone(),
-        config: Some(pdumppb::Config {
-            filter: cmd.filter,
-            mode: cmd.mode.map(Into::into),
-            snaplen: cmd.snaplen,
-            ring_name: cmd.ring_name,
-            rate_pps: cmd.rate_pps,
-        }),
+fn set_request(cmd: &SetConfigCmd) -> FlatRequest<fb::SetConfigRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let settings = fb::ConfigArgs {
+        filter: cmd.filter.as_deref().map(|filter| builder.create_string(filter)),
+        mode: cmd.mode.map(Into::into),
+        snaplen: cmd.snaplen,
+        ring_name: cmd.ring_name.as_deref().map(|name| builder.create_string(name)),
+        rate_pps: cmd.rate_pps,
     };
+    let request = fb::SetConfigRequestArgs {
+        name: Some(builder.create_string(&cmd.config_name)),
+        config: Some(fb::Config::create(&mut builder, &settings)),
+    };
+    let root = fb::SetConfigRequest::create(&mut builder, &request);
+    FlatRequest::finish(builder, root)
+}
+
+async fn set_config(service: &mut PdumpService, cmd: SetConfigCmd) -> Result<(), Error> {
     service
-        .unary("set", request, async |client, request| client.set_config(request).await)
+        .unary("set", set_request(&cmd), async |client, request| {
+            client.set_config(request).await
+        })
         .await?;
 
     output::success("set", format_args!("Updated config '{}'.", cmd.config_name));
@@ -152,11 +166,13 @@ async fn set_config(service: &mut PdumpService, cmd: SetConfigCmd) -> Result<(),
 }
 
 async fn delete_config(service: &mut PdumpService, cmd: DeleteCmd) -> Result<(), Error> {
-    let request = DeleteConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::DeleteConfigRequest::create(&mut builder, &fb::DeleteConfigRequestArgs { name });
     service
         .unary_with(
             "delete",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("delete", &format!("config '{}'", cmd.config_name)),
             async |client, request| client.delete_config(request).await,
         )
@@ -167,13 +183,13 @@ async fn delete_config(service: &mut PdumpService, cmd: DeleteCmd) -> Result<(),
     Ok(())
 }
 
-fn config_block(config: &pdumppb::Config) -> display::KeyValue {
+fn config_block(config: fb::Config<'_>) -> display::KeyValue {
     display::KeyValue::new()
-        .row("filter", config.filter.as_deref().unwrap_or_default())
-        .row("mode", dump_mode::to_str(config.mode.unwrap_or_default()))
-        .row("snaplen", config.snaplen.unwrap_or_default())
-        .row("ring name", config.ring_name.as_deref().unwrap_or_default())
-        .row("rate pps", config.rate_pps.unwrap_or_default())
+        .row("filter", config.filter().unwrap_or_default())
+        .row("mode", dump_mode::to_str(config.mode().unwrap_or_default()))
+        .row("snaplen", config.snaplen().unwrap_or_default())
+        .row("ring name", config.ring_name().unwrap_or_default())
+        .row("rate pps", config.rate_pps().unwrap_or_default())
 }
 
 fn main() -> std::process::ExitCode {
@@ -182,7 +198,14 @@ fn main() -> std::process::ExitCode {
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        let response = client.list_configs(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
 }
 
@@ -201,4 +224,59 @@ fn ring_candidates() -> Vec<CompletionCandidate> {
             .filter_map(|ring| ring.name().map(str::to_owned))
             .collect())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tonic::Request;
+    use ync::rpc::Encode;
+
+    use super::*;
+
+    #[test]
+    fn test_set_preserves_empty_filter_zero_rate_and_absent_binding() {
+        let cmd = SetConfigCmd::try_parse_from(["set", "--name", "capture", "--filter", "", "--rate", "0"]).unwrap();
+        let bytes = FlatRequest::encode_request(Request::new(set_request(&cmd))).into_inner();
+        let request = flatbuffers::root::<fb::SetConfigRequest>(&bytes).unwrap();
+        assert_eq!(Some("capture"), request.name());
+        let config = request.config().unwrap();
+        assert_eq!(Some(""), config.filter());
+        assert_eq!(None, config.mode());
+        assert_eq!(None, config.snaplen());
+        assert_eq!(None, config.ring_name());
+        assert_eq!(Some(0), config.rate_pps());
+    }
+
+    #[test]
+    fn test_set_sends_an_empty_ring_name_for_validation() {
+        let cmd = SetConfigCmd::try_parse_from(["set", "--name", "capture", "--ring-name", "", "--drops"]).unwrap();
+        let bytes = FlatRequest::encode_request(Request::new(set_request(&cmd))).into_inner();
+        let request = flatbuffers::root::<fb::SetConfigRequest>(&bytes).unwrap();
+        let config = request.config().unwrap();
+        assert_eq!(None, config.filter());
+        assert_eq!(Some(dump_mode::DROPS), config.mode());
+        assert_eq!(Some(""), config.ring_name());
+        assert_eq!(None, config.rate_pps());
+    }
+
+    #[test]
+    fn test_show_json_keeps_configuration_fields_and_zero_rate() {
+        let mut builder = FlatBufferBuilder::new();
+        let settings = fb::ConfigArgs {
+            filter: Some(builder.create_string("")),
+            mode: Some(dump_mode::INPUT),
+            snaplen: Some(256),
+            ring_name: Some(builder.create_string("ring")),
+            rate_pps: Some(0),
+        };
+        let config = Some(fb::Config::create(&mut builder, &settings));
+        let root = fb::ShowConfigResponse::create(&mut builder, &fb::ShowConfigResponseArgs { config });
+        builder.finish_minimal(root);
+        let response = flatbuffers::root::<fb::ShowConfigResponse>(builder.finished_data()).unwrap();
+        assert_eq!(
+            json!({"config": {"filter": "", "mode": 1, "snaplen": 256, "ring_name": "ring", "rate_pps": 0}}),
+            serde_json::to_value(response).unwrap()
+        );
+    }
 }

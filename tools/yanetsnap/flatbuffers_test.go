@@ -28,6 +28,7 @@ import (
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64config"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
@@ -238,6 +239,100 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 			snapshot, err := yanetsnap.Load(directory)
 			require.ErrorContains(t, err, "configs/forward/out.fb")
 			require.Nil(t, snapshot)
+		})
+	}
+}
+
+// snapshotPdump exposes one capture and records the patches sent on replay.
+type snapshotPdump struct {
+	pdumpfb.UnimplementedPdumpServiceServer
+	filter string
+	writes chan<- *pdumpfb.SetConfigRequest
+}
+
+func (m *snapshotPdump) ShowConfig(
+	ctx context.Context, request *pdumpfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[pdumpfb.ShowConfigResponse], error) {
+	return pdumpfb.NewShowConfigResponse(m.filter, 1, 256, "ring", 0), nil
+}
+
+func (m *snapshotPdump) SetConfig(
+	ctx context.Context, request *pdumpfb.SetConfigRequest,
+) (*xgrpc.FlatBuffer[pdumpfb.SetConfigResponse], error) {
+	m.writes <- request
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&pdumpfb.SetConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[pdumpfb.SetConfigResponse](builder), nil
+}
+
+// pdumpSnapshot captures a configuration whose name belongs to the manifest.
+func pdumpSnapshot(t *testing.T, filter string, writes chan<- *pdumpfb.SetConfigRequest) (*yanetsnap.Snapshot, grpc.ClientConnInterface) {
+	t.Helper()
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "pdump", Name: "capture0"}},
+	}}
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		pdumpfb.RegisterPdumpServiceServer(server, &snapshotPdump{filter: filter, writes: writes})
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	snapshot, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	return snapshot, connection
+}
+
+// Test_FlatBuffers_PdumpReplay verifies that each replay explicitly
+// clears a previous filter and rate under the manifest name.
+func Test_FlatBuffers_PdumpReplay(t *testing.T) {
+	writes := make(chan *pdumpfb.SetConfigRequest, 1)
+	snapshot, connection := pdumpSnapshot(t, "", writes)
+	for range 2 {
+		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
+		require.NoError(t, err)
+		require.Equal(t, 1, report.Applied)
+		request := <-writes
+		require.Equal(t, "capture0", string(request.Name()))
+		config := request.Config(nil)
+		require.NotNil(t, config.Filter())
+		require.Empty(t, config.Filter())
+		require.Equal(t, new(uint32(1)), config.Mode())
+		require.Equal(t, new(uint32(256)), config.Snaplen())
+		require.Equal(t, "ring", string(config.RingName()))
+		require.Equal(t, new(uint64(0)), config.RatePps())
+	}
+
+	other, _ := pdumpSnapshot(t, "", nil)
+	require.Empty(t, compare(snapshot, other, true))
+	changed, _ := pdumpSnapshot(t, "udp", nil)
+	require.Equal(t, []string{"config pdump/capture0 differs"}, compare(snapshot, changed, true))
+}
+
+// Test_FlatBuffers_RejectsPartialPdump verifies that replay refuses a
+// patch that could silently preserve an old capture setting.
+func Test_FlatBuffers_RejectsPartialPdump(t *testing.T) {
+	snapshot, _ := pdumpSnapshot(t, "", nil)
+	builder := flatbuffers.NewBuilder(128)
+	partial := pdumpfb.ShowConfigResponseT{Config: &pdumpfb.ConfigT{
+		Mode: new(uint32(1)), Snaplen: new(uint32(256)), RingName: "ring", RatePps: new(uint64(0)),
+	}}
+	builder.Finish(partial.Pack(builder))
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"missing filter", builder.FinishedBytes()},
+		{"empty ring name", fbtest.Receive(pdumpfb.NewShowConfigResponse("", 1, 256, "", 0)).Table().Bytes},
+		{"truncated configuration", builder.FinishedBytes()[:12]},
+		{"protobuf document", []byte(`{"config":{}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const path = "configs/pdump/capture0.fb"
+			require.NoError(t, os.WriteFile(filepath.Join(snapshot.Dir, path), tc.data, 0o600))
+			loaded, err := yanetsnap.Load(snapshot.Dir)
+			require.ErrorContains(t, err, path)
+			require.Nil(t, loaded)
 		})
 	}
 }

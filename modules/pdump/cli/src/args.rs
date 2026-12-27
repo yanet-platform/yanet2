@@ -7,7 +7,7 @@ pub enum ModeCmd {
     List,
     /// Show a config.
     Show(ShowConfigCmd),
-    /// Create or replace a config.
+    /// Create a config or update only the supplied settings.
     Set(SetConfigCmd),
     /// Delete a config.
     Delete(DeleteCmd),

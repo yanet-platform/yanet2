@@ -1,0 +1,50 @@
+namespace modules.pdump.controlplane.pdumpfb.v1;
+
+/// Each capture writes to a named ring. The ring service owns the records.
+rpc_service PdumpService {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  SetConfig(SetConfigRequest):SetConfigResponse;
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table ShowConfigRequest { name:string; }
+
+/// An update changes only the supplied fields. A read returns every
+/// effective setting, including an empty filter and a zero rate.
+table Config {
+  /// An empty expression clears the pcap filter.
+  filter:string;
+  /// Input and drop queue bitmap. Zero selects the default input queue.
+  mode:uint = null;
+  /// Maximum number of bytes to capture per packet. Must be positive.
+  snaplen:uint = null;
+  /// A pre-existing ring is required on creation. Omitting its name on
+  /// update keeps the binding. An explicitly empty name is invalid.
+  ring_name:string;
+  /// Shared best-effort limit of up to 1,000,000 packets per second.
+  /// Zero disables the limit.
+  ///
+  /// The budget holds at most max(32, ceil(rate/1000)) packets. A new
+  /// publication starts with fresh credit. Unchanged settings bound to
+  /// the same ring object preserve the publication and its budget.
+  rate_pps:ulong = null;
+}
+
+table ShowConfigResponse { config:Config; }
+
+table SetConfigRequest {
+  name:string;
+  config:Config;
+}
+
+table SetConfigResponse {}
+
+/// Removing a capture leaves its ring intact.
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}

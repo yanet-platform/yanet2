@@ -12,7 +12,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
-	_ "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 )
@@ -91,6 +91,7 @@ func Test_ShippedInstanceConfigs_ConstructEndToEnd(t *testing.T) {
 				operator.WithFlatBuffers(
 					decapfb.DecapService_BinarySchema,
 					forwardfb.ForwardService_BinarySchema,
+					pdumpfb.PdumpService_BinarySchema,
 					ringfb.RingService_BinarySchema,
 				),
 			)

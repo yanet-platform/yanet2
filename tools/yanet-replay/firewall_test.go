@@ -26,6 +26,7 @@ import (
 	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
@@ -36,7 +37,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclsnapshot"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
-	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
@@ -303,8 +304,11 @@ func Test_Reproduce_HoldsOutAModuleTypeItCannotServe(t *testing.T) {
 		Devices:   []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
 	}}
 	snapshot := writeSnapshot(t, instance, unboundPort, snapshotEntry{
-		entry:   yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "pdump", Name: "capture0", Path: "configs/pdump/capture0.json"},
-		message: &pdumppb.ShowConfigResponse{},
+		entry: yanetsnap.Entry{
+			Kind: yanetsnap.KindConfig, Type: "pdump", Name: "capture0", Path: "configs/pdump/capture0.fb",
+			Service: pdumpfb.PdumpService_ServiceDesc.ServiceName, Method: "ShowConfig",
+		},
+		binary: fbtest.Receive(pdumpfb.NewShowConfigResponse("", 1, 256, "ring", 0)).Table().Bytes,
 	})
 
 	var output bytes.Buffer

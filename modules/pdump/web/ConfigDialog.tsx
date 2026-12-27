@@ -126,7 +126,7 @@ export const ConfigDialog: React.FC<ConfigDialogProps> = ({
 
         setLoading(true);
         try {
-            if (ratePps !== '' && (!/^(0|[1-9]\d*)$/.test(ratePps) || Number(ratePps) > PDUMP_RATE_PPS_MAX)) {
+            if (ratePps !== '' && (!/^(0|[1-9]\d*)$/.test(ratePps) || BigInt(ratePps) > PDUMP_RATE_PPS_MAX)) {
                 toaster.error('pdump-config-error', `Rate must be an integer between 0 and ${PDUMP_RATE_PPS_MAX}`, new Error('Invalid rate'));
                 return;
             }
@@ -136,7 +136,7 @@ export const ConfigDialog: React.FC<ConfigDialogProps> = ({
                 mode: modeFlagsToNumber(modes),
                 snaplen: snaplen ? parseInt(snaplen, 10) : undefined,
                 ring_name: resolveRingNameForSubmit(isCreate, selectedRing, boundRingName),
-                rate_pps: ratePps === '' ? undefined : Number(ratePps),
+                rate_pps: ratePps === '' ? undefined : BigInt(ratePps),
             };
 
             await pdumpApi.setConfig(targetConfigName, config);

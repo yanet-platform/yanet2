@@ -55,14 +55,14 @@ describe('capture limit editing', () => {
         vi.spyOn(pdumpApi, 'setConfig').mockResolvedValue(undefined);
     });
 
-    it.each([0, 1000, 1_000_000])('saves the exact numeric limit %s', async rate => {
+    it.each([0n, 1000n, 1_000_000n])('saves the exact numeric limit %s', async rate => {
         render(<ConfigDialog {...ringProps} open configName="capture" initialConfig={{ filter: 'udp', mode: 1, ring_name: 'A', rate_pps: rate }} onClose={vi.fn()} onSaved={vi.fn()} />);
         fireEvent.click(screen.getByRole('button', { name: 'Save' }));
         await waitFor(() => expect(pdumpApi.setConfig).toHaveBeenCalledWith('capture', expect.objectContaining({ rate_pps: rate })));
     });
 
     it('omits a blank rate while saving another field', async () => {
-        render(<ConfigDialog {...ringProps} open configName="capture" initialConfig={{ filter: 'udp', mode: 1, ring_name: 'A', rate_pps: 1000 }} onClose={vi.fn()} onSaved={vi.fn()} />);
+        render(<ConfigDialog {...ringProps} open configName="capture" initialConfig={{ filter: 'udp', mode: 1, ring_name: 'A', rate_pps: 1000n }} onClose={vi.fn()} onSaved={vi.fn()} />);
         fireEvent.change(screen.getByRole('textbox', { name: 'Capture limit (pps)' }), { target: { value: '' } });
         fireEvent.change(screen.getByPlaceholderText('tcp port 80'), { target: { value: 'tcp' } });
         fireEvent.click(screen.getByRole('button', { name: 'Save' }));
@@ -70,10 +70,10 @@ describe('capture limit editing', () => {
     });
 
     it('allows explicitly disabling an existing limit', async () => {
-        render(<ConfigDialog {...ringProps} open configName="capture" initialConfig={{ filter: 'udp', mode: 1, ring_name: 'A', rate_pps: 1000 }} onClose={vi.fn()} onSaved={vi.fn()} />);
+        render(<ConfigDialog {...ringProps} open configName="capture" initialConfig={{ filter: 'udp', mode: 1, ring_name: 'A', rate_pps: 1000n }} onClose={vi.fn()} onSaved={vi.fn()} />);
         fireEvent.change(screen.getByRole('textbox', { name: 'Capture limit (pps)' }), { target: { value: '0' } });
         fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-        await waitFor(() => expect(pdumpApi.setConfig).toHaveBeenCalledWith('capture', expect.objectContaining({ rate_pps: 0 })));
+        await waitFor(() => expect(pdumpApi.setConfig).toHaveBeenCalledWith('capture', expect.objectContaining({ rate_pps: 0n })));
     });
 
     it.each(['1000001', '9007199254740992', '-1', '1.5', '1e3'])('rejects out-of-range or invalid input %s before sending', value => {

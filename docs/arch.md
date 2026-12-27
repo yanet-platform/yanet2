@@ -340,7 +340,7 @@ Upgrade the control plane, gateway, generic operator, CLI, web UI and
 snapshot tools together. Replace `objects.ring.controlplane.ringpb.v1.RingService`
 with `objects.ring.controlplane.ringfb.v1.RingService` in clients, access
 policies and generic operator method paths. Use the built-in ring schema
-or supply the matching `ring.bfbs`. Pdump configuration still uses protobuf.
+or supply the matching `ring.bfbs`.
 
 [All five methods](../objects/ring/controlplane/ringfb/v1/ring.fbs) require
 `application/grpc+flatbuffers` over gRPC and `application/flatbuffers` for
@@ -353,6 +353,25 @@ Reapply ring definitions before pdump configurations and check them with
 `yanet-cli-ring list`. Recapture [snapshots](../tools/README.md) containing
 `objects/ring/*.json`. Keep old binaries, operator configuration and
 snapshots together for rollback.
+
+## Upgrading pdump clients
+
+Upgrade the control plane, gateway, generic operator, CLI, web UI and
+snapshot tools together. Replace `modules.pdump.controlplane.pdumppb.v1.PdumpService`
+with `modules.pdump.controlplane.pdumpfb.v1.PdumpService` in clients,
+access policies and generic operator method paths. Use the built-in
+schema or supply the matching `pdump.bfbs`.
+[All four methods](../modules/pdump/controlplane/pdumpfb/v1/pdump.fbs)
+use `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP.
+
+Recreate the [rings](ring.md#pdump-capture-status) before restoring
+captures. Check the binding with `yanet-cli-pdump show --name <name>`.
+An update keeps omitted settings. An empty filter clears the filter,
+a zero rate disables limiting and an empty ring name is invalid.
+Recapture [snapshots](../tools/README.md) containing `configs/pdump/*.json`.
+Keep the old binaries, operator configuration and snapshots together
+for rollback.
 
 ## Rebuilding Go clients
 
@@ -384,6 +403,7 @@ rm -f modules/nat64/controlplane/nat64pb/v1/nat64.pb.go modules/nat64/controlpla
 rm -f modules/unrdup/controlplane/unrduppb/v1/unrdup.pb.go modules/unrdup/controlplane/unrduppb/v1/unrdup_grpc.pb.go
 rm -f modules/fwstate/controlplane/fwstatepb/v1/fwstate.pb.go modules/fwstate/controlplane/fwstatepb/v1/fwstate_grpc.pb.go
 rm -f objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.pb.go objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap_grpc.pb.go
+rm -f modules/pdump/controlplane/pdumppb/v1/pdump.pb.go modules/pdump/controlplane/pdumppb/v1/pdump_grpc.pb.go
 rm -f objects/ring/controlplane/ringpb/v1/ring.pb.go objects/ring/controlplane/ringpb/v1/ring_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go

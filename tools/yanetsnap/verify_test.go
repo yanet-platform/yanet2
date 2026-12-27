@@ -10,7 +10,6 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
@@ -391,15 +390,7 @@ func Test_Compare_ReportsNothingForTheSameCapture(t *testing.T) {
 // messages: what a replay reports as not replayed is not reported again,
 // whether the target lacks it or holds it beyond the snapshot.
 func Test_Compare_Except_LeavesObjectsOut(t *testing.T) {
-	// The object is a config the registries name and the capture holds.
-	withConfig := &yanetsnap.Snapshot{
-		Instance: snaptest.Instance(&ynfb.InstanceInfoT{
-			CpConfigs: []*ynfb.CPConfigInfoT{{Type: "pdump", Name: "capture0"}},
-		}),
-		Configs: []yanetsnap.Config{{
-			Type: "pdump", Name: "capture0", Response: &pdumppb.ShowConfigResponse{},
-		}},
-	}
+	withConfig, _ := pdumpSnapshot(t, "", nil)
 	withoutConfig := &yanetsnap.Snapshot{Instance: snaptest.Instance(&ynfb.InstanceInfoT{})}
 	except := map[string]bool{"config pdump/capture0": true}
 

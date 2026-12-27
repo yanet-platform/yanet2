@@ -9,9 +9,8 @@ const MODE_HEADER: &str = "../dataplane/mode.h";
 
 fn main() -> Result<(), Box<dyn Error>> {
     ync_build::flatbuffers("../../..", "objects/ring/controlplane/ringfb/v1/ring.fbs").compile()?;
-    ync_build::client("../../..", &["modules/pdump/controlplane/pdumppb/v1/pdump.proto"])
-        .with(|builder| builder.protoc_arg("--experimental_allow_proto3_optional"))
-        .serialize()
+    ync_build::flatbuffers("../../..", "modules/pdump/controlplane/pdumpfb/v1/pdump.fbs")
+        .serialize(&["modules.pdump.controlplane.pdumpfb.v1.ShowConfigResponse"])
         .compile()?;
 
     let out = PathBuf::from(env::var("OUT_DIR")?);

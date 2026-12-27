@@ -12,13 +12,14 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
-	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 )
@@ -283,14 +284,21 @@ func (m *fakeBackend) UpdateCalls() int {
 	return m.updateCalls
 }
 
+// setRequest delivers a patch through the same codec as a gRPC call.
+func setRequest(name string, patch pdumpfb.Patch) *pdumpfb.SetConfigRequest {
+	return fbtest.Receive(pdumpfb.NewSetConfigRequest(name, patch))
+}
+
+// showRequest targets a single published capture.
+func showRequest(name string) *pdumpfb.ShowConfigRequest {
+	return fbtest.Receive(pdumpfb.NewShowConfigRequest(name))
+}
+
 // setRing applies a ring_name-only create or update to the named config.
 func setRing(t *testing.T, service *pdump.PdumpService, name, ringName string) {
 	t.Helper()
 
-	_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-		Name:   name,
-		Config: &pdumppb.Config{RingName: new(ringName)},
-	})
+	_, err := service.SetConfig(t.Context(), setRequest(name, pdumpfb.Patch{RingName: []byte(ringName)}))
 	require.NoError(t, err)
 }
 
@@ -311,30 +319,31 @@ func newTestService(t *testing.T) (service *pdump.PdumpService, backend *fakeBac
 func Test_PdumpService_RateLimit_PreservesAbsentAndAcceptsExplicitZero(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		initial *pdumppb.Config
-		config  *pdumppb.Config
+		initial *pdumpfb.Patch
+		config  pdumpfb.Patch
 		want    uint64
 	}{
-		{name: "new config is unlimited", config: &pdumppb.Config{RingName: new("A")}, want: 0},
-		{name: "sets capture rate", initial: &pdumppb.Config{RingName: new("A")}, config: &pdumppb.Config{RatePps: proto.Uint64(10000)}, want: 10000},
-		{name: "absent rate preserves limit", initial: &pdumppb.Config{RingName: new("A"), RatePps: proto.Uint64(10000)}, config: &pdumppb.Config{Filter: new("udp")}, want: 10000},
-		{name: "accepts maximum capture rate", initial: &pdumppb.Config{RingName: new("A")}, config: &pdumppb.Config{RatePps: proto.Uint64(pdumppb.MaxRatePPS)}, want: pdumppb.MaxRatePPS},
-		{name: "explicit zero disables limit", initial: &pdumppb.Config{RingName: new("A"), RatePps: proto.Uint64(10000)}, config: &pdumppb.Config{RatePps: proto.Uint64(0)}, want: 0},
+		{name: "new config is unlimited", config: pdumpfb.Patch{RingName: []byte("A")}, want: 0},
+		{name: "sets capture rate", initial: &pdumpfb.Patch{RingName: []byte("A")}, config: pdumpfb.Patch{RatePPS: new(uint64(10000))}, want: 10000},
+		{name: "absent rate preserves limit", initial: &pdumpfb.Patch{RingName: []byte("A"), RatePPS: new(uint64(10000))}, config: pdumpfb.Patch{Filter: []byte("udp")}, want: 10000},
+		{name: "accepts maximum capture rate", initial: &pdumpfb.Patch{RingName: []byte("A")}, config: pdumpfb.Patch{RatePPS: new(uint64(pdumpfb.MaxRatePPS))}, want: pdumpfb.MaxRatePPS},
+		{name: "explicit zero disables limit", initial: &pdumpfb.Patch{RingName: []byte("A"), RatePPS: new(uint64(10000))}, config: pdumpfb.Patch{RatePPS: new(uint64(0))}, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service, backend, _ := newTestService(t)
 			if tc.initial != nil {
-				_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{Name: "capture", Config: tc.initial})
+				_, err := service.SetConfig(t.Context(), setRequest("capture", *tc.initial))
 				require.NoError(t, err)
-				require.Equal(t, tc.initial.GetRatePps(), backend.Last().settings.RatePPS)
+				if tc.initial.RatePPS != nil {
+					require.Equal(t, *tc.initial.RatePPS, backend.Last().settings.RatePPS)
+				}
 			}
-			_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{Name: "capture", Config: tc.config})
+			_, err := service.SetConfig(t.Context(), setRequest("capture", tc.config))
 			require.NoError(t, err)
 			require.Equal(t, tc.want, backend.Last().settings.RatePPS)
-			response, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "capture"})
+			response, err := service.ShowConfig(t.Context(), showRequest("capture"))
 			require.NoError(t, err)
-			require.NotNil(t, response.Config.RatePps)
-			require.Equal(t, tc.want, response.Config.GetRatePps())
+			require.Equal(t, &tc.want, fbtest.Receive(response).Config(nil).RatePps())
 		})
 	}
 }
@@ -345,38 +354,38 @@ func Test_PdumpService_RateLimit_PreservesAbsentAndAcceptsExplicitZero(t *testin
 func Test_PdumpService_SetConfig_UnchangedKeepsPublication(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		initial *pdumppb.Config
-		update  *pdumppb.Config
+		initial pdumpfb.Patch
+		update  pdumpfb.Patch
 	}{
 		{
 			name:    "identical full request",
-			initial: &pdumppb.Config{Filter: new("tcp"), Mode: new(uint32(2)), Snaplen: new(uint32(128)), RingName: new("A"), RatePps: new(uint64(1000))},
-			update:  &pdumppb.Config{Filter: new("tcp"), Mode: new(uint32(2)), Snaplen: new(uint32(128)), RingName: new("A"), RatePps: new(uint64(1000))},
+			initial: pdumpfb.Patch{Filter: []byte("tcp"), Mode: new(uint32(2)), Snaplen: new(uint32(128)), RingName: []byte("A"), RatePPS: new(uint64(1000))},
+			update:  pdumpfb.Patch{Filter: []byte("tcp"), Mode: new(uint32(2)), Snaplen: new(uint32(128)), RingName: []byte("A"), RatePPS: new(uint64(1000))},
 		},
 		{
 			name:    "partial request keeps omitted fields",
-			initial: &pdumppb.Config{Filter: new("udp"), RingName: new("A"), RatePps: new(uint64(1000))},
-			update:  &pdumppb.Config{Filter: new("udp")},
+			initial: pdumpfb.Patch{Filter: []byte("udp"), RingName: []byte("A"), RatePPS: new(uint64(1000))},
+			update:  pdumpfb.Patch{Filter: []byte("udp")},
 		},
 		{
 			name:    "empty update keeps all fields",
-			initial: &pdumppb.Config{Filter: new("udp"), RingName: new("A"), RatePps: new(uint64(1000))},
-			update:  &pdumppb.Config{},
+			initial: pdumpfb.Patch{Filter: []byte("udp"), RingName: []byte("A"), RatePPS: new(uint64(1000))},
+			update:  pdumpfb.Patch{},
 		},
 		{
 			name:    "explicit defaults equal initial defaults",
-			initial: &pdumppb.Config{RingName: new("A")},
-			update:  &pdumppb.Config{Filter: new(""), Mode: new(uint32(0)), Snaplen: new(uint32(pdumpshm.DefaultSnaplen)), RingName: new("A"), RatePps: new(uint64(0))},
+			initial: pdumpfb.Patch{RingName: []byte("A")},
+			update:  pdumpfb.Patch{Filter: []byte(""), Mode: new(uint32(0)), Snaplen: new(uint32(pdumpshm.DefaultSnaplen)), RingName: []byte("A"), RatePPS: new(uint64(0))},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service, backend, owner := newTestService(t)
-			_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{Name: "capture", Config: tc.initial})
+			_, err := service.SetConfig(t.Context(), setRequest("capture", tc.initial))
 			require.NoError(t, err)
 			module := backend.Last()
 
 			for range 3 {
-				_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{Name: "capture", Config: tc.update})
+				_, err := service.SetConfig(t.Context(), setRequest("capture", tc.update))
 				require.NoError(t, err)
 			}
 
@@ -392,25 +401,22 @@ func Test_PdumpService_SetConfig_UnchangedKeepsPublication(t *testing.T) {
 func Test_PdumpService_SetConfig_ChangedSettingsPublish(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		update *pdumppb.Config
+		update pdumpfb.Patch
 	}{
-		{name: "filter clears", update: &pdumppb.Config{Filter: new("")}},
-		{name: "mode changes", update: &pdumppb.Config{Mode: new(uint32(2))}},
-		{name: "snaplen changes", update: &pdumppb.Config{Snaplen: new(uint32(256))}},
-		{name: "ring changes", update: &pdumppb.Config{RingName: new("B")}},
-		{name: "rate changes", update: &pdumppb.Config{RatePps: new(uint64(2000))}},
+		{name: "filter clears", update: pdumpfb.Patch{Filter: []byte("")}},
+		{name: "mode changes", update: pdumpfb.Patch{Mode: new(uint32(2))}},
+		{name: "snaplen changes", update: pdumpfb.Patch{Snaplen: new(uint32(256))}},
+		{name: "ring changes", update: pdumpfb.Patch{RingName: []byte("B")}},
+		{name: "rate changes", update: pdumpfb.Patch{RatePPS: new(uint64(2000))}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service, backend, owner := newTestService(t)
 			owner.register("B", 0)
-			_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-				Name:   "capture",
-				Config: &pdumppb.Config{Filter: new("tcp"), RingName: new("A"), RatePps: new(uint64(1000))},
-			})
+			_, err := service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{Filter: []byte("tcp"), RingName: []byte("A"), RatePPS: new(uint64(1000))}))
 			require.NoError(t, err)
 			module := backend.Last()
 
-			_, err = service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{Name: "capture", Config: tc.update})
+			_, err = service.SetConfig(t.Context(), setRequest("capture", tc.update))
 
 			require.NoError(t, err)
 			require.Equal(t, 2, backend.UpdateCalls())
@@ -429,9 +435,7 @@ func Test_PdumpService_SetConfig_UnchangedMissingRingIsRejected(t *testing.T) {
 	module := backend.Last()
 	owner.unregister("A")
 
-	_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-		Name: "capture", Config: &pdumppb.Config{RingName: new("A")},
-	})
+	_, err := service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{RingName: []byte("A")}))
 	require.Equal(t, codes.NotFound, status.Code(err))
 	require.Equal(t, 1, backend.UpdateCalls())
 	require.False(t, module.freed.Load())
@@ -444,13 +448,10 @@ func Test_PdumpService_SetConfig_UnchangedPreservesRateBucket(t *testing.T) {
 	fixture := newTestBackend(t)
 	service := pdump.NewPdumpService(fixture.backend, fixture.rings)
 	t.Cleanup(func() {
-		_, err := service.DeleteConfig(t.Context(), &pdumppb.DeleteConfigRequest{Name: "capture"})
+		_, err := service.DeleteConfig(t.Context(), fbtest.Receive(pdumpfb.NewDeleteConfigRequest("capture")))
 		require.NoError(t, err)
 	})
-	request := &pdumppb.SetConfigRequest{
-		Name:   "capture",
-		Config: &pdumppb.Config{RingName: new("capture-ring"), RatePps: new(uint64(32001))},
-	}
+	request := setRequest("capture", pdumpfb.Patch{RingName: []byte("capture-ring"), RatePPS: new(uint64(32001))})
 	fixture.setWorkerTime(t, 123_456_789)
 	_, err := service.SetConfig(t.Context(), request)
 	require.NoError(t, err)
@@ -475,26 +476,23 @@ func Test_PdumpService_SetConfig_UnchangedPreservesRateBucket(t *testing.T) {
 func Test_PdumpService_SetConfig_RefusalKeepsPublishedConfig(t *testing.T) {
 	cases := []struct {
 		name    string
-		config  *pdumppb.Config
+		config  pdumpfb.Patch
 		exhaust bool
 		code    codes.Code
 	}{
-		{name: "filter syntax error", config: &pdumppb.Config{Filter: new("tcp port")}, code: codes.InvalidArgument},
-		{name: "exhausted agent", config: &pdumppb.Config{Filter: new("udp")}, exhaust: true, code: codes.ResourceExhausted},
+		{name: "filter syntax error", config: pdumpfb.Patch{Filter: []byte("tcp port")}, code: codes.InvalidArgument},
+		{name: "exhausted agent", config: pdumpfb.Patch{Filter: []byte("udp")}, exhaust: true, code: codes.ResourceExhausted},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newTestBackend(t)
 			service := pdump.NewPdumpService(fixture.backend, fixture.rings)
 			t.Cleanup(func() {
-				_, err := service.DeleteConfig(t.Context(), &pdumppb.DeleteConfigRequest{Name: "capture"})
+				_, err := service.DeleteConfig(t.Context(), fbtest.Receive(pdumpfb.NewDeleteConfigRequest("capture")))
 				require.NoError(t, err)
 			})
 			fixture.setWorkerTime(t, 123_456_789)
-			_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-				Name:   "capture",
-				Config: &pdumppb.Config{Filter: new("ip"), RingName: new("capture-ring"), RatePps: new(uint64(32001))},
-			})
+			_, err := service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{Filter: []byte("ip"), RingName: []byte("capture-ring"), RatePPS: new(uint64(32001))}))
 			require.NoError(t, err)
 			published := fixture.readRate(t, "capture")
 			if tc.exhaust {
@@ -502,12 +500,12 @@ func Test_PdumpService_SetConfig_RefusalKeepsPublishedConfig(t *testing.T) {
 				defer restore()
 			}
 
-			_, err = service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{Name: "capture", Config: tc.config})
+			_, err = service.SetConfig(t.Context(), setRequest("capture", tc.config))
 
 			require.Equal(t, tc.code, status.Code(err))
-			show, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "capture"})
+			show, err := service.ShowConfig(t.Context(), showRequest("capture"))
 			require.NoError(t, err)
-			require.Equal(t, "ip", show.GetConfig().GetFilter())
+			require.Equal(t, "ip", string(fbtest.Receive(show).Config(nil).Filter()))
 			require.Equal(t, published, fixture.readRate(t, "capture"))
 		})
 	}
@@ -518,7 +516,7 @@ func Test_PdumpService_SetConfig_RefusalKeepsPublishedConfig(t *testing.T) {
 func Test_PdumpService_ShowConfig_UnknownName(t *testing.T) {
 	service := pdump.NewPdumpService(&fakeBackend{}, newFakeRingOwner())
 
-	_, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "missing"})
+	_, err := service.ShowConfig(t.Context(), showRequest("missing"))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -529,21 +527,18 @@ func Test_PdumpService_SetConfig_RejectsEmptyRingNameOnUpdate(t *testing.T) {
 	service, _, owner := newTestService(t)
 
 	setRing(t, service, "capture", "A")
-	before, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "capture"})
+	before, err := service.ShowConfig(t.Context(), showRequest("capture"))
 	require.NoError(t, err)
 
-	_, err = service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-		Name:   "capture",
-		Config: &pdumppb.Config{RingName: new("")},
-	})
+	_, err = service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{RingName: []byte("")}))
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.NotContains(t, status.Convert(err).Message(), "create a config",
 		"the update case must not reuse the create message")
 
 	require.Zero(t, owner.heldLeases(), "the rejected update must hold no ring")
-	after, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "capture"})
+	after, err := service.ShowConfig(t.Context(), showRequest("capture"))
 	require.NoError(t, err)
-	require.True(t, proto.Equal(before.GetConfig(), after.GetConfig()), "got %v", after.GetConfig())
+	require.Same(t, before, after)
 }
 
 // Test_PdumpService_SetConfig_CreateRefused verifies that a create request
@@ -553,29 +548,29 @@ func Test_PdumpService_SetConfig_RejectsEmptyRingNameOnUpdate(t *testing.T) {
 func Test_PdumpService_SetConfig_CreateRefused(t *testing.T) {
 	cases := []struct {
 		name            string
-		config          *pdumppb.Config
+		config          pdumpfb.Patch
 		setup           func(owner *fakeRingOwner, backend *fakeBackend)
 		code            codes.Code
 		updateAttempted bool
 	}{
 		{
 			name:   "missing ring_name",
-			config: &pdumppb.Config{},
+			config: pdumpfb.Patch{},
 			code:   codes.InvalidArgument,
 		},
 		{
 			name:   "empty ring_name",
-			config: &pdumppb.Config{RingName: new("")},
+			config: pdumpfb.Patch{RingName: []byte("")},
 			code:   codes.InvalidArgument,
 		},
 		{
 			name:   "ring_name not found",
-			config: &pdumppb.Config{RingName: new("missing")},
+			config: pdumpfb.Patch{RingName: []byte("missing")},
 			code:   codes.NotFound,
 		},
 		{
 			name:   "handle gone between the lookup and the acquire",
-			config: &pdumppb.Config{RingName: new("A")},
+			config: pdumpfb.Patch{RingName: []byte("A")},
 			setup: func(owner *fakeRingOwner, backend *fakeBackend) {
 				owner.afterLookupHandle = func() {
 					owner.rings["A"].handle++ // simulate a delete and recreate racing the lookup
@@ -585,7 +580,7 @@ func Test_PdumpService_SetConfig_CreateRefused(t *testing.T) {
 		},
 		{
 			name:   "acquire failure other than a gone handle",
-			config: &pdumppb.Config{RingName: new("A")},
+			config: pdumpfb.Patch{RingName: []byte("A")},
 			setup: func(owner *fakeRingOwner, backend *fakeBackend) {
 				owner.rings["A"].acquireErr = errors.New("owner is shutting down")
 			},
@@ -593,7 +588,7 @@ func Test_PdumpService_SetConfig_CreateRefused(t *testing.T) {
 		},
 		{
 			name:   "ring below the minimum capacity",
-			config: &pdumppb.Config{RingName: new("small")},
+			config: pdumpfb.Patch{RingName: []byte("small")},
 			setup: func(owner *fakeRingOwner, backend *fakeBackend) {
 				owner.register("small", testRingCapacity/2)
 			},
@@ -601,7 +596,7 @@ func Test_PdumpService_SetConfig_CreateRefused(t *testing.T) {
 		},
 		{
 			name:   "ring below the minimum capacity is refused even for a small snaplen",
-			config: &pdumppb.Config{RingName: new("smaller"), Snaplen: proto.Uint32(64)},
+			config: pdumpfb.Patch{RingName: []byte("smaller"), Snaplen: new(uint32(64))},
 			setup: func(owner *fakeRingOwner, backend *fakeBackend) {
 				owner.register("smaller", testRingCapacity/2)
 			},
@@ -609,7 +604,7 @@ func Test_PdumpService_SetConfig_CreateRefused(t *testing.T) {
 		},
 		{
 			name:   "backend update fails",
-			config: &pdumppb.Config{RingName: new("A")},
+			config: pdumpfb.Patch{RingName: []byte("A")},
 			setup: func(owner *fakeRingOwner, backend *fakeBackend) {
 				backend.updateErr = errors.New("failed to compile filter")
 			},
@@ -618,7 +613,7 @@ func Test_PdumpService_SetConfig_CreateRefused(t *testing.T) {
 		},
 		{
 			name:   "missing worker time is retryable",
-			config: &pdumppb.Config{RingName: new("A"), RatePps: proto.Uint64(1000)},
+			config: pdumpfb.Patch{RingName: []byte("A"), RatePPS: new(uint64(1000))},
 			setup: func(owner *fakeRingOwner, backend *fakeBackend) {
 				backend.updateErr = fmt.Errorf("failed to create module config: %w", pdumpshm.ErrNoTime)
 			},
@@ -637,7 +632,7 @@ func Test_PdumpService_SetConfig_CreateRefused(t *testing.T) {
 			}
 			service := pdump.NewPdumpService(backend, owner)
 
-			_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{Name: "capture", Config: tc.config})
+			_, err := service.SetConfig(t.Context(), setRequest("capture", tc.config))
 
 			require.Equal(t, tc.code, status.Code(err))
 			wantUpdateCalls := 0
@@ -647,7 +642,7 @@ func Test_PdumpService_SetConfig_CreateRefused(t *testing.T) {
 			require.Equal(t, wantUpdateCalls, backend.UpdateCalls())
 			require.Zero(t, owner.heldLeases(), "no candidate ring must keep a lease")
 
-			_, err = service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "capture"})
+			_, err = service.ShowConfig(t.Context(), showRequest("capture"))
 			require.Equal(t, codes.NotFound, status.Code(err))
 		})
 	}
@@ -667,9 +662,7 @@ func Test_PdumpService_SetConfig_HoldsNewRingUntilPublished(t *testing.T) {
 	t.Cleanup(func() { _ = group.Wait() })
 	t.Cleanup(release)
 	group.Go(func() error {
-		_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-			Name: "capture", Config: &pdumppb.Config{RingName: new("A")},
-		})
+		_, err := service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{RingName: []byte("A")}))
 		return err
 	})
 	<-entered
@@ -689,15 +682,11 @@ func Test_PdumpService_SetConfig_KeptRingTakesNoLease(t *testing.T) {
 
 	setRing(t, service, "capture", "A")
 
-	_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-		Name: "capture", Config: &pdumppb.Config{Filter: new("tcp")},
-	})
+	_, err := service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{Filter: []byte("tcp")}))
 	require.NoError(t, err)
 	require.Equal(t, 2, backend.UpdateCalls())
 
-	_, err = service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-		Name: "capture", Config: &pdumppb.Config{Filter: new("tcp")},
-	})
+	_, err = service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{Filter: []byte("tcp")}))
 	require.NoError(t, err)
 
 	require.Equal(t, 2, backend.UpdateCalls(), "an unchanged update must publish nothing")
@@ -713,10 +702,7 @@ func Test_PdumpService_Bind_AcceptsExactMinimumCapacity(t *testing.T) {
 	owner.register("minimum", 0)
 	service := pdump.NewPdumpService(backend, owner)
 
-	_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-		Name:   "fits",
-		Config: &pdumppb.Config{RingName: new("minimum"), Snaplen: proto.Uint32(65535)},
-	})
+	_, err := service.SetConfig(t.Context(), setRequest("fits", pdumpfb.Patch{RingName: []byte("minimum"), Snaplen: new(uint32(65535))}))
 	require.NoError(t, err, "a ring of the minimum capacity must take the largest snaplen")
 }
 
@@ -769,29 +755,26 @@ func Test_PdumpService_SetConfig_RefusedRebindKeepsConfigAndRings(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			service, backend, owner := newTestService(t)
 
-			_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-				Name:   "p1",
-				Config: &pdumppb.Config{RingName: new("A"), Snaplen: proto.Uint32(10)},
-			})
+			_, err := service.SetConfig(t.Context(), setRequest("p1", pdumpfb.Patch{RingName: []byte("A"), Snaplen: new(uint32(10))}))
 			require.NoError(t, err)
-			before, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "p1"})
+			before, err := service.ShowConfig(t.Context(), showRequest("p1"))
 			require.NoError(t, err)
 
 			if tc.setup != nil {
 				tc.setup(owner, backend)
 			}
 
-			config := &pdumppb.Config{RingName: new(tc.ringName)}
+			config := pdumpfb.Patch{RingName: []byte(tc.ringName)}
 			if tc.snaplen != 0 {
 				config.Snaplen = new(tc.snaplen)
 			}
-			_, err = service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{Name: "p1", Config: config})
+			_, err = service.SetConfig(t.Context(), setRequest("p1", config))
 
 			require.Equal(t, tc.code, status.Code(err))
 			require.Zero(t, owner.heldLeases(), "no ring may stay held after a refusal")
-			after, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "p1"})
+			after, err := service.ShowConfig(t.Context(), showRequest("p1"))
 			require.NoError(t, err)
-			require.True(t, proto.Equal(before.GetConfig(), after.GetConfig()), "got %v", after.GetConfig())
+			require.Same(t, before, after)
 		})
 	}
 }
@@ -802,36 +785,28 @@ func Test_PdumpService_SetConfig_RefusedRebindKeepsConfigAndRings(t *testing.T) 
 func Test_PdumpService_SetConfig_MergesCarriedFieldsOverPublishedConfig(t *testing.T) {
 	service, backend, _ := newTestService(t)
 
-	_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-		Name: "capture",
-		Config: &pdumppb.Config{
-			Filter:   new("udp"),
-			Mode:     proto.Uint32(2),
-			Snaplen:  proto.Uint32(256),
-			RingName: new("A"),
-		},
-	})
+	_, err := service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{
+		Filter:   []byte("udp"),
+		Mode:     new(uint32(2)),
+		Snaplen:  new(uint32(256)),
+		RingName: []byte("A"),
+	}))
 	require.NoError(t, err)
 
-	_, err = service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-		Name:   "capture",
-		Config: &pdumppb.Config{Filter: new("tcp")},
-	})
+	_, err = service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{Filter: []byte("tcp")}))
 	require.NoError(t, err)
 
 	want := pdump.Settings{Filter: "tcp", Mode: 2, Snaplen: 256, RingName: "A"}
 	require.Equal(t, want, backend.Last().settings)
 
-	response, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "capture"})
+	response, err := service.ShowConfig(t.Context(), showRequest("capture"))
 	require.NoError(t, err)
-	wantConfig := &pdumppb.Config{
-		Filter:   new("tcp"),
-		Mode:     proto.Uint32(2),
-		Snaplen:  proto.Uint32(256),
-		RingName: new("A"),
-		RatePps:  proto.Uint64(0),
-	}
-	require.True(t, proto.Equal(wantConfig, response.Config), "got %v", response.Config)
+	config := fbtest.Receive(response).Config(nil)
+	require.Equal(t, want.Filter, string(config.Filter()))
+	require.Equal(t, &want.Mode, config.Mode())
+	require.Equal(t, &want.Snaplen, config.Snaplen())
+	require.Equal(t, want.RingName, string(config.RingName()))
+	require.Equal(t, &want.RatePPS, config.RatePps())
 }
 
 // Test_PdumpService_SetConfig_AppliesCarriedEmptyAndZeroValues verifies
@@ -841,25 +816,21 @@ func Test_PdumpService_SetConfig_AppliesCarriedEmptyAndZeroValues(t *testing.T) 
 	service, _, _ := newTestService(t)
 
 	setRing(t, service, "defaults", "A")
-	defaults, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "defaults"})
+	defaults, err := service.ShowConfig(t.Context(), showRequest("defaults"))
 	require.NoError(t, err)
 
-	_, err = service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-		Name:   "capture",
-		Config: &pdumppb.Config{Filter: new("udp"), Mode: proto.Uint32(2), RingName: new("A")},
-	})
+	_, err = service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{Filter: []byte("udp"), Mode: new(uint32(2)), RingName: []byte("A")}))
 	require.NoError(t, err)
-	_, err = service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-		Name:   "capture",
-		Config: &pdumppb.Config{Filter: new(""), Mode: proto.Uint32(0)},
-	})
+	_, err = service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{Filter: []byte(""), Mode: new(uint32(0))}))
 	require.NoError(t, err)
 
-	response, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "capture"})
+	response, err := service.ShowConfig(t.Context(), showRequest("capture"))
 	require.NoError(t, err)
-	require.Empty(t, response.GetConfig().GetFilter())
-	require.NotEqual(t, uint32(2), defaults.GetConfig().GetMode())
-	require.Equal(t, defaults.GetConfig().GetMode(), response.GetConfig().GetMode())
+	config := fbtest.Receive(response).Config(nil)
+	require.NotNil(t, config.Filter())
+	require.Empty(t, config.Filter())
+	require.Equal(t, fbtest.Receive(defaults).Config(nil).Mode(), config.Mode())
+	require.Equal(t, new(pdumpshm.DefaultMode), config.Mode())
 }
 
 // Test_PdumpService_DeleteConfig_Refused verifies that a refused delete maps
@@ -890,10 +861,10 @@ func Test_PdumpService_DeleteConfig_Refused(t *testing.T) {
 			service := pdump.NewPdumpService(backend, owner)
 			setRing(t, service, "capture", "A")
 
-			_, err := service.DeleteConfig(t.Context(), &pdumppb.DeleteConfigRequest{Name: "capture"})
+			_, err := service.DeleteConfig(t.Context(), fbtest.Receive(pdumpfb.NewDeleteConfigRequest("capture")))
 			require.Equal(t, tc.code, status.Code(err))
 
-			_, err = service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "capture"})
+			_, err = service.ShowConfig(t.Context(), showRequest("capture"))
 			require.NoError(t, err)
 		})
 	}
@@ -912,24 +883,21 @@ func Test_PdumpService_ShowConfig_DoesNotWaitForPublish(t *testing.T) {
 	entered, release := backend.blockUpdate("capture")
 	t.Cleanup(release)
 	group.Go(func() error {
-		_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-			Name:   "capture",
-			Config: &pdumppb.Config{Filter: new("tcp")},
-		})
+		_, err := service.SetConfig(t.Context(), setRequest("capture", pdumpfb.Patch{Filter: []byte("tcp")}))
 		return err
 	})
 	<-entered
 
-	shown := make(chan *pdumppb.ShowConfigResponse, 1)
+	shown := make(chan *xgrpc.FlatBuffer[pdumpfb.ShowConfigResponse], 1)
 	group.Go(func() error {
-		response, err := service.ShowConfig(t.Context(), &pdumppb.ShowConfigRequest{Name: "capture"})
+		response, err := service.ShowConfig(t.Context(), showRequest("capture"))
 		shown <- response
 		return err
 	})
 
 	select {
 	case response := <-shown:
-		require.Empty(t, response.GetConfig().GetFilter(), "the blocked update must stay unpublished")
+		require.Empty(t, fbtest.Receive(response).Config(nil).Filter(), "the blocked update must stay unpublished")
 	case <-time.After(5 * time.Second):
 		t.Fatal("ShowConfig waited for the blocked update")
 	}
@@ -950,10 +918,7 @@ func Test_PdumpService_SetConfig_DoesNotSerializeNames(t *testing.T) {
 	entered, release := backend.blockUpdate("blocked")
 	t.Cleanup(release)
 	group.Go(func() error {
-		_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-			Name:   "blocked",
-			Config: &pdumppb.Config{RingName: new("A")},
-		})
+		_, err := service.SetConfig(t.Context(), setRequest("blocked", pdumpfb.Patch{RingName: []byte("A")}))
 		return err
 	})
 	<-entered
@@ -961,10 +926,7 @@ func Test_PdumpService_SetConfig_DoesNotSerializeNames(t *testing.T) {
 	otherDone := make(chan struct{})
 	group.Go(func() error {
 		defer close(otherDone)
-		_, err := service.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
-			Name:   "other",
-			Config: &pdumppb.Config{RingName: new("A")},
-		})
+		_, err := service.SetConfig(t.Context(), setRequest("other", pdumpfb.Patch{RingName: []byte("A")}))
 		return err
 	})
 	select {
