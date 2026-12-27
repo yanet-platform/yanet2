@@ -22,15 +22,11 @@ breaking:
   use:
     - PACKAGE
   ignore_only:
-    # Remove these exceptions once the BIRD adapter migration reaches the base.
-    PACKAGE_NO_DELETE:
-      - operators/bird-adapter/adapterpb/v1/bird_import.proto
-    PACKAGE_ENUM_NO_DELETE:
-      - operators/bird-adapter/adapterpb/v1/bird_import.proto
+    # Remove these exceptions once the route operator migration reaches the base.
     PACKAGE_SERVICE_NO_DELETE:
-      - operators/bird-adapter/adapterpb/v1/bird_import.proto
+      - operators/route/operatorpb/v1/operator.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - operators/bird-adapter/adapterpb/v1/bird_import.proto
+      - operators/route/operatorpb/v1/operator.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto
     RPC_SAME_REQUEST_TYPE:

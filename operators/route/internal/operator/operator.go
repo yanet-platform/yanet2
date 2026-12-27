@@ -178,7 +178,6 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 		}))
 	}
 	neighbourSvc := NewNeighbourService(neighTable, neighbourOptions...)
-	operatorSvc := NewRouteOperatorService()
 
 	gateways := make([]operator.Target[RouteSnapshot], 0, len(cfg.Gateways))
 	for _, gw := range cfg.Gateways {
@@ -220,8 +219,8 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 			return operatorfb.NeighbourService_ServiceDesc.ServiceName
 		},
 		func(s *grpc.Server) string {
-			operatorpb.RegisterRouteOperatorServiceServer(s, operatorSvc)
-			return operatorpb.RouteOperatorService_ServiceDesc.ServiceName
+			operatorfb.RegisterRouteOperatorServiceServer(s, operatorfb.UnimplementedRouteOperatorServiceServer{})
+			return operatorfb.RouteOperatorService_ServiceDesc.ServiceName
 		},
 	}
 

@@ -1,0 +1,16 @@
+namespace operators.route.operatorfb.v1;
+
+/// Both methods are reserved for managing the routing target and
+/// currently return Unimplemented.
+rpc_service RouteOperatorService {
+  Switch(SwitchRequest):SwitchResponse;
+  Status(StatusRequest):StatusResponse;
+}
+
+table SwitchRequest {}
+
+table SwitchResponse {}
+
+table StatusRequest {}
+
+table StatusResponse {}

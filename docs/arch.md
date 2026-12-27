@@ -450,6 +450,18 @@ Keep the startup YAML and any runtime overrides. Reapply overrides with
 the pending session lists the previous holder until it stops. For rollback,
 restore the previous server and clients together and reapply the same imports.
 
+## Upgrading route operator clients
+
+Upgrade the route operator, gateway and any external clients together.
+In clients and access policies, replace
+`operators.route.operatorpb.v1.RouteOperatorService` with
+`operators.route.operatorfb.v1.RouteOperatorService`.
+[`Switch` and `Status`](../operators/route/operatorfb/v1/operator.fbs) accept
+empty FlatBuffers tables with `application/grpc+flatbuffers` over gRPC and
+`application/flatbuffers` over HTTP. Both methods still return
+`Unimplemented`. For rollback, restore the previous binaries and policies
+together.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -487,6 +499,7 @@ rm -f objects/ring/controlplane/ringpb/v1/ring.pb.go objects/ring/controlplane/r
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 rm -f operators/route/operatorpb/v1/neighbour.pb.go operators/route/operatorpb/v1/neighbour_grpc.pb.go
 rm -f operators/bird-adapter/adapterpb/v1/bird_import.pb.go operators/bird-adapter/adapterpb/v1/bird_import_grpc.pb.go
+rm -f operators/route/operatorpb/v1/operator.pb.go operators/route/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```
 

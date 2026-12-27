@@ -201,15 +201,6 @@ func WithRouteServiceConfiguredModules(names ...string) RouteServiceOption {
 	}
 }
 
-type operatorServiceOptions struct{}
-
-func newOperatorServiceOptions() *operatorServiceOptions {
-	return &operatorServiceOptions{}
-}
-
-// OperatorServiceOption configures NewRouteOperatorService.
-type OperatorServiceOption func(*operatorServiceOptions)
-
 type gatewayActuatorOptions struct {
 	Function     FunctionConfig
 	Devices      []string
