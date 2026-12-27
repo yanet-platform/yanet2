@@ -45,19 +45,11 @@ export const resolvePublishBatchForSubmit = (value: string): number | undefined 
     return trimmed === '' ? undefined : Number(trimmed);
 };
 
-const ringCapacityBigInt = (ring: RingInfo): bigint => {
-    try {
-        return BigInt(ring.capacity ?? 0);
-    } catch {
-        return 0n;
-    }
-};
-
 interface RingsPanelProps {
     rings: RingInfo[];
     loading: boolean;
     busy: boolean;
-    onCreate: (name: string, capacity: number, publishBatch?: number) => Promise<boolean>;
+    onCreate: (name: string, capacity: bigint, publishBatch?: number) => Promise<boolean>;
     onDeleteRequest: (name: string) => void;
 }
 
@@ -96,7 +88,7 @@ const RingsPanel: React.FC<RingsPanelProps> = ({ rings, loading, busy, onCreate,
     // user typed them, so correcting and retrying does not mean retyping.
     const handleCreate = async (): Promise<void> => {
         if (!canCreate || capacity === null) return;
-        const created = await onCreate(trimmedName, Number(capacity), resolvePublishBatchForSubmit(draftPublishBatch));
+        const created = await onCreate(trimmedName, capacity, resolvePublishBatchForSubmit(draftPublishBatch));
         if (created) {
             setDraftName('');
             setDraftCapacity('');
@@ -158,10 +150,10 @@ const RingsPanel: React.FC<RingsPanelProps> = ({ rings, loading, busy, onCreate,
                         <li key={r.name} className="pdump-rings-panel__row">
                             <span className="pdump-rings-panel__name">{r.name}</span>
                             <span className="pdump-rings-panel__meta">
-                                {formatBytes(ringCapacityBigInt(r))} / worker
+                                {formatBytes(r.capacity)} / worker
                             </span>
                             <span className="pdump-rings-panel__meta">
-                                batch {r.publish_batch ?? RING_DEFAULT_PUBLISH_BATCH}
+                                batch {r.publish_batch}
                             </span>
                             {!ringFitsPdump(r) && (
                                 <span

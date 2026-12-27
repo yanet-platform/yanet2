@@ -12,19 +12,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
-	"strings"
 	"sync"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
@@ -196,7 +198,7 @@ func WithLog(log *zap.Logger) Option {
 // handle, and streams the records of a ring to its readers. A reader holds
 // no lease: deleting the ring ends its streams with NotFound.
 type RingService struct {
-	ringpb.UnimplementedRingServiceServer
+	ringfb.UnimplementedRingServiceServer
 
 	mu      sync.Mutex
 	agent   *agent.Agent
@@ -244,6 +246,19 @@ func NewRingService(owner *agent.Agent, opts ...Option) *RingService {
 	}
 }
 
+// All successful writes of a given method share one immutable empty reply.
+var created = func() *xgrpc.FlatBuffer[ringfb.CreateRingResponse] {
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&ringfb.CreateRingResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ringfb.CreateRingResponse](builder)
+}()
+
+var deleted = func() *xgrpc.FlatBuffer[ringfb.DeleteRingResponse] {
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&ringfb.DeleteRingResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[ringfb.DeleteRingResponse](builder)
+}()
+
 // CreateRing creates a named ring or, when allowed, preserves a managed match.
 //
 // A matching managed ring keeps its records, readers, handle and leases
@@ -253,9 +268,9 @@ func NewRingService(owner *agent.Agent, opts ...Option) *RingService {
 // whatever the request allows.
 func (m *RingService) CreateRing(
 	ctx context.Context,
-	req *ringpb.CreateRingRequest,
-) (*ringpb.CreateRingResponse, error) {
-	name := req.GetName()
+	req *ringfb.CreateRingRequest,
+) (*xgrpc.FlatBuffer[ringfb.CreateRingResponse], error) {
+	name := string(req.Name())
 	publishBatch := req.PublishBatchOrDefault()
 
 	m.mu.Lock()
@@ -266,22 +281,22 @@ func (m *RingService) CreateRing(
 	m.reclaimDeferred()
 
 	if entry, exists := m.rings[name]; exists {
-		if !req.GetAllowExisting() {
+		if !req.AllowExisting() {
 			return nil, status.Errorf(codes.AlreadyExists, "ring %q already exists", name)
 		}
 		actualCapacity := entry.Object.Capacity()
 		actualBatch := entry.Object.PublishBatch()
-		if uint64(actualCapacity) != req.GetCapacity() || actualBatch != publishBatch {
+		if uint64(actualCapacity) != req.Capacity() || actualBatch != publishBatch {
 			return nil, status.Errorf(
 				codes.AlreadyExists,
 				"ring %q already exists with capacity %d and publish_batch %d; requested capacity %d and publish_batch %d",
-				name, actualCapacity, actualBatch, req.GetCapacity(), publishBatch,
+				name, actualCapacity, actualBatch, req.Capacity(), publishBatch,
 			)
 		}
-		return &ringpb.CreateRingResponse{}, nil
+		return created, nil
 	}
 
-	capacity := uint32(req.GetCapacity())
+	capacity := uint32(req.Capacity())
 	object, err := ringshm.NewRing(m.agent, name, capacity, publishBatch)
 	if err != nil {
 		if !errors.Is(err, ringshm.ErrInvalidRing) && !errors.Is(err, cpconfig.ErrInvalidName) {
@@ -309,24 +324,29 @@ func (m *RingService) CreateRing(
 		zap.Uint32("capacity", capacity),
 		zap.Uint32("publish_batch", publishBatch),
 	)
-	return &ringpb.CreateRingResponse{}, nil
+	return created, nil
 }
 
 // ShowRing returns one named ring: its name, per-worker capacity and
 // publish batch.
 func (m *RingService) ShowRing(
 	ctx context.Context,
-	req *ringpb.ShowRingRequest,
-) (*ringpb.ShowRingResponse, error) {
+	req *ringfb.ShowRingRequest,
+) (*xgrpc.FlatBuffer[ringfb.ShowRingResponse], error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	entry, ok := m.rings[req.GetName()]
+	entry, ok := m.rings[string(req.Name())]
 	if !ok {
-		return nil, status.Errorf(codes.NotFound, "ring %q not found", req.GetName())
+		return nil, status.Errorf(codes.NotFound, "ring %q not found", string(req.Name()))
 	}
 
-	return &ringpb.ShowRingResponse{Ring: ringInfo(entry)}, nil
+	builder := flatbuffers.NewBuilder(128)
+	info := ringInfo(builder, entry)
+	ringfb.ShowRingResponseStart(builder)
+	ringfb.ShowRingResponseAddRing(builder, info)
+	builder.Finish(ringfb.ShowRingResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[ringfb.ShowRingResponse](builder), nil
 }
 
 // ListRings returns every registered ring, sorted by name.
@@ -334,30 +354,30 @@ func (m *RingService) ShowRing(
 // Each ring has the same fields that ShowRing returns.
 func (m *RingService) ListRings(
 	ctx context.Context,
-	req *ringpb.ListRingsRequest,
-) (*ringpb.ListRingsResponse, error) {
+	req *ringfb.ListRingsRequest,
+) (*xgrpc.FlatBuffer[ringfb.ListRingsResponse], error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	response := &ringpb.ListRingsResponse{
-		Rings: make([]*ringpb.RingInfo, 0, len(m.rings)),
+	builder := flatbuffers.NewBuilder(32 + 64*len(m.rings))
+	offsets := make([]flatbuffers.UOffsetT, len(m.rings))
+	for idx, name := range slices.Sorted(maps.Keys(m.rings)) {
+		offsets[idx] = ringInfo(builder, m.rings[name])
 	}
-	for _, entry := range m.rings {
-		response.Rings = append(response.Rings, ringInfo(entry))
-	}
-	slices.SortFunc(response.Rings, func(a, b *ringpb.RingInfo) int {
-		return strings.Compare(a.GetName(), b.GetName())
-	})
-	return response, nil
+	rings := builder.CreateVectorOfTables(offsets)
+	ringfb.ListRingsResponseStart(builder)
+	ringfb.ListRingsResponseAddRings(builder, rings)
+	builder.Finish(ringfb.ListRingsResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[ringfb.ListRingsResponse](builder), nil
 }
 
-// ringInfo builds the proto description of one registered ring.
-func ringInfo(entry *ringEntry) *ringpb.RingInfo {
-	return &ringpb.RingInfo{
-		Name:         entry.Name,
-		Capacity:     uint64(entry.Object.Capacity()),
-		PublishBatch: entry.Object.PublishBatch(),
-	}
+func ringInfo(builder *flatbuffers.Builder, entry *ringEntry) flatbuffers.UOffsetT {
+	name := builder.CreateString(entry.Name)
+	ringfb.RingInfoStart(builder)
+	ringfb.RingInfoAddName(builder, name)
+	ringfb.RingInfoAddCapacity(builder, uint64(entry.Object.Capacity()))
+	ringfb.RingInfoAddPublishBatch(builder, entry.Object.PublishBatch())
+	return ringfb.RingInfoEnd(builder)
 }
 
 // DeleteRing removes a named ring.
@@ -370,9 +390,9 @@ func ringInfo(entry *ringEntry) *ringpb.RingInfo {
 // reading, so the ring is never freed under its readers.
 func (m *RingService) DeleteRing(
 	ctx context.Context,
-	req *ringpb.DeleteRingRequest,
-) (*ringpb.DeleteRingResponse, error) {
-	name := req.GetName()
+	req *ringfb.DeleteRingRequest,
+) (*xgrpc.FlatBuffer[ringfb.DeleteRingResponse], error) {
+	name := string(req.Name())
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -432,7 +452,7 @@ func (m *RingService) DeleteRing(
 	delete(m.leases, entry.Handle)
 
 	m.log.Info("deleted ring", zap.String("ring", name))
-	return &ringpb.DeleteRingResponse{}, nil
+	return deleted, nil
 }
 
 // absent reports whether the published generation holds no ring of the

@@ -13,7 +13,7 @@ import (
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -303,14 +303,14 @@ func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
 			read: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
 					Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
-					Rings:    []*ringpb.RingInfo{{Name: "r9", Capacity: 4096}},
+					Rings:    []*ringfb.RingInfo{snaptest.Ring("r9", 4096, 8).Ring(nil)},
 				}
 			},
 			unread: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
 					Instance: snaptest.Instance(&ynfb.InstanceInfoT{}),
 					Manifest: yanetsnap.Manifest{Files: []yanetsnap.Entry{{
-						Kind: yanetsnap.KindRing, Name: "r9", Path: "objects/ring/r9.json",
+						Kind: yanetsnap.KindRing, Name: "r9", Path: "objects/ring/r9.fb",
 						Error: "ring r9: away",
 					}}},
 				}

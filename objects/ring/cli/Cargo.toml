@@ -13,8 +13,8 @@ ync.workspace = true
 bytesize.workspace = true
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
+flatbuffers = { workspace = true, features = ["serialize"] }
 log.workspace = true
-prost.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tabled.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "signal"] }

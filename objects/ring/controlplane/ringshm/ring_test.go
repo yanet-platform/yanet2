@@ -18,7 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
@@ -262,11 +262,11 @@ func Test_Ring_Free_LeavesHandleInert(t *testing.T) {
 	require.Error(t, err, "a freed ring opens no readers")
 }
 
-// Test_Constants_MatchRingpb verifies that the limits the request
+// Test_Constants_MatchRingfb verifies that the limits the request
 // validation checks on its own are those of the ring object.
-func Test_Constants_MatchRingpb(t *testing.T) {
-	require.Equal(t, ringpb.MaxRingNameLen, ringshm.MaxNameLen)
-	require.Equal(t, uint64(ringpb.MinRingCapacity), layout.RingRecordFrameSize)
-	require.Equal(t, uint32(ringpb.DefaultPublishBatch), ringshm.DefaultPublishBatch)
-	require.Equal(t, uint32(ringpb.MaxPublishBatch), ringshm.MaxPublishBatch)
+func Test_Constants_MatchRingfb(t *testing.T) {
+	require.Equal(t, ringfb.MaxRingNameLen, ringshm.MaxNameLen)
+	require.Equal(t, uint64(ringfb.MinRingCapacity), layout.RingRecordFrameSize)
+	require.Equal(t, uint32(ringfb.DefaultPublishBatch), ringshm.DefaultPublishBatch)
+	require.Equal(t, uint32(ringfb.MaxPublishBatch), ringshm.MaxPublishBatch)
 }

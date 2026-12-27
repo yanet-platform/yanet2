@@ -1,0 +1,86 @@
+namespace objects.ring.controlplane.ringfb.v1;
+
+/// Each worker writes to a separate buffer. A full buffer overwrites its
+/// oldest whole records without blocking the writer.
+rpc_service RingService {
+  CreateRing(CreateRingRequest):CreateRingResponse;
+  /// Rings are returned in name order.
+  ListRings(ListRingsRequest):ListRingsResponse;
+  ShowRing(ShowRingRequest):ShowRingResponse;
+  /// A lease or a published link prevents deletion. A reader holds no lease.
+  DeleteRing(DeleteRingRequest):DeleteRingResponse;
+  /// Each stream starts at the current write position on every worker.
+  ///
+  /// The response headers signal that the readers are in position.
+  /// A missing ring or deletion during a read ends the call with NotFound.
+  ReadRecords(ReadRecordsRequest):RecordBatch (streaming: "server");
+}
+
+/// Capacity and publish batch are fixed for the lifetime of the ring.
+table RingInfo {
+  name:string;
+  capacity:ulong;
+  publish_batch:uint;
+}
+
+table CreateRingRequest {
+  name:string;
+  /// Bytes per worker. Must be a power of two and fit a record header.
+  capacity:ulong;
+  /// Records per publication, from 1 to 1024. Zero selects 8.
+  publish_batch:uint;
+  /// Keep an existing managed ring only when capacity and effective batch
+  /// match. A match preserves its records, readers and leases.
+  ///
+  /// By default every managed name returns AlreadyExists. An unmanaged
+  /// ring left by an earlier control plane is always replaced.
+  allow_existing:bool;
+}
+
+table CreateRingResponse {}
+
+table ListRingsRequest {}
+
+table ListRingsResponse { rings:[RingInfo]; }
+
+table ShowRingRequest { name:string; }
+
+table ShowRingResponse { ring:RingInfo; }
+
+table DeleteRingRequest { name:string; }
+
+table DeleteRingResponse {}
+
+table ReadRecordsRequest { name:string; }
+
+struct RecordMeta {
+  /// Capture time in nanoseconds on the dataplane clock.
+  timestamp:ulong;
+  /// Captured byte count, which can be less than the full packet length.
+  data_size:uint;
+  packet_len:uint;
+  worker_idx:uint;
+  pipeline_idx:uint;
+  /// Bitmap of the packet list from which the packet was taken.
+  queue:uint;
+  device_id:uint;
+}
+
+table Record {
+  meta:RecordMeta (required);
+  data:[ubyte];
+  /// Sequence gaps since the previous delivery from the same worker.
+  ///
+  /// The first delivery reports zero. Gaps are measured modulo 2^32 and
+  /// accumulate across malformed captures. Malformed captures themselves
+  /// and records rejected by the writer do not count as losses.
+  lost_before:ulong;
+}
+
+/// Each batch contains 1 to 1024 captures from one worker in delivery order.
+///
+/// The reader sends available captures without waiting for a full batch.
+/// The writer's publication interval is independent of message boundaries.
+table RecordBatch {
+  records:[Record] (required);
+}

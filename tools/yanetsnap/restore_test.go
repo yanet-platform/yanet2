@@ -18,7 +18,6 @@ import (
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -197,10 +196,7 @@ func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 			captureMap(t, writer, name, fwstatemapfb.KindV4.String())
 		}
 		for _, name := range []string{"r0", "r1"} {
-			ring := &ringpb.ShowRingResponse{Ring: &ringpb.RingInfo{Name: name, Capacity: 1024}}
-			require.NoError(t, writer.Capture(yanetsnap.Entry{
-				Kind: yanetsnap.KindRing, Name: name, Path: yanetsnap.ObjectPath(yanetsnap.KindRing, "", name),
-			}, ring))
+			captureRing(t, writer, name)
 		}
 		for _, name := range []string{"a0", "a1"} {
 			require.NoError(t, writer.Capture(yanetsnap.Entry{

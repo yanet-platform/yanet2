@@ -14,11 +14,7 @@ import { compareNatural } from '@yanet/core/utils';
  */
 export const PDUMP_MIN_RING_CAPACITY = 128 * 1024;
 
-/** Whether pdump accepts the ring: its per-worker capacity is at least the pdump minimum. */
-export const ringFitsPdump = (ring: RingInfo): boolean => {
-    const capacity = Number(ring.capacity ?? 0);
-    return Number.isFinite(capacity) && capacity >= PDUMP_MIN_RING_CAPACITY;
-};
+export const ringFitsPdump = (ring: RingInfo): boolean => ring.capacity >= PDUMP_MIN_RING_CAPACITY;
 
 export interface RingOption {
     value: string;
@@ -37,7 +33,7 @@ export interface RingOption {
  */
 export const buildRingOptions = (rings: RingInfo[], isCreate: boolean, boundRingName: string): RingOption[] => {
     const options = rings
-        .filter((ring): ring is RingInfo & { name: string } => Boolean(ring.name))
+        .filter(ring => ring.name)
         .map((ring) => {
             const fits = ringFitsPdump(ring);
             return {

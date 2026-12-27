@@ -23,7 +23,7 @@ import (
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -171,14 +171,14 @@ func (m *fakeMaps) GetMapStats(
 
 // fakeRings refuses to list the rings as the test says.
 type fakeRings struct {
-	ringpb.UnimplementedRingServiceServer
+	ringfb.UnimplementedRingServiceServer
 	refusal error
 }
 
 func (m *fakeRings) ListRings(
 	ctx context.Context,
-	request *ringpb.ListRingsRequest,
-) (*ringpb.ListRingsResponse, error) {
+	request *ringfb.ListRingsRequest,
+) (*xgrpc.FlatBuffer[ringfb.ListRingsResponse], error) {
 	return nil, m.refusal
 }
 
@@ -443,7 +443,7 @@ func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
 		{
 			name: "rings",
 			register: func(server *grpc.Server) {
-				ringpb.RegisterRingServiceServer(server, &fakeRings{refusal: refusal})
+				ringfb.RegisterRingServiceServer(server, &fakeRings{refusal: refusal})
 			},
 			want: "rings: Unavailable: away",
 		},

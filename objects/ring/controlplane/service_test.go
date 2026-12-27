@@ -17,6 +17,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -25,7 +26,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm/pdumptest"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
@@ -36,7 +37,7 @@ import (
 // interceptors of a gateway, on unary calls and on streams.
 type ringFixture struct {
 	service *ring.RingService
-	client  ringpb.RingServiceClient
+	client  *ringfb.RingServiceClient
 	capture *pdumptest.Capture
 	owner   *agent.Agent
 }
@@ -74,7 +75,7 @@ func newRingFixture(t *testing.T, extraModules ...string) *ringFixture {
 
 	return &ringFixture{
 		service: service,
-		client:  ringpb.NewRingServiceClient(conn),
+		client:  ringfb.NewRingServiceClient(conn),
 		capture: capture,
 		owner:   owner,
 	}
@@ -95,17 +96,17 @@ func (m *ringFixture) create(t *testing.T, name string, capacity uint64) {
 func (m *ringFixture) createBatch(t *testing.T, name string, capacity uint64, publishBatch uint32) {
 	t.Helper()
 
-	_, err := m.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+	_, err := m.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 		Name:         name,
 		Capacity:     capacity,
 		PublishBatch: publishBatch,
-	})
+	}))
 	require.NoError(t, err)
 }
 
 // delete removes a ring and returns the service's error.
 func (m *ringFixture) delete(t *testing.T, name string) error {
-	_, err := m.client.DeleteRing(t.Context(), &ringpb.DeleteRingRequest{Name: name})
+	_, err := m.client.DeleteRing(t.Context(), ringfb.NewDeleteRingRequest(name))
 	return err
 }
 
@@ -115,11 +116,13 @@ func (m *ringFixture) delete(t *testing.T, name string) error {
 func (m *ringFixture) list(t *testing.T) []string {
 	t.Helper()
 
-	response, err := m.client.ListRings(t.Context(), &ringpb.ListRingsRequest{})
+	response, err := m.client.ListRings(t.Context(), ringfb.NewListRingsRequest())
 	require.NoError(t, err)
 	var rings []string
-	for _, info := range response.GetRings() {
-		rings = append(rings, fmt.Sprintf("%s/%d/%d", info.GetName(), info.GetCapacity(), info.GetPublishBatch()))
+	for idx := range response.RingsLength() {
+		var info ringfb.RingInfo
+		require.True(t, response.Rings(&info, idx))
+		rings = append(rings, fmt.Sprintf("%s/%d/%d", info.Name(), info.Capacity(), info.PublishBatch()))
 	}
 	return rings
 }
@@ -226,10 +229,10 @@ func Test_RingService_CreateRing_ShowAndListSortedByName(t *testing.T) {
 
 	require.Equal(t, want, f.list(t))
 
-	show, err := f.client.ShowRing(t.Context(), &ringpb.ShowRingRequest{Name: "ring-03"})
+	show, err := f.client.ShowRing(t.Context(), ringfb.NewShowRingRequest("ring-03"))
 	require.NoError(t, err)
-	require.Equal(t, uint64(512), show.GetRing().GetCapacity())
-	require.Equal(t, uint32(4), show.GetRing().GetPublishBatch())
+	require.Equal(t, uint64(512), show.Ring(nil).Capacity())
+	require.Equal(t, uint32(4), show.Ring(nil).PublishBatch())
 }
 
 // Test_RingService_UnknownName_NotFound checks that show and delete of an
@@ -237,7 +240,7 @@ func Test_RingService_CreateRing_ShowAndListSortedByName(t *testing.T) {
 func Test_RingService_UnknownName_NotFound(t *testing.T) {
 	f := newRingFixture(t)
 
-	_, err := f.client.ShowRing(t.Context(), &ringpb.ShowRingRequest{Name: "missing"})
+	_, err := f.client.ShowRing(t.Context(), ringfb.NewShowRingRequest("missing"))
 	require.Equal(t, codes.NotFound, status.Code(err))
 	require.Equal(t, codes.NotFound, status.Code(f.delete(t, "missing")))
 }
@@ -273,10 +276,10 @@ func Test_RingService_CreateRing_RejectedCreateMutatesNothing(t *testing.T) {
 				restore := nativetest.LeaveOnly(t, &f.owner.Agent.BlockAllocator)
 				defer restore()
 			}
-			_, err := f.service.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+			_, err := f.service.CreateRing(t.Context(), fbtest.Receive(ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 				Name:     tc.ringName,
 				Capacity: tc.capacity,
-			})
+			})))
 			require.Equal(t, tc.code, status.Code(err))
 			require.Equal(t, []string{"dup/64/8"}, f.list(t))
 		})
@@ -295,7 +298,9 @@ func Test_RingService_CreateRing_WorkerCountRefusalIsInternal(t *testing.T) {
 	workers := dp.WorkerCount
 	dp.WorkerCount = 1<<16 - 1
 
-	_, err := f.service.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "wide", Capacity: 64})
+	_, err := f.service.CreateRing(t.Context(), fbtest.Receive(ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
+		Name: "wide", Capacity: 64,
+	})))
 	dp.WorkerCount = workers
 
 	require.Equal(t, codes.Internal, status.Code(err))
@@ -318,7 +323,9 @@ func Test_RingService_CreateRing_PublishFailureReleasesObject(t *testing.T) {
 	defer restore()
 	baseline := f.free()
 
-	_, err := f.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "unpublished", Capacity: 64})
+	_, err := f.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
+		Name: "unpublished", Capacity: 64,
+	}))
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	require.ErrorContains(t, err, "failed to publish ring")
 	require.Empty(t, f.list(t))
@@ -489,9 +496,9 @@ func Test_RingService_CreateRing_ReclaimsDeferredWithoutAllocating(t *testing.T)
 			require.Less(t, fixture.free(), baseline)
 			release()
 
-			_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+			_, err := fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 				Name: "target", Capacity: tc.capacity, AllowExisting: tc.allowExisting,
-			})
+			}))
 			require.Equal(t, tc.code, status.Code(err))
 			require.Equal(t, baseline, fixture.free())
 		})
@@ -570,9 +577,9 @@ func Test_Lease_Object_ReachesTheRing(t *testing.T) {
 // absent name publishes a usable ring with the requested immutable parameters.
 func Test_RingService_CreateRing_AllowExistingCreatesAbsent(t *testing.T) {
 	fixture := newRingFixture(t)
-	_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+	_, err := fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 		Name: "ensured", Capacity: 128, PublishBatch: 16, AllowExisting: true,
-	})
+	}))
 	require.NoError(t, err)
 	require.Equal(t, []string{"ensured/128/16"}, fixture.list(t))
 	requireRingUsable(t, fixture, "ensured", 128)
@@ -604,12 +611,12 @@ func Test_RingService_CreateRing_AllowExistingMatchPreservesState(t *testing.T) 
 
 			batches := []uint32{batch, batch}
 			if batch == 0 {
-				batches = []uint32{0, ringpb.DefaultPublishBatch, 0}
+				batches = []uint32{0, ringfb.DefaultPublishBatch, 0}
 			}
 			for _, requestedBatch := range batches {
-				_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+				_, err := fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 					Name: "stable", Capacity: 128, PublishBatch: requestedBatch, AllowExisting: true,
-				})
+				}))
 				require.NoError(t, err)
 			}
 
@@ -655,9 +662,9 @@ func Test_RingService_CreateRing_AllowExistingConflictPreservesRing(t *testing.T
 			preserved := fixture.write(t, "conflict", 'p')
 			baseline := fixture.free()
 
-			_, err = fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+			_, err = fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 				Name: "conflict", Capacity: tc.capacity, PublishBatch: tc.batch, AllowExisting: true,
-			})
+			}))
 			require.Equal(t, codes.AlreadyExists, status.Code(err))
 			require.ErrorContains(t, err, "capacity 128 and publish_batch 8")
 			require.ErrorContains(t, err, fmt.Sprintf("requested capacity %d and publish_batch %d", tc.capacity, tc.batch))
@@ -695,9 +702,9 @@ func Test_RingService_CreateRing_ReplacesUnmanagedRing(t *testing.T) {
 			external := fixture.publishExternal(t, "external", 128)
 			fixture.write(t, "external", 'o')
 
-			_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+			_, err := fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 				Name: "external", Capacity: 128, AllowExisting: tc.allowExisting,
-			})
+			}))
 			require.NoError(t, err)
 			require.Equal(t, []string{"external/128/8"}, fixture.list(t))
 			handle, ok := fixture.service.LookupHandle("external")
@@ -740,9 +747,9 @@ func Test_RingService_CreateRing_UnmanagedReplacementFailurePreservesRing(t *tes
 			}
 			baseline := fixture.free()
 
-			_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+			_, err := fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 				Name: "external", Capacity: tc.capacity, AllowExisting: tc.allowExisting,
-			})
+			}))
 			restore()
 			require.Equal(t, codes.ResourceExhausted, status.Code(err))
 			if tc.exhaustPool {
@@ -766,7 +773,9 @@ func Test_RingService_CreateRing_AllowExistingConcurrentShareHandle(t *testing.T
 	var group errgroup.Group
 	for idx := range handles {
 		group.Go(func() error {
-			_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "concurrent", Capacity: 128, AllowExisting: true})
+			_, err := fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
+				Name: "concurrent", Capacity: 128, AllowExisting: true,
+			}))
 			if err != nil {
 				return err
 			}
@@ -800,11 +809,15 @@ func Test_RingService_CreateRing_AllowExistingMatchNeedsNoPublication(t *testing
 	defer restore()
 	baseline := fixture.free()
 
-	_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "stable", Capacity: 128, AllowExisting: true})
+	_, err := fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
+		Name: "stable", Capacity: 128, AllowExisting: true,
+	}))
 	require.NoError(t, err)
 	require.Equal(t, baseline, fixture.free())
 
-	_, err = fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "absent", Capacity: 128, AllowExisting: true})
+	_, err = fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
+		Name: "absent", Capacity: 128, AllowExisting: true,
+	}))
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	require.ErrorContains(t, err, "failed to publish ring")
 }
@@ -813,13 +826,17 @@ func Test_RingService_CreateRing_AllowExistingMatchNeedsNoPublication(t *testing
 // a fresh create after deletion gets a new handle with the new parameters.
 func Test_RingService_CreateRing_AllowExistingRecreatesDeletedName(t *testing.T) {
 	fixture := newRingFixture(t)
-	_, err := fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "recreated", Capacity: 128, AllowExisting: true})
+	_, err := fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
+		Name: "recreated", Capacity: 128, AllowExisting: true,
+	}))
 	require.NoError(t, err)
 	oldHandle, ok := fixture.service.LookupHandle("recreated")
 	require.True(t, ok)
 	require.NoError(t, fixture.delete(t, "recreated"))
 
-	_, err = fixture.client.CreateRing(t.Context(), &ringpb.CreateRingRequest{Name: "recreated", Capacity: 256, PublishBatch: 16, AllowExisting: true})
+	_, err = fixture.client.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
+		Name: "recreated", Capacity: 256, PublishBatch: 16, AllowExisting: true,
+	}))
 	require.NoError(t, err)
 	newHandle, ok := fixture.service.LookupHandle("recreated")
 	require.True(t, ok)

@@ -134,6 +134,12 @@ bucket count from the captured statistics. Live entries and NAT64 sessions
 stay out of the snapshot. Recapture snapshots containing
 `objects/fwstatemap/*.json` after upgrading the gateway and tools together.
 
+Each ring file stores the binary `ShowRing` response. Replay checks the
+name against the manifest and sends the capacity and publish batch to
+`CreateRing` with `allow_existing` enabled. Captured packets and reader
+positions stay out of the snapshot. Recapture snapshots containing
+`objects/ring/*.json` with the upgraded gateway and tools.
+
 A snapshot has this layout:
 
 ```
@@ -148,7 +154,7 @@ functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb
 devices/vxlan/<name>.fb             devices/trafgen/<name>.fb
 frames/trafgen/<name>.fb
-objects/fwstatemap/<name>.fb        objects/ring/<name>.json
+objects/fwstatemap/<name>.fb        objects/ring/<name>.fb
 ```
 
 JSON documents use the field names declared in the proto, text for

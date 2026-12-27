@@ -1,13 +1,9 @@
 use std::borrow::Cow;
 
-use args::{CreateCmd, DeleteCmd, ModeCmd, ReadCmd, ShowCmd};
 use bytesize::ByteSize;
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::CompletionCandidate;
-use ringpb::{
-    CreateRingRequest, DeleteRingRequest, ListRingsRequest, RingInfo, ShowRingRequest,
-    ring_service_client::RingServiceClient, ring_service_server::SERVICE_NAME,
-};
+use flatbuffers::FlatBufferBuilder;
 use tabled::Tabled;
 use tonic::codec::CompressionEncoding;
 use ync::{
@@ -16,6 +12,7 @@ use ync::{
     completion, display,
     errors::{Error, ErrorKind},
     output,
+    rpc::FlatRequest,
 };
 
 mod args;
@@ -24,10 +21,17 @@ mod printer;
 mod read;
 mod writer;
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod ringpb {
-    tonic::include_proto!("objects.ring.controlplane.ringpb.v1");
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/ring_client.rs"));
 }
+
+use self::{
+    args::{CreateCmd, DeleteCmd, ModeCmd, ReadCmd, ShowCmd},
+    wire::{
+        objects::ring::controlplane::ringfb::v_1 as fb, ring_service_client::RingServiceClient,
+        ring_service_server::SERVICE_NAME,
+    },
+};
 
 fn client(channel: LayeredChannel) -> RingServiceClient<LayeredChannel> {
     RingServiceClient::new(channel)
@@ -50,31 +54,14 @@ pub struct Cmd {
     pub globals: GlobalArgs,
 }
 
-/// One ring as the list prints it.
-struct RingRow {
-    name: String,
-    capacity: u64,
-    publish_batch: u32,
-}
-
-impl From<&RingInfo> for RingRow {
-    fn from(ring: &RingInfo) -> Self {
-        Self {
-            name: ring.name.clone(),
-            capacity: ring.capacity,
-            publish_batch: ring.publish_batch,
-        }
-    }
-}
-
-impl Tabled for RingRow {
+impl Tabled for fb::RingInfo<'_> {
     const LENGTH: usize = 3;
 
     fn fields(&self) -> Vec<Cow<'_, str>> {
         vec![
-            Cow::Borrowed(self.name.as_str()),
-            Cow::Owned(ByteSize::b(self.capacity).to_string()),
-            Cow::Owned(self.publish_batch.to_string()),
+            Cow::Borrowed(self.name().unwrap_or_default()),
+            Cow::Owned(ByteSize::b(self.capacity()).to_string()),
+            Cow::Owned(self.publish_batch().to_string()),
         ]
     }
 
@@ -88,12 +75,18 @@ impl Tabled for RingRow {
 }
 
 async fn ring_create(service: &mut RingService, cmd: CreateCmd) -> Result<(), Error> {
-    let request = CreateRingRequest {
-        name: cmd.name.clone(),
-        capacity: cmd.capacity,
-        publish_batch: cmd.publish_batch.unwrap_or(0),
-        allow_existing: false,
-    };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.name));
+    let root = fb::CreateRingRequest::create(
+        &mut builder,
+        &fb::CreateRingRequestArgs {
+            name,
+            capacity: cmd.capacity,
+            publish_batch: cmd.publish_batch.unwrap_or_default(),
+            allow_existing: false,
+        },
+    );
+    let request = FlatRequest::finish(builder, root);
 
     service
         .unary("create", request, async |client, request| {
@@ -106,17 +99,24 @@ async fn ring_create(service: &mut RingService, cmd: CreateCmd) -> Result<(), Er
     Ok(())
 }
 
+fn list_request() -> FlatRequest<fb::ListRingsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListRingsRequest::create(&mut builder, &fb::ListRingsRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
 async fn ring_list(service: &mut RingService) -> Result<(), Error> {
     let response = service
-        .unary("list", ListRingsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_rings(request).await
         })
         .await?;
 
+    let rings = response.root().rings().unwrap_or_default();
     output::data(
-        || &response.rings,
+        || rings,
         || {
-            if response.rings.is_empty() {
+            if rings.is_empty() {
                 output::empty_with_hint(
                     format_args!("No ring objects found."),
                     format_args!("create one with 'yanet-cli-ring create --name <name> --capacity <size>'"),
@@ -124,10 +124,7 @@ async fn ring_list(service: &mut RingService) -> Result<(), Error> {
                 return;
             }
 
-            let mut rows: Vec<RingRow> = response.rings.iter().map(RingRow::from).collect();
-            rows.sort_by(|a, b| a.name.cmp(&b.name));
-
-            display::print_table_from_entries(rows);
+            display::print_table_from_entries(rings.iter());
         },
     );
 
@@ -135,7 +132,10 @@ async fn ring_list(service: &mut RingService) -> Result<(), Error> {
 }
 
 async fn ring_show(service: &mut RingService, cmd: ShowCmd) -> Result<(), Error> {
-    let request = ShowRingRequest { name: cmd.name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.name));
+    let root = fb::ShowRingRequest::create(&mut builder, &fb::ShowRingRequestArgs { name });
+    let request = FlatRequest::finish(builder, root);
 
     let response = service
         .unary_with(
@@ -146,7 +146,8 @@ async fn ring_show(service: &mut RingService, cmd: ShowCmd) -> Result<(), Error>
         )
         .await?;
 
-    let Some(ring) = &response.ring else {
+    let response = response.root();
+    let Some(ring) = response.ring() else {
         return Err(Error::new(
             ErrorKind::Rpc,
             "show",
@@ -159,9 +160,9 @@ async fn ring_show(service: &mut RingService, cmd: ShowCmd) -> Result<(), Error>
         || &response,
         || {
             display::KeyValue::new()
-                .row("name", &ring.name)
-                .row("capacity", ByteSize::b(ring.capacity))
-                .row("publish batch", ring.publish_batch)
+                .row("name", ring.name().unwrap_or_default())
+                .row("capacity", ByteSize::b(ring.capacity()))
+                .row("publish batch", ring.publish_batch())
                 .print();
         },
     );
@@ -170,7 +171,10 @@ async fn ring_show(service: &mut RingService, cmd: ShowCmd) -> Result<(), Error>
 }
 
 async fn ring_delete(service: &mut RingService, cmd: DeleteCmd) -> Result<(), Error> {
-    let request = DeleteRingRequest { name: cmd.name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.name));
+    let root = fb::DeleteRingRequest::create(&mut builder, &fb::DeleteRingRequestArgs { name });
+    let request = FlatRequest::finish(builder, root);
 
     service
         .unary_with(
@@ -210,12 +214,14 @@ fn main() -> std::process::ExitCode {
 fn ring_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
         Ok(client
-            .list_rings(ListRingsRequest {})
+            .list_rings(list_request())
             .await?
             .into_inner()
-            .rings
-            .into_iter()
-            .map(|ring| ring.name)
+            .root()
+            .rings()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|ring| ring.name().map(str::to_owned))
             .collect())
     })
 }

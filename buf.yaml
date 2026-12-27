@@ -32,18 +32,13 @@ breaking:
     # under the gate.
     RPC_NO_DELETE:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
-    # Remove these exceptions once the fwstate migrations reach the base.
+    # Remove these exceptions once the ring migration reaches the base.
     PACKAGE_NO_DELETE:
-      - modules/fwstate/controlplane/fwstatepb/v1/fwstate.proto
-      - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
-    PACKAGE_ENUM_NO_DELETE:
-      - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
+      - objects/ring/controlplane/ringpb/v1/ring.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - modules/fwstate/controlplane/fwstatepb/v1/fwstate.proto
-      - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
+      - objects/ring/controlplane/ringpb/v1/ring.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - modules/fwstate/controlplane/fwstatepb/v1/fwstate.proto
-      - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
+      - objects/ring/controlplane/ringpb/v1/ring.proto
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto

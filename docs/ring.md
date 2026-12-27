@@ -313,16 +313,24 @@ with `meson test -C build --benchmark pdump_bench`, or directly as
 
 ## Reading a ring
 
-`RingService.ReadRecords` streams the records of a named ring. The ring
-service decodes each record's capture header into `meta`, returns the
-captured bytes as `data`, and reports on each record, as `lost_before`, the
-records the stream lost from that record's worker buffer since the previous
-record it delivered from it. A record carries what a record of the removed
-`PdumpService.ReadDump` carried, without its two deprecated device aliases.
+`RingService.ReadRecords` streams [FlatBuffers RecordBatch messages](../objects/ring/controlplane/ringfb/v1/ring.fbs).
+Each message carries 1 to 1024 records from one worker in delivery order.
+A reader sends the complete records from each read immediately, splitting
+larger groups into multiple messages. It never waits for a batch to fill.
+The writer's `publish_batch` controls when records become visible to readers
+and is independent of the RPC batch size.
 
-- The response headers arrive once the readers are in place on every
-  worker's buffer. A client that waits for them before it produces packets
-  loses nothing; a client that produces earlier races the stream's start.
+One read copies up to 32 times the configured `mbuf_max_size` (512 KiB by
+default). It can also finish a packet started by an earlier read, adding
+up to 65535 bytes of packet data. Each record contains the capture header
+in `meta` and the raw packet bytes in `data`. The `lost_before` count reports
+gaps since the last delivery from that worker, including across batch
+boundaries. Preserve both that count and the nanosecond timestamp as
+unsigned 64-bit integers.
+
+- The gRPC server sends response headers once readers are in position on
+  every worker. Wait for these headers before producing the first packets
+  of a capture.
 - The read starts at each worker's current write position. It never
   replays what the ring already held.
 - Every stream reads through its own cursors. Streams do not disturb one
@@ -336,9 +344,10 @@ record it delivered from it. A record carries what a record of the removed
   once its client took its last records: a slow client holds no ring
   memory. A reader that wants to go on reads the ring registered under the
   name after that, a new one if the name was created again.
-- A record without a capture header is dropped and logged. It is not a
-  loss: the records lost before it are reported on the next record the
-  stream delivers.
+- The reader drops and logs captures with an invalid header or more than
+  65535 bytes of packet data. It carries any preceding losses forward to
+  the next record from the same worker. The dropped capture itself does
+  not add to the loss count.
 - Nothing else reads a ring on a client's behalf. The pdump service has no
   read call, and the pdump CLI has no read command. The pdump web page
   names a pdump config, resolves its ring once and from then on reads that
@@ -464,6 +473,9 @@ and stops after 1000 packets:
 yanet-cli-ring read --name captures
 yanet-cli-ring read --name captures --dump-format pcap --output capture.pcap --num 1000
 ```
+
+`--num` counts packets. When the limit falls inside a batch, the CLI stops
+there and reports losses only for the packets it processed.
 
 `read` is the only command that reads a ring, and `yanet-cli-pdump` only
 manages configs. A ring deleted while `read` streams it ends the read with

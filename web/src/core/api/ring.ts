@@ -1,112 +1,76 @@
-import { createService, createStreamingService, type CallOptions, type StreamCallbacks } from './client';
+import { Builder, Encoding } from 'flatbuffers';
+import * as fb from '@yanet/flatbuffers/objects/ring/controlplane/ringfb/v1';
+import { RingService } from '@yanet/flatbuffers/ring';
+import type { CallOptions } from './client';
+import { call, decodeString, stream } from './fb';
 
-// Capacity and publish-batch limits mirror the request checks in
-// objects/ring/controlplane/ringpb/v1/ring.go.
-//
-// A capacity must be a power of two that fits 32 bits; that is the request's
-// bound, not what a ring may actually take. The dataplane allocator caps a
-// ring far lower, at a build-dependent size only the service can check. The
-// publish batch is 0 (the service default) through the batch maximum.
+export type { Record as RingRecord } from '@yanet/flatbuffers/objects/ring/controlplane/ringfb/v1';
+
+// The dataplane stores capacity in 32 bits and may impose a lower
+// allocation limit depending on the build.
 export const RING_MAX_CAPACITY = 2 ** 32 - 1;
 export const RING_DEFAULT_PUBLISH_BATCH = 8;
 export const RING_MAX_PUBLISH_BATCH = 1024;
 
-// RingInfo describes one registered ring. capacity is protojson uint64, so
-// it arrives as either a number or a numeric string.
 export interface RingInfo {
-    name?: string;
-    capacity?: number | string;
-    publish_batch?: number;
+    name: string;
+    capacity: bigint;
+    publish_batch: number;
 }
 
-// RingRecordMeta describes one captured packet a ring holds.
-//
-// timestamp is protojson uint64, so it arrives as either a number or a
-// numeric string.
-export interface RingRecordMeta {
-    timestamp?: number | string;
-    data_size?: number;
-    packet_len?: number;
-    worker_idx?: number;
-    pipeline_idx?: number;
-    queue?: number;
-    device_id?: number;
-}
-
-// RingRecord is one captured packet read from a ring.
-export interface RingRecord {
-    meta?: RingRecordMeta;
-    data?: string; // base64 encoded
-    lost_before?: number | string;
-}
+const ringInfo = (info: fb.RingInfo): RingInfo => ({
+    name: decodeString(info.name(Encoding.UTF8_BYTES)),
+    capacity: info.capacity(),
+    publish_batch: info.publishBatch(),
+});
 
 export interface CreateRingRequest {
     name: string;
-    capacity: number | string;
+    capacity: bigint;
     publish_batch?: number;
     allow_existing?: boolean;
 }
 
-export interface CreateRingResponse {}
-
-export interface ListRingsResponse {
-    rings?: RingInfo[];
-}
-
-export interface ShowRingRequest {
-    name: string;
-}
-
-export interface ShowRingResponse {
-    ring?: RingInfo;
-}
-
-export interface DeleteRingRequest {
-    name: string;
-}
-
-export interface DeleteRingResponse {}
-
-const ringService = createService('objects.ring.controlplane.ringpb.v1.RingService');
-const ringStreamService = createStreamingService('objects.ring.controlplane.ringpb.v1.RingService');
-
 export const ring = {
-    // capacity must be a power of two; publish_batch of 0 or omitted selects
-    // the service default of 8.
-    createRing: (request: CreateRingRequest, options?: CallOptions): Promise<CreateRingResponse> =>
-        ringService.callWithBody<CreateRingResponse>(
-            'CreateRing',
-            {
-                name: request.name,
-                capacity: request.capacity,
-                publish_batch: request.publish_batch,
-                allow_existing: request.allow_existing,
-            },
-            options,
-        ),
+    createRing: async (request: CreateRingRequest, options?: CallOptions): Promise<void> => {
+        const { name, capacity, publish_batch: batch = 0, allow_existing: allow = false } = request;
+        if (BigInt.asUintN(64, capacity) !== capacity) throw new RangeError('Invalid ring capacity');
+        if (!Number.isInteger(batch) || batch < 0 || batch > RING_MAX_PUBLISH_BATCH) {
+            throw new RangeError('Invalid ring publish batch');
+        }
+        const builder = new Builder();
+        builder.finish(fb.CreateRingRequest.createCreateRingRequest(
+            builder, builder.createString(name), capacity, batch, allow,
+        ));
+        await call(RingService.CreateRing, builder.asUint8Array(), options);
+    },
 
-    listRings: (options?: CallOptions): Promise<ListRingsResponse> =>
-        ringService.callWithBody<ListRingsResponse>('ListRings', {}, options),
+    listRings: async (options?: CallOptions): Promise<RingInfo[]> => {
+        const builder = new Builder();
+        builder.finish(fb.ListRingsRequest.createListRingsRequest(builder));
+        const response = await call(RingService.ListRings, builder.asUint8Array(), options);
+        const info = new fb.RingInfo();
+        return Array.from({ length: response.ringsLength() }, (_, idx) => ringInfo(response.rings(idx, info)!));
+    },
 
-    showRing: (request: ShowRingRequest, options?: CallOptions): Promise<ShowRingResponse> =>
-        ringService.callWithBody<ShowRingResponse>('ShowRing', { name: request.name }, options),
+    showRing: async ({ name }: { name: string }, options?: CallOptions): Promise<RingInfo> => {
+        const builder = new Builder();
+        builder.finish(fb.ShowRingRequest.createShowRingRequest(builder, builder.createString(name)));
+        const response = await call(RingService.ShowRing, builder.asUint8Array(), options);
+        const info = response.ring();
+        if (!info) throw new Error('Missing ring description');
+        return ringInfo(info);
+    },
 
-    // Fails with FailedPrecondition while a pdump config still links the
-    // ring. A capture reading the ring holds nothing: the delete ends its
-    // stream.
-    deleteRing: (request: DeleteRingRequest, options?: CallOptions): Promise<DeleteRingResponse> =>
-        ringService.callWithBody<DeleteRingResponse>('DeleteRing', { name: request.name }, options),
+    deleteRing: async ({ name }: { name: string }, options?: CallOptions): Promise<void> => {
+        const builder = new Builder();
+        builder.finish(fb.DeleteRingRequest.createDeleteRingRequest(builder, builder.createString(name)));
+        await call(RingService.DeleteRing, builder.asUint8Array(), options);
+    },
 
-    // Streams the records written into the named ring from the moment the
-    // stream opens, until the signal aborts it or the service ends it: an
-    // unknown ring, or one deleted while it is read, ends the stream with
-    // NotFound. A reader that wants to go on reads the ring registered under
-    // the name after that.
-    readRecords: (
-        name: string,
-        callbacks: StreamCallbacks<RingRecord>,
-        signal?: AbortSignal
-    ): void => {
-        ringStreamService.stream<RingRecord>('ReadRecords', { name }, callbacks, signal);
+    readRecords: (name: string, options?: CallOptions) => {
+        const builder = new Builder();
+        builder.finish(fb.ReadRecordsRequest.createReadRecordsRequest(builder, builder.createString(name)));
+        return stream(RingService.ReadRecords, builder.asUint8Array(), options);
     },
 };

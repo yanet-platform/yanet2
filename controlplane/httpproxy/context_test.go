@@ -1,11 +1,11 @@
 package httpproxy_test
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -13,8 +13,10 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/httpproxy"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 )
 
 // ctxObservation is what a probe handler saw once the context it was given
@@ -26,12 +28,15 @@ type ctxObservation struct {
 // ringsProbeServer blocks the unary call on the request context,
 // signaling entry and then publishing the context's terminal state.
 type ringsProbeServer struct {
-	ringpb.UnimplementedRingServiceServer
+	ringfb.UnimplementedRingServiceServer
 	entered chan struct{}
 	results chan ctxObservation
 }
 
-func (m *ringsProbeServer) ListRings(ctx context.Context, request *ringpb.ListRingsRequest) (*ringpb.ListRingsResponse, error) {
+func (m *ringsProbeServer) ListRings(
+	ctx context.Context,
+	request *ringfb.ListRingsRequest,
+) (*xgrpc.FlatBuffer[ringfb.ListRingsResponse], error) {
 	m.entered <- struct{}{}
 	<-ctx.Done()
 	m.results <- ctxObservation{err: ctx.Err()}
@@ -41,12 +46,15 @@ func (m *ringsProbeServer) ListRings(ctx context.Context, request *ringpb.ListRi
 // recordsProbeServer blocks RingService.ReadRecords on the stream context,
 // signaling entry and then publishing the context's terminal state.
 type recordsProbeServer struct {
-	ringpb.UnimplementedRingServiceServer
+	ringfb.UnimplementedRingServiceServer
 	entered chan struct{}
 	results chan ctxObservation
 }
 
-func (m *recordsProbeServer) ReadRecords(request *ringpb.ReadRecordsRequest, stream ringpb.RingService_ReadRecordsServer) error {
+func (m *recordsProbeServer) ReadRecords(
+	request *ringfb.ReadRecordsRequest,
+	stream grpc.ServerStreamingServer[xgrpc.FlatBuffer[ringfb.RecordBatch]],
+) error {
 	ctx := stream.Context()
 	m.entered <- struct{}{}
 	<-ctx.Done()
@@ -77,7 +85,7 @@ func TestServeHTTP_ClientAbortPropagatesToBackendCtx(t *testing.T) {
 	results := make(chan ctxObservation, 1)
 
 	grpcServer := grpc.NewServer()
-	ringpb.RegisterRingServiceServer(grpcServer, &ringsProbeServer{entered: entered, results: results})
+	ringfb.RegisterRingServiceServer(grpcServer, &ringsProbeServer{entered: entered, results: results})
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
 
@@ -98,10 +106,12 @@ func TestServeHTTP_ClientAbortPropagatesToBackendCtx(t *testing.T) {
 
 	req, err := http.NewRequestWithContext(
 		reqCtx, http.MethodPost,
-		server.URL+"/api"+ringpb.RingService_ListRings_FullMethodName,
-		strings.NewReader("{}"),
+		server.URL+"/api"+ringfb.RingService_ListRings_FullMethodName,
+		bytes.NewReader(fbtest.Receive(ringfb.NewListRingsRequest()).Table().Bytes),
 	)
 	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/flatbuffers")
+	req.Header.Set("Accept", "application/flatbuffers")
 
 	go func() {
 		resp, doErr := server.Client().Do(req)
@@ -144,7 +154,7 @@ func TestServeHTTP_ClientAbortPropagatesToBackendCtx_Streaming(t *testing.T) {
 	results := make(chan ctxObservation, 1)
 
 	grpcServer := grpc.NewServer()
-	ringpb.RegisterRingServiceServer(grpcServer, &recordsProbeServer{entered: entered, results: results})
+	ringfb.RegisterRingServiceServer(grpcServer, &recordsProbeServer{entered: entered, results: results})
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
 
@@ -161,10 +171,12 @@ func TestServeHTTP_ClientAbortPropagatesToBackendCtx_Streaming(t *testing.T) {
 
 	req, err := http.NewRequestWithContext(
 		reqCtx, http.MethodPost,
-		server.URL+"/api"+ringpb.RingService_ReadRecords_FullMethodName,
-		strings.NewReader("{}"),
+		server.URL+"/api"+ringfb.RingService_ReadRecords_FullMethodName,
+		bytes.NewReader(fbtest.Receive(ringfb.NewReadRecordsRequest("capture")).Table().Bytes),
 	)
 	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/flatbuffers")
+	req.Header.Set("Accept", "application/x-flatbuffers-stream")
 
 	go func() {
 		resp, doErr := server.Client().Do(req)

@@ -28,7 +28,8 @@ describe('ConfigDialog ring refresh', () => {
 
         // Re-rendering while still open (e.g. the shared ring list updates)
         // must not loop the refetch.
-        rerender(<ConfigDialog open isCreate {...baseProps} rings={[{ name: 'ring0' }]} onRefreshRings={onRefreshRings} />);
+        const rings = [{ name: 'ring0', capacity: 1048576n, publish_batch: 8 }];
+        rerender(<ConfigDialog open isCreate {...baseProps} rings={rings} onRefreshRings={onRefreshRings} />);
         expect(onRefreshRings).toHaveBeenCalledTimes(1);
 
         rerender(<ConfigDialog open={false} isCreate {...baseProps} onRefreshRings={onRefreshRings} />);
@@ -43,7 +44,7 @@ vi.mock('@yanet/core/utils', () => ({
 
 describe('capture limit editing', () => {
     const ringProps = {
-        rings: [{ name: 'A' }],
+        rings: [{ name: 'A', capacity: 1048576n, publish_batch: 8 }],
         ringsLoading: false,
         onRefreshRings: vi.fn(),
     };

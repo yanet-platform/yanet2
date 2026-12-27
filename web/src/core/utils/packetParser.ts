@@ -675,13 +675,3 @@ export const formatHexDump = (data: Uint8Array, bytesPerLine: number = 16): stri
 
     return lines.join('\n');
 };
-
-// Decode base64 to Uint8Array
-export const base64ToUint8Array = (base64: string): Uint8Array => {
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
-};

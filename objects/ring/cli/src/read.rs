@@ -1,14 +1,17 @@
 use clap::{Args, ValueEnum};
+use flatbuffers::FlatBufferBuilder;
 use tokio::{
     signal::{self, unix, unix::SignalKind},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
-use ync::errors::{Error, ErrorKind};
+use ync::{
+    errors::{Error, ErrorKind},
+    rpc::FlatRequest,
+};
 
 use crate::{
-    RingService,
-    ringpb::{ReadRecordsRequest, Record},
+    RingService, fb,
     writer::{RecordWriter, forward_stream, write_records},
 };
 
@@ -65,13 +68,16 @@ pub struct CaptureArgs {
 /// not found.
 pub async fn read(service: &mut RingService, name: &str, capture: CaptureArgs) -> Result<(), Error> {
     let cancellation_token = CancellationToken::new();
-    let done = cancellation_token.clone();
 
     let mut reader_set = JoinSet::new();
-    let (tx, rx) = tokio::sync::mpsc::channel::<Record>(16);
+    // Keep at most one complete batch queued behind a slow capture writer.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
 
-    let request = ReadRecordsRequest { name: name.to_owned() };
-    log::trace!("read request: {request:?}");
+    let mut builder = FlatBufferBuilder::new();
+    let label = builder.create_string(name);
+    let root = fb::ReadRecordsRequest::create(&mut builder, &fb::ReadRecordsRequestArgs { name: Some(label) });
+    let request = FlatRequest::finish(builder, root);
+    log::trace!("reading ring {name}");
     // A rejected request (including an unknown ring) fails this call before
     // any record is sent: the server returns a trailers-only response, which
     // tonic surfaces as `Err` from this same `await`, just like a unary
@@ -90,12 +96,11 @@ pub async fn read(service: &mut RingService, name: &str, capture: CaptureArgs) -
 
     // Opened once the read is granted, so that a rejected request leaves an
     // existing file alone.
-    let output = capture.output.clone().unwrap_or_else(|| "-".to_owned());
-    let dump_writer = RecordWriter::new(capture.dump_format, &output)
+    let output = capture.output.as_deref().unwrap_or("-");
+    let dump_writer = RecordWriter::new(capture.dump_format, output)
         .map_err(|err| service.invalid("read", format!("cannot write to '{output}': {err}")))?;
 
-    reader_set.spawn(forward_stream(stream, tx.clone(), done.clone()));
-    drop(tx);
+    reader_set.spawn(forward_stream(stream, tx, cancellation_token.clone()));
 
     // Spawned apart from the readers: only a task spawned on its own hands
     // out a join handle that can be awaited in place.

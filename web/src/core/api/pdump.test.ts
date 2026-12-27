@@ -1,5 +1,8 @@
+// @vitest-environment node
+import { decodeReadRecordsRequest } from '@yanet/flatbuffers/ring';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pdumpApi, PDUMP_RATE_PPS_MAX } from './pdump';
+import { encodeBatch } from './ringFixture';
 
 describe('pdump capture rate requests', () => {
     const fetchMock = vi.fn();
@@ -38,16 +41,14 @@ describe('pdump capture', () => {
 
     afterEach(() => vi.unstubAllGlobals());
 
-    // A stream response that is already over.
-    const endedStream = () => ({
-        ok: true,
-        status: 200,
-        statusText: 'OK',
-        body: { getReader: () => ({ read: async () => ({ done: true }) }) },
-    });
-
-    it('streams from the ring the config captures into', async () => {
-        const controller = new AbortController();
+    const serveBatch = () => {
+        const body = encodeBatch({ data: Uint8Array.of(1) }, { data: Uint8Array.of(2) });
+        const frame = new Uint8Array(body.length + 5);
+        new DataView(frame.buffer).setUint32(1, body.length);
+        frame.set(body, 5);
+        const response = new Response(Uint8Array.of(...frame, 1, 0, 0, 0, 1, 0), {
+            headers: { 'Content-Type': 'application/x-flatbuffers-stream' },
+        });
         fetchMock
             .mockResolvedValueOnce({
                 ok: true,
@@ -55,19 +56,42 @@ describe('pdump capture', () => {
                 statusText: 'OK',
                 json: async () => ({ config: { ring_name: 'r0' } }),
             })
-            .mockResolvedValueOnce(endedStream());
+            .mockResolvedValueOnce(response);
+    };
+
+    it('delivers the configured ring records in batch order', async () => {
+        const controller = new AbortController();
+        serveBatch();
         const onEnd = vi.fn();
         const onRing = vi.fn();
 
-        pdumpApi.readCapture('demo', { onMessage: () => {}, onEnd, onRing }, controller.signal);
+        const payloads: number[] = [];
+        pdumpApi.readCapture('demo', {
+            onMessage: record => payloads.push(record.data(0)!), onEnd, onRing,
+        }, controller.signal);
 
         await vi.waitFor(() => expect(onEnd).toHaveBeenCalledTimes(1));
+        expect(payloads).toEqual([1, 2]);
         expect(onRing.mock.calls).toEqual([['r0']]);
         expect(fetchMock.mock.calls[0][0]).toBe('/api/modules.pdump.controlplane.pdumppb.v1.PdumpService/ShowConfig');
         const [url, init] = fetchMock.mock.calls[1];
-        expect(url).toBe('/api/objects.ring.controlplane.ringpb.v1.RingService/ReadRecords');
-        expect(JSON.parse(init.body)).toEqual({ name: 'r0' });
+        expect(url).toBe('/api/objects.ring.controlplane.ringfb.v1.RingService/ReadRecords');
+        expect(decodeReadRecordsRequest(init.body).name()).toBe('r0');
         expect(init.signal).toBe(controller.signal);
+    });
+
+    it('stops between records when the first callback cancels the capture', async () => {
+        serveBatch();
+        const controller = new AbortController();
+        const onMessage = vi.fn(() => controller.abort());
+        const onEnd = vi.fn();
+        const onError = vi.fn();
+
+        pdumpApi.readCapture('demo', { onMessage, onEnd, onError }, controller.signal);
+
+        await vi.waitFor(() => expect(onMessage).toHaveBeenCalledTimes(1));
+        expect(onEnd).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
     });
 
     it('reports a config that cannot be shown and opens no stream', async () => {

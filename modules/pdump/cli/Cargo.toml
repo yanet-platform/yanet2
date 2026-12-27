@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
+flatbuffers.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tonic.workspace = true
 prost.workspace = true

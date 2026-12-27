@@ -26,7 +26,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpftest"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
@@ -65,7 +65,7 @@ func (m *recordingBase) Close() error {
 
 // serve serves the services added to the base on a local gRPC server until
 // the test ends, and returns their clients.
-func (m *recordingBase) serve(t *testing.T) (ringpb.RingServiceClient, pdumppb.PdumpServiceClient) {
+func (m *recordingBase) serve(t *testing.T) (*ringfb.RingServiceClient, pdumppb.PdumpServiceClient) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -82,7 +82,7 @@ func (m *recordingBase) serve(t *testing.T) (ringpb.RingServiceClient, pdumppb.P
 		server.Stop()
 		require.NoError(t, group.Wait())
 	})
-	return ringpb.NewRingServiceClient(conn), pdumppb.NewPdumpServiceClient(conn)
+	return ringfb.NewRingServiceClient(conn), pdumppb.NewPdumpServiceClient(conn)
 }
 
 // moduleDataplane is a dataplane of one worker that loads pdump, forward,
@@ -227,9 +227,9 @@ func Test_PdumpModule_StartupClearsPredecessors(t *testing.T) {
 
 		// The module's services publish through its update options.
 		rings, captures := base.serve(t)
-		_, err := rings.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+		_, err := rings.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 			Name: "live", Capacity: uint64(pdumpshm.MinRingCapacity),
-		})
+		}))
 		require.NoError(t, err)
 		_, err = captures.SetConfig(t.Context(), &pdumppb.SetConfigRequest{
 			Name: "live", Config: &pdumppb.Config{RingName: new("live")},
@@ -373,16 +373,18 @@ func Test_PdumpModule_CreateRingReplacesRetainedRing(t *testing.T) {
 	), cpconfig.ErrObjectLinked)
 
 	rings, _ := base.serve(t)
-	_, err := rings.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+	_, err := rings.CreateRing(t.Context(), ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 		Name: "shared", Capacity: uint64(pdumpshm.MinRingCapacity),
-	})
+	}))
 	require.NoError(t, err)
 	require.True(t, dataplane.published(t, "shared"))
 
-	response, err := rings.ListRings(t.Context(), &ringpb.ListRingsRequest{})
+	response, err := rings.ListRings(t.Context(), ringfb.NewListRingsRequest())
 	require.NoError(t, err)
-	require.Len(t, response.GetRings(), 1)
-	require.Equal(t, "shared", response.GetRings()[0].GetName())
+	require.Equal(t, 1, response.RingsLength())
+	var info ringfb.RingInfo
+	require.True(t, response.Rings(&info, 0))
+	require.Equal(t, "shared", string(info.Name()))
 	require.Equal(t, []uint64{uint64(moduleArena)}, dataplane.reservations())
 }
 

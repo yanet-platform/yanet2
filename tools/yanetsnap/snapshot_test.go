@@ -19,6 +19,7 @@ import (
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -146,6 +147,46 @@ func Test_Load_RejectsInvalidPipeline(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
 			loaded, err := yanetsnap.Load(snapshot.Dir)
 			require.ErrorContains(t, err, "main.fb")
+			require.Nil(t, loaded)
+		})
+	}
+}
+
+// captureRing writes a named ring with one KiB per worker.
+func captureRing(t *testing.T, writer *yanetsnap.Writer, name string) {
+	t.Helper()
+	require.NoError(t, writer.ReadFlatBuffer(t.Context(), yanetsnap.Entry{
+		Kind: yanetsnap.KindRing, Name: name, Path: yanetsnap.ObjectPath(yanetsnap.KindRing, "ring", name),
+		Service: ringfb.RingService_ServiceDesc.ServiceName, Method: "ShowRing",
+	}, func(ctx context.Context) ([]byte, error) {
+		return snaptest.Ring(name, 1024, 8).Table().Bytes, nil
+	}))
+}
+
+// Test_Load_RejectsInvalidRing verifies that a corrupt or misnamed file
+// cannot create a different ring during replay.
+func Test_Load_RejectsInvalidRing(t *testing.T) {
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}}
+	snapshot := writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
+		captureRing(t, writer, "capture")
+	})
+	path := filepath.Join(snapshot.Dir, "objects/ring/capture.fb")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Len(t, snapshot.Rings, 1)
+	require.Equal(t, data, snapshot.Rings[0].Table().Bytes)
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated response", data[:len(data)/2]},
+		{"protobuf document", []byte(`{"ring":{"name":"capture"}}`)},
+		{"different name", snaptest.Ring("other", 1024, 8).Table().Bytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			loaded, err := yanetsnap.Load(snapshot.Dir)
+			require.ErrorContains(t, err, "capture.fb")
 			require.Nil(t, loaded)
 		})
 	}

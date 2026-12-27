@@ -11,6 +11,8 @@ vi.mock('@yanet/core/api/ring', () => ({
     ring: { createRing, deleteRing, listRings },
 }));
 
+import { encodeBatch } from '@yanet/core/api/ringFixture';
+import { decodeRecordBatch } from '@yanet/flatbuffers/ring';
 import { pdumpApi } from '@yanet/core/api/pdump';
 import { useCaptureFollowsConfig, usePdumpCapture, useRings } from './hooks';
 import type { PdumpConfigInfo } from './types';
@@ -20,21 +22,21 @@ describe('useRings', () => {
         createRing.mockReset();
         deleteRing.mockReset();
         listRings.mockReset();
-        listRings.mockResolvedValue({ rings: [{ name: 'ring0', capacity: '1048576', publish_batch: 8 }] });
+        listRings.mockResolvedValue([{ name: 'ring0', capacity: 1048576n, publish_batch: 8 }]);
     });
 
     it('lists the rings the service returns', async () => {
         const { result } = renderHook(() => useRings());
         await waitFor(() => expect(result.current.loading).toBe(false));
 
-        expect(result.current.rings).toEqual([{ name: 'ring0', capacity: '1048576', publish_batch: 8 }]);
+        expect(result.current.rings).toEqual([{ name: 'ring0', capacity: 1048576n, publish_batch: 8 }]);
     });
 
     it('creates a ring and refetches the list on success', async () => {
         createRing.mockResolvedValue({});
         listRings
-            .mockResolvedValueOnce({ rings: [] })
-            .mockResolvedValueOnce({ rings: [{ name: 'ring1', capacity: '8', publish_batch: 8 }] });
+            .mockResolvedValueOnce([])
+            .mockResolvedValueOnce([{ name: 'ring1', capacity: 8n, publish_batch: 8 }]);
 
         const { result } = renderHook(() => useRings());
         await waitFor(() => expect(result.current.loading).toBe(false));
@@ -42,13 +44,13 @@ describe('useRings', () => {
 
         let created: boolean | undefined;
         await act(async () => {
-            created = await result.current.createRing('ring1', 8, undefined);
+            created = await result.current.createRing('ring1', 8n, undefined);
         });
 
         expect(created).toBe(true);
-        expect(createRing).toHaveBeenCalledWith({ name: 'ring1', capacity: 8, publish_batch: undefined });
+        expect(createRing).toHaveBeenCalledWith({ name: 'ring1', capacity: 8n, publish_batch: undefined });
         expect(listRings).toHaveBeenCalledTimes(2);
-        await waitFor(() => expect(result.current.rings).toEqual([{ name: 'ring1', capacity: '8', publish_batch: 8 }]));
+        await waitFor(() => expect(result.current.rings).toEqual([{ name: 'ring1', capacity: 8n, publish_batch: 8 }]));
     });
 
     it('reports a failed create and does not refetch past the initial load', async () => {
@@ -59,7 +61,7 @@ describe('useRings', () => {
 
         let created: boolean | undefined;
         await act(async () => {
-            created = await result.current.createRing('ring0', 8, undefined);
+            created = await result.current.createRing('ring0', 8n, undefined);
         });
 
         expect(created).toBe(false);
@@ -69,8 +71,8 @@ describe('useRings', () => {
     it('deletes a ring and refetches the list on success', async () => {
         deleteRing.mockResolvedValue({});
         listRings
-            .mockResolvedValueOnce({ rings: [{ name: 'ring0', capacity: '8', publish_batch: 8 }] })
-            .mockResolvedValueOnce({ rings: [] });
+            .mockResolvedValueOnce([{ name: 'ring0', capacity: 8n, publish_batch: 8 }])
+            .mockResolvedValueOnce([]);
 
         const { result } = renderHook(() => useRings());
         await waitFor(() => expect(result.current.loading).toBe(false));
@@ -105,21 +107,39 @@ describe('useRings', () => {
 describe('capture ring loss', () => {
     afterEach(() => vi.restoreAllMocks());
 
-    it.each([
-        [3, 4],
-        ['3', '4'],
-    ])('keeps legacy packets and adds loss counts %j and %j', async (first, second) => {
+    const capture = (lostBefore: bigint, ...bytes: number[]) =>
+        decodeRecordBatch(encodeBatch({ lostBefore, data: Uint8Array.of(...bytes) })).records(0)!;
+
+    it('keeps raw bytes and adds loss counts beyond the safe integer range', async () => {
         const stream = vi.spyOn(pdumpApi, 'readCapture').mockImplementation(() => {});
         const { result, unmount } = renderHook(() => usePdumpCapture(false));
         act(() => result.current.startCapture('demo'));
         const { onMessage } = stream.mock.calls[0]![1];
         act(() => {
-            onMessage({ data: 'AQI=' });
-            onMessage({ data: 'AwQ=', lost_before: first });
-            onMessage({ data: 'BQY=', lost_before: second });
+            onMessage(capture(0n, 1, 2));
+            onMessage(capture(2n ** 53n + 1n, 3, 4));
+            onMessage(capture(4n, 5, 6));
         });
-        await waitFor(() => expect(result.current.lossByConfig.demo).toBe(7));
+        await waitFor(() => expect(result.current.lossByConfig.demo).toBe(2n ** 53n + 5n));
         expect(result.current.packetsByConfig.demo?.map(p => Array.from(p.parsed.raw))).toEqual([[1, 2], [3, 4], [5, 6]]);
+        unmount();
+    });
+
+    it('keeps a small packet without retaining the entire batch', async () => {
+        const stream = vi.spyOn(pdumpApi, 'readCapture').mockImplementation(() => {});
+        const { result, unmount } = renderHook(() => usePdumpCapture(false));
+        act(() => result.current.startCapture('demo'));
+        const batch = decodeRecordBatch(encodeBatch(
+            { data: Uint8Array.of(1, 2), timestamp: 1754049600123456789n, packetLen: 64 },
+            { data: new Uint8Array(16384) },
+        ));
+        act(() => stream.mock.calls[0]![1].onMessage(batch.records(0)!));
+        await waitFor(() => expect(result.current.packetsByConfig.demo).toHaveLength(1));
+        const packet = result.current.packetsByConfig.demo![0]!;
+        expect(packet.parsed.raw.buffer.byteLength).toBe(2);
+        expect(packet).toMatchObject({
+            timestampNs: 1754049600123456789n, packetLen: 64, workerIdx: 1, pipelineIdx: 2, queue: 4, deviceId: 5,
+        });
         unmount();
     });
 
@@ -129,22 +149,22 @@ describe('capture ring loss', () => {
         act(() => result.current.startCapture('a'));
         const first = stream.mock.calls[0]![1];
         act(() => {
-            first.onMessage({ lost_before: 7 });
+            first.onMessage(capture(7n));
             result.current.startCapture('b');
         });
         const second = stream.mock.calls[1]![1];
         act(() => {
-            first.onMessage({ lost_before: 20 });
+            first.onMessage(capture(20n));
             first.onEnd?.();
-            second.onMessage({ lost_before: 2 });
+            second.onMessage(capture(2n));
             result.current.clearPackets('a');
-            second.onMessage({ lost_before: 3 });
+            second.onMessage(capture(3n));
         });
         expect(result.current.liveConfig).toBe('b');
         act(() => result.current.stopCapture());
-        expect(result.current.lossByConfig).toEqual({ a: 7, b: 5 });
+        expect(result.current.lossByConfig).toEqual({ a: 7n, b: 5n });
         act(() => result.current.startCapture('a'));
-        expect(result.current.lossByConfig).toEqual({ a: 0, b: 5 });
+        expect(result.current.lossByConfig).toEqual({ a: 0n, b: 5n });
         unmount();
     });
 
@@ -152,14 +172,14 @@ describe('capture ring loss', () => {
         const stream = vi.spyOn(pdumpApi, 'readCapture').mockImplementation(() => {});
         const { result, unmount } = renderHook(() => usePdumpCapture(false));
         act(() => result.current.startCapture('demo'));
-        act(() => stream.mock.calls[0]![1].onMessage({ data: 'AQI=' }));
+        act(() => stream.mock.calls[0]![1].onMessage(capture(0n, 1, 2)));
         await waitFor(() => expect(result.current.packetsByConfig.demo).toHaveLength(1));
         act(() => {
             result.current.stopCapture();
             result.current.clearPackets('demo');
             result.current.startCapture('demo');
         });
-        act(() => stream.mock.calls[1]![1].onMessage({ data: 'AwQ=' }));
+        act(() => stream.mock.calls[1]![1].onMessage(capture(0n, 3, 4)));
         await waitFor(() => expect(result.current.packetsByConfig.demo).toHaveLength(1));
         expect(result.current.packetsByConfig.demo?.[0]?.id).toBe(0);
         unmount();

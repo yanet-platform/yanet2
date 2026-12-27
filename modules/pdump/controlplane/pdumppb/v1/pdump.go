@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 )
 
 // MaxMode mirrors the largest bitmap accepted by the pdump dataplane.
@@ -46,7 +46,7 @@ func (m *Config) Validate() error {
 		return fmt.Errorf("rate_pps %d must be in range 0..%d", m.GetRatePps(), MaxRatePPS)
 	}
 	if m.RingName != nil {
-		if err := ringpb.ValidateRingName("ring_name", m.GetRingName()); err != nil {
+		if err := ringfb.ValidateRingName("ring_name", []byte(m.GetRingName())); err != nil {
 			return err
 		}
 	}
