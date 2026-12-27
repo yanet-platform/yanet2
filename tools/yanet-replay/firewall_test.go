@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,17 +40,13 @@ import (
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
-	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	"github.com/yanet-platform/yanet2/modules/route/controlplane/hwroute"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
-
-// VLAN 100 traverses the stateful firewall. VLAN 200 bypasses it.
-const seedRoute = `{"module_name":"route0","entries":[
-		{"range":{"start":"0.0.0.0","end":"255.255.255.255"},
-		 "nexthops":[{"dst_mac":"52:54:00:6b:ff:a5","src_mac":"52:54:00:6b:ff:01","device":"port0"}]}]}`
 
 // Test_Replay_SnapshotRoundTrip verifies that a configuration captured
 // from one dataplane of this build and replayed onto another sends the
@@ -686,13 +684,14 @@ func Test_PlanHarness_TurnsTheNexthopCountersOffWhereTheCaptureHeldNone(t *testi
 		DpModules: []*ynfb.DPModuleInfoT{{Name: "route"}},
 		Devices:   []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
 	})
-	routes := func(nexthops ...*routepb.FIBNexthop) *yanetsnap.Snapshot {
-		return &yanetsnap.Snapshot{
-			Instance: instance,
-			Configs: []yanetsnap.Config{{Type: "route", Name: "route0", Response: &routepb.ShowFIBResponse{
-				Entries: []*routepb.FIBEntry{{Nexthops: nexthops}},
-			}}},
+	routes := func(counters ...string) *yanetsnap.Snapshot {
+		builder := routefb.NewFIBBuilder(1, 0)
+		for idx, counter := range counters {
+			builder.AddNexthop(hwroute.HardwareRoute{Device: fmt.Sprintf("port%d", idx)}, counter)
 		}
+		require.NoError(t, builder.AddEntry(netip.IPv4Unspecified(), netip.MustParseAddr("255.255.255.255")))
+		config := yanetsnap.RouteConfig{Request: fbtest.Receive(builder.FinishUpdate("route0"))}
+		return &yanetsnap.Snapshot{Instance: instance, Configs: []yanetsnap.Config{{Type: "route", Name: "route0", Binary: config}}}
 	}
 	cases := []struct {
 		name     string
@@ -702,19 +701,16 @@ func Test_PlanHarness_TurnsTheNexthopCountersOffWhereTheCaptureHeldNone(t *testi
 		{name: "no route in the capture", snapshot: &yanetsnap.Snapshot{Instance: instance}},
 		{
 			name:     "a route with no counter to a nexthop",
-			snapshot: routes(&routepb.FIBNexthop{Device: "port0"}, &routepb.FIBNexthop{Device: "port1"}),
+			snapshot: routes("", ""),
 			off:      true,
 		},
 		{
-			name: "every nexthop named",
-			snapshot: routes(
-				&routepb.FIBNexthop{Device: "port0", Counter: "a"},
-				&routepb.FIBNexthop{Device: "port1", Counter: "b"},
-			),
+			name:     "every nexthop named",
+			snapshot: routes("nexthop_a", "nexthop_b"),
 		},
 		{
 			name:     "one nexthop named",
-			snapshot: routes(&routepb.FIBNexthop{Device: "port0"}, &routepb.FIBNexthop{Device: "port1", Counter: "b"}),
+			snapshot: routes("", "nexthop_b"),
 		},
 	}
 	for _, tc := range cases {
@@ -746,10 +742,15 @@ func Test_Replay_SnapshotRoundTrip_RoutesWithoutNexthopCounters(t *testing.T) {
 	seedFirewall(ctx, t, original.Connection())
 
 	snapshot := captureOf(t, ctx, original)
-	routes, ok := snapshot.ConfigResponse("route", "route0").(*routepb.ShowFIBResponse)
+	idx := slices.IndexFunc(snapshot.Configs, func(config yanetsnap.Config) bool { return config.Type == "route" && config.Name == "route0" })
+	require.NotEqual(t, -1, idx)
+	routes, ok := snapshot.Configs[idx].Binary.(yanetsnap.RouteConfig)
 	require.True(t, ok)
-	require.NotEmpty(t, routes.GetEntries())
-	require.Empty(t, routes.GetEntries()[0].GetNexthops()[0].GetCounter(), "the capture holds no counter to the nexthop")
+	var entry routefb.FIBEntry
+	var hop routefb.FIBNexthop
+	require.True(t, routes.Request.Entries(&entry, 0))
+	require.True(t, entry.Nexthops(&hop, 0))
+	require.Empty(t, hop.Counter(), "the capture holds no counter to the nexthop")
 
 	replayed := newInstance(t, planHarness(snapshot, nil, 0), "")
 	report, err := snapshot.Restore(ctx, replayed.Connection(), yanetsnap.RestoreOptions{})
@@ -953,11 +954,15 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 	_, err = aclfb.NewACLServiceClient(connection).UpdateConfig(ctx, snapshot.UpdateConfig())
 	require.NoError(t, err)
 
-	routes := routepb.NewRouteServiceClient(connection)
-	apply(t, seedRoute, &routepb.UpdateFIBRequest{}, func(request *routepb.UpdateFIBRequest) error {
-		_, err := routes.UpdateFIB(ctx, request)
-		return err
-	})
+	builder := routefb.NewFIBBuilder(1, 0)
+	builder.AddNexthop(hwroute.HardwareRoute{
+		SourceMAC:      [6]byte{0x52, 0x54, 0x00, 0x6b, 0xff, 0x01},
+		DestinationMAC: [6]byte{0x52, 0x54, 0x00, 0x6b, 0xff, 0xa5},
+		Device:         "port0",
+	}, "")
+	require.NoError(t, builder.AddEntry(netip.IPv4Unspecified(), netip.MustParseAddr("255.255.255.255")))
+	_, err = routefb.NewRouteServiceClient(connection).UpdateFIB(ctx, builder.FinishUpdate("route0"))
+	require.NoError(t, err)
 
 	forwarding := forwardfb.NewForwardServiceClient(connection)
 	_, err = forwarding.UpdateConfig(ctx, forwardfb.NewUpdateConfigRequest("split", []*forwardfb.RuleT{
@@ -1031,19 +1036,6 @@ func firewallFunction(name string, modules ...*commonfb.ModuleIdT) *ynfb.UpdateF
 			Chain: &ynfb.ChainT{Name: "default", Modules: modules}, Weight: 1,
 		}},
 	})
-}
-
-// apply sends one write built from a document in the form a snapshot
-// stores.
-func apply[Request proto.Message](
-	t *testing.T,
-	document string,
-	request Request,
-	write func(Request) error,
-) {
-	t.Helper()
-	require.NoError(t, yanetsnap.Decode([]byte(document), request))
-	require.NoError(t, write(request))
 }
 
 // captureOutcome is what one dataplane did to the capture of the test.

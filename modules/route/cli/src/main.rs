@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
+use flatbuffers::FlatBufferBuilder;
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
@@ -13,34 +14,24 @@ use ync::{
     completion, display,
     errors::Error,
     output::{self, CommonFormat},
+    rpc::FlatRequest,
     yaml,
 };
 
-use crate::{
-    fib::render::{print_fib, print_hosts},
-    routepb::{
-        DeleteConfigRequest, ListConfigsRequest, ShowFibRequest, UpdateFibRequest,
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/route_client.rs"));
+}
+
+use self::{
+    fib::{
+        config::Config,
+        render::{print_fib, print_hosts},
+    },
+    wire::{
+        common::commonfb::v_1 as net, modules::route::controlplane::routefb::v_1 as fb,
         route_service_client::RouteServiceClient, route_service_server::SERVICE_NAME,
     },
 };
-
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod routepb {
-    tonic::include_proto!("modules.route.controlplane.routepb.v1");
-}
-
-/// The FIB rules file; the command line supplies the module name.
-///
-/// Entries use the wire's range representation, hosts the wire's address.
-/// Unknown mapping keys are ignored, and the server validates the resulting
-/// entries and hosts.
-#[derive(Debug, serde::Deserialize)]
-struct FibConfig {
-    #[serde(default)]
-    entries: Vec<routepb::FibEntry>,
-    #[serde(default)]
-    hosts: Vec<routepb::FibHost>,
-}
 
 /// Manages route module configs.
 #[derive(Debug, Clone, Parser)]
@@ -139,9 +130,22 @@ fn main() -> std::process::ExitCode {
     ync::entrypoint(|cmd: &Cmd| cmd.globals.options(), run)
 }
 
+fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        let response = client.list_configs(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
 }
 
@@ -176,14 +180,9 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
 type RouteService = Service<RouteServiceClient<LayeredChannel>>;
 
 async fn update_fib(service: &mut RouteService, cmd: FibUpdateCmd) -> Result<(), Error> {
-    let config: FibConfig = yaml::load(&cmd.file).map_err(|err| service.invalid("update", err.to_string()))?;
-    let entry_count = config.entries.len();
-    let host_count = config.hosts.len();
-    let request = UpdateFibRequest {
-        module_name: cmd.config_name.clone(),
-        entries: config.entries,
-        hosts: config.hosts,
-    };
+    let config: Config = yaml::load(&cmd.file).map_err(|err| service.invalid("update", err.to_string()))?;
+    let (entry_count, host_count) = config.counts();
+    let request = config.pack(&cmd.config_name);
     service
         .unary("update", request, async |client, request| {
             client.update_fib(request).await
@@ -201,7 +200,10 @@ async fn update_fib(service: &mut RouteService, cmd: FibUpdateCmd) -> Result<(),
 }
 
 async fn delete_fib(service: &mut RouteService, cmd: FibDeleteCmd) -> Result<(), Error> {
-    let request = DeleteConfigRequest { name: cmd.config_name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.config_name));
+    let root = fb::DeleteConfigRequest::create(&mut builder, &fb::DeleteConfigRequestArgs { name });
+    let request = FlatRequest::finish(builder, root);
 
     service
         .unary_with(
@@ -218,16 +220,17 @@ async fn delete_fib(service: &mut RouteService, cmd: FibDeleteCmd) -> Result<(),
 
 async fn list_fibs(service: &mut RouteService) -> Result<(), Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
 
+    let configs = response.root().configs().unwrap_or_default();
     output::data(
-        || &response.configs,
+        || configs,
         || {
             display::print_names_with_hint(
-                &response.configs,
+                configs.iter(),
                 format_args!("No FIB configurations found."),
                 format_args!("create one with 'yanet-cli-route fib update --name <name> <path>'"),
             )
@@ -237,11 +240,14 @@ async fn list_fibs(service: &mut RouteService) -> Result<(), Error> {
 }
 
 async fn show_fib(service: &mut RouteService, cmd: FibShowCmd) -> Result<(), Error> {
-    let request = ShowFibRequest {
-        name: cmd.config_name.clone(),
+    let mut builder = FlatBufferBuilder::new();
+    let args = fb::ShowFIBRequestArgs {
+        name: Some(builder.create_string(&cmd.config_name)),
         ipv4_only: cmd.ipv4,
         ipv6_only: cmd.ipv6,
     };
+    let root = fb::ShowFIBRequest::create(&mut builder, &args);
+    let request = FlatRequest::finish(builder, root);
 
     let response = service
         .unary_with(
@@ -252,210 +258,33 @@ async fn show_fib(service: &mut RouteService, cmd: FibShowCmd) -> Result<(), Err
         )
         .await?;
     if cmd.hosts {
-        let hosts = response.hosts;
+        let hosts = response.root().hosts().unwrap_or_default();
         output::paged(
-            || &hosts,
+            || hosts,
             || {
                 if hosts.is_empty() {
                     output::empty(format_args!("No hosts found for '{}'.", cmd.config_name));
                     return;
                 }
 
-                print_hosts(&hosts);
+                print_hosts(hosts.iter());
             },
         );
         return Ok(());
     }
 
-    let entries = response.entries;
+    let entries = response.root().entries().unwrap_or_default();
     output::paged(
-        || &entries,
+        || entries,
         || {
             if entries.is_empty() {
                 output::empty(format_args!("No FIB entries found for '{}'.", cmd.config_name));
                 return;
             }
 
-            print_fib(&entries, cmd.cidr);
+            print_fib(entries.iter(), cmd.cidr);
         },
     );
 
     Ok(())
-}
-
-#[cfg(test)]
-mod test {
-    use core::net::IpAddr;
-
-    use commonpb::pb::{IpRange, MacAddress};
-    use netip::MacAddr;
-
-    use super::*;
-
-    fn ip_range(start: &str, end: &str) -> IpRange {
-        IpRange::from((start.parse::<IpAddr>().unwrap(), end.parse::<IpAddr>().unwrap()))
-    }
-
-    fn mac(s: &str) -> MacAddress {
-        MacAddress::from(s.parse::<MacAddr>().unwrap())
-    }
-
-    #[test]
-    fn fib_config_yaml_round_trips_v4() {
-        let yaml = "
-entries:
-  - range:
-      start: 10.0.0.0
-      end: 10.0.0.255
-    nexthops:
-      - dst_mac: aa:bb:cc:dd:ee:ff
-        src_mac: 11:22:33:44:55:66
-        device: eth0
-";
-        let config: FibConfig = serde_yaml::from_str(yaml).unwrap();
-
-        assert_eq!(
-            vec![routepb::FibEntry {
-                range: Some(ip_range("10.0.0.0", "10.0.0.255")),
-                nexthops: vec![routepb::FibNexthop {
-                    dst_mac: Some(mac("aa:bb:cc:dd:ee:ff")),
-                    src_mac: Some(mac("11:22:33:44:55:66")),
-                    device: "eth0".to_owned(),
-                    counter: String::new(),
-                }],
-            }],
-            config.entries
-        );
-    }
-
-    /// Only `start` needs quoting here: it is a plain YAML scalar ending in
-    /// a bare `::` (as any IPv6 address abbreviated down to its `::` form
-    /// is), which YAML parses as a nested mapping-value indicator, not
-    /// string content -- a plain YAML quirk, not something this loader can
-    /// special-case away. `end` doesn't end in `::`, so it would parse
-    /// unquoted too; it's quoted here only to match.
-    #[test]
-    fn fib_config_yaml_round_trips_v6() {
-        let yaml = r#"
-entries:
-  - range:
-      start: "2001:db8::"
-      end: "2001:db8::ff"
-    nexthops:
-      - dst_mac: aa:bb:cc:dd:ee:ff
-        src_mac: 11:22:33:44:55:66
-        device: eth0
-"#;
-        let config: FibConfig = serde_yaml::from_str(yaml).unwrap();
-
-        assert_eq!(
-            vec![routepb::FibEntry {
-                range: Some(ip_range("2001:db8::", "2001:db8::ff")),
-                nexthops: vec![routepb::FibNexthop {
-                    dst_mac: Some(mac("aa:bb:cc:dd:ee:ff")),
-                    src_mac: Some(mac("11:22:33:44:55:66")),
-                    device: "eth0".to_owned(),
-                    counter: String::new(),
-                }],
-            }],
-            config.entries
-        );
-    }
-
-    /// An entry can omit `nexthops` entirely -- `UpdateFibRequest`'s proto
-    /// doc comment calls that a legitimate way to skip a range without
-    /// displacing an earlier entry -- and still load, thanks to
-    /// `build.rs`'s `#[serde(default)]` on that field.
-    #[test]
-    fn fib_config_yaml_entry_without_nexthops_defaults_to_empty() {
-        let yaml = "
-entries:
-  - range:
-      start: 10.0.0.0
-      end: 10.0.0.255
-";
-        let config: FibConfig = serde_yaml::from_str(yaml).unwrap();
-
-        assert_eq!(1, config.entries.len());
-        assert!(config.entries[0].nexthops.is_empty());
-    }
-
-    /// A nexthop can omit `counter` entirely -- `FIBNexthop.counter`'s proto
-    /// doc calls that the way to ask the server to generate the name itself
-    /// -- and still load, thanks to `build.rs`'s `#[serde(default)]` on that
-    /// field (the same treatment `FIBEntry.nexthops` gets above, needed here
-    /// too since `counter` is a plain `String` rather than a message field
-    /// that would default on its own).
-    #[test]
-    fn fib_config_yaml_nexthop_without_counter_defaults_to_empty() {
-        let yaml = "
-entries:
-  - range:
-      start: 10.0.0.0
-      end: 10.0.0.255
-    nexthops:
-      - dst_mac: aa:bb:cc:dd:ee:ff
-        src_mac: 11:22:33:44:55:66
-        device: eth0
-";
-        let config: FibConfig = serde_yaml::from_str(yaml).unwrap();
-
-        assert_eq!(1, config.entries[0].nexthops.len());
-        assert_eq!("", config.entries[0].nexthops[0].counter);
-    }
-
-    /// A nexthop's `counter` key, when present, loads verbatim.
-    #[test]
-    fn fib_config_yaml_nexthop_with_counter_loads_given_name() {
-        let yaml = "
-entries:
-  - range:
-      start: 10.0.0.0
-      end: 10.0.0.255
-    nexthops:
-      - dst_mac: aa:bb:cc:dd:ee:ff
-        src_mac: 11:22:33:44:55:66
-        device: eth0
-        counter: nexthop_my-counter
-";
-        let config: FibConfig = serde_yaml::from_str(yaml).unwrap();
-
-        assert_eq!("nexthop_my-counter", config.entries[0].nexthops[0].counter);
-    }
-
-    /// A malformed address in the file fails to load rather than silently
-    /// producing a garbage `IpAddress` -- `commonpb`'s hand-written
-    /// `Deserialize` impl rejects anything `FromStr` rejects.
-    #[test]
-    fn fib_config_yaml_malformed_address_fails_loudly() {
-        let yaml = "
-entries:
-  - range:
-      start: not-an-ip
-      end: 10.0.0.255
-";
-        assert!(serde_yaml::from_str::<FibConfig>(yaml).is_err());
-    }
-
-    #[test]
-    fn test_fib_config_yaml_ignores_module_name_field() {
-        let yaml = "
-module_name: foo
-entries: []
-";
-        assert!(serde_yaml::from_str::<FibConfig>(yaml).unwrap().entries.is_empty());
-    }
-
-    #[test]
-    fn test_fib_config_yaml_ignores_unknown_entry_fields() {
-        let yaml = r#"
-entries:
-  - prefix: "10.0.0.0/24"
-    nexthops: []
-"#;
-        let config = serde_yaml::from_str::<FibConfig>(yaml).unwrap();
-        assert_eq!(1, config.entries.len());
-        assert!(config.entries[0].range.is_none());
-        assert!(config.entries[0].nexthops.is_empty());
-    }
 }

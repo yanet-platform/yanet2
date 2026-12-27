@@ -41,11 +41,10 @@ import (
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
-
-	_ "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
 
 // decodeConfig uses IPv4 loopback by default so the server needs no IPv6.
@@ -112,20 +111,8 @@ func Test_NewOperator_RejectsMismatchedFileName(t *testing.T) {
 // its config through module_name, the route FIB spelling, binds too.
 func Test_NewOperator_ReadsModuleNameField(t *testing.T) {
 	path := writeModuleConfig(t, "module_name: route1\n")
-	raw := `
-name: route
-gateways:
-  - name: gw0
-    endpoint: "[::1]:0"
-configs:
-  - name: route0
-    method: modules.route.controlplane.routepb.v1.RouteService/UpdateFIB
-    file: ` + path + `
-`
-	cfg := decodeConfig(t, raw)
-
-	_, err := operator.NewOperator(cfg)
-
+	cfg := decodeConfig(t, moduleInstance("route", routefb.RouteService_UpdateFIB_FullMethodName, path))
+	_, err := operator.NewOperator(cfg, operator.WithFlatBuffers(routefb.RouteService_BinarySchema))
 	require.ErrorContains(t, err, `names config "route1", but the entry is named "route0"`)
 }
 
@@ -242,6 +229,7 @@ type pollingGateway struct {
 	fwstate      fwstateServer
 	pdump        pdumpServer
 	mpls         routeMPLSServer
+	route        routeServer
 	mu           sync.Mutex
 	requests     []proto.Message
 	aclUpdates   []aclUpdate
@@ -469,6 +457,21 @@ func (m *routeMPLSServer) CreateConfig(
 	return xgrpc.TakeFlatBuffer[routemplsfb.CreateConfigResponse](builder), nil
 }
 
+// routeServer records the most recent full FIB replacement.
+type routeServer struct {
+	routefb.UnimplementedRouteServiceServer
+	update atomic.Pointer[routefb.UpdateFIBRequest]
+}
+
+func (m *routeServer) UpdateFIB(
+	ctx context.Context, request *routefb.UpdateFIBRequest,
+) (*xgrpc.FlatBuffer[routefb.UpdateFIBResponse], error) {
+	m.update.Store(request)
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routefb.UpdateFIBResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routefb.UpdateFIBResponse](builder), nil
+}
+
 // pdumpServer keeps the received patch so the caller can check presence.
 type pdumpServer struct {
 	pdumpfb.UnimplementedPdumpServiceServer
@@ -518,6 +521,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	fwstatefb.RegisterFWStateServiceServer(server, &gateway.fwstate)
 	pdumpfb.RegisterPdumpServiceServer(server, &gateway.pdump)
 	routemplsfb.RegisterRouteMPLSServiceServer(server, &gateway.mpls)
+	routefb.RegisterRouteServiceServer(server, &gateway.route)
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -1078,6 +1082,60 @@ func Test_NewOperator_RouteMPLSInvalidPrefix(t *testing.T) {
 	config := decodeConfig(t, moduleInstance("route-mpls", routemplsfb.RouteMPLSService_CreateConfig_FullMethodName, path))
 	_, err := operator.NewOperator(config, operator.WithFlatBuffers(routemplsfb.RouteMPLSService_BinarySchema))
 	require.ErrorContains(t, err, "prefix")
+}
+
+// Test_NewOperator_RouteFIB verifies that both default ranges and a
+// direct host reach the gateway with their MAC addresses in network order.
+func Test_NewOperator_RouteFIB(t *testing.T) {
+	path := writeModuleConfig(t, `
+module_name: route0
+entries:
+  - range: {start: '0.0.0.0', end: '255.255.255.255'}
+    nexthops:
+      - &drop
+        device: blackhole
+        counter: nexthop_blackhole
+        src_mac: '02:00:00:00:00:01'
+        dst_mac: '02:00:00:00:00:02'
+  - range: {start: '::', end: 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'}
+    nexthops: [*drop]
+hosts:
+  - address: '2001:db8::1'
+    nexthop: {device: eth0, src_mac: '02:00:00:00:00:01', dst_mac: '02:00:00:00:00:03'}
+`)
+	gateway, endpoint := startPollingGateway(t, nil)
+	config := decodeConfig(t, moduleInstance("route", routefb.RouteService_UpdateFIB_FullMethodName, path))
+	runnable, err := operator.NewOperator(pollConfig(config, endpoint), operator.WithFlatBuffers(routefb.RouteService_BinarySchema))
+	require.NoError(t, err)
+	runPollingOperator(t, runnable)
+	require.Eventually(t, func() bool { return gateway.route.update.Load() != nil }, 5*time.Second, 5*time.Millisecond)
+	request := gateway.route.update.Load()
+	require.NoError(t, request.Validate())
+	require.Equal(t, "route0", string(request.ModuleName()))
+	require.Equal(t, 2, request.EntriesLength())
+	for idx, bounds := range [][2]string{{"0.0.0.0", "255.255.255.255"}, {"::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}} {
+		var entry routefb.FIBEntry
+		require.True(t, request.Entries(&entry, idx))
+		start, end, err := entry.Range(nil).ToRange()
+		require.NoError(t, err)
+		require.Equal(t, bounds, [2]string{start.String(), end.String()})
+		var hop routefb.FIBNexthop
+		require.True(t, entry.Nexthops(&hop, 0))
+		require.Equal(t, "blackhole", string(hop.Device()))
+		require.Equal(t, "nexthop_blackhole", string(hop.Counter()))
+		require.Equal(t, [6]byte{2, 0, 0, 0, 0, 1}, hop.SrcMac(nil).EUI48())
+		require.Equal(t, [6]byte{2, 0, 0, 0, 0, 2}, hop.DstMac(nil).EUI48())
+	}
+	var host routefb.FIBHost
+	require.True(t, request.Hosts(&host, 0))
+	address, err := host.Address(nil).ToAddr()
+	require.NoError(t, err)
+	require.Equal(t, netip.MustParseAddr("2001:db8::1"), address)
+	hop := host.Nexthop(nil)
+	require.Equal(t, "eth0", string(hop.Device()))
+	require.Equal(t, [6]byte{2, 0, 0, 0, 0, 1}, hop.SrcMac(nil).EUI48())
+	require.Equal(t, [6]byte{2, 0, 0, 0, 0, 3}, hop.DstMac(nil).EUI48())
+	require.Empty(t, hop.Counter())
 }
 
 // Test_NewOperator_PdumpPartialUpdate verifies that a patch clears the

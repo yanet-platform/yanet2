@@ -12,8 +12,8 @@ import type { UseDraftResult } from '@yanet/core/components/draft';
 let rowIdCounter = 0;
 const newRowId = (): string => `row-${++rowIdCounter}-${Date.now()}`;
 
-/** Flatten FIBEntry array into flat (range, nexthop) row items, one row per nexthop. */
-export const flattenFIBEntries = (entries: FIBEntry[]): FIBRowItem[] => {
+/** Keep one editable row per nexthop, or a placeholder for an empty range. */
+export const flattenFIBEntries = (entries: Iterable<FIBEntry>): FIBRowItem[] => {
     const rows: FIBRowItem[] = [];
     for (const entry of entries) {
         const from = entry.range?.start ?? '';
@@ -114,7 +114,7 @@ const hostsBySnapshot = new WeakMap<FIBRowItem[], FIBHost[]>();
 
 const loadConfig = async (name: string): Promise<{ name: string; rows: FIBRowItem[] }> => {
     const fibResp = await API.route.showFIB({ name });
-    const rows = flattenFIBEntries(fibResp.entries ?? []);
+    const rows = flattenFIBEntries(fibResp.entries);
     hostsBySnapshot.set(rows, fibResp.hosts ?? []);
     return { name, rows };
 };

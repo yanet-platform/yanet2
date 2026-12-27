@@ -1,0 +1,11 @@
+include "ipaddr.fbs";
+
+namespace common.commonfb.v1;
+
+attribute "yaml_address_string";
+
+/// Inclusive endpoints of one family in ascending network order.
+table IPRange {
+  start:IPAddress (yaml_address_string);
+  end:IPAddress (yaml_address_string);
+}

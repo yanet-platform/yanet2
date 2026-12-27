@@ -12,7 +12,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -136,13 +136,17 @@ func capturedWithoutNexthopCounters(snapshot *yanetsnap.Snapshot) bool {
 		if config.Type != "route" {
 			continue
 		}
-		response, ok := config.Response.(*routepb.ShowFIBResponse)
+		routes, ok := config.Binary.(yanetsnap.RouteConfig)
 		if !ok {
 			continue
 		}
-		for _, entry := range response.GetEntries() {
-			for _, nexthop := range entry.GetNexthops() {
-				if nexthop.GetCounter() != "" {
+		var entry routefb.FIBEntry
+		var nexthop routefb.FIBNexthop
+		for idx := range routes.Request.EntriesLength() {
+			routes.Request.Entries(&entry, idx)
+			for member := range entry.NexthopsLength() {
+				entry.Nexthops(&nexthop, member)
+				if len(nexthop.Counter()) != 0 {
 					return false
 				}
 				nexthops++

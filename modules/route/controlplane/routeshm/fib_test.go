@@ -15,6 +15,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -22,7 +23,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
-	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
 
@@ -535,10 +535,10 @@ func Test_UpdateObjects_RefusesTreePastItsView(t *testing.T) {
 	}
 }
 
-// Test_MaxCounterNameLen_MatchesC verifies that the longest counter name a
-// request may carry is the longest the counter registry holds whole.
+// Test_MaxCounterNameLen_MatchesC verifies that the wire and native counter
+// names have the same size limit, including the terminating NUL.
 func Test_MaxCounterNameLen_MatchesC(t *testing.T) {
-	require.Equal(t, len(layout.Counter{}.Name)-1, routepb.MaxCounterNameLen)
+	require.Equal(t, len(layout.Counter{}.Name), commonfb.MaxCounterNameLen)
 }
 
 // fullTableShape returns entries shaped as a full view scaled down: per

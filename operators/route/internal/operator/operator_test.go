@@ -19,7 +19,6 @@ import (
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/experimental"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
@@ -32,7 +31,7 @@ import (
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	op "github.com/yanet-platform/yanet2/operators/route/internal/operator"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
@@ -45,7 +44,7 @@ type fakeGateway struct {
 	ynfb.UnimplementedGatewayServer
 
 	mu              sync.Mutex
-	fibs            []*routepb.UpdateFIBRequest
+	fibs            []*routefb.UpdateFIBRequest
 	functions       map[string]*ynfb.Function
 	fibError        error
 	functionError   error
@@ -105,17 +104,17 @@ func (m *fakeGateway) failWrites(fibError, functionError error) {
 }
 
 // receivedWrites snapshots attempted writes without sharing the request slice.
-func (m *fakeGateway) receivedWrites() ([]*routepb.UpdateFIBRequest, int) {
+func (m *fakeGateway) receivedWrites() ([]*routefb.UpdateFIBRequest, int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]*routepb.UpdateFIBRequest(nil), m.fibs...), m.functionUpdates
+	return append([]*routefb.UpdateFIBRequest(nil), m.fibs...), m.functionUpdates
 }
 
 // recordFIB records attempted forwarding writes even when programming fails.
-func (m *fakeGateway) recordFIB(request *routepb.UpdateFIBRequest) error {
+func (m *fakeGateway) recordFIB(request *routefb.UpdateFIBRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.fibs = append(m.fibs, proto.Clone(request).(*routepb.UpdateFIBRequest))
+	m.fibs = append(m.fibs, request)
 	return m.fibError
 }
 
@@ -140,7 +139,7 @@ func (m *fakeGateway) Register(
 }
 
 // lastFIBRequest exposes the latest recorded request for read-only assertions.
-func (m *fakeGateway) lastFIBRequest() *routepb.UpdateFIBRequest {
+func (m *fakeGateway) lastFIBRequest() *routefb.UpdateFIBRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -169,7 +168,7 @@ func (m *fakeGateway) functionModules(name string) []string {
 
 // gatewayRouteServer records the forwarding tables the gateway receives.
 type gatewayRouteServer struct {
-	routepb.UnimplementedRouteServiceServer
+	routefb.UnimplementedRouteServiceServer
 
 	gateway *fakeGateway
 }
@@ -177,9 +176,14 @@ type gatewayRouteServer struct {
 // UpdateFIB records the pushed table.
 func (m *gatewayRouteServer) UpdateFIB(
 	ctx context.Context,
-	req *routepb.UpdateFIBRequest,
-) (*routepb.UpdateFIBResponse, error) {
-	return &routepb.UpdateFIBResponse{}, m.gateway.recordFIB(req)
+	req *routefb.UpdateFIBRequest,
+) (*xgrpc.FlatBuffer[routefb.UpdateFIBResponse], error) {
+	if err := m.gateway.recordFIB(req); err != nil {
+		return nil, err
+	}
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routefb.UpdateFIBResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routefb.UpdateFIBResponse](builder), nil
 }
 
 // gatewayRouteMPLSServer records the route-mpls tables pushed to the fake
@@ -269,7 +273,7 @@ func serveFakeGateway(t *testing.T, listener net.Listener) *fakeGateway {
 	server := grpc.NewServer()
 	ynfb.RegisterGatewayServer(server, gateway)
 	ynfb.RegisterFunctionServiceServer(server, &gatewayFunctionServer{gateway: gateway})
-	routepb.RegisterRouteServiceServer(server, &gatewayRouteServer{gateway: gateway})
+	routefb.RegisterRouteServiceServer(server, &gatewayRouteServer{gateway: gateway})
 	routemplsfb.RegisterRouteMPLSServiceServer(server, &gatewayRouteMPLSServer{gateway: gateway})
 	var workers errgroup.Group
 	workers.Go(func() error {
@@ -612,7 +616,7 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 		second := entryRequest("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 2}, "eth1").GetEntries()
 		changedSecond := entryRequest("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 22}, "eth1").GetEntries()
 		latestSecond := entryRequest("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 33}, "eth1").GetEntries()
-		var firstRequest *routepb.UpdateFIBRequest
+		var firstRequest *routefb.UpdateFIBRequest
 		for idx, tc := range []struct {
 			name        string
 			entries     []*operatorpb.NeighbourEntry
@@ -718,8 +722,8 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 			require.Len(t, scope.Reasons, 1)
 			require.Contains(t, scope.Reasons[0].Message, "no route records")
 		}
-		require.True(t, proto.Equal(firstRequest, firstGateway.lastFIBRequest()))
-		require.True(t, proto.Equal(secondRequest, secondGateway.lastFIBRequest()))
+		require.Same(t, firstRequest, firstGateway.lastFIBRequest())
+		require.Same(t, secondRequest, secondGateway.lastFIBRequest())
 	})
 }
 

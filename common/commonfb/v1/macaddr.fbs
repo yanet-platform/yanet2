@@ -1,0 +1,7 @@
+namespace common.commonfb.v1;
+
+/// EUI-48 in the low 48 bits, most significant octet first. The upper
+/// 16 bits must be zero.
+struct MACAddress {
+  addr:ulong;
+}

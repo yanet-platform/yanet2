@@ -18,7 +18,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
 
 // routeHostsBenchPackets keeps whole bursts and exact shares in each round.
@@ -106,11 +105,7 @@ func runRouteHostsBench(b *testing.B, family routeHostsFamily, hostCount, direct
 			},
 		})
 	}
-	_, err := service.UpdateFIB(b.Context(), &routepb.UpdateFIBRequest{
-		ModuleName: "bench",
-		Entries:    toFIBEntries(b, []FIBEntry{{Prefix: defaultRoute, Nexthops: []FIBNexthop{routeNextHop}}}),
-		Hosts:      toFIBHosts(hosts),
-	})
+	_, err := service.UpdateFIB(b.Context(), fibRequest(b, "bench", []FIBEntry{{Prefix: defaultRoute, Nexthops: []FIBNexthop{routeNextHop}}}, hosts))
 	require.NoError(b, err)
 
 	wirePipeline(b, h, agent, "port0", "bench")

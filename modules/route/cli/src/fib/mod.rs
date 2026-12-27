@@ -1,96 +1,136 @@
-//! Support code for `fib show`.
-//!
-//! The default view lists forwarding ranges. Use `--hosts` to list directly
-//! connected hosts separately. JSON preserves the selected list as received.
-//! The human view can split ranges into prefixes with `--cidr`. A range it
-//! cannot decompose still prints as a single `invalid` prefix.
+//! JSON preserves the address family from the wire. The human view
+//! displays mapped IPv6 addresses as IPv4.
 
+pub mod config;
 pub mod render;
 
-use commonpb::pb::{IpAddress, IpRange};
+use core::{
+    fmt::{self, Display, Formatter},
+    net::IpAddr,
+};
 
-/// The literal rendered for an address or prefix a range cannot supply.
-///
-/// Matches the literal [`commonpb::pb::IpAddress`]'s own `Display` falls
-/// back to for a malformed byte length, so an absent endpoint and a
-/// malformed one render identically instead of the absent one silently
-/// becoming an empty cell.
+use netip::{MacAddr, ipv4_range_to_networks, ipv6_range_to_networks};
+use serde::{Serialize, Serializer};
+
+use crate::net;
+
 const INVALID: &str = "invalid";
 
-/// Renders a range's two endpoints.
-///
-/// An absent `range`, or an absent endpoint within a present one, renders
-/// as [`INVALID`] -- the same literal a present-but-malformed endpoint's
-/// `Display` already falls back to.
-pub(crate) fn range_endpoints(range: Option<&IpRange>) -> (String, String) {
-    let start = range.and_then(|range| range.start.as_ref());
-    let end = range.and_then(|range| range.end.as_ref());
+impl TryFrom<net::IPAddress<'_>> for IpAddr {
+    type Error = &'static str;
+
+    fn try_from(address: net::IPAddress<'_>) -> Result<Self, Self::Error> {
+        let bytes = address.addr().unwrap_or_default().bytes();
+        if let Ok(octets) = <[u8; 4]>::try_from(bytes) {
+            return Ok(Self::from(octets));
+        }
+        if let Ok(octets) = <[u8; 16]>::try_from(bytes) {
+            return Ok(Self::from(octets));
+        }
+        Err("expected four or sixteen IP address octets")
+    }
+}
+
+impl Serialize for net::IPAddress<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match IpAddr::try_from(*self) {
+            Ok(address) => serializer.collect_str(&address),
+            Err(_) => serializer.serialize_str(INVALID),
+        }
+    }
+}
+
+impl Display for net::MACAddress {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match MacAddr::from_u64(self.addr()) {
+            Some(address) => address.fmt(formatter),
+            None => formatter.write_str(INVALID),
+        }
+    }
+}
+
+impl Serialize for net::MACAddress {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+fn range_endpoints(range: Option<net::IPRange<'_>>) -> (String, String) {
+    let start = range.and_then(|range| range.start());
+    let end = range.and_then(|range| range.end());
     (format_endpoint(start), format_endpoint(end))
 }
 
-/// Renders a host address or range endpoint, or [`INVALID`] if absent.
-fn format_endpoint(addr: Option<&IpAddress>) -> String {
-    addr.map(IpAddress::to_string).unwrap_or_else(|| INVALID.to_owned())
+fn format_endpoint(address: Option<net::IPAddress<'_>>) -> String {
+    match address.and_then(|address| IpAddr::try_from(address).ok()) {
+        Some(address) => address.to_canonical().to_string(),
+        None => INVALID.to_owned(),
+    }
 }
 
-/// Renders the CIDR prefixes that cover a range, in ascending order.
-///
-/// A range that yields no prefix, such as an absent, inverted or malformed
-/// one, renders as the single prefix `invalid`, so its entry keeps its rows
-/// instead of vanishing from the listing.
-pub fn range_prefixes(range: Option<&IpRange>) -> Vec<String> {
-    let prefixes: Vec<String> = range
-        .into_iter()
-        .flat_map(IpRange::cidrs)
-        .map(|prefix| prefix.to_string())
-        .collect();
-
+/// Show a single placeholder for a malformed or inverted range so its
+/// nexthops never disappear from the listing.
+fn range_prefixes(range: Option<net::IPRange<'_>>) -> Vec<String> {
+    let start = range.and_then(|range| IpAddr::try_from(range.start()?).ok());
+    let end = range.and_then(|range| IpAddr::try_from(range.end()?).ok());
+    let prefixes: Vec<_> = match (start, end) {
+        (Some(IpAddr::V4(start)), Some(IpAddr::V4(end))) => ipv4_range_to_networks(start, end)
+            .map(|prefix| prefix.to_string())
+            .collect(),
+        (Some(IpAddr::V6(start)), Some(IpAddr::V6(end))) => ipv6_range_to_networks(start, end)
+            .map(|prefix| prefix.to_string())
+            .collect(),
+        _ => Vec::new(),
+    };
     if prefixes.is_empty() {
         return vec![INVALID.to_owned()];
     }
-
     prefixes
 }
 
 #[cfg(test)]
 mod test {
-    use core::net::IpAddr;
-
     use super::*;
+    use crate::{fb, fib::config::fixture};
 
     #[test]
-    fn range_endpoints_renders_well_formed_addresses() {
-        let range = IpRange {
-            start: Some(IpAddress::from("10.0.0.0".parse::<IpAddr>().unwrap())),
-            end: Some(IpAddress::from("10.0.0.255".parse::<IpAddr>().unwrap())),
-        };
-
-        assert_eq!(
-            ("10.0.0.0".to_owned(), "10.0.0.255".to_owned()),
-            range_endpoints(Some(&range))
+    fn missing_or_inverted_endpoints_keep_a_placeholder() {
+        let bytes = fixture(
+            r#"
+entries:
+  - {}
+  - range: {start: "::ffff:10.0.0.1"}
+  - range: {start: 10.0.0.2, end: 10.0.0.1}
+  - range: {start: 10.0.0.2, end: "::1"}
+"#,
         );
-    }
-
-    #[test]
-    fn range_endpoints_treats_absent_range_as_invalid() {
-        assert_eq!(("invalid".to_owned(), "invalid".to_owned()), range_endpoints(None));
-    }
-
-    #[test]
-    fn range_endpoints_treats_missing_endpoint_as_invalid() {
-        let range = IpRange {
-            start: Some(IpAddress::from("10.0.0.1".parse::<IpAddr>().unwrap())),
-            end: None,
-        };
-
+        let entries = flatbuffers::root::<fb::ShowFIBResponse>(bytes.as_ref())
+            .unwrap()
+            .entries()
+            .unwrap();
         assert_eq!(
-            ("10.0.0.1".to_owned(), "invalid".to_owned()),
-            range_endpoints(Some(&range))
+            (INVALID.to_owned(), INVALID.to_owned()),
+            range_endpoints(entries.get(0).range())
         );
+        assert_eq!(
+            ("10.0.0.1".to_owned(), INVALID.to_owned()),
+            range_endpoints(entries.get(1).range())
+        );
+        for entry in entries {
+            assert_eq!(vec![INVALID], range_prefixes(entry.range()));
+        }
     }
 
     #[test]
-    fn test_range_prefixes_absent_range_is_invalid() {
-        assert_eq!(vec!["invalid".to_owned()], range_prefixes(None));
+    fn high_mac_bits_are_invalid() {
+        let mac = net::MACAddress::new(1 << 48);
+        assert_eq!(INVALID, mac.to_string());
+        assert_eq!(INVALID, serde_json::to_value(mac).unwrap());
     }
 }

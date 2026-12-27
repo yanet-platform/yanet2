@@ -22,14 +22,14 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 )
 
 // fullViewShape is the count of prefixes of one length.
@@ -151,11 +151,11 @@ func fullViewAddr6(hi, lo uint64) netip.Addr {
 }
 
 // fullViewNexthop returns the uncounted nexthop of an index.
-func fullViewNexthop(idx int) *routepb.FIBNexthop {
-	return &routepb.FIBNexthop{
-		DstMac: commonpb.NewMACAddressEUI48(fullViewDstMAC(idx)),
-		SrcMac: commonpb.NewMACAddressEUI48([6]byte{0xca, 0xfe, 0xba, 0xbe, 0x00, byte(idx)}),
-		Device: "port0",
+func fullViewNexthop(idx int) route.HardwareRoute {
+	return route.HardwareRoute{
+		DestinationMAC: fullViewDstMAC(idx),
+		SourceMAC:      [6]byte{0xca, 0xfe, 0xba, 0xbe, 0x00, byte(idx)},
+		Device:         "port0",
 	}
 }
 
@@ -174,21 +174,17 @@ func fullViewNexthopOf(entry int) int {
 // fullViewEntries returns the FIB entries of both families, each prefix
 // on a nexthop its position picks, shorter prefixes first so that a
 // longer one overwrites the range of its aggregate.
-func fullViewEntries(tb testing.TB, v4, v6 []fullViewPrefix) []*routepb.FIBEntry {
+func fullViewEntries(tb testing.TB, v4, v6 []fullViewPrefix) *routefb.UpdateFIBRequest {
 	tb.Helper()
 
-	nexthops := make([]*routepb.FIBNexthop, fullViewNexthops)
+	nexthops := make([]route.HardwareRoute, fullViewNexthops)
 	for idx := range nexthops {
 		nexthops[idx] = fullViewNexthop(idx)
 	}
-	entries := make([]*routepb.FIBEntry, 0, len(v4)+len(v6))
+	builder := routefb.NewFIBBuilder(len(v4)+len(v6), 0)
 	add := func(idx int, first, last netip.Addr) {
-		ipRange, err := commonpb.NewIPRange(first, last)
-		require.NoError(tb, err)
-		entries = append(entries, &routepb.FIBEntry{
-			Range:    ipRange,
-			Nexthops: []*routepb.FIBNexthop{nexthops[fullViewNexthopOf(idx)]},
-		})
+		builder.AddNexthop(nexthops[fullViewNexthopOf(idx)], "")
+		require.NoError(tb, builder.AddEntry(first, last))
 	}
 	for idx, prefix := range v4 {
 		last := prefix.addr | ^fullViewMask(prefix.bits)
@@ -198,7 +194,7 @@ func fullViewEntries(tb testing.TB, v4, v6 []fullViewPrefix) []*routepb.FIBEntry
 		last := prefix.addr | ^fullViewMask(prefix.bits)
 		add(len(v4)+idx, fullViewAddr6(prefix.addr, 0), fullViewAddr6(last, ^uint64(0)))
 	}
-	return entries
+	return fbtest.Receive(builder.FinishUpdate(fullViewName))
 }
 
 // fullViewPackets returns UDP packets to random hosts of random prefixes
@@ -321,12 +317,9 @@ func setupFullView(tb testing.TB) *fullViewState {
 	backend := route.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))
 	service := route.NewRouteService(backend, route.WithNexthopCountersDisabled())
 
-	entries := fullViewEntries(tb, v4, v6)
+	request := fullViewEntries(tb, v4, v6)
 	start := time.Now()
-	_, err := service.UpdateFIB(tb.Context(), &routepb.UpdateFIBRequest{
-		ModuleName: fullViewName,
-		Entries:    entries,
-	})
+	_, err := service.UpdateFIB(tb.Context(), request)
 	require.NoError(tb, err)
 	tb.Logf("full view: ipv4 prefixes=%d ipv6 prefixes=%d built in %s", len(v4), len(v6), time.Since(start).Round(time.Millisecond))
 

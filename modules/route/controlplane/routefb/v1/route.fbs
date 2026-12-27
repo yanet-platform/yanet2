@@ -1,0 +1,74 @@
+include "common/commonfb/v1/iprange.fbs";
+include "common/commonfb/v1/macaddr.fbs";
+
+namespace modules.route.controlplane.routefb.v1;
+
+attribute "yaml_mac_string";
+attribute "json_omit_empty";
+
+rpc_service RouteService {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+  ShowFIB(ShowFIBRequest):ShowFIBResponse;
+  UpdateFIB(UpdateFIBRequest):UpdateFIBResponse;
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}
+
+table ShowFIBRequest {
+  name:string;
+  ipv4_only:bool;
+  ipv6_only:bool;
+}
+
+/// Keep the same slots as the update so a snapshot can replay its bytes.
+///
+/// Replay assigns nexthop indices in order of first appearance. The dump
+/// lists visible ranges in address order, so replay can reorder ECMP
+/// members and move flows between nexthops. Direct hosts split ranges and
+/// lose counters shared only with fully covered routes on replay.
+table ShowFIBResponse {
+  module_name:string;
+  entries:[FIBEntry];
+  hosts:[FIBHost];
+}
+
+table FIBNexthop {
+  dst_mac:common.commonfb.v1.MACAddress (yaml_mac_string);
+  src_mac:common.commonfb.v1.MACAddress (yaml_mac_string);
+  device:string;
+  /// Explicit names must start with "nexthop_". An empty name may be
+  /// derived from the device and destination MAC.
+  counter:string (json_omit_empty);
+}
+
+table FIBEntry {
+  range:common.commonfb.v1.IPRange;
+  nexthops:[FIBNexthop];
+}
+
+/// A directly connected host wins over any covering range. Its nexthop
+/// must have an empty counter name.
+table FIBHost {
+  address:common.commonfb.v1.IPAddress (yaml_address_string);
+  nexthop:FIBNexthop;
+}
+
+/// Atomically replace all ranges and hosts. Host addresses must be unique.
+///
+/// Later ranges override earlier ranges even when wider. Send narrower
+/// ranges last for longest-prefix match. An entry without nexthops is
+/// skipped and leaves earlier overlapping ranges intact.
+table UpdateFIBRequest {
+  module_name:string;
+  entries:[FIBEntry];
+  hosts:[FIBHost];
+}
+
+table UpdateFIBResponse {}

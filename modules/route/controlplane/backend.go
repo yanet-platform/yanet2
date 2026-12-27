@@ -10,7 +10,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/hwroute"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
 
@@ -81,7 +80,7 @@ type Backend interface {
 	NewModule(name string, devices []string) (ModuleHandle, []string, error)
 	// NewFIB builds a table object from the supplied FIB ranges, naming
 	// devices by their index in the table, without publishing it.
-	NewFIB(name string, devices []string, entries []*routepb.FIBEntry, hosts []*routepb.FIBHost) (FIBHandle, error)
+	NewFIB(name string, devices []string, entries iter.Seq[routeshm.Entry], hosts iter.Seq[routeshm.Host]) (FIBHandle, error)
 	// DeleteModule removes a module config from the dataplane. The error
 	// wraps cpconfig.ErrNotFound when the dataplane runs none under the
 	// name.
@@ -142,8 +141,8 @@ func (m *backend) NewModule(name string, devices []string) (ModuleHandle, []stri
 	return &moduleHandle{instance: m.agent.Instance, options: m.options, module: module}, table, nil
 }
 
-func (m *backend) NewFIB(name string, devices []string, entries []*routepb.FIBEntry, hosts []*routepb.FIBHost) (FIBHandle, error) {
-	object, err := routeshm.NewFIB(m.agent, name, devices, tableEntries(entries), tableHosts(hosts))
+func (m *backend) NewFIB(name string, devices []string, entries iter.Seq[routeshm.Entry], hosts iter.Seq[routeshm.Host]) (FIBHandle, error) {
+	object, err := routeshm.NewFIB(m.agent, name, devices, entries, hosts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create fib object: %w", err)
 	}
@@ -155,50 +154,6 @@ func (m *backend) NewFIB(name string, devices []string, entries []*routepb.FIBEn
 		object:   object,
 		facts:    routeshm.Facts(object),
 	}, nil
-}
-
-func tableNexthop(nexthop *routepb.FIBNexthop) routeshm.Nexthop {
-	return routeshm.Nexthop{
-		DstMAC:  nexthop.GetDstMac().EUI48(),
-		SrcMAC:  nexthop.GetSrcMac().EUI48(),
-		Device:  nexthop.GetDevice(),
-		Counter: nexthop.GetCounter(),
-	}
-}
-
-// tableEntries yields the FIB ranges as the table build takes them, each
-// converted in its turn into one reused entry.
-//
-// A range that does not parse yields as an invalid one, which the build
-// refuses as an invalid table.
-func tableEntries(entries []*routepb.FIBEntry) iter.Seq[routeshm.Entry] {
-	return func(yield func(routeshm.Entry) bool) {
-		var entry routeshm.Entry
-		for _, request := range entries {
-			// A failed parse leaves both ends invalid.
-			entry.Start, entry.End, _ = request.GetRange().ToRange()
-			entry.Nexthops = entry.Nexthops[:0]
-			for _, nexthop := range request.GetNexthops() {
-				entry.Nexthops = append(entry.Nexthops, tableNexthop(nexthop))
-			}
-			if !yield(entry) {
-				return
-			}
-		}
-	}
-}
-
-// tableHosts converts one host at a time. An invalid address reaches the
-// builder as a zero address so the entire update is rejected.
-func tableHosts(hosts []*routepb.FIBHost) iter.Seq[routeshm.Host] {
-	return func(yield func(routeshm.Host) bool) {
-		for _, host := range hosts {
-			address, _ := host.GetAddress().ToAddr()
-			if !yield(routeshm.Host{Address: address, Nexthop: tableNexthop(host.GetNexthop())}) {
-				return
-			}
-		}
-	}
 }
 
 func (m *backend) DeleteModule(name string) error {
@@ -353,11 +308,3 @@ func (m *fibHandle) Free() error {
 // stack behind this package; the alias keeps this package's public API
 // intact.
 type HardwareRoute = hwroute.HardwareRoute
-
-func newHardwareRoute(nh *routepb.FIBNexthop) HardwareRoute {
-	return HardwareRoute{
-		SourceMAC:      nh.GetSrcMac().EUI48(),
-		DestinationMAC: nh.GetDstMac().EUI48(),
-		Device:         nh.GetDevice(),
-	}
-}

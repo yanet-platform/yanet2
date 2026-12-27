@@ -1,8 +1,10 @@
 package route_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"net"
 	"net/netip"
@@ -10,17 +12,40 @@ import (
 	"sync"
 	"testing"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
-	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
+
+// updateFIB runs the RPC interceptor's semantic checks on a locally
+// packed request. This bypasses the wire codec.
+func updateFIB(t *testing.T, service *route.RouteService, fixture *routefb.UpdateFIBRequestT) error {
+	t.Helper()
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish(fixture.Pack(builder))
+	request := routefb.GetRootAsUpdateFIBRequest(builder.FinishedBytes(), 0)
+	_, err := xgrpc.ValidateUnaryInterceptor()(t.Context(), request, nil, func(ctx context.Context, request any) (any, error) {
+		return service.UpdateFIB(ctx, request.(*routefb.UpdateFIBRequest))
+	})
+	return err
+}
+
+// deleteRequest builds a deletion for the named config.
+func deleteRequest(name string) *routefb.DeleteConfigRequest {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routefb.DeleteConfigRequestT{Name: name}).Pack(builder))
+	return routefb.GetRootAsDeleteConfigRequest(builder.FinishedBytes(), 0)
+}
 
 // fakeModuleHandle is an in-memory implementation of route.ModuleHandle.
 type fakeModuleHandle struct {
@@ -152,8 +177,8 @@ type newModuleCall struct {
 type newFIBCall struct {
 	name    string
 	devices []string
-	entries []*routepb.FIBEntry
-	hosts   []*routepb.FIBHost
+	entries []routeshm.Entry
+	hosts   []routeshm.Host
 }
 
 // fakeBackend is an in-memory implementation of route.Backend.
@@ -330,10 +355,16 @@ func (m *fakeBackend) NewModule(name string, devices []string) (route.ModuleHand
 // entries, without resolving overlaps: the fake has no LPM, so a test
 // exercising shadowed-nexthop exclusion must go through the real backend
 // instead.
-func (m *fakeBackend) NewFIB(name string, devices []string, entries []*routepb.FIBEntry, hosts []*routepb.FIBHost) (route.FIBHandle, error) {
+func (m *fakeBackend) NewFIB(name string, devices []string, ranges iter.Seq[routeshm.Entry], direct iter.Seq[routeshm.Host]) (route.FIBHandle, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	var entries []routeshm.Entry
+	for entry := range ranges {
+		entry.Nexthops = slices.Clone(entry.Nexthops)
+		entries = append(entries, entry)
+	}
+	hosts := slices.Collect(direct)
 	m.calls[name] = append(m.calls[name], "fib")
 	m.newFIBCalls = append(m.newFIBCalls, newFIBCall{
 		name:    name,
@@ -357,7 +388,7 @@ func (m *fakeBackend) NewFIB(name string, devices []string, entries []*routepb.F
 	handle.name = name
 	if handle.hostsV4 == 0 && handle.hostsV6 == 0 {
 		for _, host := range hosts {
-			if len(host.GetAddress().GetAddr()) == 4 {
+			if host.Address.Is4() {
 				handle.hostsV4++
 			} else {
 				handle.hostsV6++
@@ -368,8 +399,8 @@ func (m *fakeBackend) NewFIB(name string, devices []string, entries []*routepb.F
 	if handle.nexthopCounterNames == nil {
 		names := map[string]struct{}{}
 		for _, entry := range entries {
-			for _, nh := range entry.GetNexthops() {
-				if counter := nh.GetCounter(); counter != "" {
+			for _, nh := range entry.Nexthops {
+				if counter := nh.Counter; counter != "" {
 					names[counter] = struct{}{}
 				}
 			}
@@ -447,7 +478,7 @@ func newServiceWithConfig(t *testing.T, backend route.Backend) *route.RouteServi
 	t.Helper()
 
 	service := route.NewRouteService(backend)
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{ModuleName: "cfg"})
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{ModuleName: "cfg"})
 	require.NoError(t, err)
 
 	return service
@@ -723,7 +754,7 @@ func TestConfigGaugesFollowLatestApply(t *testing.T) {
 	requireConfigGauges(t, service, 11, 23, 5)
 
 	backend.nextFIBHandle["cfg"] = &fakeFIBHandle{routeCount: 1, rangesV4: 2, rangesV6: 3}
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{ModuleName: "cfg"})
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{ModuleName: "cfg"})
 	require.NoError(t, err)
 
 	requireConfigGauges(t, service, 2, 3, 1)
@@ -743,7 +774,7 @@ func TestConfigGaugesFollowConfigLifetime(t *testing.T) {
 	require.Empty(t, findMetrics(all, "route_config_updated_timestamp_seconds"))
 	require.Empty(t, findMetrics(all, "route_fib_entries"))
 
-	_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{ModuleName: "cfg"})
+	err = updateFIB(t, service, &routefb.UpdateFIBRequestT{ModuleName: "cfg"})
 	require.NoError(t, err)
 
 	all, err = service.Metrics()
@@ -751,7 +782,7 @@ func TestConfigGaugesFollowConfigLifetime(t *testing.T) {
 	updated := requireMetric(t, all, "route_config_updated_timestamp_seconds", map[string]string{"config": "cfg"})
 	require.Positive(t, updated.Gauge)
 
-	_, err = service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
+	_, err = service.DeleteConfig(t.Context(), deleteRequest("cfg"))
 	require.NoError(t, err)
 
 	all, err = service.Metrics()
@@ -761,7 +792,7 @@ func TestConfigGaugesFollowConfigLifetime(t *testing.T) {
 	require.Empty(t, findMetrics(all, "route_nexthops"))
 
 	backend.nextFIBHandle["cfg"] = &fakeFIBHandle{routeCount: 1, rangesV4: 2, rangesV6: 3}
-	_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{ModuleName: "cfg"})
+	err = updateFIB(t, service, &routefb.UpdateFIBRequestT{ModuleName: "cfg"})
 	require.NoError(t, err)
 
 	requireConfigGauges(t, service, 2, 3, 1)
@@ -774,7 +805,7 @@ func TestShowFIBUnknownConfig(t *testing.T) {
 	backend := newFakeBackend()
 	service := route.NewRouteService(backend)
 
-	_, err := service.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "missing"})
+	_, err := service.ShowFIB(t.Context(), fbtest.Receive(routefb.NewShowFIBRequest("missing")))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -784,7 +815,7 @@ func TestDeleteConfigUnknownConfig(t *testing.T) {
 	backend := newFakeBackend()
 	service := route.NewRouteService(backend)
 
-	_, err := service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "missing"})
+	_, err := service.DeleteConfig(t.Context(), deleteRequest("missing"))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -814,10 +845,10 @@ func TestDeleteConfigRefused(t *testing.T) {
 			service := newServiceWithConfig(t, backend)
 			backend.deleteModuleErr = tc.err
 
-			_, err := service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
+			_, err := service.DeleteConfig(t.Context(), deleteRequest("cfg"))
 			require.Equal(t, tc.code, status.Code(err))
 
-			_, err = service.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "cfg"})
+			_, err = service.ShowFIB(t.Context(), fbtest.Receive(routefb.NewShowFIBRequest("cfg")))
 			require.NoError(t, err)
 		})
 	}
@@ -829,9 +860,9 @@ func TestShowFIBEmptyConfig(t *testing.T) {
 	backend := newFakeBackend()
 	service := newServiceWithConfig(t, backend)
 
-	response, err := service.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "cfg"})
+	response, err := service.ShowFIB(t.Context(), fbtest.Receive(routefb.NewShowFIBRequest("cfg")))
 	require.NoError(t, err)
-	require.Empty(t, response.GetEntries())
+	require.Zero(t, fbtest.Receive(response).EntriesLength())
 }
 
 // testDstMAC and testSrcMAC are the fixed EUI-48 addresses used across the
@@ -843,10 +874,10 @@ var (
 
 // testNexthop builds a FIBNexthop carrying the fixed test MACs and the
 // given device and counter.
-func testNexthop(device, counter string) *routepb.FIBNexthop {
-	return &routepb.FIBNexthop{
-		DstMac:  commonpb.NewMACAddressEUI48(testDstMAC),
-		SrcMac:  commonpb.NewMACAddressEUI48(testSrcMAC),
+func testNexthop(device, counter string) *routefb.FIBNexthopT {
+	return &routefb.FIBNexthopT{
+		DstMac:  commonfb.NewMACAddressEUI48(testDstMAC),
+		SrcMac:  commonfb.NewMACAddressEUI48(testSrcMAC),
 		Device:  device,
 		Counter: counter,
 	}
@@ -854,14 +885,13 @@ func testNexthop(device, counter string) *routepb.FIBNexthop {
 
 // testFIBEntry builds a single-address FIBEntry range covering the given
 // prefix's network address, carrying nexthops.
-func testFIBEntry(t *testing.T, prefix string, nexthops ...*routepb.FIBNexthop) *routepb.FIBEntry {
+func testFIBEntry(t *testing.T, prefix string, nexthops ...*routefb.FIBNexthopT) *routefb.FIBEntryT {
 	t.Helper()
 
 	addr := netip.MustParsePrefix(prefix).Addr()
-	ipRange, err := commonpb.NewIPRange(addr, addr)
-	require.NoError(t, err)
+	ipRange := &commonfb.IPRangeT{Start: commonfb.NewIPAddressFromAddr(addr), End: commonfb.NewIPAddressFromAddr(addr)}
 
-	return &routepb.FIBEntry{Range: ipRange, Nexthops: nexthops}
+	return &routefb.FIBEntryT{Range: ipRange, Nexthops: nexthops}
 }
 
 // TestUpdateFIBMaterializesEmptyCounter verifies that a nexthop which leaves
@@ -873,15 +903,15 @@ func TestUpdateFIBMaterializesEmptyCounter(t *testing.T) {
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.NoError(t, err)
 
 	require.Len(t, backend.newFIBCalls, 1)
 	got := backend.newFIBCalls[0].entries[0].Nexthops[0]
-	require.Equal(t, "nexthop_eth0_aabbccddee01", got.GetCounter())
+	require.Equal(t, "nexthop_eth0_aabbccddee01", got.Counter)
 }
 
 // TestUpdateFIBPassesThroughExplicitCounter verifies that a nexthop's
@@ -892,14 +922,14 @@ func TestUpdateFIBPassesThroughExplicitCounter(t *testing.T) {
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_my_counter"))
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.NoError(t, err)
 
 	got := backend.newFIBCalls[0].entries[0].Nexthops[0]
-	require.Equal(t, "nexthop_my_counter", got.GetCounter())
+	require.Equal(t, "nexthop_my_counter", got.Counter)
 }
 
 // TestUpdateFIBDisabledRejectsExplicitCounter verifies that an explicit
@@ -911,9 +941,9 @@ func TestUpdateFIBDisabledRejectsExplicitCounter(t *testing.T) {
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_my_counter"))
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.Empty(t, backend.calls, "the backend must not be called when validation rejects the request")
@@ -928,9 +958,9 @@ func Test_RouteService_UpdateFIB_TooManyNexthopsIsInvalidArgument(t *testing.T) 
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
@@ -944,14 +974,14 @@ func TestUpdateFIBDisabledAllowsEmptyCounter(t *testing.T) {
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.NoError(t, err)
 
 	got := backend.newFIBCalls[0].entries[0].Nexthops[0]
-	require.Empty(t, got.GetCounter())
+	require.Empty(t, got.Counter)
 }
 
 // TestUpdateFIBRejectsConflictingCounterNamesWithinEntry verifies that
@@ -967,9 +997,9 @@ func TestUpdateFIBRejectsConflictingCounterNamesWithinEntry(t *testing.T) {
 		testNexthop("eth0", "nexthop_b"),
 	)
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.ErrorContains(t, err, "nexthop_a")
@@ -987,9 +1017,9 @@ func TestUpdateFIBRejectsConflictingCounterNamesAcrossEntries(t *testing.T) {
 	entryA := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_a"))
 	entryB := testFIBEntry(t, "10.0.1.0/32", testNexthop("eth0", "nexthop_b"))
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entryA, entryB},
+		Entries:    []*routefb.FIBEntryT{entryA, entryB},
 	})
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.Empty(t, backend.calls, "the backend must not be called when validation rejects the request")
@@ -1002,27 +1032,25 @@ func Test_RouteService_UpdateFIB_RefusesNexthopWithoutDevice(t *testing.T) {
 	backend := newFakeBackend()
 	service := route.NewRouteService(backend)
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{testFIBEntry(t, "10.0.0.0/32", testNexthop("", ""))},
+		Entries:    []*routefb.FIBEntryT{testFIBEntry(t, "10.0.0.0/32", testNexthop("", ""))},
 	})
 
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.Empty(t, backend.calls, "the backend must not be called when validation rejects the request")
 }
 
-// TestNexthopMetricsSumWorkerInstances verifies that collectNexthopMetrics
-// reaches the dataplane through RouteService.Metrics and sums a registered
-// nexthop counter's worker instances into one series carrying the full
-// label set, rather than only exercising resolveNexthopCounters.
+// TestNexthopMetricsSumWorkerInstances verifies that metrics sum per-worker
+// nexthop counts from the fake backend into one fully labeled series.
 func TestNexthopMetricsSumWorkerInstances(t *testing.T) {
 	backend := newFakeBackend()
 	service := route.NewRouteService(backend)
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_my_counter"))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.NoError(t, err)
 
@@ -1066,9 +1094,9 @@ func Test_RouteService_Metrics_ReportsFailedCounterRead(t *testing.T) {
 			backend := newFakeBackend()
 			service := route.NewRouteService(backend)
 			entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_my_counter"))
-			_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+			err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 				ModuleName: "cfg",
-				Entries:    []*routepb.FIBEntry{entry},
+				Entries:    []*routefb.FIBEntryT{entry},
 			})
 			require.NoError(t, err)
 			tc.fail(backend)
@@ -1092,9 +1120,9 @@ func TestNexthopMetricsExactTagNeverReadsForeignCounter(t *testing.T) {
 	service := route.NewRouteService(backend)
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_my_counter"))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.NoError(t, err)
 
@@ -1123,9 +1151,9 @@ func Test_RouteService_UpdateFIB_FirstUpdatePublishesObjectThenModule(t *testing
 	entryA := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth1", ""))
 	entryB := testFIBEntry(t, "10.0.1.0/32", testNexthop("eth0", ""))
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entryA, entryB},
+		Entries:    []*routefb.FIBEntryT{entryA, entryB},
 	})
 	require.NoError(t, err)
 
@@ -1148,16 +1176,16 @@ func Test_RouteService_UpdateFIB_KnownDevicesRepublishesObjectAlone(t *testing.T
 	first := &fakeFIBHandle{}
 	backend.nextFIBHandle["cfg"] = first
 	entry1 := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry1},
+		Entries:    []*routefb.FIBEntryT{entry1},
 	})
 	require.NoError(t, err)
 
 	entry2 := testFIBEntry(t, "10.0.1.0/32", testNexthop("eth0", ""))
-	_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err = updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry2},
+		Entries:    []*routefb.FIBEntryT{entry2},
 	})
 	require.NoError(t, err)
 
@@ -1179,18 +1207,18 @@ func Test_RouteService_UpdateFIB_NewDeviceGrowsAndRepublishesModule(t *testing.T
 	service := route.NewRouteService(backend)
 
 	entry1 := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry1},
+		Entries:    []*routefb.FIBEntryT{entry1},
 	})
 	require.NoError(t, err)
 	firstModule := backend.lastModuleHandle["cfg"]
 	firstObject := backend.lastFIBHandle["cfg"]
 
 	entry2 := testFIBEntry(t, "10.0.1.0/32", testNexthop("eth1", ""))
-	_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err = updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry2},
+		Entries:    []*routefb.FIBEntryT{entry2},
 	})
 	require.NoError(t, err)
 
@@ -1218,16 +1246,16 @@ func Test_RouteService_UpdateFIB_RestartKnownDevicesPublishesObjectOnly(t *testi
 	service := route.NewRouteService(backend)
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.NoError(t, err)
 
 	require.Empty(t, backend.newModuleCalls, "the module is already published with a sufficient table")
 	require.Equal(t, []string{"publish fib"}, backend.events)
 
-	_, err = service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
+	_, err = service.DeleteConfig(t.Context(), deleteRequest("cfg"))
 	require.NoError(t, err)
 	require.Equal(t, []string{"cfg"}, backend.deleteModuleCalls)
 	require.Equal(t, []string{"cfg"}, backend.deleteFIBCalls)
@@ -1241,9 +1269,9 @@ func Test_RouteService_UpdateFIB_RestartNewDeviceRepublishesModule(t *testing.T)
 	service := route.NewRouteService(backend)
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth1", ""))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.NoError(t, err)
 
@@ -1280,9 +1308,9 @@ func Test_RouteService_UpdateFIB_RestartObjectPublishFailureAfterGrownModuleKeep
 	service := route.NewRouteService(backend)
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth1", ""))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.Error(t, err)
 
@@ -1301,11 +1329,11 @@ func Test_RouteService_UpdateFIB_RestartObjectPublishFailureAfterGrownModuleKeep
 	require.Contains(t, backend.nexthopQueries, []string{"nexthop_a", "nexthop_b", "nexthop_c"},
 		"the counters of the table still running must keep being scraped")
 
-	list, err := service.ListConfigs(t.Context(), &routepb.ListConfigsRequest{})
+	list, err := service.ListConfigs(t.Context(), &routefb.ListConfigsRequest{})
 	require.NoError(t, err)
-	require.Equal(t, []string{"cfg"}, list.GetConfigs())
+	require.Equal(t, []string{"cfg"}, fbtest.Receive(list).UnPack().Configs)
 
-	_, err = service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
+	_, err = service.DeleteConfig(t.Context(), deleteRequest("cfg"))
 	require.NoError(t, err)
 	require.Equal(t, []string{"cfg"}, backend.deleteModuleCalls)
 	require.Equal(t, []string{"cfg"}, backend.deleteFIBCalls)
@@ -1319,9 +1347,9 @@ func Test_RouteService_UpdateFIB_ObjectPublishFailureAfterGrownModuleKeepsOldObj
 	service := route.NewRouteService(backend)
 
 	firstEntry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{firstEntry},
+		Entries:    []*routefb.FIBEntryT{firstEntry},
 	})
 	require.NoError(t, err)
 	oldModule := backend.lastModuleHandle["cfg"]
@@ -1329,9 +1357,9 @@ func Test_RouteService_UpdateFIB_ObjectPublishFailureAfterGrownModuleKeepsOldObj
 
 	backend.nextFIBHandle["cfg"] = &fakeFIBHandle{publishErr: errors.New("boom")}
 	newEntry := testFIBEntry(t, "10.0.1.0/32", testNexthop("eth1", ""))
-	_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err = updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{newEntry},
+		Entries:    []*routefb.FIBEntryT{newEntry},
 	})
 	require.Error(t, err)
 
@@ -1345,7 +1373,7 @@ func Test_RouteService_UpdateFIB_ObjectPublishFailureAfterGrownModuleKeepsOldObj
 	failedObject := backend.lastFIBHandle["cfg"]
 	require.True(t, failedObject.freed)
 
-	_, err = service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
+	_, err = service.DeleteConfig(t.Context(), deleteRequest("cfg"))
 	require.NoError(t, err)
 	require.Equal(t, 1, newModule.freeCount, "the new module must be freed exactly once")
 	require.Equal(t, 1, oldObject.freeCount, "the old object, now the entry's, must be freed exactly once")
@@ -1359,9 +1387,9 @@ func Test_RouteService_UpdateFIB_FirstPublishFailurePublishesNothing(t *testing.
 	service := route.NewRouteService(backend)
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.Error(t, err)
 
@@ -1370,9 +1398,9 @@ func Test_RouteService_UpdateFIB_FirstPublishFailurePublishesNothing(t *testing.
 	require.Equal(t, []string{"free fib", "free module"}, backend.events,
 		"neither handle ever published, but both must still be freed")
 
-	list, err := service.ListConfigs(t.Context(), &routepb.ListConfigsRequest{})
+	list, err := service.ListConfigs(t.Context(), &routefb.ListConfigsRequest{})
 	require.NoError(t, err)
-	require.NotContains(t, list.GetConfigs(), "cfg", "nothing was published, so the config must not be tracked")
+	require.NotContains(t, fbtest.Receive(list).UnPack().Configs, "cfg", "nothing was published, so the config must not be tracked")
 }
 
 // A module publish failing after the first object went out keeps the
@@ -1383,9 +1411,9 @@ func Test_RouteService_UpdateFIB_ModulePublishFailureAfterFirstObjectKeepsObject
 	service := route.NewRouteService(backend)
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.Error(t, err)
 
@@ -1394,15 +1422,15 @@ func Test_RouteService_UpdateFIB_ModulePublishFailureAfterFirstObjectKeepsObject
 	require.Equal(t, []string{"publish fib", "free module"}, backend.events,
 		"the object published and the module that failed to publish was discarded")
 
-	list, err := service.ListConfigs(t.Context(), &routepb.ListConfigsRequest{})
+	list, err := service.ListConfigs(t.Context(), &routefb.ListConfigsRequest{})
 	require.NoError(t, err)
-	require.Contains(t, list.GetConfigs(), "cfg", "the object that did publish must still be tracked")
+	require.Contains(t, fbtest.Receive(list).UnPack().Configs, "cfg", "the object that did publish must still be tracked")
 	all, err := service.Metrics()
 	require.NoError(t, err)
 	require.Empty(t, findMetrics(all, "route_config_updated_timestamp_seconds"),
 		"nothing runs the object yet, so no apply time may be reported")
 
-	_, err = service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
+	_, err = service.DeleteConfig(t.Context(), deleteRequest("cfg"))
 	require.NoError(t, err)
 }
 
@@ -1414,11 +1442,11 @@ func Test_RouteService_DeleteConfig_RemovesOrphan(t *testing.T) {
 	backend.seedRestart("cfg", []string{"eth0"})
 	service := route.NewRouteService(backend)
 
-	_, err := service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
+	_, err := service.DeleteConfig(t.Context(), deleteRequest("cfg"))
 	require.NoError(t, err)
 	require.Equal(t, []string{"delete_module", "delete_fib"}, backend.calls["cfg"])
 
-	_, err = service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
+	_, err = service.DeleteConfig(t.Context(), deleteRequest("cfg"))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -1441,9 +1469,9 @@ func Test_RouteService_DeleteConfig_DeletesModuleBeforeObjectAndToleratesNotFoun
 			service := route.NewRouteService(backend)
 
 			entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
-			_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+			err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 				ModuleName: "cfg",
-				Entries:    []*routepb.FIBEntry{entry},
+				Entries:    []*routefb.FIBEntryT{entry},
 			})
 			require.NoError(t, err)
 
@@ -1454,7 +1482,7 @@ func Test_RouteService_DeleteConfig_DeletesModuleBeforeObjectAndToleratesNotFoun
 				delete(backend.fibPublished, "cfg")
 			}
 
-			_, err = service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
+			_, err = service.DeleteConfig(t.Context(), deleteRequest("cfg"))
 			require.NoError(t, err)
 			require.Equal(t,
 				[]string{"module", "fib", "delete_module", "delete_fib"},
@@ -1475,9 +1503,9 @@ func Test_RouteService_ReclaimDeferred_RetriesRefusedFreeUntilItSucceeds(t *test
 	// own free count is what proves "freed only once the last entry
 	// retires."
 	entry1 := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", ""))
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry1},
+		Entries:    []*routefb.FIBEntryT{entry1},
 	})
 	require.NoError(t, err)
 	firstObject := backend.lastFIBHandle["cfg"]
@@ -1486,9 +1514,9 @@ func Test_RouteService_ReclaimDeferred_RetriesRefusedFreeUntilItSucceeds(t *test
 	firstObject.freeRefusals = 2
 
 	entry2 := testFIBEntry(t, "10.0.1.0/32", testNexthop("eth0", ""))
-	_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err = updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry2},
+		Entries:    []*routefb.FIBEntryT{entry2},
 	})
 	require.NoError(t, err)
 	require.False(t, firstObject.freed, "the refused free must park the entry rather than lose it")
@@ -1501,7 +1529,7 @@ func Test_RouteService_ReclaimDeferred_RetriesRefusedFreeUntilItSucceeds(t *test
 	require.True(t, firstObject.freed, "the second retry must drain and free the parked entry")
 	require.False(t, module.freed, "the module is still referenced by the live entry")
 
-	_, err = service.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "cfg"})
+	_, err = service.DeleteConfig(t.Context(), deleteRequest("cfg"))
 	require.NoError(t, err)
 	require.Equal(t, 1, module.freeCount, "the module must be freed exactly once, when the last entry retires")
 }
@@ -1512,13 +1540,13 @@ func Test_RouteService_ShowFIB_MapsNotFoundAndRendersDumpedEntries(t *testing.T)
 	backend := newFakeBackend()
 	service := route.NewRouteService(backend)
 
-	_, err := service.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "missing"})
+	_, err := service.ShowFIB(t.Context(), fbtest.Receive(routefb.NewShowFIBRequest("missing")))
 	require.Equal(t, codes.NotFound, status.Code(err))
 
 	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_x"))
-	_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	err = updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{entry},
+		Entries:    []*routefb.FIBEntryT{entry},
 	})
 	require.NoError(t, err)
 
@@ -1539,28 +1567,33 @@ func Test_RouteService_ShowFIB_MapsNotFoundAndRendersDumpedEntries(t *testing.T)
 		Address: addr, Nexthop: backend.dumpEntries["cfg"][0].Nexthops[0],
 	}}
 
-	resp, err := service.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "cfg"})
+	resp, err := service.ShowFIB(t.Context(), fbtest.Receive(routefb.NewShowFIBRequest("cfg")))
 	require.NoError(t, err)
-	require.Len(t, resp.GetEntries(), 1)
-
-	got := resp.GetEntries()[0]
-	gotStart, gotEnd, err := got.GetRange().ToRange()
+	response := fbtest.Receive(resp)
+	require.Equal(t, "cfg", string(response.ModuleName()))
+	require.Equal(t, 1, response.EntriesLength())
+	var got routefb.FIBEntry
+	require.True(t, response.Entries(&got, 0))
+	gotStart, gotEnd, err := got.Range(nil).ToRange()
 	require.NoError(t, err)
 	require.Equal(t, addr, gotStart)
 	require.Equal(t, addr, gotEnd)
-
-	require.Len(t, got.GetNexthops(), 1)
-	require.Equal(t, "eth0", got.GetNexthops()[0].GetDevice())
-	require.Equal(t, "nexthop_x", got.GetNexthops()[0].GetCounter())
-	require.Len(t, resp.GetHosts(), 1)
-	require.Empty(t, resp.GetHosts()[0].GetNexthop().GetCounter(), "only the route carries the shared counter")
+	require.Equal(t, 1, got.NexthopsLength())
+	var hop routefb.FIBNexthop
+	require.True(t, got.Nexthops(&hop, 0))
+	require.Equal(t, "eth0", string(hop.Device()))
+	require.Equal(t, "nexthop_x", string(hop.Counter()))
+	require.Equal(t, 1, response.HostsLength())
+	var host routefb.FIBHost
+	require.True(t, response.Hosts(&host, 0))
+	require.Empty(t, host.Nexthop(&hop).Counter(), "only the route carries the shared counter")
 }
 
 // testHost builds a directly connected host at the address, reached
 // through an uncounted nexthop on the device.
-func testHost(address, device string) *routepb.FIBHost {
-	return &routepb.FIBHost{
-		Address: commonpb.NewIPAddressFromAddr(netip.MustParseAddr(address)),
+func testHost(address, device string) *routefb.FIBHostT {
+	return &routefb.FIBHostT{
+		Address: commonfb.NewIPAddressFromAddr(netip.MustParseAddr(address)),
 		Nexthop: testNexthop(device, ""),
 	}
 }
@@ -1572,10 +1605,10 @@ func Test_RouteService_UpdateFIB_HostDevicesExtendDeviceTable(t *testing.T) {
 	backend := newFakeBackend()
 	service := route.NewRouteService(backend)
 
-	hosts := []*routepb.FIBHost{testHost("10.1.0.1", "eth2"), testHost("10.1.0.2", "eth1")}
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+	hosts := []*routefb.FIBHostT{testHost("10.1.0.1", "eth2"), testHost("10.1.0.2", "eth1")}
+	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 		ModuleName: "cfg",
-		Entries:    []*routepb.FIBEntry{testFIBEntry(t, "10.0.0.0/32", testNexthop("eth1", ""))},
+		Entries:    []*routefb.FIBEntryT{testFIBEntry(t, "10.0.0.0/32", testNexthop("eth1", ""))},
 		Hosts:      hosts,
 	})
 	require.NoError(t, err)
@@ -1583,7 +1616,10 @@ func Test_RouteService_UpdateFIB_HostDevicesExtendDeviceTable(t *testing.T) {
 	require.Len(t, backend.newModuleCalls, 1)
 	require.Equal(t, []string{"eth1", "eth2"}, backend.newModuleCalls[0].devices)
 	require.Len(t, backend.newFIBCalls, 1)
-	require.Equal(t, hosts, backend.newFIBCalls[0].hosts)
+	require.Equal(t, []routeshm.Host{
+		{Address: netip.MustParseAddr("10.1.0.1"), Nexthop: routeshm.Nexthop{DstMAC: testDstMAC, SrcMAC: testSrcMAC, Device: "eth2"}},
+		{Address: netip.MustParseAddr("10.1.0.2"), Nexthop: routeshm.Nexthop{DstMAC: testDstMAC, SrcMAC: testSrcMAC, Device: "eth1"}},
+	}, backend.newFIBCalls[0].hosts)
 }
 
 // Test_RouteService_UpdateFIB_RejectsMalformedHost verifies that a host
@@ -1592,10 +1628,10 @@ func Test_RouteService_UpdateFIB_HostDevicesExtendDeviceTable(t *testing.T) {
 func Test_RouteService_UpdateFIB_RejectsMalformedHost(t *testing.T) {
 	cases := []struct {
 		name string
-		host *routepb.FIBHost
+		host *routefb.FIBHostT
 	}{
-		{name: "address of three bytes", host: &routepb.FIBHost{Address: &commonpb.IPAddress{Addr: []byte{10, 0, 0}}, Nexthop: testNexthop("eth0", "")}},
-		{name: "missing nexthop", host: &routepb.FIBHost{Address: testHost("10.0.0.1", "eth0").GetAddress()}},
+		{name: "address of three bytes", host: &routefb.FIBHostT{Address: &commonfb.IPAddressT{Addr: []byte{10, 0, 0}}, Nexthop: testNexthop("eth0", "")}},
+		{name: "missing nexthop", host: &routefb.FIBHostT{Address: testHost("10.0.0.1", "eth0").Address}},
 	}
 
 	for _, tc := range cases {
@@ -1603,9 +1639,9 @@ func Test_RouteService_UpdateFIB_RejectsMalformedHost(t *testing.T) {
 			backend := newFakeBackend()
 			service := route.NewRouteService(backend)
 
-			_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
+			err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
 				ModuleName: "cfg",
-				Hosts:      []*routepb.FIBHost{tc.host},
+				Hosts:      []*routefb.FIBHostT{tc.host},
 			})
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
 			require.Empty(t, backend.calls["cfg"])

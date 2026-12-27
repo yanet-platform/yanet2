@@ -153,6 +153,16 @@ one. Verification sorts by prefix and preserves the order of next hops
 within each ECMP group. Recapture snapshots containing
 `configs/route-mpls/*.json`.
 
+For route, replay sends the full binary `ShowFIB` response as `UpdateFIB`.
+The dump lists visible ranges in address order. As before, replay assigns
+nexthop indices in order of first appearance. If this order differs from
+the original update, ECMP members can change position and some flows can
+move to another nexthop. Verification reports changes in range or ECMP
+member order and compares direct hosts by address. A direct host that
+shares a counter solely with a fully covered range loses that counter on
+replay. Recapture snapshots containing
+`configs/route/*.json`.
+
 A snapshot has this layout:
 
 ```
@@ -162,7 +172,7 @@ configs/decap/<name>.fb             configs/dscp/<name>.fb
 configs/forward/<name>.fb           configs/fwstate/<name>.fb
 configs/mirror/<name>.fb            configs/nat64/<name>.fb
 configs/pdump/<name>.fb             configs/route-mpls/<name>.fb
-configs/unrdup/<name>.fb
+configs/route/<name>.fb             configs/unrdup/<name>.fb
 configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb

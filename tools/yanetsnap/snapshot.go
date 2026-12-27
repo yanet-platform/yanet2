@@ -554,7 +554,7 @@ func (m *Snapshot) load(entry Entry) error {
 		return nil
 	}
 	if kind := m.modules[entry.Type]; entry.Kind == KindConfig && kind.FlatBuffers != nil {
-		return m.loadConfig(entry, kind.Service, "ShowConfig", kind.FlatBuffers)
+		return m.loadConfig(entry, kind.Service, kind.ReadMethod(), kind.FlatBuffers)
 	}
 	if kind := deviceKinds[entry.Type]; entry.Kind == KindDevice && kind.FlatBuffers != nil {
 		return m.loadConfig(entry, kind.Service, kind.Method, kind.FlatBuffers)

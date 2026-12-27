@@ -683,10 +683,7 @@ export const countPrefixLength = (maskBytes: number[]): number => {
     return prefixLen;
 };
 
-// Wire-format shape of an IP range as returned by the gRPC-JSON gateway.
-// Both endpoints are plain IP strings — Go's IPRange.MarshalJSON flattens
-// the nested IPAddress shape into top-level strings rather than nesting
-// {addr:"..."} objects.
+// Editable FIB ranges retain their endpoints as plain IP strings.
 export interface IPRangeWire {
     start?: string;
     end?: string;

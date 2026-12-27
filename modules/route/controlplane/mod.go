@@ -9,7 +9,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
 
 const (
@@ -35,7 +34,7 @@ func WithReadyDeadline(deadline time.Time) Option {
 }
 
 // RouteModule is the slim route-module shim that owns shared memory and
-// exposes the routepb.RouteService gRPC surface.
+// exposes the routefb.RouteService gRPC surface.
 //
 // The module no longer owns a RIB or a neighbour table. The
 // yanet-route-operator agent rebuilds the FIB and pushes it via
@@ -65,8 +64,8 @@ func NewRouteModule(cfg *Config, options ...Option) (*RouteModule, error) {
 	service := NewRouteService(NewBackend(base.NativeAgent()), serviceOptions...)
 	metricsService := NewMetricsService(service)
 
-	base.AddService(routepb.RouteService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		routepb.RegisterRouteServiceServer(server, service)
+	base.AddService(routefb.RouteService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		routefb.RegisterRouteServiceServer(server, service)
 	})
 	base.AddService(routefb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 		routefb.RegisterMetricsServiceServer(server, metricsService)

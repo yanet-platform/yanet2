@@ -345,7 +345,7 @@ func (m *Writer) ReadConfig(
 	case !known:
 		err = fmt.Errorf("this tool captures no module type %q", entry.Type)
 	case kind.FlatBuffers != nil:
-		entry.Service, entry.Method = kind.Service, "ShowConfig"
+		entry.Service, entry.Method = kind.Service, kind.ReadMethod()
 		return m.ReadFlatBuffer(ctx, entry, func(ctx context.Context) ([]byte, error) {
 			return kind.FlatBuffers.Show(ctx, connection, entry.Name)
 		})

@@ -1,21 +1,12 @@
 import { Builder, Encoding } from 'flatbuffers';
 import { FWStateMapService } from '@yanet/flatbuffers/fwstatemap';
 import * as fb from '@yanet/flatbuffers/objects/fwstate/controlplane/fwstatemapfb/v1';
-import { formatIPFromBytes } from '../utils/netip';
 import type { CallOptions } from './client';
 import { call, decodeString } from './fb';
 
 export { Direction, Kind as MapKind, type FwStateEntry, type MapStats } from '@yanet/flatbuffers/objects/fwstate/controlplane/fwstatemapfb/v1';
 
-/** Keep the dotted IPv4 tail of mapped IPv6 addresses in state listings. */
-export const formatStateAddress = (bytes?: Uint8Array | null): string => {
-    if (!bytes) return '';
-    if (bytes.length === 16 && bytes[10] === 0xff && bytes[11] === 0xff &&
-        bytes.subarray(0, 10).every(byte => byte === 0)) {
-        return '::ffff:' + formatIPFromBytes(bytes.subarray(12));
-    }
-    return formatIPFromBytes(bytes);
-};
+export { formatAddressBytes as formatStateAddress } from './address';
 
 export interface ListEntriesRequest {
     map_name: string;

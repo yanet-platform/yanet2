@@ -13,13 +13,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 )
 
 const (
@@ -97,13 +98,10 @@ func buildStressVersions() []stressVersion {
 }
 
 // stressUpdateRequest builds the UpdateFIBRequest for one version.
-func stressUpdateRequest(tb testing.TB, version stressVersion) *routepb.UpdateFIBRequest {
+func stressUpdateRequest(tb testing.TB, version stressVersion) *routefb.UpdateFIBRequest {
 	tb.Helper()
 
-	return &routepb.UpdateFIBRequest{
-		ModuleName: stressConfigName,
-		Entries:    toFIBEntries(tb, version.entries),
-	}
+	return fibRequest(tb, stressConfigName, version.entries, nil)
 }
 
 // unwireRouteInput undoes wirePipeline: it clears the device's pipeline
@@ -169,7 +167,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	require.NoError(t, err)
 	devices = append(devices, wirePipeline(t, h, agent, "port0", stressConfigName)...)
 	devices = append(devices, unwireRouteInput(t, h, agent, "port0", stressConfigName)...)
-	_, err = service.DeleteConfig(ctx, &routepb.DeleteConfigRequest{Name: stressConfigName})
+	_, err = service.DeleteConfig(ctx, deleteRequest(stressConfigName))
 	require.NoError(t, err)
 	service.ReclaimDeferred()
 	devices = freeSuperseded(devices)
@@ -194,7 +192,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 		for idx := range iterationsPerWriter {
 			version := versions[idx%stressVersions]
 			if deleteEvery > 0 && idx > 0 && idx%deleteEvery == 0 {
-				_, err := service.DeleteConfig(ctx, &routepb.DeleteConfigRequest{Name: stressConfigName})
+				_, err := service.DeleteConfig(ctx, deleteRequest(stressConfigName))
 				assert.Error(t, err, "a config a live chain names must refuse to delete")
 			}
 			_, err := service.UpdateFIB(ctx, stressUpdateRequest(t, version))
@@ -219,18 +217,25 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 			default:
 			}
 
-			resp, err := service.ShowFIB(ctx, &routepb.ShowFIBRequest{Name: stressConfigName})
+			resp, err := service.ShowFIB(ctx, fbtest.Receive(routefb.NewShowFIBRequest(stressConfigName)))
 			if !assert.NoError(t, err) {
 				continue
 			}
 
 			var v4, v6 net.HardwareAddr
-			for _, entry := range resp.GetEntries() {
-				start, _, err := entry.GetRange().ToRange()
+			view := fbtest.Receive(resp)
+			var entry routefb.FIBEntry
+			for idx := range view.EntriesLength() {
+				view.Entries(&entry, idx)
+				start, _, err := entry.Range(nil).ToRange()
 				if !assert.NoError(t, err) {
 					continue
 				}
-				eui := entry.GetNexthops()[0].GetDstMac().EUI48()
+				var hop routefb.FIBNexthop
+				if !assert.True(t, entry.Nexthops(&hop, 0)) {
+					continue
+				}
+				eui := hop.DstMac(nil).EUI48()
 				switch start {
 				case stressPrefixV4Addr:
 					v4 = net.HardwareAddr(eui[:])
@@ -310,7 +315,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 
 	devices = append(devices, unwireRouteInput(t, h, agent, "port0", stressConfigName)...)
 
-	_, err = service.DeleteConfig(ctx, &routepb.DeleteConfigRequest{Name: stressConfigName})
+	_, err = service.DeleteConfig(ctx, deleteRequest(stressConfigName))
 	if err != nil {
 		// A writer's own delete+republish cycle may have already left
 		// the config deleted; anything else is a genuine failure.
@@ -330,7 +335,7 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	require.Equal(t, baseline, free,
 		"the arena must drain back to the size the quiet cycle left once every deferred free retires")
 
-	list, err := service.ListConfigs(ctx, &routepb.ListConfigsRequest{})
+	list, err := service.ListConfigs(ctx, &routefb.ListConfigsRequest{})
 	require.NoError(t, err)
-	require.Empty(t, list.GetConfigs())
+	require.Empty(t, fbtest.Receive(list).UnPack().Configs)
 }

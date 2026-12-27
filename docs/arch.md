@@ -396,6 +396,26 @@ Recapture [snapshots](../tools/README.md) containing `configs/route-mpls/*.json`
 Keep the old binaries, operator configuration and snapshots together
 for rollback.
 
+## Upgrading route FIB clients
+
+Upgrade the control plane, gateway, route and generic operators, CLI,
+web UI and snapshot tools together. Replace
+`modules.route.controlplane.routepb.v1.RouteService` with
+`modules.route.controlplane.routefb.v1.RouteService` in clients, access
+policies and generic operator method paths. Use the built-in schema or
+supply the matching `route.bfbs`.
+[All four methods](../modules/route/controlplane/routefb/v1/route.fbs)
+use `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. The route operator's RIB API stays unchanged.
+
+Keep the full YAML input for `yanet-cli-route fib update --name <name> <path>`.
+Every update replaces the entire FIB and clears any omitted list.
+Check both ranges and direct hosts with `yanet-cli-route fib show --name <name>`
+and `yanet-cli-route fib show --name <name> --hosts`.
+Recapture [snapshots](../tools/README.md) containing `configs/route/*.json`.
+Keep the old binaries, operator configuration and snapshots together
+for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -428,6 +448,7 @@ rm -f modules/fwstate/controlplane/fwstatepb/v1/fwstate.pb.go modules/fwstate/co
 rm -f objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.pb.go objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap_grpc.pb.go
 rm -f modules/pdump/controlplane/pdumppb/v1/pdump.pb.go modules/pdump/controlplane/pdumppb/v1/pdump_grpc.pb.go
 rm -f modules/route-mpls/controlplane/routemplspb/v1/routempls.pb.go modules/route-mpls/controlplane/routemplspb/v1/routempls_grpc.pb.go
+rm -f modules/route/controlplane/routepb/v1/route.pb.go modules/route/controlplane/routepb/v1/route_grpc.pb.go
 rm -f objects/ring/controlplane/ringpb/v1/ring.pb.go objects/ring/controlplane/ringpb/v1/ring_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go

@@ -1,5 +1,7 @@
 include "ipaddr.fbs";
 include "ipprefix.fbs";
+include "iprange.fbs";
 include "ipv4network.fbs";
 include "ipv6network.fbs";
+include "macaddr.fbs";
 include "target.fbs";

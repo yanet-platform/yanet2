@@ -13,8 +13,10 @@ use tabled::{
 };
 use ync::output;
 
-use super::{format_endpoint, range_endpoints, range_prefixes};
-use crate::routepb::{FibEntry, FibHost, FibNexthop};
+use crate::{
+    fb,
+    fib::{format_endpoint, range_endpoints, range_prefixes},
+};
 
 /// The nexthop columns every row ends with.
 #[derive(Debug, Clone, Tabled)]
@@ -70,8 +72,8 @@ fn sanitize_wire_text(value: &str) -> String {
 
 /// Builds one row's nexthop cells per nexthop, or a single `(no nexthops)`
 /// placeholder so an entry without nexthops still shows up.
-fn nexthop_cells(nexthops: &[FibNexthop]) -> Vec<NexthopCells> {
-    if nexthops.is_empty() {
+fn nexthop_cells<'a>(nexthops: impl ExactSizeIterator<Item = fb::FIBNexthop<'a>>) -> Vec<NexthopCells> {
+    if nexthops.len() == 0 {
         return vec![NexthopCells {
             device: "(no nexthops)".to_owned(),
             dst_mac: String::new(),
@@ -81,12 +83,11 @@ fn nexthop_cells(nexthops: &[FibNexthop]) -> Vec<NexthopCells> {
     }
 
     nexthops
-        .iter()
         .map(|nexthop| NexthopCells {
-            device: sanitize_wire_text(&nexthop.device),
-            dst_mac: nexthop.dst_mac.unwrap_or_default().to_string(),
-            src_mac: nexthop.src_mac.unwrap_or_default().to_string(),
-            counter: sanitize_wire_text(&nexthop.counter),
+            device: sanitize_wire_text(nexthop.device().unwrap_or_default()),
+            dst_mac: nexthop.dst_mac().copied().unwrap_or_default().to_string(),
+            src_mac: nexthop.src_mac().copied().unwrap_or_default().to_string(),
+            counter: sanitize_wire_text(nexthop.counter().unwrap_or_default()),
         })
         .collect()
 }
@@ -107,21 +108,19 @@ where
 }
 
 /// Builds the range view rows of an entry: one block keyed by its endpoints.
-fn range_rows(entry: &FibEntry) -> Vec<RangeRow> {
-    let nexthops = nexthop_cells(&entry.nexthops);
+fn range_rows(entry: fb::FIBEntry<'_>) -> Vec<RangeRow> {
+    let nexthops = nexthop_cells(entry.nexthops().unwrap_or_default().iter());
 
-    block(
-        range_endpoints(entry.range.as_ref()),
-        nexthops,
-        |(from, to), nexthop| RangeRow { from, to, nexthop },
-    )
+    block(range_endpoints(entry.range()), nexthops, |(from, to), nexthop| {
+        RangeRow { from, to, nexthop }
+    })
 }
 
 /// Builds the CIDR view rows of an entry: a block per covering prefix.
-fn prefix_rows(entry: &FibEntry) -> Vec<PrefixRow> {
-    let nexthops = nexthop_cells(&entry.nexthops);
+fn prefix_rows(entry: fb::FIBEntry<'_>) -> Vec<PrefixRow> {
+    let nexthops = nexthop_cells(entry.nexthops().unwrap_or_default().iter());
 
-    range_prefixes(entry.range.as_ref())
+    range_prefixes(entry.range())
         .into_iter()
         .flat_map(|prefix| {
             block(prefix, nexthops.clone(), |prefix, nexthop| PrefixRow {
@@ -133,10 +132,10 @@ fn prefix_rows(entry: &FibEntry) -> Vec<PrefixRow> {
 }
 
 /// Builds the row of a directly connected host, keyed by its address.
-fn host_rows(host: &FibHost) -> Vec<HostRow> {
+fn host_rows(host: fb::FIBHost<'_>) -> Vec<HostRow> {
     block(
-        format_endpoint(host.address.as_ref()),
-        nexthop_cells(host.nexthop.as_slice()),
+        format_endpoint(host.address()),
+        nexthop_cells(host.nexthop().into_iter()),
         |host, nexthop| HostRow { host, nexthop },
     )
 }
@@ -160,12 +159,12 @@ where
 }
 
 /// Prints forwarding ranges as prefixes under `--cidr` or as endpoint pairs.
-pub fn print_fib(entries: &[FibEntry], cidr: bool) {
+pub fn print_fib<'a>(entries: impl Iterator<Item = fb::FIBEntry<'a>>, cidr: bool) {
     let colored = output::is_colored();
     let table = if cidr {
-        render_table(entries.iter().flat_map(prefix_rows), colored)
+        render_table(entries.flat_map(prefix_rows), colored)
     } else {
-        render_table(entries.iter().flat_map(range_rows), colored)
+        render_table(entries.flat_map(range_rows), colored)
     };
 
     for line in table.lines() {
@@ -174,8 +173,8 @@ pub fn print_fib(entries: &[FibEntry], cidr: bool) {
 }
 
 /// Prints the directly connected hosts of `fib show` as their own table.
-pub fn print_hosts(hosts: &[FibHost]) {
-    let table = render_table(hosts.iter().flat_map(host_rows), output::is_colored());
+pub fn print_hosts<'a>(hosts: impl Iterator<Item = fb::FIBHost<'a>>) {
+    let table = render_table(hosts.flat_map(host_rows), output::is_colored());
 
     for line in table.lines() {
         println!("{}", line.trim_end());
@@ -184,39 +183,14 @@ pub fn print_hosts(hosts: &[FibHost]) {
 
 #[cfg(test)]
 mod test {
-    use core::net::IpAddr;
-
-    use commonpb::pb::{IpAddress, IpRange};
-
     use super::*;
-
-    /// Builds a present range between two well-formed addresses.
-    fn ip_range(start: &str, end: &str) -> Option<IpRange> {
-        Some(IpRange::from((
-            start.parse::<IpAddr>().unwrap(),
-            end.parse::<IpAddr>().unwrap(),
-        )))
-    }
-
-    /// Builds a nexthop on a device, without MACs or a counter.
-    fn nexthop(device: &str) -> FibNexthop {
-        FibNexthop {
-            dst_mac: None,
-            src_mac: None,
-            device: device.to_owned(),
-            counter: String::new(),
-        }
-    }
+    use crate::fib::config::fixture;
 
     #[test]
-    fn test_range_rows_entry_without_nexthops_keeps_placeholder_row() {
-        let entry = FibEntry {
-            range: ip_range("10.0.0.0", "10.0.0.255"),
-            nexthops: Vec::new(),
-        };
-
-        let rows = range_rows(&entry);
-
+    fn range_rows_keep_placeholder_for_entry_without_nexthops() {
+        let bytes = fixture("entries: [{range: {start: 10.0.0.0, end: 10.0.0.255}}]");
+        let response = flatbuffers::root::<fb::ShowFIBResponse>(bytes.as_ref()).unwrap();
+        let rows = range_rows(response.entries().unwrap().get(0));
         assert_eq!(1, rows.len());
         assert_eq!("10.0.0.0", rows[0].from);
         assert_eq!("10.0.0.255", rows[0].to);
@@ -224,13 +198,16 @@ mod test {
     }
 
     #[test]
-    fn test_prefix_rows_repeat_nexthops_under_each_prefix() {
-        let entry = FibEntry {
-            range: ip_range("10.0.1.0", "10.0.3.255"),
-            nexthops: vec![nexthop("eth1"), nexthop("eth2")],
-        };
-
-        let rows = prefix_rows(&entry);
+    fn prefix_rows_repeat_nexthops_under_each_prefix() {
+        let bytes = fixture(
+            "
+entries:
+  - range: {start: 10.0.1.0, end: 10.0.3.255}
+    nexthops: [{device: eth1}, {device: eth2}]
+",
+        );
+        let response = flatbuffers::root::<fb::ShowFIBResponse>(bytes.as_ref()).unwrap();
+        let rows = prefix_rows(response.entries().unwrap().get(0));
         let cells: Vec<(&str, &str)> = rows
             .iter()
             .map(|row| (row.prefix.as_str(), row.nexthop.device.as_str()))
@@ -248,15 +225,13 @@ mod test {
     }
 
     #[test]
-    fn test_host_rows_render_address_and_nexthop() {
-        let host = FibHost {
-            address: Some(IpAddress::from("10.0.0.7".parse::<IpAddr>().unwrap())),
-            nexthop: Some(nexthop("eth1")),
-        };
-
-        let rows = host_rows(&host);
+    fn host_rows_render_address_and_sanitize_nexthop() {
+        let bytes = fixture(r#"hosts: [{address: 10.0.0.7, nexthop: {device: "eth\u001b1", counter: "a\nb"}}]"#);
+        let response = flatbuffers::root::<fb::ShowFIBResponse>(bytes.as_ref()).unwrap();
+        let rows = host_rows(response.hosts().unwrap().get(0));
         assert_eq!(1, rows.len());
         assert_eq!("10.0.0.7", rows[0].host);
-        assert_eq!("eth1", rows[0].nexthop.device);
+        assert_eq!("eth?1", rows[0].nexthop.device);
+        assert_eq!("a?b", rows[0].nexthop.counter);
     }
 }
