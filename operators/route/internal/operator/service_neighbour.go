@@ -20,15 +20,15 @@ const defaultStaticTable = "static"
 
 // Every successful mutation of a given kind has the same empty reply.
 var (
-	tableCreated      = neighbourReply[operatorfb.CreateNeighbourTableResponse](&operatorfb.CreateNeighbourTableResponseT{})
-	tableUpdated      = neighbourReply[operatorfb.UpdateNeighbourTableResponse](&operatorfb.UpdateNeighbourTableResponseT{})
-	tableRemoved      = neighbourReply[operatorfb.RemoveNeighbourTableResponse](&operatorfb.RemoveNeighbourTableResponseT{})
-	neighboursUpdated = neighbourReply[operatorfb.UpdateNeighboursResponse](&operatorfb.UpdateNeighboursResponseT{})
-	neighboursRemoved = neighbourReply[operatorfb.RemoveNeighboursResponse](&operatorfb.RemoveNeighboursResponseT{})
-	neighboursSwapped = neighbourReply[operatorfb.SwapNeighboursResponse](&operatorfb.SwapNeighboursResponseT{})
+	tableCreated      = operatorReply[operatorfb.CreateNeighbourTableResponse](&operatorfb.CreateNeighbourTableResponseT{})
+	tableUpdated      = operatorReply[operatorfb.UpdateNeighbourTableResponse](&operatorfb.UpdateNeighbourTableResponseT{})
+	tableRemoved      = operatorReply[operatorfb.RemoveNeighbourTableResponse](&operatorfb.RemoveNeighbourTableResponseT{})
+	neighboursUpdated = operatorReply[operatorfb.UpdateNeighboursResponse](&operatorfb.UpdateNeighboursResponseT{})
+	neighboursRemoved = operatorReply[operatorfb.RemoveNeighboursResponse](&operatorfb.RemoveNeighboursResponseT{})
+	neighboursSwapped = operatorReply[operatorfb.SwapNeighboursResponse](&operatorfb.SwapNeighboursResponseT{})
 )
 
-func neighbourReply[Root any](message interface {
+func operatorReply[Root any](message interface {
 	Pack(*flatbuffers.Builder) flatbuffers.UOffsetT
 }) *xgrpc.FlatBuffer[Root] {
 	builder := flatbuffers.NewBuilder(0)

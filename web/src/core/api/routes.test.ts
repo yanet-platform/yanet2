@@ -3,8 +3,11 @@ import { Builder, Encoding } from 'flatbuffers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fb from '@yanet/flatbuffers/modules/route/controlplane/routefb/v1';
 import { decodeListConfigsRequest, decodeShowFIBRequest, decodeUpdateFIBRequest } from '@yanet/flatbuffers/route';
+import * as rib from '@yanet/flatbuffers/operators/route/operatorfb/v1';
+import * as ribCodec from '@yanet/flatbuffers/rib';
+import { ipAddressToString, ipPrefixToString, writeIPAddress, writeIPPrefix } from './address';
 import { decodeString } from './fb';
-import { route } from './routes';
+import { route, routeOperator, RouteSourceID } from './routes';
 
 /** Serve a binary RPC response through the actual HTTP client. */
 const respond = (bytes: Uint8Array): void => {
@@ -13,9 +16,9 @@ const respond = (bytes: Uint8Array): void => {
 };
 
 /** Inspect the outgoing bytes at the matching route service endpoint. */
-const sent = (method: string): Uint8Array => {
+const sent = (method: string, service = 'modules.route.controlplane.routefb.v1.RouteService'): Uint8Array => {
     const [path, options] = vi.mocked(fetch).mock.calls[0];
-    expect(path).toBe('/api/modules.route.controlplane.routefb.v1.RouteService/' + method);
+    expect(path).toBe('/api/' + service + '/' + method);
     expect(options?.headers).toMatchObject({ 'Content-Type': 'application/flatbuffers' });
     return options?.body as Uint8Array;
 };
@@ -75,6 +78,97 @@ describe('Route forwarding tables', () => {
         await expect(route.updateFIB({
             module_name: 'route0', hosts: [{ address: '10.0.0.1', nexthop: { src_mac: 'bogus' } }],
         })).rejects.toThrow('Invalid MAC address');
+        expect(fetch).not.toHaveBeenCalled();
+    });
+});
+
+describe('Route operator', () => {
+    const service = 'operators.route.operatorfb.v1.RouteService';
+
+    it('lists operator configurations separately from module configurations', async () => {
+        const builder = new Builder();
+        const names = rib.ListConfigsResponse.createConfigsVector(builder, [builder.createString('rib0')]);
+        builder.finish(rib.ListConfigsResponse.createListConfigsResponse(builder, names));
+        respond(builder.asUint8Array());
+        expect(await routeOperator.listConfigs()).toEqual({ configs: ['rib0'] });
+        ribCodec.decodeListConfigsRequest(sent('ListConfigs', service));
+    });
+
+    it('sends ECMP next hops in order and masks the inserted network', async () => {
+        const builder = new Builder();
+        builder.finish(rib.InsertRouteResponse.createInsertRouteResponse(builder));
+        respond(builder.asUint8Array());
+        const hops = ['192.0.2.1', '192.0.2.2'];
+        await route.insertRoute({
+            name: 'rib0', prefix: '192.0.2.129/24', nexthop_addrs: hops, source_id: RouteSourceID.STATIC, do_flush: true,
+        });
+        const request = ribCodec.decodeInsertRouteRequest(sent('InsertRoute', service));
+        expect(request.name()).toBe('rib0');
+        expect(ipPrefixToString(request.prefix()!)).toBe('192.0.2.0/24');
+        expect([request.doFlush(), request.sourceId()]).toEqual([true, RouteSourceID.STATIC]);
+        expect(Array.from({ length: request.nexthopAddrsLength() }, (_, idx) =>
+            ipAddressToString(request.nexthopAddrs(idx)!))).toEqual(hops);
+    });
+
+    it('keeps mapped addresses in the IPv6 family when deleting without a flush', async () => {
+        const builder = new Builder();
+        builder.finish(rib.DeleteRouteResponse.createDeleteRouteResponse(builder));
+        respond(builder.asUint8Array());
+        await route.deleteRoute({
+            name: 'rib0', prefix: '::ffff:192.0.2.7/120', nexthop_addrs: ['::1'], source_id: RouteSourceID.BIRD,
+        });
+        const request = ribCodec.decodeDeleteRouteRequest(sent('DeleteRoute', service));
+        expect(request.prefix()?.v4()).toBeNull();
+        expect(ipPrefixToString(request.prefix()!)).toBe('::ffff:192.0.2.0/120');
+        expect(ipAddressToString(request.nexthopAddrs(0)!)).toBe('::1');
+        expect([request.doFlush(), request.sourceId()]).toEqual([false, RouteSourceID.BIRD]);
+    });
+
+    it('reads the matched prefix, path attributes and full route distinguisher', async () => {
+        const builder = new Builder();
+        const prefix = writeIPPrefix(builder, '2001:db8::/32');
+        const hop = writeIPAddress(builder, 'fe80::1');
+        const rd = 0xff00000000000001n;
+        rib.Route.startLargeCommunitiesVector(builder, 1);
+        rib.LargeCommunity.createLargeCommunity(builder, 64512, 8, 9);
+        const communities = builder.endVector();
+        rib.Route.startRoute(builder);
+        rib.Route.addPrefix(builder, prefix);
+        rib.Route.addNextHop(builder, hop);
+        rib.Route.addSource(builder, RouteSourceID.BIRD);
+        rib.Route.addRouteDistinguisher(builder, rd);
+        rib.Route.addLargeCommunities(builder, communities);
+        rib.Route.addIsBest(builder, true);
+        const routes = rib.LookupRouteResponse.createRoutesVector(builder, [rib.Route.endRoute(builder)]);
+        rib.LookupRouteResponse.startLookupRouteResponse(builder);
+        rib.LookupRouteResponse.addPrefix(builder, prefix);
+        rib.LookupRouteResponse.addRoutes(builder, routes);
+        builder.finish(rib.LookupRouteResponse.endLookupRouteResponse(builder));
+        respond(builder.asUint8Array());
+        const response = await route.lookupRoute({ name: 'rib0', ip_addr: '2001:db8::1' });
+        const request = ribCodec.decodeLookupRouteRequest(sent('LookupRoute', service));
+        expect(ipAddressToString(request.ipAddr()!)).toBe('2001:db8::1');
+        expect(response).toMatchObject({
+            prefix: '2001:db8::/32',
+            routes: [{
+                prefix: '2001:db8::/32', next_hop: 'fe80::1', source: RouteSourceID.BIRD,
+                is_best: true, route_distinguisher: rd,
+                large_communities: [{ global_administrator: 64512, local_data_part1: 8, local_data_part2: 9 }],
+            }],
+        });
+    });
+
+    it('selects the address family and rejects a truncated reply', async () => {
+        respond(Uint8Array.of(0));
+        await expect(route.showRoutes({ name: 'rib0', ipv4_only: true })).rejects.toThrow();
+        const request = ribCodec.decodeShowRoutesRequest(sent('ShowRoutes', service));
+        expect([request.name(), request.ipv4Only(), request.ipv6Only()]).toEqual(['rib0', true, false]);
+    });
+
+    it('rejects invalid networks before sending an update', async () => {
+        const fetch = vi.fn();
+        vi.stubGlobal('fetch', fetch);
+        await expect(route.insertRoute({ prefix: '192.0.2.0/33' })).rejects.toThrow('Invalid IP prefix');
         expect(fetch).not.toHaveBeenCalled();
     });
 });

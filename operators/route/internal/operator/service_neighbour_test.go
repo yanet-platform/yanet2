@@ -31,8 +31,8 @@ func newNeighbourFixture(t *testing.T) (*operator.NeighbourService, *int) {
 	return operator.NewNeighbourService(table), &fired
 }
 
-// packNeighbourRequest freezes a fixture for direct or gRPC delivery.
-func packNeighbourRequest[Root any](message interface {
+// packRequest freezes a fixture for direct or gRPC delivery.
+func packRequest[Root any](message interface {
 	Pack(*flatbuffers.Builder) flatbuffers.UOffsetT
 }) *xgrpc.FlatBuffer[Root] {
 	builder := flatbuffers.NewBuilder(0)
@@ -42,7 +42,7 @@ func packNeighbourRequest[Root any](message interface {
 
 // swapRequest carries the complete ordered input, including duplicate keys.
 func swapRequest(table string, entries []*operatorfb.NeighbourEntryT) *xgrpc.FlatBuffer[operatorfb.SwapNeighboursRequest] {
-	return packNeighbourRequest[operatorfb.SwapNeighboursRequest](&operatorfb.SwapNeighboursRequestT{
+	return packRequest[operatorfb.SwapNeighboursRequest](&operatorfb.SwapNeighboursRequestT{
 		TableName: table, Entries: entries,
 	})
 }
@@ -59,14 +59,14 @@ func neighbourEntries(nexthop string, destinationMAC [6]byte, device string) []*
 
 // entryRequest delivers one update to a named table or the default table.
 func entryRequest(table, nexthop string, destinationMAC [6]byte, device string) *operatorfb.UpdateNeighboursRequest {
-	return fbtest.Receive(packNeighbourRequest[operatorfb.UpdateNeighboursRequest](&operatorfb.UpdateNeighboursRequestT{
+	return fbtest.Receive(packRequest[operatorfb.UpdateNeighboursRequest](&operatorfb.UpdateNeighboursRequestT{
 		TableName: table, Entries: neighbourEntries(nexthop, destinationMAC, device),
 	}))
 }
 
 // removeRequest withdraws one next hop from a table.
 func removeRequest(table, nexthop string) *operatorfb.RemoveNeighboursRequest {
-	return fbtest.Receive(packNeighbourRequest[operatorfb.RemoveNeighboursRequest](&operatorfb.RemoveNeighboursRequestT{
+	return fbtest.Receive(packRequest[operatorfb.RemoveNeighboursRequest](&operatorfb.RemoveNeighboursRequestT{
 		TableName: table, NextHops: []*commonfb.IPAddressT{commonfb.NewIPAddressFromAddr(netip.MustParseAddr(nexthop))},
 	}))
 }
@@ -121,7 +121,7 @@ func Test_NeighbourService_TableErrorCodes(t *testing.T) {
 		{
 			name: "create an existing table",
 			call: func(t *testing.T, service *operator.NeighbourService) error {
-				request := packNeighbourRequest[operatorfb.CreateNeighbourTableRequest](&operatorfb.CreateNeighbourTableRequestT{Name: "static"})
+				request := packRequest[operatorfb.CreateNeighbourTableRequest](&operatorfb.CreateNeighbourTableRequestT{Name: "static"})
 				_, err := service.CreateTable(t.Context(), fbtest.Receive(request))
 				return err
 			},
@@ -130,7 +130,7 @@ func Test_NeighbourService_TableErrorCodes(t *testing.T) {
 		{
 			name: "update a missing table",
 			call: func(t *testing.T, service *operator.NeighbourService) error {
-				request := packNeighbourRequest[operatorfb.UpdateNeighbourTableRequest](&operatorfb.UpdateNeighbourTableRequestT{Name: "missing"})
+				request := packRequest[operatorfb.UpdateNeighbourTableRequest](&operatorfb.UpdateNeighbourTableRequestT{Name: "missing"})
 				_, err := service.UpdateTable(t.Context(), fbtest.Receive(request))
 				return err
 			},
@@ -139,7 +139,7 @@ func Test_NeighbourService_TableErrorCodes(t *testing.T) {
 		{
 			name: "remove a missing table",
 			call: func(t *testing.T, service *operator.NeighbourService) error {
-				request := packNeighbourRequest[operatorfb.RemoveNeighbourTableRequest](&operatorfb.RemoveNeighbourTableRequestT{Name: "missing"})
+				request := packRequest[operatorfb.RemoveNeighbourTableRequest](&operatorfb.RemoveNeighbourTableRequestT{Name: "missing"})
 				_, err := service.RemoveTable(t.Context(), fbtest.Receive(request))
 				return err
 			},
@@ -148,7 +148,7 @@ func Test_NeighbourService_TableErrorCodes(t *testing.T) {
 		{
 			name: "remove a built-in table",
 			call: func(t *testing.T, service *operator.NeighbourService) error {
-				request := packNeighbourRequest[operatorfb.RemoveNeighbourTableRequest](&operatorfb.RemoveNeighbourTableRequestT{Name: "static"})
+				request := packRequest[operatorfb.RemoveNeighbourTableRequest](&operatorfb.RemoveNeighbourTableRequestT{Name: "static"})
 				_, err := service.RemoveTable(t.Context(), fbtest.Receive(request))
 				return err
 			},
@@ -189,17 +189,17 @@ func Test_NeighbourService_TableNames(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := startNeighbourPublisher(t).Neighbours
 		for _, name := range []string{"", "\xff"} {
-			create := packNeighbourRequest[operatorfb.CreateNeighbourTableRequest](&operatorfb.CreateNeighbourTableRequestT{
+			create := packRequest[operatorfb.CreateNeighbourTableRequest](&operatorfb.CreateNeighbourTableRequestT{
 				Name: name,
 			})
 			_, err := client.CreateTable(requestContext(t), create)
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
 		}
 
-		update := packNeighbourRequest[operatorfb.UpdateNeighbourTableRequest](&operatorfb.UpdateNeighbourTableRequestT{})
+		update := packRequest[operatorfb.UpdateNeighbourTableRequest](&operatorfb.UpdateNeighbourTableRequestT{})
 		_, err := client.UpdateTable(requestContext(t), update)
 		require.Equal(t, codes.NotFound, status.Code(err))
-		remove := packNeighbourRequest[operatorfb.RemoveNeighbourTableRequest](&operatorfb.RemoveNeighbourTableRequestT{})
+		remove := packRequest[operatorfb.RemoveNeighbourTableRequest](&operatorfb.RemoveNeighbourTableRequestT{})
 		_, err = client.RemoveTable(requestContext(t), remove)
 		require.Equal(t, codes.NotFound, status.Code(err))
 	})
@@ -210,7 +210,7 @@ func Test_NeighbourService_TableNames(t *testing.T) {
 func Test_NeighbourService_SourcePriorities(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := startNeighbourPublisher(t).Neighbours
-		update := packNeighbourRequest[operatorfb.UpdateNeighbourTableRequest](&operatorfb.UpdateNeighbourTableRequestT{
+		update := packRequest[operatorfb.UpdateNeighbourTableRequest](&operatorfb.UpdateNeighbourTableRequestT{
 			Name: "publisher", DefaultPriority: 20,
 		})
 		_, err := client.UpdateTable(requestContext(t), update)
@@ -220,7 +220,7 @@ func Test_NeighbourService_SourcePriorities(t *testing.T) {
 		entries := neighbourEntries(address, [6]byte{2, 0, 0, 0, 0, 1}, "eth0")
 		entries[0].State = operatorfb.NeighbourStateNUD_FAILED
 		entries[0].UpdatedAt = 123
-		static := packNeighbourRequest[operatorfb.UpdateNeighboursRequest](&operatorfb.UpdateNeighboursRequestT{
+		static := packRequest[operatorfb.UpdateNeighboursRequest](&operatorfb.UpdateNeighboursRequestT{
 			Entries: entries,
 		})
 		_, err = client.UpdateNeighbours(requestContext(t), static)
@@ -228,7 +228,7 @@ func Test_NeighbourService_SourcePriorities(t *testing.T) {
 
 		list := func(table string) *operatorfb.NeighbourEntryT {
 			t.Helper()
-			request := packNeighbourRequest[operatorfb.ListNeighboursRequest](&operatorfb.ListNeighboursRequestT{
+			request := packRequest[operatorfb.ListNeighboursRequest](&operatorfb.ListNeighboursRequestT{
 				TableName: table,
 			})
 			response, err := client.List(requestContext(t), request)
@@ -259,7 +259,7 @@ func Test_NeighbourService_SourcePriorities(t *testing.T) {
 		require.Equal(t, last, list(""))
 
 		tables, err := client.ListTables(requestContext(t),
-			packNeighbourRequest[operatorfb.ListNeighbourTablesRequest](&operatorfb.ListNeighbourTablesRequestT{}),
+			packRequest[operatorfb.ListNeighbourTablesRequest](&operatorfb.ListNeighbourTablesRequestT{}),
 		)
 		require.NoError(t, err)
 		require.ElementsMatch(t, []*operatorfb.NeighbourTableInfoT{
@@ -276,13 +276,13 @@ func Test_NeighbourService_SourcePriorities(t *testing.T) {
 		_, err = client.SwapNeighbours(requestContext(t), swapRequest("publisher", nil))
 		require.NoError(t, err)
 		require.Equal(t, winner, list(""))
-		remove := packNeighbourRequest[operatorfb.RemoveNeighbourTableRequest](&operatorfb.RemoveNeighbourTableRequestT{
+		remove := packRequest[operatorfb.RemoveNeighbourTableRequest](&operatorfb.RemoveNeighbourTableRequestT{
 			Name: "publisher",
 		})
 		_, err = client.RemoveTable(requestContext(t), remove)
 		require.NoError(t, err)
 		_, err = client.List(requestContext(t),
-			packNeighbourRequest[operatorfb.ListNeighboursRequest](&operatorfb.ListNeighboursRequestT{TableName: "publisher"}),
+			packRequest[operatorfb.ListNeighboursRequest](&operatorfb.ListNeighboursRequestT{TableName: "publisher"}),
 		)
 		require.Equal(t, codes.NotFound, status.Code(err))
 	})

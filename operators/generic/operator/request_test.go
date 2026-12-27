@@ -15,13 +15,12 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	commonoperator "github.com/yanet-platform/yanet2/common/go/operator"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
-	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
 const (
-	insertRouteMethod = operatorpb.RouteService_InsertRoute_FullMethodName
+	weightMethod = l3bpb.L3BService_UpdateRealServerWeight_FullMethodName
 	// unlinkedUpdateMethod is the method of a module that only its
 	// descriptor set describes.
 	unlinkedUpdateMethod = "operators.generic.operator.unlinkedpb.UnlinkedService/UpdateConfig"
@@ -35,7 +34,7 @@ func unlinkedModule() *descriptorpb.FileDescriptorProto {
 		Name:       new("operators/generic/operator/unlinked_test.proto"),
 		Package:    new("operators.generic.operator.unlinkedpb"),
 		Syntax:     new("proto3"),
-		Dependency: []string{"common/commonpb/v1/ipaddr.proto"},
+		Dependency: []string{"common/commonpb/v1/ipaddr.proto", "common/commonpb/v1/ipprefix.proto"},
 		MessageType: []*descriptorpb.DescriptorProto{
 			{
 				Name: new("UpdateConfigRequest"),
@@ -58,6 +57,17 @@ func unlinkedModule() *descriptorpb.FileDescriptorProto {
 						Number: proto.Int32(3),
 						Label:  optional,
 						Type:   descriptorpb.FieldDescriptorProto_TYPE_UINT32.Enum(),
+					},
+					{
+						Name: new("prefix"), Number: proto.Int32(4), Label: optional,
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName: new(".common.commonpb.v1.IPPrefix"),
+					},
+					{
+						Name: new("nexthops"), Number: proto.Int32(5),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName: new(".common.commonpb.v1.IPAddress"),
 					},
 				},
 			},
@@ -113,62 +123,57 @@ func writeModuleConfig(t *testing.T, data string) string {
 // Test_LoadRequest_DecodesSpelledMethodRequest verifies that the file
 // decodes into the request type the spelled method takes.
 func Test_LoadRequest_DecodesSpelledMethodRequest(t *testing.T) {
-	path := writeModuleConfig(t, `
-name: tunnel0
-prefix: 10.0.0.0/8
-`)
-
-	request, err := operator.LoadRequest(insertRouteMethod, path, nil)
+	path := writeModuleConfig(t, "name: frontend\ntargets: [{weight: 12}]\n")
+	request, err := operator.LoadRequest(weightMethod, path, nil)
 	require.NoError(t, err)
-
-	route, ok := request.(*operatorpb.InsertRouteRequest)
+	update, ok := request.(*l3bpb.UpdateRealServerWeightRequest)
 	require.True(t, ok)
-	require.Equal(t, "tunnel0", route.GetName())
-	require.Equal(t, "10.0.0.0/8", route.GetPrefix().AsLogValue())
+	require.Equal(t, "frontend", update.GetName())
+	require.Len(t, update.GetTargets(), 1)
+	require.Equal(t, uint32(12), update.GetTargets()[0].GetWeight())
 }
 
-// Test_LoadRequest_DescriptorSetMatchesLinkedTypes verifies that both
-// decoders preserve CIDR strings and address lists and ignore unknown keys.
+// Test_LoadRequest_DescriptorSetMatchesLinkedTypes verifies that dynamic
+// decoding uses the linked CIDR and address forms for members of a list.
 func Test_LoadRequest_DescriptorSetMatchesLinkedTypes(t *testing.T) {
 	path := writeModuleConfig(t, `
-name: tunnel0
 future: true
 prefix: 10.0.0.0/8
-nexthop_addrs: [192.0.2.1, "2001:db8::1"]
+nexthops: [192.0.2.1, "2001:db8::1"]
 `)
-	module := protodesc.ToFileDescriptorProto((&operatorpb.InsertRouteRequest{}).ProtoReflect().Descriptor().ParentFile())
-	linked, err := operator.LoadRequest(insertRouteMethod, path, nil)
+	request, err := operator.LoadRequest(unlinkedUpdateMethod, path, loadDescriptorSet(t, unlinkedModule()))
 	require.NoError(t, err)
-	described, err := operator.LoadRequest(insertRouteMethod, path, loadDescriptorSet(t, module))
+	message := request.ProtoReflect()
+	fields := message.Descriptor().Fields()
+	prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.0.0.0/8"))
 	require.NoError(t, err)
-
-	require.IsType(t, &dynamicpb.Message{}, described)
-	require.Equal(t, deterministic(t, linked), deterministic(t, described))
+	require.Equal(t, deterministic(t, prefix), deterministic(t, message.Get(fields.ByName("prefix")).Message().Interface()))
+	addresses := message.Get(fields.ByName("nexthops")).List()
+	require.Equal(t, 2, addresses.Len())
+	for idx, address := range []string{"192.0.2.1", "2001:db8::1"} {
+		expected := commonpb.NewIPAddressFromAddr(netip.MustParseAddr(address))
+		require.Equal(t, deterministic(t, expected), deterministic(t, addresses.Get(idx).Message().Interface()))
+	}
 }
 
 // Test_LoadRequest_NestedUnknownKeys verifies that linked and descriptor
 // decoders ignore an unknown key without dropping its neighbouring fields.
 func Test_LoadRequest_NestedUnknownKeys(t *testing.T) {
 	path := writeModuleConfig(t, `
-config:
-  name: local
-  destination_filter_rules:
-    - net4s: [192.0.2.0/24]
-      future: true
-      service: frontend
+name: frontend
+targets:
+  - weight: 12
+    future: true
 `)
-	const method = l3bpb.L3BService_UpdateModuleConfig_FullMethodName
-	module := protodesc.ToFileDescriptorProto((&l3bpb.UpdateModuleConfigRequest{}).ProtoReflect().Descriptor().ParentFile())
-	linked, err := operator.LoadRequest(method, path, nil)
+	module := protodesc.ToFileDescriptorProto((&l3bpb.UpdateRealServerWeightRequest{}).ProtoReflect().Descriptor().ParentFile())
+	linked, err := operator.LoadRequest(weightMethod, path, nil)
 	require.NoError(t, err)
-	described, err := operator.LoadRequest(method, path, loadDescriptorSet(t, module))
+	described, err := operator.LoadRequest(weightMethod, path, loadDescriptorSet(t, module))
 	require.NoError(t, err)
-
-	rules := linked.(*l3bpb.UpdateModuleConfigRequest).GetConfig().GetDestinationFilterRules()
-	require.Len(t, rules, 1)
-	require.Len(t, rules[0].GetNet4S(), 1)
-	require.Equal(t, "192.0.2.0/24", rules[0].GetNet4S()[0].AsLogValue())
-	require.Equal(t, "frontend", rules[0].GetService())
+	require.IsType(t, &dynamicpb.Message{}, described)
+	targets := linked.(*l3bpb.UpdateRealServerWeightRequest).GetTargets()
+	require.Len(t, targets, 1)
+	require.Equal(t, uint32(12), targets[0].GetWeight())
 	require.Equal(t, deterministic(t, linked), deterministic(t, described))
 }
 

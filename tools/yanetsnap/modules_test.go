@@ -1,7 +1,6 @@
 package yanetsnap_test
 
 import (
-	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,7 +9,6 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
-	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -18,12 +16,10 @@ import (
 // every member its read returned and the name of the object, so what the
 // dataplane compiles is what the gateway was captured holding.
 func Test_WriteRequest_CopiesWhatTheReadHolds(t *testing.T) {
-	prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("192.0.2.0/24"))
+	response := &l3bpb.ObjectRef{Incarnation: []byte{1, 2, 3}}
+	request, err := yanetsnap.WriteRequest(response, &l3bpb.ObjectRef{}, "name", "main")
 	require.NoError(t, err)
-	response := &operatorpb.LookupRouteResponse{Prefix: prefix}
-	request, err := yanetsnap.WriteRequest(response, &operatorpb.InsertRouteRequest{}, "name", "main")
-	require.NoError(t, err)
-	expected := &operatorpb.InsertRouteRequest{Name: "main", Prefix: prefix}
+	expected := &l3bpb.ObjectRef{Name: "main", Incarnation: response.Incarnation}
 	require.True(t, proto.Equal(expected, request))
 }
 

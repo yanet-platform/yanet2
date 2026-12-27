@@ -2,10 +2,6 @@ import type { Route } from '@yanet/core/api/routes';
 import { parseCIDRPrefix, parseIPAddress, CIDRParseError, IPParseError } from '@yanet/core/utils';
 import type { RouteSortableColumn, IPFamily } from './types';
 
-/** Reads a route's destination prefix as a CIDR string.
- *
- * Empty when the server sent no prefix — the wire carries the prefix as a
- * bare CIDR string. */
 export const routePrefix = (route: Route): string => route.prefix ?? '';
 
 export interface RouteSubmitParams {

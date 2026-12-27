@@ -15,11 +15,11 @@ import (
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
-	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -305,9 +305,7 @@ func Test_Writer_Read_RecordsAMiss(t *testing.T) {
 			name:  "the message has no document",
 			entry: yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "rib", Name: "main", Path: "configs/rib/main.json"},
 			read: func(context.Context) (proto.Message, error) {
-				return &operatorpb.ShowRoutesResponse{
-					Routes: []*operatorpb.Route{{Prefix: &commonpb.IPPrefix{}}},
-				}, nil
+				return &commonpb.IPPrefix{}, nil
 			},
 			missed: "config rib/main: encode: json:",
 			reason: "missing network prefix",
@@ -395,8 +393,8 @@ func Test_Writer_RefusesTwoObjectsUnderOneFile(t *testing.T) {
 	first := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "rib", Name: "one", Path: "configs/rib/one.json"}
 	second := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "rib", Name: "two", Path: "configs/rib/one.json"}
 
-	require.NoError(t, writer.Capture(first, &operatorpb.ShowRoutesRequest{Name: "one"}))
-	err = writer.Capture(second, &operatorpb.ShowRoutesRequest{Name: "two"})
+	require.NoError(t, writer.Capture(first, &filterpb.Device{Name: "one"}))
+	err = writer.Capture(second, &filterpb.Device{Name: "two"})
 
 	require.ErrorContains(t, err, "configs/rib/one.json is the file of an object captured before")
 	manifest, err := writer.Finish()
@@ -404,7 +402,7 @@ func Test_Writer_RefusesTwoObjectsUnderOneFile(t *testing.T) {
 	require.Equal(t, []yanetsnap.Entry{first}, manifest.Files)
 
 	// The file still holds the first object alone.
-	stored := &operatorpb.ShowRoutesRequest{}
+	stored := &filterpb.Device{}
 	document, err := os.ReadFile(filepath.Join(directory, first.Path))
 	require.NoError(t, err)
 	require.NoError(t, yanetsnap.Decode(document, stored))

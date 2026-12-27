@@ -406,7 +406,7 @@ policies and generic operator method paths. Use the built-in schema or
 supply the matching `route.bfbs`.
 [All four methods](../modules/route/controlplane/routefb/v1/route.fbs)
 use `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
-over HTTP. The route operator's RIB API stays unchanged.
+over HTTP.
 
 Keep the full YAML input for `yanet-cli-route fib update --name <name> <path>`.
 Every update replaces the entire FIB and clears any omitted list.
@@ -442,7 +442,8 @@ server and all its clients together. Replace
 policies. Send [`SetupConfig` and `ListSessions`](../operators/bird-adapter/adapterfb/v1/bird_import.fbs)
 to the adapter's `listen_addr` with `application/grpc+flatbuffers`. Omit the
 obsolete MPLS source addresses. The route operator supplies them. The BIRD
-export protocol and the protobuf `FeedRIB` stream are unchanged.
+export protocol is unchanged. For the `FeedRIB` stream, see
+[Upgrading route RIB clients](#upgrading-route-rib-clients).
 
 Keep the startup YAML and any runtime overrides. Reapply overrides with
 `yanet-bird-adapter client` and check the active sockets and connection with
@@ -461,6 +462,22 @@ empty FlatBuffers tables with `application/grpc+flatbuffers` over gRPC and
 `application/flatbuffers` over HTTP. Both methods still return
 `Unimplemented`. For rollback, restore the previous binaries and policies
 together.
+
+## Upgrading route RIB clients
+
+Upgrade the route operator, gateway, BIRD adapter, CLI and web UI together.
+Replace `operators.route.operatorpb.v1.RouteService` with
+`operators.route.operatorfb.v1.RouteService` in clients and access policies.
+[All nine methods](../operators/route/operatorfb/v1/route.fbs) use
+`application/grpc+flatbuffers` over gRPC. The eight unary methods also
+accept `application/flatbuffers` over HTTP.
+
+Restart each BIRD import to open a new `FeedRIB` stream. Keep updates in
+order. An empty update batch flushes pending routes. A heartbeat only
+refreshes the session. Check imported routes with
+`yanet-cli-operator-route show --name <name>` and VPN route counts with
+`yanet-cli-operator-route mpls count --name <name>`. For rollback, restore
+the previous binaries and access policies together and restart the imports.
 
 ## Rebuilding Go clients
 
@@ -500,6 +517,7 @@ rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operato
 rm -f operators/route/operatorpb/v1/neighbour.pb.go operators/route/operatorpb/v1/neighbour_grpc.pb.go
 rm -f operators/bird-adapter/adapterpb/v1/bird_import.pb.go operators/bird-adapter/adapterpb/v1/bird_import_grpc.pb.go
 rm -f operators/route/operatorpb/v1/operator.pb.go operators/route/operatorpb/v1/operator_grpc.pb.go
+rm -f operators/route/operatorpb/v1/route.pb.go operators/route/operatorpb/v1/route_grpc.pb.go
 make proto-go flatbuffers-go
 ```
 

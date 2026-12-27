@@ -22,7 +22,6 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/rcucache"
@@ -38,8 +37,14 @@ import (
 	op "github.com/yanet-platform/yanet2/operators/route/internal/operator"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
-	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
+
+// routePrefix constructs the IPv4 fixtures used by the operator.
+func routePrefix(prefix netip.Prefix) *commonfb.IPPrefixT {
+	return &commonfb.IPPrefixT{V4: &commonfb.IPv4PrefixT{
+		Addr: commonfb.NewIPv4Address(prefix.Addr().As4()), PrefixLen: uint32(prefix.Bits()),
+	}}
+}
 
 // fakeGateway accepts registrations, holds functions the way the real
 // gateway does, and records every forwarding table pushed to it.
@@ -439,6 +444,10 @@ func Test_Operator_RouteOperatorService(t *testing.T) {
 		synctest.Wait()
 		require.True(t, gateway.registered("operators.route.operatorfb.v1.RouteOperatorService"))
 		require.False(t, gateway.registered("operators.route.operatorpb.v1.RouteOperatorService"))
+		require.True(t, gateway.registered(operatorfb.RouteService_ServiceDesc.ServiceName))
+		require.False(t, gateway.registered("operators.route.operatorpb.v1.RouteService"))
+		err = connection.Invoke(requestContext(t), operatorfb.RouteService_ListConfigs_FullMethodName, &emptypb.Empty{}, &emptypb.Empty{})
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
 	})
 }
 
@@ -513,14 +522,13 @@ func Test_Operator_UnflushedRoute_ReachesGateway(t *testing.T) {
 		})
 		time.Sleep(3 * operator.RebuildWindow)
 
-		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.20.0.0/24"))
-		require.NoError(t, err)
-		_, err = operatorpb.NewRouteServiceClient(connection).InsertRoute(requestContext(t), &operatorpb.InsertRouteRequest{
+		prefix := routePrefix(netip.MustParsePrefix("10.20.0.0/24"))
+		_, err = operatorfb.NewRouteServiceClient(connection).InsertRoute(requestContext(t), packRequest[operatorfb.InsertRouteRequest](&operatorfb.InsertRouteRequestT{
 			Name:         "route0",
 			Prefix:       prefix,
-			NexthopAddrs: []*commonpb.IPAddress{commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1"))},
-			SourceId:     operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC,
-		})
+			NexthopAddrs: []*commonfb.IPAddressT{commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1"))},
+			SourceId:     operatorfb.RouteSourceIDROUTE_SOURCE_ID_STATIC,
+		}))
 		require.NoError(t, err)
 
 		time.Sleep(cfg.Reconcile.Interval.Unwrap())
@@ -601,7 +609,7 @@ func Test_Operator_StaticResolution_ReadinessLifecycle(t *testing.T) {
 
 		neighbours := operatorfb.NewNeighbourServiceClient(conn)
 		entries := neighbourEntries(nexthop.String(), [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}, "eth0")
-		update := packNeighbourRequest[operatorfb.UpdateNeighboursRequest](&operatorfb.UpdateNeighboursRequestT{
+		update := packRequest[operatorfb.UpdateNeighboursRequest](&operatorfb.UpdateNeighboursRequestT{
 			TableName: "static", Entries: entries,
 		})
 		_, err = neighbours.UpdateNeighbours(requestContext(t), update)
@@ -615,14 +623,13 @@ func Test_Operator_StaticResolution_ReadinessLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		waitForState(readinessfb.StateSTATE_READY, expected)
 
-		wirePrefix, err := commonpb.NewIPPrefixFromPrefix(prefix)
-		require.NoError(t, err)
-		routes := operatorpb.NewRouteServiceClient(conn)
-		_, err = routes.DeleteRoute(requestContext(t), &operatorpb.DeleteRouteRequest{
+		wirePrefix := routePrefix(prefix)
+		routes := operatorfb.NewRouteServiceClient(conn)
+		_, err = routes.DeleteRoute(requestContext(t), packRequest[operatorfb.DeleteRouteRequest](&operatorfb.DeleteRouteRequestT{
 			Name: module, Prefix: wirePrefix,
-			NexthopAddrs: []*commonpb.IPAddress{commonpb.NewIPAddressFromAddr(nexthop)},
-			SourceId:     operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC, DoFlush: true,
-		})
+			NexthopAddrs: []*commonfb.IPAddressT{commonfb.NewIPAddressFromAddr(nexthop)},
+			SourceId:     operatorfb.RouteSourceIDROUTE_SOURCE_ID_STATIC, DoFlush: true,
+		}))
 		require.NoError(t, err)
 		waitForState(readinessfb.StateSTATE_DEGRADED, expected)
 		entries[0].LinkAddr = commonfb.NewMACAddressEUI48([6]byte{2, 0, 0, 0, 0, 42})
@@ -630,11 +637,11 @@ func Test_Operator_StaticResolution_ReadinessLifecycle(t *testing.T) {
 		require.NoError(t, err)
 
 		expected[prefix.String()][0].DestinationMAC = [6]byte{2, 0, 0, 0, 0, 42}
-		_, err = routes.InsertRoute(requestContext(t), &operatorpb.InsertRouteRequest{
+		_, err = routes.InsertRoute(requestContext(t), packRequest[operatorfb.InsertRouteRequest](&operatorfb.InsertRouteRequestT{
 			Name: module, Prefix: wirePrefix,
-			NexthopAddrs: []*commonpb.IPAddress{commonpb.NewIPAddressFromAddr(nexthop)},
-			SourceId:     operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC, DoFlush: true,
-		})
+			NexthopAddrs: []*commonfb.IPAddressT{commonfb.NewIPAddressFromAddr(nexthop)},
+			SourceId:     operatorfb.RouteSourceIDROUTE_SOURCE_ID_STATIC, DoFlush: true,
+		}))
 		require.NoError(t, err)
 		waitForState(readinessfb.StateSTATE_READY, expected)
 	})
@@ -743,17 +750,16 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 		}
 
 		secondRequest := secondGateway.lastFIBRequest()
-		routes := operatorpb.NewRouteServiceClient(connection)
-		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.10.0.0/24"))
-		require.NoError(t, err)
-		_, err = routes.DeleteRoute(requestContext(t), &operatorpb.DeleteRouteRequest{
+		routes := operatorfb.NewRouteServiceClient(connection)
+		prefix := routePrefix(netip.MustParsePrefix("10.10.0.0/24"))
+		_, err := routes.DeleteRoute(requestContext(t), packRequest[operatorfb.DeleteRouteRequest](&operatorfb.DeleteRouteRequestT{
 			Name: "route0", Prefix: prefix,
-			NexthopAddrs: []*commonpb.IPAddress{
-				commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-				commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+			NexthopAddrs: []*commonfb.IPAddressT{
+				commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+				commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
 			},
-			SourceId: operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC, DoFlush: true,
-		})
+			SourceId: operatorfb.RouteSourceIDROUTE_SOURCE_ID_STATIC, DoFlush: true,
+		}))
 		require.NoError(t, err)
 		settle()
 		ctx := requestContext(t)
@@ -839,7 +845,7 @@ func Test_Operator_ExternalNeighbours_LargeSnapshot(t *testing.T) {
 		_, err := client.SwapNeighbours(requestContext(t), snapshot)
 		require.NoError(t, err)
 
-		request := packNeighbourRequest[operatorfb.ListNeighboursRequest](&operatorfb.ListNeighboursRequestT{
+		request := packRequest[operatorfb.ListNeighboursRequest](&operatorfb.ListNeighboursRequestT{
 			TableName: "publisher",
 		})
 		response, err := client.List(requestContext(t), request, grpc.MaxCallRecvMsgSize(256*1024*1024))
@@ -920,7 +926,7 @@ func startNeighbourPublisher(t *testing.T) *neighbourPublisher {
 	previous := publisher.ReadScope(t)
 	require.Equal(t, readinessfb.StateSTATE_READY, previous.State)
 	time.Sleep(time.Second)
-	create := packNeighbourRequest[operatorfb.CreateNeighbourTableRequest](&operatorfb.CreateNeighbourTableRequestT{Name: "publisher"})
+	create := packRequest[operatorfb.CreateNeighbourTableRequest](&operatorfb.CreateNeighbourTableRequestT{Name: "publisher"})
 	_, err := publisher.Neighbours.CreateTable(requestContext(t), create)
 	require.NoError(t, err)
 	require.Equal(t, previous, publisher.ReadScope(t), "table metadata is not an observation")
@@ -981,28 +987,27 @@ func Test_Operator_MPLS_LoopApartFromL3(t *testing.T) {
 		require.NotEmpty(t, fibWrites, "the static FIB must be published first")
 		require.Empty(t, gateway.receivedMPLSTables(), "no MPLS table before a VPN route")
 
-		feed, err := operatorpb.NewRouteServiceClient(connection).FeedRIB(t.Context())
+		feed, err := operatorfb.NewRouteServiceClient(connection).FeedRIB(t.Context())
 		require.NoError(t, err)
-		route := func(prefix string, distinguisher uint64, labels ...uint32) *operatorpb.FeedRIBRequest {
-			network, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix(prefix))
-			require.NoError(t, err)
-			return &operatorpb.FeedRIBRequest{
+		route := func(prefix string, distinguisher uint64, labels ...uint32) *xgrpc.FlatBuffer[operatorfb.FeedRIBRequest] {
+			network := routePrefix(netip.MustParsePrefix(prefix))
+			return packRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{
 				Name: "route0",
-				Updates: []*operatorpb.FeedRIBRequest_Update{{
-					Route: &operatorpb.Route{
+				Updates: []*operatorfb.UpdateT{{
+					Route: &operatorfb.RouteT{
 						Prefix:             network,
-						NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-						Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+						NextHop:            commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+						Peer:               commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 						RouteDistinguisher: distinguisher,
-						Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+						Source:             operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 						MplsLabelStack:     labels,
 					},
 				}},
-			}
+			})
 		}
 
 		require.NoError(t, feed.Send(route("10.0.0.0/24", 1, 100)))
-		require.NoError(t, feed.Send(&operatorpb.FeedRIBRequest{Name: "route0"}))
+		require.NoError(t, feed.Send(packRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{Name: "route0"})))
 		settle()
 		tables := gateway.receivedMPLSTables()
 		require.Len(t, tables, 1)
@@ -1012,7 +1017,7 @@ func Test_Operator_MPLS_LoopApartFromL3(t *testing.T) {
 		require.Len(t, writes, len(fibWrites), "a VPN flush must not republish the FIB")
 
 		require.NoError(t, feed.Send(route("10.20.0.0/24", 0)))
-		require.NoError(t, feed.Send(&operatorpb.FeedRIBRequest{Name: "route0"}))
+		require.NoError(t, feed.Send(packRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{Name: "route0"})))
 		settle()
 		writes, _ = gateway.receivedWrites()
 		require.Greater(t, len(writes), len(fibWrites), "an L3 flush must republish the FIB")
@@ -1043,26 +1048,25 @@ func Test_Operator_MPLS_SnapshotAfterSlowPush(t *testing.T) {
 		cfg.Register.Interval = xcfg.MustNonZero(time.Hour)
 		cfg.MPLS = testMPLSSources
 		connection := runMemoryOperator(t, network, cfg)
-		feed, err := operatorpb.NewRouteServiceClient(connection).FeedRIB(t.Context())
+		feed, err := operatorfb.NewRouteServiceClient(connection).FeedRIB(t.Context())
 		require.NoError(t, err)
 		hold := slow.holdMPLSWrites()
 		for _, prefix := range []string{"10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"} {
-			network, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix(prefix))
-			require.NoError(t, err)
-			require.NoError(t, feed.Send(&operatorpb.FeedRIBRequest{
+			network := routePrefix(netip.MustParsePrefix(prefix))
+			require.NoError(t, feed.Send(packRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{
 				Name: "route0",
-				Updates: []*operatorpb.FeedRIBRequest_Update{{
-					Route: &operatorpb.Route{
+				Updates: []*operatorfb.UpdateT{{
+					Route: &operatorfb.RouteT{
 						Prefix:             network,
-						NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-						Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+						NextHop:            commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+						Peer:               commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 						RouteDistinguisher: 1,
-						Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+						Source:             operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 						MplsLabelStack:     []uint32{100},
 					},
 				}},
-			}))
-			require.NoError(t, feed.Send(&operatorpb.FeedRIBRequest{Name: "route0"}))
+			})))
+			require.NoError(t, feed.Send(packRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{Name: "route0"})))
 			settle()
 		}
 		require.Len(t, fast.receivedMPLSTables(), 1)
@@ -1114,23 +1118,22 @@ func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {
 		settle()
 		require.Empty(t, gateway.receivedMPLSTables(), "no MPLS table before a VPN route")
 
-		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.0.0.0/24"))
-		require.NoError(t, err)
-		vpnRoute := func(isDelete bool) *operatorpb.FeedRIBRequest {
-			return &operatorpb.FeedRIBRequest{
+		prefix := routePrefix(netip.MustParsePrefix("10.0.0.0/24"))
+		vpnRoute := func(isDelete bool) *xgrpc.FlatBuffer[operatorfb.FeedRIBRequest] {
+			return packRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{
 				Name: "route0",
-				Updates: []*operatorpb.FeedRIBRequest_Update{{
+				Updates: []*operatorfb.UpdateT{{
 					IsDelete: isDelete,
-					Route: &operatorpb.Route{
+					Route: &operatorfb.RouteT{
 						Prefix:             prefix,
-						NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-						Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+						NextHop:            commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+						Peer:               commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 						RouteDistinguisher: 1,
-						Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+						Source:             operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 						MplsLabelStack:     []uint32{100},
 					},
 				}},
-			}
+			})
 		}
 		mplsState := func() readinessfb.State {
 			response, err := operatorfb.NewReadinessServiceClient(connection).Ready(requestContext(t), readinessfb.NewRequest("mpls:gw0"))
@@ -1139,10 +1142,10 @@ func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {
 			return response.UnPack().Scopes[0].State
 		}
 
-		feed, err := operatorpb.NewRouteServiceClient(connection).FeedRIB(t.Context())
+		feed, err := operatorfb.NewRouteServiceClient(connection).FeedRIB(t.Context())
 		require.NoError(t, err)
 		require.NoError(t, feed.Send(vpnRoute(false)))
-		require.NoError(t, feed.Send(&operatorpb.FeedRIBRequest{Name: "route0"}))
+		require.NoError(t, feed.Send(packRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{Name: "route0"})))
 		settle()
 		tables := gateway.receivedMPLSTables()
 		require.Len(t, tables, 1)
@@ -1150,7 +1153,7 @@ func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {
 		require.Equal(t, readinessfb.StateSTATE_READY, mplsState())
 
 		require.NoError(t, feed.Send(vpnRoute(true)))
-		require.NoError(t, feed.Send(&operatorpb.FeedRIBRequest{Name: "route0"}))
+		require.NoError(t, feed.Send(packRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{Name: "route0"})))
 		settle()
 		require.Len(t, gateway.receivedMPLSTables(), 1, "an empty MPLS table must not be published")
 		require.NotEqual(t, readinessfb.StateSTATE_READY, mplsState())
@@ -1185,35 +1188,36 @@ func Test_Operator_MPLS_DisabledWithoutSources(t *testing.T) {
 		fibWrites, _ := gateway.receivedWrites()
 		require.NotEmpty(t, fibWrites, "the static FIB must be published first")
 
-		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("10.0.0.0/24"))
-		require.NoError(t, err)
-		routes := operatorpb.NewRouteServiceClient(connection)
+		prefix := routePrefix(netip.MustParsePrefix("10.0.0.0/24"))
+		routes := operatorfb.NewRouteServiceClient(connection)
 		feed, err := routes.FeedRIB(t.Context())
 		require.NoError(t, err)
-		require.NoError(t, feed.Send(&operatorpb.FeedRIBRequest{
+		require.NoError(t, feed.Send(packRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{
 			Name: "route0",
-			Updates: []*operatorpb.FeedRIBRequest_Update{{
-				Route: &operatorpb.Route{
+			Updates: []*operatorfb.UpdateT{{
+				Route: &operatorfb.RouteT{
 					Prefix:             prefix,
-					NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-					Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+					NextHop:            commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+					Peer:               commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 					RouteDistinguisher: 1,
-					Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+					Source:             operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 					MplsLabelStack:     []uint32{100},
 				},
 			}},
-		}))
-		require.NoError(t, feed.Send(&operatorpb.FeedRIBRequest{Name: "route0"}))
+		})))
+		require.NoError(t, feed.Send(packRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{Name: "route0"})))
 		settle()
 
 		require.Empty(t, gateway.receivedMPLSTables())
 		writes, _ := gateway.receivedWrites()
 		require.Len(t, writes, len(fibWrites), "a VPN flush must not republish the FIB")
 
-		shown, err := routes.ShowRoutes(requestContext(t), &operatorpb.ShowRoutesRequest{Name: "route0"})
+		shown, err := routes.ShowRoutes(requestContext(t), packRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 		require.NoError(t, err)
-		for _, route := range shown.GetRoutes() {
-			shownPrefix, err := route.GetPrefix().ToPrefix()
+		var route operatorfb.Route
+		for idx := range shown.RoutesLength() {
+			shown.Routes(&route, idx)
+			shownPrefix, err := route.Prefix(nil).ToPrefix()
 			require.NoError(t, err)
 			require.NotEqual(t, netip.MustParsePrefix("10.0.0.0/24"), shownPrefix, "the VPN route must stay out of the L3 RIB")
 		}

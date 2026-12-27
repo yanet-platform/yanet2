@@ -1,0 +1,155 @@
+include "common/commonfb/v1/ipaddr.fbs";
+include "common/commonfb/v1/ipprefix.fbs";
+
+namespace operators.route.operatorfb.v1;
+
+attribute "yaml_address_string";
+attribute "yaml_network_string";
+
+rpc_service RouteService {
+  ShowRoutes(ShowRoutesRequest):ShowRoutesResponse;
+  LookupRoute(LookupRouteRequest):LookupRouteResponse;
+  InsertRoute(InsertRouteRequest):InsertRouteResponse;
+  DeleteRoute(DeleteRouteRequest):DeleteRouteResponse;
+  /// Rebuild the FIB from the current RIB.
+  FlushRoutes(FlushRoutesRequest):FlushRoutesResponse;
+  /// The first message selects the RIB and supersedes its previous stream.
+  /// Updates preserve order within each RIB. A nonzero route distinguisher
+  /// selects the MPLS RIB of the same name.
+  FeedRIB(FeedRIBRequest):UpdateSummary (streaming: "client");
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  CountMPLSRoutes(CountMPLSRoutesRequest):CountMPLSRoutesResponse;
+  LookupMPLSRoute(LookupMPLSRouteRequest):LookupMPLSRouteResponse;
+}
+
+enum RouteSourceID:int {
+  ROUTE_SOURCE_ID_UNKNOWN = 0,
+  ROUTE_SOURCE_ID_STATIC = 1,
+  ROUTE_SOURCE_ID_BIRD = 2
+}
+
+table ShowRoutesRequest {
+  name:string;
+  ipv4_only:bool;
+  ipv6_only:bool;
+}
+
+table ShowRoutesResponse { routes:[Route]; }
+
+table LookupRouteRequest {
+  name:string;
+  ip_addr:common.commonfb.v1.IPAddress (yaml_address_string);
+}
+
+/// Longest matching prefix with the best path first.
+table LookupRouteResponse {
+  prefix:common.commonfb.v1.IPPrefix (yaml_network_string);
+  routes:[Route];
+}
+
+/// Host bits below the prefix length are masked off.
+table InsertRouteRequest {
+  name:string;
+  prefix:common.commonfb.v1.IPPrefix (yaml_network_string);
+  nexthop_addrs:[common.commonfb.v1.IPAddress] (yaml_address_string);
+  do_flush:bool;
+  source_id:RouteSourceID;
+}
+
+table InsertRouteResponse {}
+
+/// Host bits below the prefix length are masked off.
+table DeleteRouteRequest {
+  name:string;
+  prefix:common.commonfb.v1.IPPrefix (yaml_network_string);
+  nexthop_addrs:[common.commonfb.v1.IPAddress] (yaml_address_string);
+  do_flush:bool;
+  source_id:RouteSourceID;
+}
+
+table DeleteRouteResponse {}
+
+table FlushRoutesRequest { name:string; }
+
+table FlushRoutesResponse {}
+
+table CountMPLSRoutesRequest {
+  name:string;
+  ipv4_only:bool;
+  ipv6_only:bool;
+}
+
+table CountMPLSRoutesResponse {
+  prefixes:ulong;
+  /// Number of tunnels selected for publication.
+  published:ulong;
+  sources:[MPLSSourceCount];
+}
+
+struct MPLSSourceCount {
+  source:RouteSourceID;
+  routes:ulong;
+}
+
+table LookupMPLSRouteRequest {
+  name:string;
+  ip_addr:common.commonfb.v1.IPAddress (yaml_address_string);
+}
+
+/// Longest matching prefix with the selected paths first.
+table LookupMPLSRouteResponse {
+  prefix:common.commonfb.v1.IPPrefix (yaml_network_string);
+  routes:[MPLSRoute];
+}
+
+table MPLSRoute {
+  route:Route;
+  /// ECMP weight selected by the configured weight community.
+  weight:ulong;
+}
+
+table FeedRIBRequest {
+  name:string;
+  /// An empty batch flushes pending updates unless this is a heartbeat.
+  updates:[Update];
+  /// A heartbeat checks session liveness and ignores any updates.
+  heartbeat:bool;
+}
+
+table Update {
+  route:Route;
+  is_delete:bool;
+}
+
+table UpdateSummary {}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table Route {
+  prefix:common.commonfb.v1.IPPrefix (yaml_network_string);
+  next_hop:common.commonfb.v1.IPAddress (yaml_address_string);
+  peer:common.commonfb.v1.IPAddress (yaml_address_string);
+  route_distinguisher:ulong;
+  peer_as:uint;
+  origin_as:uint;
+  med:uint;
+  pref:uint;
+  as_path_len:uint;
+  source:RouteSourceID;
+  large_communities:[LargeCommunity];
+  /// Every equal-cost member of its source's best group is selected.
+  is_best:bool;
+  global_id:uint;
+  ifindex:uint;
+  /// Outermost label first. Together with the next hop it identifies
+  /// the tunnel for a VPN route.
+  mpls_label_stack:[uint];
+}
+
+struct LargeCommunity {
+  global_administrator:uint;
+  local_data_part1:uint;
+  local_data_part2:uint;
+}

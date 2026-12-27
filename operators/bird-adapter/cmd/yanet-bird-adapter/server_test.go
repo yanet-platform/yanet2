@@ -19,9 +19,10 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	birdadapter "github.com/yanet-platform/yanet2/operators/bird-adapter"
 	adapterfb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterfb/v1"
-	routepb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
+	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
 )
 
 // Test_ShippedDefaultConfig_MatchesServerConfig guards against drift between
@@ -164,10 +165,10 @@ func Test_BIRDConfig_Validate(t *testing.T) {
 
 // idleRouteOperator keeps each import's stream open until replacement.
 type idleRouteOperator struct {
-	routepb.UnimplementedRouteServiceServer
+	operatorfb.UnimplementedRouteServiceServer
 }
 
-func (m *idleRouteOperator) FeedRIB(stream grpc.ClientStreamingServer[routepb.FeedRIBRequest, routepb.UpdateSummary]) error {
+func (m *idleRouteOperator) FeedRIB(stream grpc.ClientStreamingServer[operatorfb.FeedRIBRequest, xgrpc.FlatBuffer[operatorfb.UpdateSummary]]) error {
 	<-stream.Context().Done()
 	return stream.Context().Err()
 }
@@ -186,7 +187,7 @@ func Test_NewGRPCServer_ReplaceStartupImport(t *testing.T) {
 		}),
 	)
 	server := newGRPCServer(service)
-	routepb.RegisterRouteServiceServer(server, &idleRouteOperator{})
+	operatorfb.RegisterRouteServiceServer(server, &idleRouteOperator{})
 	var group errgroup.Group
 	group.Go(func() error { return server.Serve(listener) })
 	t.Cleanup(func() {

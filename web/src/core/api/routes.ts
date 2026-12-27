@@ -1,19 +1,24 @@
 import { Builder, Encoding, type Offset } from 'flatbuffers';
 import { IPRange, MACAddress } from '@yanet/flatbuffers/common/commonfb/v1';
 import * as fb from '@yanet/flatbuffers/modules/route/controlplane/routefb/v1';
+import * as rib from '@yanet/flatbuffers/operators/route/operatorfb/v1';
+import { RouteService as RIBService } from '@yanet/flatbuffers/rib';
 import { RouteService } from '@yanet/flatbuffers/route';
-import { ipAddressToString, macAddressToString, parseMACAddress, writeIPAddress } from './address';
+import {
+    ipAddressToString, ipPrefixToString, macAddressToString, parseMACAddress, writeIPAddress, writeIPPrefix,
+} from './address';
 import { call, decodeString } from './fb';
-import { createService, type CallOptions } from './client';
+import type { CallOptions } from './client';
 import type { IPRangeWire } from '../utils/netip';
 
 // Route types
 
-export enum RouteSourceID {
-    UNKNOWN = 0,
-    STATIC = 1,
-    BIRD = 2,
-}
+export const RouteSourceID = {
+    UNKNOWN: rib.RouteSourceID.ROUTE_SOURCE_ID_UNKNOWN,
+    STATIC: rib.RouteSourceID.ROUTE_SOURCE_ID_STATIC,
+    BIRD: rib.RouteSourceID.ROUTE_SOURCE_ID_BIRD,
+} as const;
+export type RouteSourceID = rib.RouteSourceID;
 
 export interface LargeCommunity {
     global_administrator?: number;
@@ -22,20 +27,21 @@ export interface LargeCommunity {
 }
 
 export interface Route {
-    // commonpb.IPPrefix, serialized by the gateway as a bare CIDR string.
     prefix?: string;
-    // commonpb.IPAddress, serialized by the gateway as a bare IP string.
     next_hop?: string;
     peer?: string;
-    route_distinguisher?: string | number; // uint64
+    route_distinguisher?: bigint;
     peer_as?: number;
     origin_as?: number;
     med?: number;
     pref?: number;
     as_path_len?: number;
-    source?: number; // RouteSourceID enum
+    source?: RouteSourceID;
     large_communities?: LargeCommunity[];
     is_best?: boolean;
+    global_id?: number;
+    ifindex?: number;
+    mpls_label_stack?: number[];
 }
 
 import type { ListConfigsResponse } from './shared';
@@ -53,7 +59,6 @@ export interface ShowRoutesResponse {
 
 export interface InsertRouteRequest {
     name?: string;
-    // commonpb.IPPrefix, serialized by the gateway as a bare CIDR string.
     prefix?: string;
     nexthop_addrs?: string[];
     do_flush?: boolean;
@@ -65,7 +70,6 @@ export interface InsertRouteResponse {
 
 export interface DeleteRouteRequest {
     name?: string;
-    // commonpb.IPPrefix, serialized by the gateway as a bare CIDR string.
     prefix?: string;
     nexthop_addrs?: string[];
     do_flush?: boolean;
@@ -176,7 +180,38 @@ const writeHost = (builder: Builder, host: FIBHost): Offset => {
     return fb.FIBHost.endFIBHost(builder);
 };
 
-const operatorRouteService = createService('operators.route.operatorpb.v1.RouteService');
+const readRoutes = (response: rib.ShowRoutesResponse | rib.LookupRouteResponse): Route[] =>
+    Array.from({ length: response.routesLength() }, (_, idx) => {
+        const entry = response.routes(idx)!;
+        const prefix = entry.prefix();
+        const hop = entry.nextHop();
+        const peer = entry.peer();
+        const labels = entry.mplsLabelStackArray();
+        return {
+            prefix: prefix ? ipPrefixToString(prefix) : undefined,
+            next_hop: hop ? ipAddressToString(hop) : undefined,
+            peer: peer ? ipAddressToString(peer) : undefined,
+            route_distinguisher: entry.routeDistinguisher(),
+            peer_as: entry.peerAs(),
+            origin_as: entry.originAs(),
+            med: entry.med(),
+            pref: entry.pref(),
+            as_path_len: entry.asPathLen(),
+            source: entry.source(),
+            large_communities: Array.from({ length: entry.largeCommunitiesLength() }, (_, member) => {
+                const community = entry.largeCommunities(member)!;
+                return {
+                    global_administrator: community.globalAdministrator(),
+                    local_data_part1: community.localDataPart1(),
+                    local_data_part2: community.localDataPart2(),
+                };
+            }),
+            is_best: entry.isBest(),
+            global_id: entry.globalId(),
+            ifindex: entry.ifindex(),
+            mpls_label_stack: labels ? Array.from(labels) : undefined,
+        };
+    });
 
 export interface LookupRouteRequest {
     name?: string;
@@ -184,7 +219,6 @@ export interface LookupRouteRequest {
 }
 
 export interface LookupRouteResponse {
-    // commonpb.IPPrefix, serialized by the gateway as a bare CIDR string.
     prefix?: string;
     routes?: Route[];
 }
@@ -198,20 +232,64 @@ export const route = {
             decodeString(response.configs(idx, Encoding.UTF8_BYTES)));
         return { configs };
     },
-    showRoutes: (request: ShowRoutesRequest, options?: CallOptions): Promise<ShowRoutesResponse> => {
-        return operatorRouteService.callWithBody<ShowRoutesResponse>('ShowRoutes', request, options);
+    showRoutes: async (request: ShowRoutesRequest, options?: CallOptions): Promise<ShowRoutesResponse> => {
+        const builder = new Builder();
+        const name = builder.createString(request.name ?? '');
+        builder.finish(rib.ShowRoutesRequest.createShowRoutesRequest(builder, name,
+            request.ipv4_only ?? false, request.ipv6_only ?? false));
+        const response = await call(RIBService.ShowRoutes, builder.asUint8Array(), options);
+        return { routes: readRoutes(response) };
     },
-    insertRoute: (request: InsertRouteRequest, options?: CallOptions): Promise<InsertRouteResponse> => {
-        return operatorRouteService.callWithBody<InsertRouteResponse>('InsertRoute', request, options);
+    insertRoute: async (request: InsertRouteRequest, options?: CallOptions): Promise<InsertRouteResponse> => {
+        const builder = new Builder();
+        const name = builder.createString(request.name ?? '');
+        const prefix = writeIPPrefix(builder, request.prefix ?? '');
+        const hops = rib.InsertRouteRequest.createNexthopAddrsVector(builder,
+            (request.nexthop_addrs ?? []).map(hop => writeIPAddress(builder, hop)));
+        rib.InsertRouteRequest.startInsertRouteRequest(builder);
+        rib.InsertRouteRequest.addName(builder, name);
+        rib.InsertRouteRequest.addPrefix(builder, prefix);
+        rib.InsertRouteRequest.addNexthopAddrs(builder, hops);
+        rib.InsertRouteRequest.addDoFlush(builder, request.do_flush ?? false);
+        rib.InsertRouteRequest.addSourceId(builder, request.source_id ?? RouteSourceID.UNKNOWN);
+        builder.finish(rib.InsertRouteRequest.endInsertRouteRequest(builder));
+        await call(RIBService.InsertRoute, builder.asUint8Array(), options);
+        return {};
     },
-    deleteRoute: (request: DeleteRouteRequest, options?: CallOptions): Promise<DeleteRouteResponse> => {
-        return operatorRouteService.callWithBody<DeleteRouteResponse>('DeleteRoute', request, options);
+    deleteRoute: async (request: DeleteRouteRequest, options?: CallOptions): Promise<DeleteRouteResponse> => {
+        const builder = new Builder();
+        const name = builder.createString(request.name ?? '');
+        const prefix = writeIPPrefix(builder, request.prefix ?? '');
+        const hops = rib.DeleteRouteRequest.createNexthopAddrsVector(builder,
+            (request.nexthop_addrs ?? []).map(hop => writeIPAddress(builder, hop)));
+        rib.DeleteRouteRequest.startDeleteRouteRequest(builder);
+        rib.DeleteRouteRequest.addName(builder, name);
+        rib.DeleteRouteRequest.addPrefix(builder, prefix);
+        rib.DeleteRouteRequest.addNexthopAddrs(builder, hops);
+        rib.DeleteRouteRequest.addDoFlush(builder, request.do_flush ?? false);
+        rib.DeleteRouteRequest.addSourceId(builder, request.source_id ?? RouteSourceID.UNKNOWN);
+        builder.finish(rib.DeleteRouteRequest.endDeleteRouteRequest(builder));
+        await call(RIBService.DeleteRoute, builder.asUint8Array(), options);
+        return {};
     },
-    flushRoutes: (request: FlushRoutesRequest, options?: CallOptions): Promise<FlushRoutesResponse> => {
-        return operatorRouteService.callWithBody<FlushRoutesResponse>('FlushRoutes', request, options);
+    flushRoutes: async (request: FlushRoutesRequest, options?: CallOptions): Promise<FlushRoutesResponse> => {
+        const builder = new Builder();
+        const name = builder.createString(request.name ?? '');
+        builder.finish(rib.FlushRoutesRequest.createFlushRoutesRequest(builder, name));
+        await call(RIBService.FlushRoutes, builder.asUint8Array(), options);
+        return {};
     },
-    lookupRoute: (request: LookupRouteRequest, options?: CallOptions): Promise<LookupRouteResponse> => {
-        return operatorRouteService.callWithBody<LookupRouteResponse>('LookupRoute', request, options);
+    lookupRoute: async (request: LookupRouteRequest, options?: CallOptions): Promise<LookupRouteResponse> => {
+        const builder = new Builder();
+        const name = builder.createString(request.name ?? '');
+        const address = writeIPAddress(builder, request.ip_addr ?? '');
+        rib.LookupRouteRequest.startLookupRouteRequest(builder);
+        rib.LookupRouteRequest.addName(builder, name);
+        rib.LookupRouteRequest.addIpAddr(builder, address);
+        builder.finish(rib.LookupRouteRequest.endLookupRouteRequest(builder));
+        const response = await call(RIBService.LookupRoute, builder.asUint8Array(), options);
+        const prefix = response.prefix();
+        return { prefix: prefix ? ipPrefixToString(prefix) : undefined, routes: readRoutes(response) };
     },
     showFIB: async (request: ShowFIBRequest, options?: CallOptions): Promise<ShowFIBResponse> => {
         const builder = new Builder();
@@ -241,8 +319,13 @@ export const route = {
 };
 
 export const routeOperator = {
-    listConfigs: (options?: CallOptions): Promise<ListConfigsResponse> => {
-        return operatorRouteService.call<ListConfigsResponse>('ListConfigs', options);
+    listConfigs: async (options?: CallOptions): Promise<ListConfigsResponse> => {
+        const builder = new Builder();
+        builder.finish(rib.ListConfigsRequest.createListConfigsRequest(builder));
+        const response = await call(RIBService.ListConfigs, builder.asUint8Array(), options);
+        const configs = Array.from({ length: response.configsLength() }, (_, idx) =>
+            decodeString(response.configs(idx, Encoding.UTF8_BYTES)));
+        return { configs };
     },
 };
 

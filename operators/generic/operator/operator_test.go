@@ -37,6 +37,7 @@ import (
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
@@ -44,7 +45,6 @@ import (
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
-	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
 // decodeConfig uses IPv4 loopback by default so the server needs no IPv6.
@@ -56,10 +56,10 @@ func decodeConfig(t *testing.T, raw string) *operator.Config {
 	return cfg
 }
 
-// routeInstance spells a one-gateway route instance pushing one module
+// weightInstance spells a one-gateway L3B instance pushing one module
 // config, with a one-chain function referencing it.
-func routeInstance(path string) string {
-	return moduleInstance("route", insertRouteMethod, path)
+func weightInstance(path string) string {
+	return moduleInstance("l3b", weightMethod, path)
 }
 
 // moduleInstance binds a single module to a one-chain function.
@@ -88,8 +88,8 @@ functions:
 // Test_NewOperator_BindsNameFromEntry verifies that a payload file without
 // a name constructs, the entry's name bound into the request.
 func Test_NewOperator_BindsNameFromEntry(t *testing.T) {
-	path := writeModuleConfig(t, "prefix: 2001:db8::/32\n")
-	cfg := decodeConfig(t, routeInstance(path))
+	path := writeModuleConfig(t, "targets: [{weight: 1}]\n")
+	cfg := decodeConfig(t, weightInstance(path))
 
 	runnable, err := operator.NewOperator(cfg)
 	require.NoError(t, err)
@@ -99,12 +99,12 @@ func Test_NewOperator_BindsNameFromEntry(t *testing.T) {
 // Test_NewOperator_RejectsMismatchedFileName verifies that a file naming
 // another config than its entry is refused, not rebound.
 func Test_NewOperator_RejectsMismatchedFileName(t *testing.T) {
-	path := writeModuleConfig(t, "name: route1\nprefix: 2001:db8::/32\n")
-	cfg := decodeConfig(t, routeInstance(path))
+	path := writeModuleConfig(t, "name: l3b1\ntargets: [{weight: 1}]\n")
+	cfg := decodeConfig(t, weightInstance(path))
 
 	_, err := operator.NewOperator(cfg)
 
-	require.ErrorContains(t, err, `names config "route1", but the entry is named "route0"`)
+	require.ErrorContains(t, err, `names config "l3b1", but the entry is named "l3b0"`)
 }
 
 // Test_NewOperator_ReadsModuleNameField verifies that a request naming
@@ -195,13 +195,13 @@ func Test_NewOperator_ConstructsForUnlinkedModule(t *testing.T) {
 // without the entry's service is refused with the service named, although
 // this binary links it.
 func Test_NewOperator_RejectsSetWithoutMethod(t *testing.T) {
-	cfg := decodeConfig(t, routeInstance(writeModuleConfig(t, "prefix: 2001:db8::/32\n")))
+	cfg := decodeConfig(t, weightInstance(writeModuleConfig(t, "targets: [{weight: 1}]\n")))
 	cfg.Configs[0].Descriptors = writeDescriptorSet(t, unlinkedModule())
 
 	_, err := operator.NewOperator(cfg)
 
 	require.ErrorContains(t, err,
-		`configs[0]: service "operators.route.operatorpb.v1.RouteService" is not in the descriptor set`)
+		`configs[0]: service "modules.l3b.controlplane.l3bpb.v2.L3bService" is not in the descriptor set`)
 }
 
 // Test_NewOperator_RejectsUnreadableDescriptorSet verifies that a missing
@@ -221,7 +221,6 @@ func Test_NewOperator_RejectsUnreadableDescriptorSet(t *testing.T) {
 type pollingGateway struct {
 	ynfb.UnimplementedGatewayServer
 	ynfb.UnimplementedFunctionServiceServer
-	operatorpb.UnimplementedRouteServiceServer
 
 	forward      forwardServer
 	nat64        nat64Server
@@ -241,10 +240,6 @@ type pollingGateway struct {
 
 func (m *pollingGateway) Register(ctx context.Context, req *ynfb.RegisterRequest) (*xgrpc.FlatBuffer[ynfb.RegisterResponse], error) {
 	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
-}
-
-func (m *pollingGateway) InsertRoute(ctx context.Context, req *operatorpb.InsertRouteRequest) (*operatorpb.InsertRouteResponse, error) {
-	return &operatorpb.InsertRouteResponse{}, m.Record(req)
 }
 
 func (m *pollingGateway) Get(ctx context.Context, req *ynfb.GetFunctionRequest) (*xgrpc.FlatBuffer[ynfb.GetFunctionResponse], error) {
@@ -512,7 +507,6 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	}))
 	ynfb.RegisterGatewayServer(server, gateway)
 	ynfb.RegisterFunctionServiceServer(server, gateway)
-	operatorpb.RegisterRouteServiceServer(server, gateway)
 	decapfb.RegisterDecapServiceServer(server, decapServer{Gateway: gateway})
 	dscpfb.RegisterDscpServiceServer(server, dscpServer{Gateway: gateway})
 	forwardfb.RegisterForwardServiceServer(server, &gateway.forward)
@@ -579,9 +573,9 @@ func Test_NewOperator_PollsAtomicReplacement(t *testing.T) {
 			name = "module loaded from descriptors"
 		}
 		t.Run(name, func(t *testing.T) {
-			path := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
-			cfg := decodeConfig(t, routeInstance(path))
-			replacement := "prefix: 2001:db8:2::/48\n"
+			path := writeModuleConfig(t, "targets: [{weight: 1}]\n")
+			cfg := decodeConfig(t, weightInstance(path))
+			replacement := "targets: [{weight: 2}]\n"
 			var files *protoregistry.Files
 			if described {
 				require.NoError(t, os.WriteFile(path, []byte("hop_limit: 64\n"), 0o644))
@@ -615,17 +609,17 @@ func Test_NewOperator_PollsAtomicReplacement(t *testing.T) {
 // Test_NewOperator_PollingSkipsEquivalentFiles verifies that unchanged bytes
 // and formatting-only changes do not trigger extra gateway applies.
 func Test_NewOperator_PollingSkipsEquivalentFiles(t *testing.T) {
-	path := writeModuleConfig(t, "prefix: 2001:db8::/32\n")
+	path := writeModuleConfig(t, "targets: [{weight: 1}]\n")
 	gateway, endpoint := startPollingGateway(t, nil)
-	cfg := pollConfig(decodeConfig(t, routeInstance(path)), endpoint)
+	cfg := pollConfig(decodeConfig(t, weightInstance(path)), endpoint)
 	runnable, err := operator.NewOperator(cfg)
 	require.NoError(t, err)
 	runPollingOperator(t, runnable)
 	waitForRequests(t, gateway, 1)
 
 	for _, data := range []string{
-		"prefix: 2001:db8::/32\n",
-		"# Formatting only.\nprefix: 2001:db8::/32\n",
+		"targets: [{weight: 1}]\n",
+		"# Formatting only.\ntargets: [{weight: 1}]\n",
 	} {
 		replaceConfig(t, path, data)
 		require.Never(t, func() bool { return len(gateway.Requests()) > 1 }, 5*cfg.PollInterval, 5*time.Millisecond)
@@ -635,19 +629,19 @@ func Test_NewOperator_PollingSkipsEquivalentFiles(t *testing.T) {
 // Test_NewOperator_PollingDisabled verifies that the default keeps applying
 // the startup request after the file changes.
 func Test_NewOperator_PollingDisabled(t *testing.T) {
-	path := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
+	path := writeModuleConfig(t, "targets: [{weight: 1}]\n")
 	gateway, endpoint := startPollingGateway(t, nil)
-	cfg := decodeConfig(t, routeInstance(path))
+	cfg := decodeConfig(t, weightInstance(path))
 	cfg.Gateways[0].Endpoint = xcfg.MustNonEmptyString(endpoint)
 	cfg.Reconcile.Interval = xcfg.MustNonZero(20 * time.Millisecond)
 	runnable, err := operator.NewOperator(cfg)
 	require.NoError(t, err)
-	replaceConfig(t, path, "prefix: 2001:db8:2::/48\n")
+	replaceConfig(t, path, "targets: [{weight: 2}]\n")
 	runPollingOperator(t, runnable)
 
 	for _, request := range waitForRequests(t, gateway, 4) {
-		route := request.(*operatorpb.InsertRouteRequest)
-		require.Equal(t, "2001:db8:1::/48", route.GetPrefix().AsLogValue())
+		update := request.(*l3bpb.UpdateRealServerWeightRequest)
+		require.Equal(t, uint32(1), update.GetTargets()[0].GetWeight())
 	}
 }
 
@@ -658,25 +652,25 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 		name string
 		data string
 	}{
-		{name: "malformed YAML", data: "prefix: ["},
-		{name: "invalid address", data: "prefix: not-a-prefix"},
+		{name: "malformed YAML", data: "targets: ["},
+		{name: "invalid weight", data: "targets: [{weight: invalid}]"},
 		{name: "different config name", data: "name: another\n"},
 		{name: "file absent"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			first := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
-			second := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
+			first := writeModuleConfig(t, "targets: [{weight: 1}]\n")
+			second := writeModuleConfig(t, "targets: [{weight: 1}]\n")
 			gateway, endpoint := startPollingGateway(t, nil)
-			cfg := pollConfig(decodeConfig(t, routeInstance(first)), endpoint)
+			cfg := pollConfig(decodeConfig(t, weightInstance(first)), endpoint)
 			cfg.Reconcile.Interval = xcfg.MustNonZero(20 * time.Millisecond)
 			cfg.Configs = append(cfg.Configs, operator.ModuleConfig{
-				Name: xcfg.MustNonEmptyString("route1"), Method: cfg.Configs[0].Method, File: xcfg.MustNonEmptyString(second),
+				Name: xcfg.MustNonEmptyString("l3b1"), Method: cfg.Configs[0].Method, File: xcfg.MustNonEmptyString(second),
 			})
 			core, observed := observer.New(zap.WarnLevel)
 			runnable, err := operator.NewOperator(cfg, operator.WithLog(zap.New(core)))
 			require.NoError(t, err)
-			replaceConfig(t, first, "prefix: 2001:db8:2::/48\n")
+			replaceConfig(t, first, "targets: [{weight: 2}]\n")
 			if tc.data == "" {
 				require.NoError(t, os.Remove(second))
 			} else {
@@ -685,21 +679,21 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 			runPollingOperator(t, runnable)
 			require.Eventually(t, func() bool { return observed.Len() > 0 }, 5*time.Second, 5*time.Millisecond)
 			for _, request := range waitForRequests(t, gateway, 4) {
-				route := request.(*operatorpb.InsertRouteRequest)
-				require.Equal(t, "2001:db8:1::/48", route.GetPrefix().AsLogValue())
+				update := request.(*l3bpb.UpdateRealServerWeightRequest)
+				require.Equal(t, uint32(1), update.GetTargets()[0].GetWeight())
 			}
 
-			require.NoError(t, os.WriteFile(second+".next", []byte("prefix: 2001:db8:2::/48\n"), 0o644))
+			require.NoError(t, os.WriteFile(second+".next", []byte("targets: [{weight: 2}]\n"), 0o644))
 			require.NoError(t, os.Rename(second+".next", second))
 			require.Eventually(t, func() bool {
 				changed := map[string]bool{}
 				for _, request := range gateway.Requests() {
-					route := request.(*operatorpb.InsertRouteRequest)
-					if route.GetPrefix().AsLogValue() == "2001:db8:2::/48" {
-						changed[route.GetName()] = true
+					update := request.(*l3bpb.UpdateRealServerWeightRequest)
+					if update.GetTargets()[0].GetWeight() == 2 {
+						changed[update.GetName()] = true
 					}
 				}
-				return changed["route0"] && changed["route1"]
+				return changed["l3b0"] && changed["l3b1"]
 			}, 5*time.Second, 5*time.Millisecond)
 		})
 	}
@@ -708,10 +702,10 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 // Test_NewOperator_PollingPreemptsGatewayBackoff verifies that a file update
 // reaches a recovered gateway without waiting for its scheduled retry.
 func Test_NewOperator_PollingPreemptsGatewayBackoff(t *testing.T) {
-	path := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
+	path := writeModuleConfig(t, "targets: [{weight: 1}]\n")
 	gateway, endpoint := startPollingGateway(t, nil)
 	gateway.SetFailure(status.Error(codes.Unavailable, "gateway unavailable"))
-	cfg := pollConfig(decodeConfig(t, routeInstance(path)), endpoint)
+	cfg := pollConfig(decodeConfig(t, weightInstance(path)), endpoint)
 	core, observed := observer.New(zap.WarnLevel)
 	runnable, err := operator.NewOperator(cfg, operator.WithLog(zap.New(core)))
 	require.NoError(t, err)
@@ -720,10 +714,10 @@ func Test_NewOperator_PollingPreemptsGatewayBackoff(t *testing.T) {
 	require.Eventually(t, func() bool { return observed.Len() > 0 }, 5*time.Second, 5*time.Millisecond)
 
 	gateway.SetFailure(nil)
-	replaceConfig(t, path, "prefix: 2001:db8:2::/48\n")
+	replaceConfig(t, path, "targets: [{weight: 2}]\n")
 	requests := waitForRequests(t, gateway, 2)
-	route := requests[1].(*operatorpb.InsertRouteRequest)
-	require.Equal(t, "2001:db8:2::/48", route.GetPrefix().AsLogValue())
+	update := requests[1].(*l3bpb.UpdateRealServerWeightRequest)
+	require.Equal(t, uint32(2), update.GetTargets()[0].GetWeight())
 }
 
 // Test_NewOperator_DecapPrefixes verifies that polling accepts CIDR strings
@@ -1317,10 +1311,10 @@ rules:
 func Test_NewOperator_MixedSchemas(t *testing.T) {
 	for _, source := range []string{"linked", "external"} {
 		t.Run(source, func(t *testing.T) {
-			first := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
+			first := writeModuleConfig(t, "targets: [{weight: 1}]\n")
 			second := writeModuleConfig(t, "rules: [{kind: L2, actions: [{kind: Deny}]}]\n")
 			gateway, endpoint := startPollingGateway(t, nil)
-			cfg := pollConfig(decodeConfig(t, routeInstance(first)), endpoint)
+			cfg := pollConfig(decodeConfig(t, weightInstance(first)), endpoint)
 			config := operator.ModuleConfig{
 				Name:   xcfg.MustNonEmptyString("edge"),
 				Method: xcfg.MustNonEmptyString(aclfb.ACLService_UpdateConfig_FullMethodName),
@@ -1344,11 +1338,11 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 			}, 5*time.Second, 5*time.Millisecond)
 			initial := aclUpdate{Name: "edge", Action: aclfb.ActionKindDeny}
 			require.Equal(t, []aclUpdate{initial}, gateway.ACLUpdates())
-			require.Equal(t, "2001:db8:1::/48", gateway.Requests()[0].(*operatorpb.InsertRouteRequest).GetPrefix().AsLogValue())
+			require.Equal(t, uint32(1), gateway.Requests()[0].(*l3bpb.UpdateRealServerWeightRequest).GetTargets()[0].GetWeight())
 
 			const updated = "rules: [{kind: L2, actions: [{kind: Pass}]}]\n"
 			replaceConfig(t, second, "name: other\n"+updated)
-			replaceConfig(t, first, "prefix: 2001:db8:2::/48\n")
+			replaceConfig(t, first, "targets: [{weight: 2}]\n")
 			require.Eventually(t, func() bool {
 				return observed.Len() >= 2
 			}, 5*time.Second, 5*time.Millisecond)
@@ -1359,7 +1353,7 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 				return len(gateway.Requests()) == 2 && len(gateway.ACLUpdates()) == 2
 			}, 5*time.Second, 5*time.Millisecond)
 			require.Equal(t, []aclUpdate{initial, {Name: "edge", Action: aclfb.ActionKindPass}}, gateway.ACLUpdates())
-			require.Equal(t, "2001:db8:2::/48", gateway.Requests()[1].(*operatorpb.InsertRouteRequest).GetPrefix().AsLogValue())
+			require.Equal(t, uint32(2), gateway.Requests()[1].(*l3bpb.UpdateRealServerWeightRequest).GetTargets()[0].GetWeight())
 		})
 	}
 }
@@ -1367,7 +1361,7 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 // Test_NewOperator_ExternalSchemaWins verifies that an explicit schema
 // cannot silently fall back to a linked method.
 func Test_NewOperator_ExternalSchemaWins(t *testing.T) {
-	cfg := decodeConfig(t, routeInstance(writeModuleConfig(t, "{}")))
+	cfg := decodeConfig(t, weightInstance(writeModuleConfig(t, "{}")))
 	path := filepath.Join(t.TempDir(), "external.bfbs")
 	cfg.Configs[0].Descriptors = path
 	require.NoError(t, os.WriteFile(path, []byte(aclfb.ACLService_BinarySchema), 0o600))

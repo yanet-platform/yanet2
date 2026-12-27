@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -25,14 +26,14 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	birdadapter "github.com/yanet-platform/yanet2/operators/bird-adapter"
 	adapterfb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterfb/v1"
-	routepb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
+	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
 )
 
 // Test_AdapterService_SetupConfig_UnreachableOperator verifies that a client
@@ -94,7 +95,7 @@ func Test_AdapterService_Batching(t *testing.T) {
 			_, _ = io.Copy(io.Discard, connection)
 			return nil
 		})
-		receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.FeedRIBRequest, 4)}
+		receiver := &recordingRIBReceiver{Committed: make(chan []*operatorfb.FeedRIBRequest, 4)}
 		serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
 		request := adapterfb.NewSetupConfigRequest("bird0", &adapterfb.ImportConfigT{
 			Sockets:       []string{"bird.sock"},
@@ -103,9 +104,11 @@ func Test_AdapterService_Batching(t *testing.T) {
 		startMemoryImport(t, network, fbtest.Receive(request))
 		updates := receiveEvent(t, receiver.Committed)
 		require.Len(t, updates, 2)
-		require.Len(t, updates[0].GetUpdates(), 3)
-		for idx, change := range updates[0].GetUpdates() {
-			prefix, err := change.GetRoute().GetPrefix().ToPrefix()
+		require.Equal(t, 3, updates[0].UpdatesLength())
+		for idx := range updates[0].UpdatesLength() {
+			var change operatorfb.Update
+			require.True(t, updates[0].Updates(&change, idx))
+			prefix, err := change.Route(nil).Prefix(nil).ToPrefix()
 			require.NoError(t, err)
 			require.Equal(t, byte(idx+1), prefix.Addr().As16()[5])
 		}
@@ -129,7 +132,7 @@ func Test_AdapterService_Batching_SplitsLargeBatch(t *testing.T) {
 			_, _ = io.Copy(io.Discard, connection)
 			return nil
 		})
-		receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.FeedRIBRequest, 4)}
+		receiver := &recordingRIBReceiver{Committed: make(chan []*operatorfb.FeedRIBRequest, 4)}
 		serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
 		request := adapterfb.NewSetupConfigRequest("bird0", &adapterfb.ImportConfigT{
 			Sockets:       []string{"bird.sock"},
@@ -140,8 +143,8 @@ func Test_AdapterService_Batching_SplitsLargeBatch(t *testing.T) {
 		updates := receiveEvent(t, receiver.Committed)
 		received := 0
 		for _, update := range updates[:len(updates)-1] {
-			require.LessOrEqual(t, proto.Size(update), 2<<20)
-			received += len(update.GetUpdates())
+			require.LessOrEqual(t, len(update.Table().Bytes), 2<<20)
+			received += update.UpdatesLength()
 		}
 		require.Greater(t, len(updates), 2, "the dump must span several updates")
 		require.Equal(t, routes, received)
@@ -163,13 +166,13 @@ func Test_AdapterService_IdleImportReplaysAfterGatewayRestart(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				network := memnet.NewNetwork()
 				serveBIRDExport(t, network.Listen("bird.sock"), quietBIRDExport)
-				receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.FeedRIBRequest, 4)}
+				receiver := &recordingRIBReceiver{Committed: make(chan []*operatorfb.FeedRIBRequest, 4)}
 				server := serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
 				request := newImportRequest(t, "bird.sock")
 				service := startMemoryImport(t, network, request)
 				initial := receiveRIBCommit(t, receiver.Committed)
 				require.Len(t, initial, 2)
-				require.Len(t, initial[0].GetUpdates(), 1)
+				require.Equal(t, 1, initial[0].UpdatesLength())
 				require.True(t, isFlush(initial[1]))
 
 				server.Stop()
@@ -182,8 +185,8 @@ func Test_AdapterService_IdleImportReplaysAfterGatewayRestart(t *testing.T) {
 				t.Cleanup(func() { _ = connection.Close() })
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
-				_, err = routepb.NewRouteServiceClient(connection).ListConfigs(ctx,
-					&routepb.ListConfigsRequest{}, grpc.WaitForReady(true),
+				_, err = operatorfb.NewRouteServiceClient(connection).ListConfigs(ctx,
+					emptyMessage[operatorfb.ListConfigsRequest](), grpc.WaitForReady(true),
 				)
 				require.NoError(t, err, "the replacement endpoint must already be reachable")
 				if tc.reapply {
@@ -194,7 +197,7 @@ func Test_AdapterService_IdleImportReplaysAfterGatewayRestart(t *testing.T) {
 				replayed := receiveRIBCommit(t, receiver.Committed)
 				require.Len(t, replayed, len(initial))
 				for idx := range initial {
-					require.True(t, proto.Equal(initial[idx], replayed[idx]),
+					require.Equal(t, initial[idx].UnPack(), replayed[idx].UnPack(),
 						"the replacement stream must receive the same route and flush",
 					)
 				}
@@ -203,26 +206,34 @@ func Test_AdapterService_IdleImportReplaysAfterGatewayRestart(t *testing.T) {
 	}
 }
 
+// emptyMessage builds the empty table used by acknowledgments and probes.
+func emptyMessage[Root any]() *xgrpc.FlatBuffer[Root] {
+	builder := flatbuffers.NewBuilder(0)
+	builder.StartObject(0)
+	builder.Finish(builder.EndObject())
+	return xgrpc.TakeFlatBuffer[Root](builder)
+}
+
 // isFlush identifies a commit on the FeedRIB stream.
-func isFlush(update *routepb.FeedRIBRequest) bool {
-	return !update.GetHeartbeat() && len(update.GetUpdates()) == 0
+func isFlush(update *operatorfb.FeedRIBRequest) bool {
+	return !update.Heartbeat() && update.UpdatesLength() == 0
 }
 
 // recordingRIBReceiver is a route operator that reports the updates of
 // every FeedRIB stream on Committed at each flush, heartbeats skipped.
 type recordingRIBReceiver struct {
-	routepb.UnimplementedRouteServiceServer
-	Committed chan []*routepb.FeedRIBRequest
+	operatorfb.UnimplementedRouteServiceServer
+	Committed chan []*operatorfb.FeedRIBRequest
 }
 
-func (m *recordingRIBReceiver) FeedRIB(stream grpc.ClientStreamingServer[routepb.FeedRIBRequest, routepb.UpdateSummary]) error {
-	var updates []*routepb.FeedRIBRequest
+func (m *recordingRIBReceiver) FeedRIB(stream feedRIBServerStream) error {
+	var updates []*operatorfb.FeedRIBRequest
 	for {
 		update, err := stream.Recv()
 		if err != nil {
 			return err
 		}
-		if update.GetHeartbeat() {
+		if update.Heartbeat() {
 			continue
 		}
 		updates = append(updates, update)
@@ -237,13 +248,13 @@ func (m *recordingRIBReceiver) FeedRIB(stream grpc.ClientStreamingServer[routepb
 	}
 }
 
-func (m *recordingRIBReceiver) ListConfigs(ctx context.Context, request *routepb.ListConfigsRequest) (*routepb.ListConfigsResponse, error) {
-	return &routepb.ListConfigsResponse{}, nil
+func (m *recordingRIBReceiver) ListConfigs(ctx context.Context, request *operatorfb.ListConfigsRequest) (*xgrpc.FlatBuffer[operatorfb.ListConfigsResponse], error) {
+	return emptyMessage[operatorfb.ListConfigsResponse](), nil
 }
 
 // receiveRIBCommit waits five seconds for application data, not just
 // transport connectivity.
-func receiveRIBCommit(t *testing.T, commits <-chan []*routepb.FeedRIBRequest) []*routepb.FeedRIBRequest {
+func receiveRIBCommit(t *testing.T, commits <-chan []*operatorfb.FeedRIBRequest) []*operatorfb.FeedRIBRequest {
 	t.Helper()
 	select {
 	case updates := <-commits:
@@ -299,9 +310,9 @@ func Test_AdapterService_ServerClosedStreamRestarts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		network := memnet.NewNetwork()
 		serveBIRDExport(t, network.Listen("bird.sock"), quietBIRDExport)
-		commits := make(chan []*routepb.FeedRIBRequest, 4)
+		commits := make(chan []*operatorfb.FeedRIBRequest, 4)
 		recorder := &feedRIBRecorder{Handle: func(idx int, stream feedRIBServerStream) error {
-			var updates []*routepb.FeedRIBRequest
+			var updates []*operatorfb.FeedRIBRequest
 			for {
 				update, err := stream.Recv()
 				if err != nil {
@@ -312,7 +323,7 @@ func Test_AdapterService_ServerClosedStreamRestarts(t *testing.T) {
 					continue
 				}
 				if idx == 0 {
-					return stream.SendAndClose(&routepb.UpdateSummary{})
+					return stream.SendAndClose(emptyMessage[operatorfb.UpdateSummary]())
 				}
 				commits <- updates
 				updates = nil
@@ -323,7 +334,7 @@ func Test_AdapterService_ServerClosedStreamRestarts(t *testing.T) {
 
 		replayed := receiveRIBCommit(t, commits)
 		require.Len(t, replayed, 2)
-		require.Len(t, replayed[0].GetUpdates(), 1)
+		require.Equal(t, 1, replayed[0].UpdatesLength())
 		require.True(t, isFlush(replayed[1]))
 	})
 }
@@ -467,7 +478,7 @@ func Test_AdapterService_RetryDelay_SupersededAttemptKeepsDelay(t *testing.T) {
 			if idx == longAttempt {
 				select {
 				case <-time.After(uptime):
-					return stream.SendAndClose(&routepb.UpdateSummary{})
+					return stream.SendAndClose(emptyMessage[operatorfb.UpdateSummary]())
 				case <-stream.Context().Done():
 				}
 			}
@@ -753,7 +764,7 @@ func assertIdleHeartbeats(t *testing.T, dumpTimeout time.Duration, interval time
 				return err
 			}
 			switch {
-			case update.GetHeartbeat():
+			case update.Heartbeat():
 				select {
 				case heartbeats <- receivedUpdate{At: time.Now(), Update: update}:
 				default:
@@ -778,8 +789,8 @@ func assertIdleHeartbeats(t *testing.T, dumpTimeout time.Duration, interval time
 	for idx := range 3 {
 		heartbeat := receiveEvent(t, heartbeats)
 		require.Equal(t, time.Duration(idx+1)*interval, heartbeat.At.Sub(start))
-		require.Equal(t, "bird0", heartbeat.Update.GetName())
-		require.Empty(t, heartbeat.Update.GetUpdates())
+		require.Equal(t, "bird0", string(heartbeat.Update.Name()))
+		require.Zero(t, heartbeat.Update.UpdatesLength())
 	}
 }
 
@@ -790,15 +801,15 @@ func Test_AdapterService_FailedHeartbeatReplaysOnNewStream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		network := memnet.NewNetwork()
 		serveBIRDExport(t, network.Listen("bird.sock"), quietBIRDExport)
-		commits := make(chan []*routepb.FeedRIBRequest, 4)
+		commits := make(chan []*operatorfb.FeedRIBRequest, 4)
 		recorder := &feedRIBRecorder{Handle: func(idx int, stream feedRIBServerStream) error {
-			var updates []*routepb.FeedRIBRequest
+			var updates []*operatorfb.FeedRIBRequest
 			for {
 				update, err := stream.Recv()
 				if err != nil {
 					return err
 				}
-				if update.GetHeartbeat() {
+				if update.Heartbeat() {
 					if idx == 0 {
 						return status.Error(codes.Unavailable, "the stream died")
 					}
@@ -821,7 +832,7 @@ func Test_AdapterService_FailedHeartbeatReplaysOnNewStream(t *testing.T) {
 
 		replayed := receiveEvent(t, commits)
 		require.Len(t, replayed, 2)
-		require.Len(t, replayed[0].GetUpdates(), 1)
+		require.Equal(t, 1, replayed[0].UpdatesLength())
 		require.True(t, isFlush(replayed[1]))
 	})
 }
@@ -847,18 +858,20 @@ func Test_AdapterService_VPNRouteSentOnFeedRIB(t *testing.T) {
 			return nil
 		})
 
-		receiver := &recordingRIBReceiver{Committed: make(chan []*routepb.FeedRIBRequest, 4)}
+		receiver := &recordingRIBReceiver{Committed: make(chan []*operatorfb.FeedRIBRequest, 4)}
 		serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
 		startMemoryImport(t, network, newImportRequest(t, "bird.sock"))
 
 		distinguishers := map[netip.Prefix]uint64{}
 		for len(distinguishers) < 2 {
 			for _, update := range receiveEvent(t, receiver.Committed) {
-				for _, change := range update.GetUpdates() {
-					route := change.GetRoute()
-					prefix, err := route.GetPrefix().ToPrefix()
+				for idx := range update.UpdatesLength() {
+					var change operatorfb.Update
+					require.True(t, update.Updates(&change, idx))
+					route := change.Route(nil)
+					prefix, err := route.Prefix(nil).ToPrefix()
 					require.NoError(t, err)
-					distinguishers[prefix] = route.GetRouteDistinguisher()
+					distinguishers[prefix] = route.RouteDistinguisher()
 				}
 			}
 		}
@@ -893,7 +906,7 @@ func Test_AdapterService_SetupConfig_ChainedReplacementsNeverOverlap(t *testing.
 				if err != nil {
 					return err
 				}
-				if update.GetHeartbeat() {
+				if update.Heartbeat() {
 					continue
 				}
 				if isFlush(update) {
@@ -903,7 +916,9 @@ func Test_AdapterService_SetupConfig_ChainedReplacementsNeverOverlap(t *testing.
 					}
 					continue
 				}
-				prefix, err := update.GetUpdates()[0].GetRoute().GetPrefix().ToPrefix()
+				var change operatorfb.Update
+				update.Updates(&change, 0)
+				prefix, err := change.Route(nil).Prefix(nil).ToPrefix()
 				if err == nil && prefix == thirdPrefix {
 					select {
 					case thirdSent <- struct{}{}:
@@ -1092,12 +1107,12 @@ func (m *blockingLogCore) Unblock() {
 	m.release.Do(func() { close(m.Release) })
 }
 
-type feedRIBServerStream = grpc.ClientStreamingServer[routepb.FeedRIBRequest, routepb.UpdateSummary]
+type feedRIBServerStream = grpc.ClientStreamingServer[operatorfb.FeedRIBRequest, xgrpc.FlatBuffer[operatorfb.UpdateSummary]]
 
 // feedRIBRecorder numbers every FeedRIB stream it accepts, keeps its context
 // and serves it with Handle.
 type feedRIBRecorder struct {
-	routepb.UnimplementedRouteServiceServer
+	operatorfb.UnimplementedRouteServiceServer
 	Handle func(idx int, stream feedRIBServerStream) error
 
 	mu       sync.Mutex
@@ -1143,12 +1158,12 @@ func (m *gatedListener) Accept() (net.Conn, error) {
 func serveRouteService(
 	t *testing.T,
 	listener net.Listener,
-	server routepb.RouteServiceServer,
+	server operatorfb.RouteServiceServer,
 	options ...grpc.ServerOption,
 ) *grpc.Server {
 	t.Helper()
 	grpcServer := grpc.NewServer(options...)
-	routepb.RegisterRouteServiceServer(grpcServer, server)
+	operatorfb.RegisterRouteServiceServer(grpcServer, server)
 	var workers errgroup.Group
 	workers.Go(func() error { return grpcServer.Serve(listener) })
 	t.Cleanup(func() {
@@ -1256,7 +1271,7 @@ func birdRouteChunk(group byte) []byte {
 // receivedUpdate is an update a route operator received and when.
 type receivedUpdate struct {
 	At     time.Time
-	Update *routepb.FeedRIBRequest
+	Update *operatorfb.FeedRIBRequest
 }
 
 // memoryRouteOperator is the address the route operator listens on in a

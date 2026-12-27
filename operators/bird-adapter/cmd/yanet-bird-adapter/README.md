@@ -28,7 +28,7 @@ CLI for configuring the server:
 ### Adapter Service ([`service.go`](../../service.go:1))
 Import logic:
 - Reads routes from BIRD via [`bird.Export`](../../internal/bird/export.go:1)
-- Streams updates to route service via [`FeedRIB`](../../../route/internal/operator/service_route.go:332)
+- Streams FlatBuffers batches to the route operator via [`FeedRIB`](../../../route/operatorfb/v1/route.fbs)
 - Automatically reconnects on errors
 - Manages sessions for stale route cleanup
 

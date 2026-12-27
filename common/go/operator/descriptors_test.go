@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -14,14 +15,13 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/operator"
-	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
-// routeFile returns a linked service descriptor with imports.
-func routeFile() *descriptorpb.FileDescriptorProto {
-	return protodesc.ToFileDescriptorProto(
-		(&operatorpb.InsertRouteRequest{}).ProtoReflect().Descriptor().ParentFile(),
-	)
+// healthFile attaches a linked dependency to the unary test service.
+func healthFile() *descriptorpb.FileDescriptorProto {
+	file := protodesc.ToFileDescriptorProto((&healthpb.HealthCheckRequest{}).ProtoReflect().Descriptor().ParentFile())
+	file.Dependency = append(file.Dependency, (&commonpb.IPv4Address{}).ProtoReflect().Descriptor().ParentFile().Path())
+	return file
 }
 
 // writeDescriptorSet stores the files as one descriptor set in a fresh
@@ -39,24 +39,24 @@ func writeDescriptorSet(t *testing.T, files ...*descriptorpb.FileDescriptorProto
 // written without its imports resolves them among the linked files, and
 // that its method takes a dynamic request of the set's type.
 func Test_LoadDescriptorSet_ResolvesImportsAmongLinkedFiles(t *testing.T) {
-	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, routeFile()))
+	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, healthFile()))
 	require.NoError(t, err)
 
-	request, err := operator.NewMethodRequest(operatorpb.RouteService_InsertRoute_FullMethodName, files)
+	request, err := operator.NewMethodRequest(healthpb.Health_Check_FullMethodName, files)
 	require.NoError(t, err)
 	dynamic, ok := request.(*dynamicpb.Message)
 	require.True(t, ok, "got %T", request)
 	require.Equal(
-		t, protoreflect.FullName("operators.route.operatorpb.v1.InsertRouteRequest"), dynamic.Descriptor().FullName(),
+		t, protoreflect.FullName("grpc.health.v1.HealthCheckRequest"), dynamic.Descriptor().FullName(),
 	)
 }
 
 // Test_LoadDescriptorSet_PrefersFilesOfTheSet verifies that an import the
 // set holds is taken from the set, not from the linked files.
 func Test_LoadDescriptorSet_PrefersFilesOfTheSet(t *testing.T) {
-	module := routeFile()
-	linked := (&operatorpb.InsertRouteRequest{}).ProtoReflect().Descriptor().ParentFile().Imports().Get(0)
-	imported := protodesc.ToFileDescriptorProto(linked.FileDescriptor)
+	module := healthFile()
+	linked := (&commonpb.IPv4Address{}).ProtoReflect().Descriptor().ParentFile()
+	imported := protodesc.ToFileDescriptorProto(linked)
 	imported.MessageType = append(imported.MessageType, &descriptorpb.DescriptorProto{Name: new("SetOnly")})
 
 	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, module, imported))
@@ -104,18 +104,18 @@ func Test_NewMethodRequest_RejectsServiceOutsideTheSet(t *testing.T) {
 	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, common))
 	require.NoError(t, err)
 
-	_, err = operator.NewMethodRequest(operatorpb.RouteService_InsertRoute_FullMethodName, files)
+	_, err = operator.NewMethodRequest(healthpb.Health_Check_FullMethodName, files)
 
-	require.ErrorContains(t, err, `service "operators.route.operatorpb.v1.RouteService" is not in the descriptor set`)
+	require.ErrorContains(t, err, `service "grpc.health.v1.Health" is not in the descriptor set`)
 }
 
 // Test_StaticModuleOperator_PushesThroughDescriptorSet verifies that a
 // target resolved in a set sends its dynamic request as given, its reply
 // read into a dynamic message.
 func Test_StaticModuleOperator_PushesThroughDescriptorSet(t *testing.T) {
-	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, routeFile()))
+	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, healthFile()))
 	require.NoError(t, err)
-	target := routeTarget("fn:one")
+	target := staticTarget("fn:one")
 	want := target.Request
 	request, err := operator.NewMethodRequest(target.Method, files)
 	require.NoError(t, err)

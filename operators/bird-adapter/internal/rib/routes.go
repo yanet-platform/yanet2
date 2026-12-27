@@ -1,11 +1,13 @@
 package rib
 
 import (
-	"fmt"
+	"net"
 	"net/netip"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	routepb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
+	flatbuffers "github.com/google/flatbuffers/go"
+
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
 )
 
 type RouteSourceID uint8
@@ -90,55 +92,57 @@ type Route struct {
 	ToRemove bool
 }
 
-func convertLargeCommunity(community LargeCommunity) *routepb.LargeCommunity {
-	return &routepb.LargeCommunity{
-		GlobalAdministrator: community.ASN,
-		LocalDataPart1:      community.Function,
-		LocalDataPart2:      community.Value,
-	}
+// UpdateSizeBound reserves space for one more route before committing it
+// to a batch. All preceding routes are charged at their actual size.
+//
+// Each of the update, route, prefix and two address tables can have its
+// own vtable. Allow one aligned 64-bit slot per field, including the
+// vtable pointer, plus inline prefix bytes and all four vector lengths.
+func (m *Route) UpdateSizeBound() int {
+	const (
+		tables  = 5
+		fields  = 2 + 15 + 2 + 2
+		objects = (fields+tables)*flatbuffers.SizeUint64 + (fields+2*tables)*flatbuffers.SizeVOffsetT
+		vectors = 4*flatbuffers.SizeUOffsetT + 2*net.IPv6len
+	)
+	return objects + commonfb.IPv6PrefixSize + vectors +
+		(3*len(m.LargeCommunities)+len(m.MplsLabelStack))*flatbuffers.SizeUint32
 }
 
-// ToPBRoute converts an adapter Route to the wire Route message.
-//
-// Returns an error if the route carries an invalid prefix, which the
-// structured wire message cannot represent.
-func ToPBRoute(route *Route) (*routepb.Route, error) {
-	communities := make([]*routepb.LargeCommunity, 0, len(route.LargeCommunities))
-	for _, c := range route.LargeCommunities {
-		communities = append(communities, convertLargeCommunity(c))
+// PutUpdate writes an announcement or withdrawal with its original path
+// length and the first and last AS of the exported path.
+func (m *Route) PutUpdate(builder *flatbuffers.Builder) (flatbuffers.UOffsetT, error) {
+	record := operatorfb.RouteRecord{
+		Prefix:    m.Prefix,
+		NextHop:   m.NextHop,
+		Peer:      m.Peer,
+		RD:        m.RD,
+		Med:       m.Med,
+		Pref:      m.Pref,
+		ASPathLen: m.ASPathLen,
+		Source:    operatorfb.RouteSourceID(m.SourceID),
+		GlobalID:  m.GlobalID,
+		Ifindex:   m.Ifindex,
+		Labels:    m.MplsLabelStack,
 	}
-
-	var peer *commonpb.IPAddress
-	if route.Peer.IsValid() {
-		peer = commonpb.NewIPAddressFromAddr(route.Peer)
+	if len(m.ASPath) > 0 {
+		record.PeerAS = m.ASPath[0]
+		record.OriginAS = m.ASPath[len(m.ASPath)-1]
 	}
-
-	peerAS := uint32(0)
-	originAS := uint32(0)
-	if len(route.ASPath) > 0 {
-		peerAS = route.ASPath[0]
-		originAS = route.ASPath[len(route.ASPath)-1]
+	if count := len(m.LargeCommunities); count > 0 {
+		operatorfb.RouteStartLargeCommunitiesVector(builder, count)
+		for idx := count - 1; idx >= 0; idx-- {
+			community := m.LargeCommunities[idx]
+			operatorfb.CreateLargeCommunity(builder, community.ASN, community.Function, community.Value)
+		}
+		record.Communities = builder.EndVector(count)
 	}
-
-	prefix, err := commonpb.NewIPPrefixFromPrefix(route.Prefix)
+	route, err := record.Put(builder)
 	if err != nil {
-		return nil, fmt.Errorf("invalid prefix %q: %w", route.Prefix, err)
+		return 0, err
 	}
-
-	return &routepb.Route{
-		Prefix:             prefix,
-		NextHop:            commonpb.NewIPAddressFromAddr(route.NextHop),
-		Peer:               peer,
-		RouteDistinguisher: route.RD,
-		PeerAs:             peerAS,
-		OriginAs:           originAS,
-		Med:                route.Med,
-		Pref:               route.Pref,
-		AsPathLen:          route.ASPathLen,
-		Source:             routepb.RouteSourceID(route.SourceID),
-		LargeCommunities:   communities,
-		GlobalId:           route.GlobalID,
-		Ifindex:            route.Ifindex,
-		MplsLabelStack:     route.MplsLabelStack,
-	}, nil
+	operatorfb.UpdateStart(builder)
+	operatorfb.UpdateAddRoute(builder, route)
+	operatorfb.UpdateAddIsDelete(builder, m.ToRemove)
+	return operatorfb.UpdateEnd(builder), nil
 }
