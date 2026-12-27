@@ -59,7 +59,7 @@ expect_pass "perf(dataplane): skip demux on a single chain"
 expect_pass "chore(cli): bump the release version"
 expect_pass "docs(gateway): describe the registration flow"
 expect_pass "test(functest): add unfiltered socket capture for unsolicited traffic"
-expect_pass "build(cli): pin the protoc-gen-go version"
+expect_pass "build(cli): pin the flatc version"
 expect_pass "ci(github): cache the cargo registry"
 expect_pass "style(acl): reflow the comment block"
 

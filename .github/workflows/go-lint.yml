@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths:
       - '**/*.go'
-      - '**/*.proto'
       - '**/*.fbs'
       - '.github/actions/flatc/**'
       - 'common/commonfb/flatc-version'
@@ -16,11 +15,9 @@ on:
       - '.github/workflows/go-lint.yml'
       - '.github/actions/apt-packages/**'
       - '.github/actions/apt-failover/**'
-      - '.github/actions/protoc-plugins/**'
   pull_request:
     paths:
       - '**/*.go'
-      - '**/*.proto'
       - '**/*.fbs'
       - '.github/actions/flatc/**'
       - 'common/commonfb/flatc-version'
@@ -31,7 +28,6 @@ on:
       - '.github/workflows/go-lint.yml'
       - '.github/actions/apt-packages/**'
       - '.github/actions/apt-failover/**'
-      - '.github/actions/protoc-plugins/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -78,19 +74,16 @@ jobs:
       - uses: ./.github/actions/apt-packages
         timeout-minutes: 10
         with:
-          packages: meson clang cmake python3-pyelftools libnuma-dev libpcap-dev git protobuf-compiler
-
-      - name: Install Go Protobuf Plugins
-        uses: ./.github/actions/protoc-plugins
+          packages: meson clang cmake python3-pyelftools libnuma-dev libpcap-dev git
 
       - uses: ./.github/actions/flatc
       - name: Generate Go sources from API schemas
-        run: make proto-go flatbuffers-go
+        run: make flatbuffers-go
 
       # External clients import the generated API packages, so they must
       # build without a C toolchain.
       - name: Build API packages without cgo
-        run: CGO_ENABLED=0 go build $(git ls-files '*.proto' '*.fbs' | xargs -n1 dirname | sort -u | sed 's|^|./|')
+        run: CGO_ENABLED=0 go build $(git ls-files '*.fbs' | xargs -n1 dirname | sort -u | sed 's|^|./|')
 
       # The native layouts are generated from headers that reach DPDK, so
       # they need a configured (not built) tree.

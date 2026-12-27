@@ -10,7 +10,7 @@ import (
 // so the actual gRPC method is passed here.
 type RequestInfo struct {
 	// FullMethod is the full gRPC method name, e.g.
-	// "/routepb.RouteService/InsertRoute".
+	// "/operators.route.operatorfb.v1.RouteService/InsertRoute".
 	FullMethod string
 }
 

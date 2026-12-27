@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 
 	flatbuffers "github.com/google/flatbuffers/go"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 )
 
@@ -89,10 +89,10 @@ func (m *Function) Validate() error {
 			return fmt.Errorf("chains[%d]: %w", idx, err)
 		}
 		weight := chain.Weight()
-		if weight > commonpb.MaxWeightSum-sum {
+		if weight > math.MaxUint16-sum {
 			return fmt.Errorf(
 				"chains weight sum %d must be in range 0..%d",
-				sum+weight, commonpb.MaxWeightSum,
+				sum+weight, math.MaxUint16,
 			)
 		}
 		sum += weight
@@ -110,10 +110,10 @@ func (m *FunctionChain) Validate() error {
 		return fmt.Errorf("chain: %w", err)
 	}
 
-	if weight := m.Weight(); weight > commonpb.MaxWeightSum {
+	if weight := m.Weight(); weight > math.MaxUint16 {
 		return fmt.Errorf(
 			"weight %d must be in range 0..%d",
-			weight, commonpb.MaxWeightSum,
+			weight, math.MaxUint16,
 		)
 	}
 	return nil

@@ -5,7 +5,7 @@ lib_common_dep = declare_dependency(
 if not dataplane_only
   # Make tracks both the Go source in the checkout and the binary schema in
   # the build tree. Either can be removed independently.
-  go_proto_targets += custom_target(
+  go_codegen_targets += custom_target(
     'common-flatbuffers',
     output: 'all.bfbs',
     command: [
@@ -16,7 +16,5 @@ if not dataplane_only
     build_always_stale: true,
     build_by_default: true,
   )
-  subdir('commonpb')
-  subdir('filterpb')
 endif
 

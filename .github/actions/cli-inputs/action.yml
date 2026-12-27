@@ -33,9 +33,9 @@ runs:
         done
         # shellcheck disable=SC2086
         hash=$(git ls-files -s --error-unmatch -- Cargo.toml Cargo.lock .cargo Makefile \
-          .github/workflows/build.yml .github/actions/protoc .github/actions/cli-inputs .github/actions/rust-toolchain \
+          .github/workflows/build.yml .github/actions/cli-inputs .github/actions/rust-toolchain \
           common/commonfb/flatc-version .github/actions/flatc \
-          ':(glob)**/*.proto' ':(glob)**/*.fbs' ':(exclude)common/go/xflatbuffers/testdata' \
+          ':(glob)**/*.fbs' ':(exclude)common/go/xflatbuffers/testdata' \
           ':(glob,exclude)cli/rpc/tests/flatbuffers/*.rs' \
           modules/pdump/dataplane/mode.h $members |
           sha256sum | cut -c1-40)

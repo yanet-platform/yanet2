@@ -15,9 +15,6 @@ use tower::BoxError;
 
 use super::{BoxFuture, BytesCodec, Client, Decode, Encode, Method, Streaming, Target, decode_response};
 
-#[derive(Clone)]
-pub struct FlatBuffers;
-
 pub const CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/grpc+flatbuffers");
 
 type HttpResponse = Result<http::Response<Body>, BoxError>;
@@ -96,8 +93,7 @@ impl<T> FlatRequest<T> {
 }
 
 impl<T> Encode for FlatRequest<T> {
-    fn encode_request(mut request: Request<Self>) -> Request<Bytes> {
-        request.extensions_mut().insert(FlatBuffers);
+    fn encode_request(request: Request<Self>) -> Request<Bytes> {
         request.map(|message| message.bytes)
     }
 }
@@ -151,9 +147,9 @@ impl<T: FlatTable> FlatResponse<T> {
 type RequestStream = BoxStream<'static, Bytes>;
 
 fn encode_stream<T>(request: impl IntoStreamingRequest<Message = FlatRequest<T>>) -> Request<RequestStream> {
-    let mut request = request.into_streaming_request();
-    request.extensions_mut().insert(FlatBuffers);
-    request.map(|messages| messages.map(|message| message.bytes).boxed())
+    request
+        .into_streaming_request()
+        .map(|messages| messages.map(|message| message.bytes).boxed())
 }
 
 impl Client {

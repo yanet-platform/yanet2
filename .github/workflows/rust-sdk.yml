@@ -129,9 +129,8 @@ jobs:
           workspaces: bindings/rust
           shared-key: rust-sdk
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Configuring is enough: the bindings crate reads the C flags from the
-      # compilation database; the dataplane-only build needs no protobuf
-      # tooling.
+      # The bindings crate only needs the C flags from the compilation
+      # database that Meson writes during setup.
       - run: |
           meson setup build -Ddataplane_only=true
       # With CARGO_BUILD_WARNINGS=deny a crate that only warns still builds, so

@@ -1,4 +1,4 @@
-package xgrpc
+package xgrpc_test
 
 import (
 	"net"
@@ -11,22 +11,22 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 )
 
-// blockingHealthServer is a fake Health server whose Watch handler blocks on
-// the stream context instead of returning, reproducing a server-streaming
-// RPC that only ends once the client disconnects.
-type blockingHealthServer struct {
-	grpc_health_v1.UnimplementedHealthServer
+// blockingProbeServer holds a watch open until the client disconnects.
+type blockingProbeServer struct {
+	messages.UnimplementedProbeServer
 }
 
-func (m *blockingHealthServer) Watch(
-	req *grpc_health_v1.HealthCheckRequest,
-	stream grpc_health_v1.Health_WatchServer,
+func (m *blockingProbeServer) Watch(
+	request *messages.Request,
+	stream grpc.ServerStreamingServer[xgrpc.FlatBuffer[messages.Response]],
 ) error {
-	if err := stream.Send(&grpc_health_v1.HealthCheckResponse{}); err != nil {
+	if err := stream.Send(probeResponse(1)); err != nil {
 		return err
 	}
 
@@ -34,15 +34,15 @@ func (m *blockingHealthServer) Watch(
 	return stream.Context().Err()
 }
 
-// TestStopGracefully_ReturnsWithinTimeout verifies that StopGracefully
+// Test_StopGracefully_ReturnsWithinTimeout verifies that StopGracefully
 // returns close to the given timeout, and not before it elapses, while a
 // client keeps a server-streaming RPC open — reproducing the hang a bare
 // GracefulStop causes when a handler goroutine never observes cancellation.
-func TestStopGracefully_ReturnsWithinTimeout(t *testing.T) {
+func Test_StopGracefully_ReturnsWithinTimeout(t *testing.T) {
 	t.Parallel()
 
 	server := grpc.NewServer()
-	grpc_health_v1.RegisterHealthServer(server, &blockingHealthServer{})
+	messages.RegisterProbeServer(server, &blockingProbeServer{})
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -56,22 +56,22 @@ func TestStopGracefully_ReturnsWithinTimeout(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	client := grpc_health_v1.NewHealthClient(conn)
+	client := messages.NewProbeClient(conn)
 
 	// The stream is deliberately left open: the client never calls
 	// CloseSend or cancels its context, matching the reproduction where an
 	// open watch stream wedges GracefulStop forever.
-	var stream grpc.ServerStreamingClient[grpc_health_v1.HealthCheckResponse]
+	var stream grpc.ServerStreamingClient[messages.Response]
 	require.Eventually(t, func() bool {
 		var watchErr error
-		stream, watchErr = client.Watch(t.Context(), &grpc_health_v1.HealthCheckRequest{})
+		stream, watchErr = client.Watch(t.Context(), probeRequest("edge"))
 		if watchErr != nil {
 			return false
 		}
 
 		_, watchErr = stream.Recv()
 		return watchErr == nil
-	}, 5*time.Second, 50*time.Millisecond, "failed to open health watch stream")
+	}, 5*time.Second, 50*time.Millisecond, "failed to open probe watch stream")
 
 	const timeout = 200 * time.Millisecond
 
@@ -80,7 +80,7 @@ func TestStopGracefully_ReturnsWithinTimeout(t *testing.T) {
 	started := time.Now()
 	stopped := make(chan struct{})
 	go func() {
-		StopGracefully(server, timeout, func() { forceStopCount.Add(1) })
+		xgrpc.StopGracefully(server, timeout, func() { forceStopCount.Add(1) })
 		close(stopped)
 	}()
 
@@ -98,13 +98,13 @@ func TestStopGracefully_ReturnsWithinTimeout(t *testing.T) {
 	require.NoError(t, group.Wait())
 }
 
-// TestStopGracefully_NoForceStopWithinTimeout verifies that onForceStop is
+// Test_StopGracefully_NoForceStopWithinTimeout verifies that onForceStop is
 // not called when GracefulStop completes within the grace period.
-func TestStopGracefully_NoForceStopWithinTimeout(t *testing.T) {
+func Test_StopGracefully_NoForceStopWithinTimeout(t *testing.T) {
 	t.Parallel()
 
 	server := grpc.NewServer()
-	grpc_health_v1.RegisterHealthServer(server, &grpc_health_v1.UnimplementedHealthServer{})
+	messages.RegisterProbeServer(server, &messages.UnimplementedProbeServer{})
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -118,19 +118,19 @@ func TestStopGracefully_NoForceStopWithinTimeout(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	client := grpc_health_v1.NewHealthClient(conn)
+	client := messages.NewProbeClient(conn)
 
 	// Wait for the server to actually be serving before stopping it:
 	// calling StopGracefully before Serve's listener loop has started makes
 	// Serve return grpc.ErrServerStopped instead of nil.
 	require.Eventually(t, func() bool {
-		_, checkErr := client.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{})
+		_, checkErr := client.Lookup(t.Context(), probeRequest("edge"))
 		return status.Code(checkErr) == codes.Unimplemented
 	}, 5*time.Second, 50*time.Millisecond, "failed to observe the server serving")
 
 	var forceStopCount atomic.Int32
 
-	StopGracefully(server, GracefulStopTimeout, func() { forceStopCount.Add(1) })
+	xgrpc.StopGracefully(server, xgrpc.GracefulStopTimeout, func() { forceStopCount.Add(1) })
 
 	require.EqualValues(t, 0, forceStopCount.Load(), "onForceStop must not fire when the server stops within the grace period")
 

@@ -9,7 +9,7 @@ RUN go mod download
 
 COPY . .
 
-RUN make proto-go flatbuffers-go \
+RUN make flatbuffers-go \
     && CGO_ENABLED=0 go build -trimpath -o /yanet-neighbour-sidecar \
         ./operators/neighbour-sidecar/cmd/yanet-neighbour-sidecar
 

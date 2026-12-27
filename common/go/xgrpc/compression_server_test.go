@@ -1,17 +1,18 @@
 package xgrpc_test
 
 import (
+	"bytes"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/health"
-	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/encoding"
 
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 )
 
@@ -24,12 +25,17 @@ func checkCall(t *testing.T, address, path string, header http.Header) string {
 	protocols.SetUnencryptedHTTP2(true)
 	transport := &http.Transport{Protocols: protocols}
 
-	// An empty, uncompressed message.
-	body := strings.NewReader("\x00\x00\x00\x00\x00")
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+address+path, body)
+	// Frame one uncompressed request with the five-byte gRPC prefix.
+	encoded, err := encoding.GetCodecV2(xgrpc.FlatBuffersName).Marshal(probeRequest("edge"))
+	require.NoError(t, err)
+	defer encoded.Free()
+	frame := make([]byte, 5+encoded.Len())
+	binary.BigEndian.PutUint32(frame[1:5], uint32(encoded.Len()))
+	encoded.CopyTo(frame[5:])
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+address+path, bytes.NewReader(frame))
 	require.NoError(t, err)
 	request.Header = header.Clone()
-	request.Header.Set("Content-Type", "application/grpc")
+	request.Header.Set("Content-Type", "application/grpc+flatbuffers")
 	request.Header.Set("TE", "trailers")
 
 	response, err := transport.RoundTrip(request)
@@ -49,14 +55,11 @@ func Test_ResponseCompression_FollowsAdvertisedCodings(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
-	// A stream handler that sends one message of two bytes and ends.
-	serving := &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}
 	server := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(xgrpc.ResponseCompressionUnaryInterceptor()),
 		grpc.ChainStreamInterceptor(xgrpc.ResponseCompressionStreamInterceptor()),
-		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error { return stream.SendMsg(serving) }),
 	)
-	grpc_health_v1.RegisterHealthServer(server, health.NewServer())
+	messages.RegisterProbeServer(server, &probeServer{})
 
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -74,7 +77,7 @@ func Test_ResponseCompression_FollowsAdvertisedCodings(t *testing.T) {
 	}
 
 	// The unary path and the stream path each have an interceptor of their own.
-	for _, path := range []string{"/grpc.health.v1.Health/Check", "/yanet.test/Stream"} {
+	for _, path := range []string{messages.Probe_Lookup_FullMethodName, messages.Probe_Watch_FullMethodName} {
 		for _, tc := range cases {
 			t.Run(tc.name+path, func(t *testing.T) {
 				require.Equal(t, tc.want, checkCall(t, listener.Addr().String(), path, tc.header))

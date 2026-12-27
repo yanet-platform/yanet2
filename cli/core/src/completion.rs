@@ -3,7 +3,7 @@
 //! A module CLI's config-name argument (`--name`, `--config`, …) is
 //! completed from the module's own `list` RPC. The caller supplies its own
 //! generated client and its own generated method through two closures, so a
-//! proto rename breaks the build instead of silently degrading completion
+//! schema rename breaks the build instead of silently degrading completion
 //! into a no-op — this is the whole point of [`candidates`]'s shape.
 
 use core::{future::Future, pin::Pin};

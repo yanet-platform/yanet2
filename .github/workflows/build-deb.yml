@@ -34,7 +34,6 @@ on:
       - "common/commonfb/flatbuffers.mk"
       - ".github/actions/flatc/**"
       - ".github/actions/apt-failover/**"
-      - ".github/actions/protoc-plugins/**"
       - ".github/scripts/release-deb-artifacts.sh"
       - ".github/workflows/build-deb.yml"
       - ".github/actions/rust-toolchain/**"
@@ -152,9 +151,7 @@ jobs:
       # Without them a packaging change rebuilds every crate it depends on.
       # The save drops the workspace's own outputs, which every build compiles
       # again, and keeps no Go build cache, which does not track its C
-      # dependencies on the runner's packages. The restore comes before the
-      # protobuf plugins, whose install would leave read-only module
-      # directories in its way.
+      # dependencies on the runner's packages.
       - name: Name the build caches
         id: build-cache
         env:
@@ -180,7 +177,8 @@ jobs:
             ${{ steps.build-cache.outputs.prefix }}${{ hashFiles('Cargo.lock', 'go.sum') }}-
             ${{ steps.build-cache.outputs.prefix }}
 
-      - name: Install Go Protobuf Plugins
+      - name: Install Go generators from older release tags
+        if: github.event_name == 'workflow_dispatch' && hashFiles('.github/actions/protoc-plugins/action.yml') != ''
         uses: ./.github/actions/protoc-plugins
 
       - name: Build packages

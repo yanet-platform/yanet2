@@ -5,12 +5,11 @@
 // target that prepares the Go packages run, compiles c/types.c from the
 // headers that define the structures, with the project's arguments, and
 // generates the views from its DWARF into layout_<arch>.go, with a test
-// against the same DWARF, as the protobuf packages are generated. The views
-// apply only to the architecture built: arm64 builds align to 128-byte
-// cache lines where amd64 builds align to 64. The same compilation gives
-// the dataplane ready magic, the module ABI version, the block
-// allocator's geometry and the cache line size the headers define, as
-// typed constants.
+// against the same DWARF. The views apply only to the architecture built.
+// Cache lines are 128 bytes on arm64 and 64 bytes on amd64.
+// The same compilation gives the dataplane ready magic, the module ABI
+// version, the block allocator's geometry and the cache line size the
+// headers define, as typed constants.
 //
 // The structures reach DPDK through pointers only, which the views keep
 // opaque, so DPDK's headers take no part in the layouts.

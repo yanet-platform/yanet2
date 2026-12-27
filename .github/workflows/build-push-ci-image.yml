@@ -94,12 +94,9 @@ jobs:
           if [[ -n $DIGEST ]]; then
             ref="$IMAGE@$DIGEST"
           fi
-          # Each probe fails when the image lacks something the builds rely on:
-          # the protobuf well-known types, libFuzzer, sanitizers, a symbolizer.
+          # Exercise the schema compiler, libFuzzer, sanitizers and symbolizer.
           docker run --rm -i -e FLATC_VERSION="$(cat ci/flatc-version)" "$ref" sh -eux <<'EOF'
           cd "$(mktemp -d)"
-          printf '%s\n' 'syntax = "proto3";' 'import "google/protobuf/timestamp.proto";' 'message Probe { google.protobuf.Timestamp at = 1; }' >probe.proto
-          protoc -I. --descriptor_set_out=/dev/null probe.proto
           test "$(flatc --version)" = "flatc version $FLATC_VERSION"
           printf '%s\n' 'table Probe { value:int; }' 'root_type Probe;' >probe.fbs
           flatc -b --schema --bfbs-builtins probe.fbs
@@ -139,9 +136,6 @@ jobs:
               rustc --version
               cargo --version
               flatc --version
-              protoc --version
-              protoc-gen-go --version
-              protoc-gen-go-grpc --version
               ccache --version | head -n1
             '
             echo "flatc SHA-256 $sha"

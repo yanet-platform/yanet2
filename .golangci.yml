@@ -9,4 +9,4 @@ linters:
     - modernize
   exclusions:
     paths:
-      - \.pb\.go$
+      - \.fb\.go$

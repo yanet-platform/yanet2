@@ -85,26 +85,7 @@ endif
 python3 = find_program('python3', required: true, version: '>=3.8', native: true)
 
 if not dataplane_only
-  # Define common programs once to avoid duplication
   go = find_program('go', required: true)
-  protoc = find_program('protoc', required: true)
-  find_program('protoc-gen-go', required: true, version: '>=1.36.5')
-  find_program('protoc-gen-go-grpc', required: true, version: '>=1.5.1')
-
-  # protoc as make proto-go runs it: every proto is named by its path from the
-  # repository root and gets its Go code next to it.
-  #
-  # A target appends its inputs, and a depfile when it compiles a single proto:
-  # protoc writes a depfile only for a single input. The protoc Ubuntu 22.04
-  # ships still wants an explicit opt-in for proto3 optional fields.
-  go_protoc = [
-    protoc,
-    '--experimental_allow_proto3_optional',
-    '-I', meson.project_source_root(),
-    '--go_out=paths=source_relative:' + meson.project_source_root(),
-    '--go-grpc_out=paths=source_relative:' + meson.project_source_root(),
-    '--descriptor_set_out=@OUTPUT@',
-  ]
 endif
 
 sanitize_link_args = []
@@ -367,13 +348,9 @@ yanet_stamp.set_quoted(
 build_stamp = 'yanet_build_stamp.h'
 configure_file(output: build_stamp, configuration: yanet_stamp)
 
-# Every Go code generator in the tree; each Go binary depends on all of them.
-#
-# No Go binary can then be built before a generated package it imports. The
-# protoc generators take a fraction of a second; the native views compile one
-# C translation unit and run shmgen, and join before any directory declares a
-# Go target that may import them.
-go_proto_targets = []
+# Register the FlatBuffers and shared-memory generators before declaring
+# any Go binary that imports their output.
+go_codegen_targets = []
 if not dataplane_only
   subdir('controlplane/native/layout')
 endif
@@ -415,7 +392,7 @@ if not dataplane_only
     native_test_deps += lib_pdump_bpf
   endif
   subdir('tests')
-  alias_target('go-test-prepare', go_proto_targets + native_test_deps)
+  alias_target('go-test-prepare', go_codegen_targets + native_test_deps)
 endif
 
 # Each project archive an executable links must be used by its own objects, by

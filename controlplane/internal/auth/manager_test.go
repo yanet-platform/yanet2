@@ -100,12 +100,12 @@ func TestManager_Authorize(t *testing.T) {
 	}{
 		{
 			name:       "any method allowed in skeleton",
-			fullMethod: "/routepb.RouteService/ListRoutes",
+			fullMethod: "/operators.route.operatorfb.v1.RouteService/ShowRoutes",
 			wantErr:    false,
 		},
 		{
 			name:       "another method",
-			fullMethod: "/balancerpb.BalancerService/GetConfig",
+			fullMethod: "/modules.l3b.controlplane.l3bfb.v1.L3bService/ListServices",
 			wantErr:    false,
 		},
 	}

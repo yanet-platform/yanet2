@@ -324,7 +324,7 @@ func Test_FlatBuffers_RejectsPartialPdump(t *testing.T) {
 		{"missing filter", builder.FinishedBytes()},
 		{"empty ring name", fbtest.Receive(pdumpfb.NewShowConfigResponse("", 1, 256, "", 0)).Table().Bytes},
 		{"truncated configuration", builder.FinishedBytes()[:12]},
-		{"protobuf document", []byte(`{"config":{}}`)},
+		{"JSON document", []byte(`{"config":{}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const path = "configs/pdump/capture0.fb"
@@ -362,7 +362,7 @@ func Test_FlatBuffers_RejectsPartialFWState(t *testing.T) {
 		{"missing link", image("fw", nil, defaults)},
 		{"missing sync settings", image("fw", new(""), nil)},
 		{"partial sync settings", image("fw", new(""), &fwstatefb.SyncConfigT{SyncMtu: new(uint32(0))})},
-		{"protobuf document", []byte(`{"name":"fw"}`)},
+		{"JSON document", []byte(`{"name":"fw"}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(directory, "configs/fwstate/fw.fb"), tc.data, 0o600))
@@ -393,7 +393,7 @@ func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
 	}{
 		{"truncated rule", image[:len(image)/2]},
 		{"different name", aclImage("other", aclfb.ActionKindPass)},
-		{"protobuf document", []byte(`{"name":"edge"}`)},
+		{"JSON document", []byte(`{"name":"edge"}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(directory, "configs/acl/edge.fb"), tc.data, 0o600))
@@ -581,7 +581,7 @@ func Test_FlatBuffers_Decap(t *testing.T) {
 	}{
 		{"truncated response", stored[:len(stored)/2]},
 		{"invalid IPv6 length", stored},
-		{"obsolete protobuf document", []byte(`{"prefixes4":[]}`)},
+		{"JSON document", []byte(`{"prefixes4":[]}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
@@ -672,7 +672,7 @@ func Test_FlatBuffers_DSCP(t *testing.T) {
 		{"truncated response", stored[:len(stored)/2]},
 		{"missing configuration", builder.FinishedBytes()},
 		{"mark exceeds six bits", stored},
-		{"obsolete protobuf document", []byte(`{"config":{}}`)},
+		{"JSON document", []byte(`{"config":{}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
@@ -765,7 +765,7 @@ func Test_FlatBuffers_NAT64(t *testing.T) {
 		{"truncated response", stored[:len(stored)/2]},
 		{"missing configuration", builder.FinishedBytes()},
 		{"invalid prefix index", stored},
-		{"obsolete protobuf document", []byte(`{"config":{}}`)},
+		{"JSON document", []byte(`{"config":{}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
@@ -865,7 +865,7 @@ func Test_FlatBuffers_Unrdup(t *testing.T) {
 		{"different configuration name", misnamed},
 		{"missing configuration", builder.FinishedBytes()},
 		{"missing transport", stored},
-		{"obsolete protobuf document", []byte(`{"name":"edge","config":{}}`)},
+		{"JSON document", []byte(`{"name":"edge","config":{}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))

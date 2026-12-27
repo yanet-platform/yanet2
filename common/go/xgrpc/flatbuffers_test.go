@@ -16,12 +16,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/encoding/gzip"
-	"google.golang.org/grpc/health"
-	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
@@ -126,7 +123,7 @@ func (m *probeServer) Exchange(stream grpc.BidiStreamingServer[messages.Request,
 	}
 }
 
-// serveProbe echoes call metadata alongside FlatBuffers and protobuf responses.
+// serveProbe echoes call metadata in response trailers.
 func serveProbe(t *testing.T, listener net.Listener, service *probeServer) {
 	t.Helper()
 	interceptor := func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -139,7 +136,6 @@ func serveProbe(t *testing.T, listener net.Listener, service *probeServer) {
 	}
 	server := grpc.NewServer(grpc.UnaryInterceptor(interceptor))
 	messages.RegisterProbeServer(server, service)
-	grpc_health_v1.RegisterHealthServer(server, health.NewServer())
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 }
@@ -171,7 +167,7 @@ func Test_FlatBuffers_RustClient(t *testing.T) {
 
 	client := exec.CommandContext(
 		t.Context(), "cargo", "test", "--locked", "-p", "yanet-cli-rpc-tests",
-		"--test", "client", "--", "--ignored", "--exact", "test_grpc_go_mixed_calls",
+		"--test", "client", "--", "--ignored", "--exact", "test_grpc_go_calls",
 	)
 	client.Env = append(client.Environ(), "YANET_PROBE_ENDPOINT=http://"+listener.Addr().String())
 	output, err := client.CombinedOutput()
@@ -179,18 +175,12 @@ func Test_FlatBuffers_RustClient(t *testing.T) {
 	require.Positive(t, service.received.Load(), "the Rust client made no calls")
 }
 
-// Test_FlatBuffers_MixedCalls verifies that the generated client selects the
-// wire format per call and preserves interceptors, metadata and status codes.
-func Test_FlatBuffers_MixedCalls(t *testing.T) {
-	connection := newProbeConnection(t, &probeServer{})
-	protobuf := grpc_health_v1.NewHealthClient(connection)
-	client := messages.NewProbeClient(connection)
-	ctx := metadata.AppendToOutgoingContext(t.Context(), "trace", "edge")
-	for range 2 {
-		healthResponse, err := protobuf.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
-		require.NoError(t, err)
-		require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, healthResponse.Status)
-
+// Test_FlatBuffers_UnaryMetadata verifies that each call returns its own
+// trace trailer and propagates the handler status.
+func Test_FlatBuffers_UnaryMetadata(t *testing.T) {
+	client := messages.NewProbeClient(newProbeConnection(t, &probeServer{}))
+	for _, trace := range []string{"edge", "next"} {
+		ctx := metadata.AppendToOutgoingContext(t.Context(), "trace", trace)
 		var header, trailer metadata.MD
 		response, err := client.Lookup(ctx, probeRequest("edge"),
 			grpc.Header(&header), grpc.Trailer(&trailer), grpc.UseCompressor(gzip.Name),
@@ -199,9 +189,9 @@ func Test_FlatBuffers_MixedCalls(t *testing.T) {
 		require.Equal(t, uint64(4), response.Total(nil).Value())
 		require.Equal(t, []string{"application/grpc+flatbuffers"}, header.Get("content-type"))
 		require.Equal(t, []string{"/messages.v1.Probe/Lookup"}, trailer.Get("method"))
-		require.Equal(t, []string{"edge"}, trailer.Get("trace"))
+		require.Equal(t, []string{trace}, trailer.Get("trace"))
 	}
-	_, err := client.Lookup(ctx, probeRequest(""))
+	_, err := client.Lookup(t.Context(), probeRequest(""))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -264,17 +254,21 @@ func Test_FlatBuffers_MalformedInput(t *testing.T) {
 	require.Equal(t, int32(1), service.received.Load())
 }
 
-// Test_FlatBuffers_Subtype verifies that default protobuf calls cannot
+// Test_FlatBuffers_Subtype verifies that calls with a different subtype cannot
 // enter a FlatBuffers method even when no stream elements are sent.
 func Test_FlatBuffers_Subtype(t *testing.T) {
 	connection := newProbeConnection(t, &probeServer{})
 	ctx := t.Context()
-	err := connection.Invoke(ctx, "/messages.v1.Probe/Lookup", &emptypb.Empty{}, &emptypb.Empty{})
+	options := []grpc.CallOption{
+		grpc.ForceCodecV2(encoding.GetCodecV2(xgrpc.FlatBuffersName)),
+		grpc.CallContentSubtype("unsupported"),
+	}
+	err := connection.Invoke(ctx, messages.Probe_Lookup_FullMethodName, probeRequest("edge"), new(messages.Response), options...)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
-	stream, err := connection.NewStream(ctx, &grpc.StreamDesc{ClientStreams: true}, "/messages.v1.Probe/Write")
+	stream, err := connection.NewStream(ctx, &grpc.StreamDesc{ClientStreams: true}, messages.Probe_Write_FullMethodName, options...)
 	require.NoError(t, err)
 	require.NoError(t, stream.CloseSend())
-	require.Equal(t, codes.InvalidArgument, status.Code(stream.RecvMsg(&emptypb.Empty{})))
+	require.Equal(t, codes.InvalidArgument, status.Code(stream.RecvMsg(new(messages.Response))))
 }
 
 // Test_FlatBuffers_Ownership verifies that a decoded response survives reuse

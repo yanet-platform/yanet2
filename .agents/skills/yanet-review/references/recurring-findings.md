@@ -42,13 +42,9 @@ happy one:
 
 A rename is only done when every consumer is updated:
 
-- Frozen proto fields are never renamed — add a new field, keep the old one,
-  populate both during migration, and prefer the new field when present on
-  mixed-version deployments. Proto3 scalars without a presence signal decode
-  to their zero value, so plain null-coalescing cannot tell an old sender from
-  an explicit default: the new field needs `optional`/`oneof` presence, or the
-  migration must define its zero-value fallback explicitly. Consumers: CLI,
-  web, Go, Rust.
+- For a FlatBuffers schema rename, check Go, Rust and TypeScript consumers,
+  dynamic RPC paths, access policies and configuration examples. Mark breaking
+  changes with `!` and explain how to migrate clients and servers together.
 - Grep the old name across all languages including generated code, CLI help
   text, web tooltips/placeholders, JSDoc, and test failure messages. The web
   build does not type-check by default — that is where stale references hide.

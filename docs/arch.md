@@ -351,8 +351,7 @@ or supply the matching `ring.bfbs`.
 `application/grpc+flatbuffers` over gRPC and `application/flatbuffers` for
 HTTP requests. [ReadRecords](ring.md#reading-a-ring) returns a binary
 `application/x-flatbuffers-stream` over HTTP. Decode each message as
-`RecordBatch` and process its `records` vector in order. The old protobuf
-and JSON clients cannot call the new service.
+`RecordBatch` and process its `records` vector in order.
 
 Reapply ring definitions before pdump configurations and check them with
 `yanet-cli-ring list`. Recapture [snapshots](../tools/README.md) containing
@@ -509,46 +508,19 @@ For rollback, restore the previous binaries and access policies together.
 
 ## Rebuilding Go clients
 
-When rebuilding an existing checkout, remove the obsolete Go bindings
-before regenerating the clients. Otherwise, a local build can still compile
-code that imports the old client.
+YANET services use FlatBuffers over gRPC. Regenerate clients and update
+service names in access policies together with the servers. Use the
+[shared types](../common/commonfb/v1/all.fbs) and
+[filters](../common/filterfb/v1/filter.fbs) from the same revision as the
+service schemas. Build from a clean checkout or remove obsolete generated
+bindings first. Stale Go files can hide imports of packages that no longer
+ship.
 
-```sh
-rm -f common/commonpb/v1/target.pb.go
-rm -f controlplane/ynpb/v1/gateway.pb.go controlplane/ynpb/v1/gateway_grpc.pb.go
-rm -f controlplane/ynpb/v1/auth.pb.go controlplane/ynpb/v1/auth_grpc.pb.go
-rm -f controlplane/ynpb/v1/logging.pb.go controlplane/ynpb/v1/logging_grpc.pb.go
-rm -f controlplane/ynpb/v1/inspect.pb.go controlplane/ynpb/v1/inspect_grpc.pb.go
-rm -f controlplane/ynpb/v1/memory.pb.go controlplane/ynpb/v1/memory_grpc.pb.go
-rm -f controlplane/ynpb/v1/counters.pb.go controlplane/ynpb/v1/counters_grpc.pb.go
-rm -f controlplane/ynpb/v1/function.pb.go controlplane/ynpb/v1/function_grpc.pb.go
-rm -f controlplane/ynpb/v1/pipeline.pb.go controlplane/ynpb/v1/pipeline_grpc.pb.go
-rm -f controlplane/ynpb/v1/device.pb.go controlplane/ynpb/v1/device_grpc.pb.go
-rm -f devices/plain/controlplane/plainpb/v1/plain.pb.go devices/plain/controlplane/plainpb/v1/plain_grpc.pb.go
-rm -f devices/vlan/controlplane/vlanpb/v1/vlan.pb.go devices/vlan/controlplane/vlanpb/v1/vlan_grpc.pb.go
-rm -f devices/vxlan/controlplane/vxlanpb/v1/vxlan.pb.go devices/vxlan/controlplane/vxlanpb/v1/vxlan_grpc.pb.go
-rm -f devices/trafgen/controlplane/trafgenpb/v1/trafgen.pb.go devices/trafgen/controlplane/trafgenpb/v1/trafgen_grpc.pb.go
-rm -f modules/blackhole/controlplane/blackholepb/v1/blackhole.pb.go modules/blackhole/controlplane/blackholepb/v1/blackhole_grpc.pb.go
-rm -f modules/decap/controlplane/decappb/v1/decap.pb.go modules/decap/controlplane/decappb/v1/decap_grpc.pb.go
-rm -f modules/dscp/controlplane/dscppb/v1/dscp.pb.go modules/dscp/controlplane/dscppb/v1/dscp_grpc.pb.go
-rm -f modules/forward/controlplane/forwardpb/v1/forward.pb.go modules/forward/controlplane/forwardpb/v1/forward_grpc.pb.go
-rm -f modules/mirror/controlplane/mirrorpb/v1/mirror.pb.go modules/mirror/controlplane/mirrorpb/v1/mirror_grpc.pb.go
-rm -f modules/nat64/controlplane/nat64pb/v1/nat64.pb.go modules/nat64/controlplane/nat64pb/v1/nat64_grpc.pb.go
-rm -f modules/unrdup/controlplane/unrduppb/v1/unrdup.pb.go modules/unrdup/controlplane/unrduppb/v1/unrdup_grpc.pb.go
-rm -f modules/fwstate/controlplane/fwstatepb/v1/fwstate.pb.go modules/fwstate/controlplane/fwstatepb/v1/fwstate_grpc.pb.go
-rm -f objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.pb.go objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap_grpc.pb.go
-rm -f modules/pdump/controlplane/pdumppb/v1/pdump.pb.go modules/pdump/controlplane/pdumppb/v1/pdump_grpc.pb.go
-rm -f modules/route-mpls/controlplane/routemplspb/v1/routempls.pb.go modules/route-mpls/controlplane/routemplspb/v1/routempls_grpc.pb.go
-rm -f modules/route/controlplane/routepb/v1/route.pb.go modules/route/controlplane/routepb/v1/route_grpc.pb.go
-rm -f modules/l3b/controlplane/l3bpb/v1/l3b.pb.go modules/l3b/controlplane/l3bpb/v1/l3b_grpc.pb.go
-rm -f objects/ring/controlplane/ringpb/v1/ring.pb.go objects/ring/controlplane/ringpb/v1/ring_grpc.pb.go
-rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
-rm -f operators/route/operatorpb/v1/neighbour.pb.go operators/route/operatorpb/v1/neighbour_grpc.pb.go
-rm -f operators/bird-adapter/adapterpb/v1/bird_import.pb.go operators/bird-adapter/adapterpb/v1/bird_import_grpc.pb.go
-rm -f operators/route/operatorpb/v1/operator.pb.go operators/route/operatorpb/v1/operator_grpc.pb.go
-rm -f operators/route/operatorpb/v1/route.pb.go operators/route/operatorpb/v1/route_grpc.pb.go
-make proto-go flatbuffers-go
-```
+Install the [pinned FlatBuffers compiler](../README.md#dependencies) and run
+`make flatbuffers-go` at the repository root. The build generates Go types,
+verifiers and gRPC bindings alongside the schemas. Use
+`application/grpc+flatbuffers` for YANET requests. A rollback requires the
+previous server, clients and access policies together.
 
 ## How a route update reaches workers
 
@@ -688,8 +660,8 @@ Once the dataplane is running, enable and start the default instance with
 
 The generic operator resolves each unary `configs[].method` against a
 FlatBuffers schema at startup. When upgrading, update each method path
-and replace any protobuf descriptor set in `configs[].descriptors` with
-the module's `.bfbs` file. Omit the field to use a built-in schema.
+and set `configs[].descriptors` to the module's `.bfbs` file. Omit the field
+to use a built-in schema.
 An explicit file takes precedence over built-in schemas. Generate it with
 `flatc -b --schema --bfbs-builtins` to preserve streaming attributes.
 

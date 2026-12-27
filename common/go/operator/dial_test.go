@@ -12,26 +12,27 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/health"
-	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/operator"
+	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/testutils/tlscert"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
-// serveHealth starts a gRPC health server on a loopback port with the given
+// serveReadiness starts a gRPC readiness server on a loopback port with the given
 // server options, stopping it when the test ends, and returns its address.
-func serveHealth(t *testing.T, options ...grpc.ServerOption) string {
+func serveReadiness(t *testing.T, options ...grpc.ServerOption) string {
 	t.Helper()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	server := grpc.NewServer(options...)
-	grpc_health_v1.RegisterHealthServer(server, health.NewServer())
+	ynfb.RegisterReadinessServiceServer(server, readiness.NewService(readiness.NewTracker(nil)))
 
 	go func() {
 		_ = server.Serve(listener)
@@ -41,9 +42,9 @@ func serveHealth(t *testing.T, options ...grpc.ServerOption) string {
 	return listener.Addr().String()
 }
 
-// checkHealth dials the gateway described by cfg and reports the error of
-// one health check through it.
-func checkHealth(t *testing.T, cfg operator.GatewayConfig) error {
+// checkReadiness dials the gateway described by cfg and reports the error of
+// one readiness check through it.
+func checkReadiness(t *testing.T, cfg operator.GatewayConfig) error {
 	t.Helper()
 
 	conn, err := operator.DialGateway(cfg)
@@ -53,7 +54,7 @@ func checkHealth(t *testing.T, cfg operator.GatewayConfig) error {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	_, err = grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	_, err = ynfb.NewReadinessServiceClient(conn).Ready(ctx, readinessfb.NewRequest())
 	return err
 }
 
@@ -69,17 +70,17 @@ func Test_DialGateway_TLS(t *testing.T) {
 	server := ca.IssueServer(t, "127.0.0.1", "gateway.test")
 	client := ca.IssueClient(t, "operator")
 
-	serverTLS := serveHealth(t, grpc.Creds(credentials.NewTLS(&tls.Config{
+	serverTLS := serveReadiness(t, grpc.Creds(credentials.NewTLS(&tls.Config{
 		Certificates: []tls.Certificate{server.Certificate},
 		MinVersion:   tls.VersionTLS12,
 	})))
-	mutualTLS := serveHealth(t, grpc.Creds(credentials.NewTLS(&tls.Config{
+	mutualTLS := serveReadiness(t, grpc.Creds(credentials.NewTLS(&tls.Config{
 		Certificates: []tls.Certificate{server.Certificate},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    ca.Pool(),
 		MinVersion:   tls.VersionTLS12,
 	})))
-	plaintext := serveHealth(t)
+	plaintext := serveReadiness(t)
 
 	tests := []struct {
 		name     string
@@ -106,7 +107,7 @@ func Test_DialGateway_TLS(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := checkHealth(t, operator.GatewayConfig{
+			err := checkReadiness(t, operator.GatewayConfig{
 				Name:     "numa0",
 				Endpoint: xcfg.MustNonEmptyString(test.endpoint),
 				TLS:      test.tls,
@@ -128,7 +129,7 @@ func Test_DialGatewayWith_DialOptionsKeepCredentials(t *testing.T) {
 
 	ca := tlscert.NewCA(t)
 	server := ca.IssueServer(t, "127.0.0.1")
-	endpoint := serveHealth(t, grpc.Creds(credentials.NewTLS(&tls.Config{
+	endpoint := serveReadiness(t, grpc.Creds(credentials.NewTLS(&tls.Config{
 		Certificates: []tls.Certificate{server.Certificate},
 		MinVersion:   tls.VersionTLS12,
 	})))
@@ -143,6 +144,6 @@ func Test_DialGatewayWith_DialOptionsKeepCredentials(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err = grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	_, err = ynfb.NewReadinessServiceClient(conn).Ready(ctx, readinessfb.NewRequest())
 	require.NoError(t, err)
 }

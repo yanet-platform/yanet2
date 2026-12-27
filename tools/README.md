@@ -25,7 +25,7 @@ tools/yanet-replay.sh ~/snapshots/fw3 --serve 127.0.0.1:8080
 Both wrapper scripts build their command and run it; the build cache of
 Go keeps that short.
 
-`yanet-snapshot` is plain Go. Run `make proto-go flatbuffers-go` once to
+`yanet-snapshot` is plain Go. Run `make flatbuffers-go` once to
 generate its Go bindings. It needs no dataplane build.
 
 `yanet-replay` is a test of the tree: the dataplane runs on the harness

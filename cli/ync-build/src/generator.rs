@@ -2,9 +2,7 @@
 
 use core::fmt::{self, Write};
 
-use prost_build::{Service, ServiceGenerator};
-
-/// Wire names stay verbatim, while Rust identifiers follow each compiler.
+/// Wire names retain their spelling when a Rust method uses snake case.
 pub struct Method<'a> {
     pub wire_name: &'a str,
     pub name: String,
@@ -12,7 +10,6 @@ pub struct Method<'a> {
     pub response: String,
     pub client_streaming: bool,
     pub server_streaming: bool,
-    pub docs: &'a [String],
 }
 
 /// Writes, per service, a client whose methods call the CLI gRPC runtime at
@@ -34,7 +31,6 @@ impl ClientGenerator {
         &self,
         name: &str,
         rust_name: &str,
-        docs: &[String],
         methods: impl IntoIterator<Item = Method<'a>>,
         buf: &mut String,
     ) -> Result<(), fmt::Error> {
@@ -45,7 +41,6 @@ impl ClientGenerator {
         writeln!(buf, "/// Generated client implementations.")?;
         writeln!(buf, "pub mod {module}_client {{")?;
         writeln!(buf, "#![allow(dead_code)]")?;
-        write_doc(buf, docs)?;
         writeln!(buf, "#[derive(Clone)]")?;
         writeln!(buf, "pub struct {client}<T = {runtime}::Channel> {{")?;
         writeln!(buf, "    inner: {runtime}::Client,")?;
@@ -104,7 +99,6 @@ impl ClientGenerator {
         };
         let wire_name = method.wire_name;
 
-        write_doc(buf, method.docs)?;
         writeln!(buf, "    pub fn {}(", method.name)?;
         writeln!(buf, "        &mut self,")?;
         writeln!(buf, "        request: impl ::tonic::{input},")?;
@@ -119,59 +113,6 @@ impl ClientGenerator {
         writeln!(buf, "        self.inner.{call}({convert}, &METHOD)")?;
         writeln!(buf, "    }}")
     }
-}
-
-impl ServiceGenerator for ClientGenerator {
-    fn generate(&mut self, service: Service, buf: &mut String) {
-        let name = match service.package.as_str() {
-            "" => service.proto_name,
-            package => format!("{package}.{}", service.proto_name),
-        };
-        // No protobuf CLI uses request streams.
-        let methods = service.methods.iter().filter(|m| !m.client_streaming).map(|m| Method {
-            wire_name: &m.proto_name,
-            name: m.name.clone(),
-            request: message_type(&m.input_type),
-            response: message_type(&m.output_type),
-            client_streaming: false,
-            server_streaming: m.server_streaming,
-            docs: &m.comments.leading,
-        });
-
-        self.write(&name, &service.name, &service.comments.leading, methods, buf)
-            .expect("writing to a String cannot fail");
-    }
-}
-
-/// The Rust type of a method's message as seen from inside the client
-/// module, following tonic's mapping.
-fn message_type(rust_type: &str) -> String {
-    match rust_type {
-        ".google.protobuf.Empty" => "()".to_owned(),
-        ".google.protobuf.Any" => "::prost_types::Any".to_owned(),
-        ".google.protobuf.StringValue" => "::prost::alloc::string::String".to_owned(),
-        _ => match rust_type.strip_prefix(".google.protobuf.") {
-            Some(name) => format!("::prost_types::{name}"),
-            None if rust_type == "()" || rust_type.starts_with("::") || rust_type.starts_with("crate::") => {
-                rust_type.to_owned()
-            }
-            None => format!("super::{}", rust_type.trim_start_matches("::")),
-        },
-    }
-}
-
-fn write_doc(buf: &mut String, lines: &[String]) -> Result<(), fmt::Error> {
-    for line in lines {
-        let line = if line.starts_with(' ') {
-            line.clone()
-        } else {
-            format!(" {line}")
-        };
-
-        writeln!(buf, "#[doc = {line:?}]")?;
-    }
-
-    Ok(())
 }
 
 /// The module name tonic derives from a service name: `RouteService` becomes

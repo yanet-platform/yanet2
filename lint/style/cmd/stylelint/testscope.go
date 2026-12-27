@@ -37,9 +37,7 @@ func checkTestContext(call *ast.CallExpr, enclosing string, fileCtx *fileContext
 	}}
 }
 
-// checkHandlerBlank reports a violation for every parameter of decl, named
-// name, whose type is context.Context or a "pb"-suffixed package type and
-// whose name is the blank identifier.
+// checkHandlerBlank reports a blank context or RPC message parameter.
 //
 // A named ctx or request parameter documents the handler's signature and
 // stays available for a later change to start reading it. The blank
@@ -76,9 +74,8 @@ func checkHandlerBlank(decl *ast.FuncDecl, name string, fileCtx *fileContext) []
 	return violations
 }
 
-// paramCategory returns the display type name of fieldType when it is
-// context.Context or a type from a "pb"-suffixed imported package,
-// stripping one leading pointer. It returns "" for any other type.
+// paramCategory returns a context or RPC message type name for diagnostics.
+// It strips one leading pointer and returns "" for unrelated types.
 func paramCategory(fieldType ast.Expr, fileCtx *fileContext) string {
 	expr := fieldType
 	if star, ok := expr.(*ast.StarExpr); ok {
@@ -95,7 +92,7 @@ func paramCategory(fieldType ast.Expr, fileCtx *fileContext) string {
 	if fileCtx.HasContext && ident.Name == fileCtx.ContextAlias && sel.Sel.Name == "Context" {
 		return "context.Context"
 	}
-	if fileCtx.PBAliases[ident.Name] {
+	if fileCtx.MessageAliases[ident.Name] {
 		return ident.Name + "." + sel.Sel.Name
 	}
 	return ""

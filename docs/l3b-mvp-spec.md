@@ -624,18 +624,19 @@ and reuse front, and race resize/retirement with back-hit copy. All are **NOT RU
 ### API, ABI and installed clients
 
 Keep module `l3b`, CLI `yanet-cli-l3b` and one new incompatible Gateway service.
-Coordinate CLI, CP and dataplane migration. Use a separate protobuf package
-and service version. Do not reuse tags or promise rolling ABI compatibility. Convert old input explicitly without a
-second writer or hidden aliases. Attach state only after identity and ABI version
-checks. If migration requires draining and recreation, document session loss.
+Coordinate CLI, CP and dataplane migration. Use a separate FlatBuffers namespace
+and service version. Do not reuse field IDs or promise rolling ABI compatibility.
+Convert old input explicitly without a second writer or hidden aliases. Attach
+state only after identity and ABI version checks. If migration requires draining
+and recreation, document session loss.
 The exact schema and migration matrix remain technical work.
 
 The implementation inventory includes `modules/l3b/controlplane/l3bfb/v1/l3b.fbs`,
 `service.go`, `backend.go`, `modules/l3b/controlplane/l3bshm/`, `modules/l3b/dataplane/`,
 `objects/l3b/controlplane/l3bshm/` and the CLI.
-Final versioned package/tags and shared layout require an explicit reviewed schema
-and migration matrix; no implicit reuse of old tags, old mutation bypass, rolling
-upgrade or transparent fallback is allowed. Record field presence, full-key and
+The namespace, field IDs and shared layout require an explicit reviewed schema
+and migration matrix. Do not implicitly reuse old field IDs or allow old mutation
+bypass, rolling upgrades or transparent fallback. Record field presence, full-key and
 incarnation representation, allocation/cursor widths and errors before codegen.
 
 External common ACL precedes l3b. DSCP after l3b

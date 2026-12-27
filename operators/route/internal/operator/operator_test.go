@@ -16,10 +16,10 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/experimental"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
@@ -442,34 +442,38 @@ func Test_Operator_RouteOperatorService(t *testing.T) {
 		connection := runMemoryOperator(t, network, config)
 		client := operatorfb.NewRouteOperatorServiceClient(connection)
 
-		builder := flatbuffers.NewBuilder(0)
-		builder.Finish((&operatorfb.SwitchRequestT{}).Pack(builder))
-		_, err := client.Switch(
-			requestContext(t), xgrpc.TakeFlatBuffer[operatorfb.SwitchRequest](builder), grpc.WaitForReady(true),
-		)
+		switchRequest := packRequest[operatorfb.SwitchRequest](&operatorfb.SwitchRequestT{})
+		_, err := client.Switch(requestContext(t), switchRequest, grpc.WaitForReady(true))
 		require.Equal(t, codes.Unimplemented, status.Code(err))
 
-		builder.Finish((&operatorfb.StatusRequestT{}).Pack(builder))
-		_, err = client.Status(requestContext(t), xgrpc.TakeFlatBuffer[operatorfb.StatusRequest](builder))
+		statusRequest := packRequest[operatorfb.StatusRequest](&operatorfb.StatusRequestT{})
+		_, err = client.Status(requestContext(t), statusRequest)
 		require.Equal(t, codes.Unimplemented, status.Code(err))
 
 		// Unknown methods also return Unimplemented. A registered handler
-		// rejects a protobuf request before dispatching to the stub.
-		for _, method := range []string{
-			operatorfb.RouteOperatorService_Switch_FullMethodName,
-			operatorfb.RouteOperatorService_Status_FullMethodName,
+		// rejects a mismatched content subtype before dispatching to the stub.
+		for _, tc := range []struct {
+			method   string
+			request  any
+			response any
+		}{
+			{operatorfb.RouteOperatorService_Switch_FullMethodName, switchRequest, new(operatorfb.SwitchResponse)},
+			{operatorfb.RouteOperatorService_Status_FullMethodName, statusRequest, new(operatorfb.StatusResponse)},
+			{
+				operatorfb.RouteService_ListConfigs_FullMethodName,
+				packRequest[operatorfb.ListConfigsRequest](&operatorfb.ListConfigsRequestT{}),
+				new(operatorfb.ListConfigsResponse),
+			},
 		} {
-			err := connection.Invoke(requestContext(t), method, &emptypb.Empty{}, &emptypb.Empty{})
-			require.Equal(t, codes.InvalidArgument, status.Code(err), method)
+			err := connection.Invoke(requestContext(t), tc.method, tc.request, tc.response,
+				grpc.ForceCodecV2(encoding.GetCodecV2(xgrpc.FlatBuffersName)), grpc.CallContentSubtype("unsupported"),
+			)
+			require.Equal(t, codes.InvalidArgument, status.Code(err), tc.method)
 		}
 
 		synctest.Wait()
 		require.True(t, gateway.registered("operators.route.operatorfb.v1.RouteOperatorService"))
-		require.False(t, gateway.registered("operators.route.operatorpb.v1.RouteOperatorService"))
-		require.True(t, gateway.registered(operatorfb.RouteService_ServiceDesc.ServiceName))
-		require.False(t, gateway.registered("operators.route.operatorpb.v1.RouteService"))
-		err = connection.Invoke(requestContext(t), operatorfb.RouteService_ListConfigs_FullMethodName, &emptypb.Empty{}, &emptypb.Empty{})
-		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.True(t, gateway.registered("operators.route.operatorfb.v1.RouteService"))
 	})
 }
 

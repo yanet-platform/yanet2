@@ -5,7 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
@@ -20,5 +20,5 @@ func Test_CounterTagLengths_MatchC(t *testing.T) {
 // Test_CounterNameLen_MatchesC verifies that the pure-Go counter name bound
 // matches the fixed-size C buffer, including its terminating byte.
 func Test_CounterNameLen_MatchesC(t *testing.T) {
-	require.Equal(t, commonpb.MaxCounterNameLen, len(layout.Counter{}.Name))
+	require.Equal(t, commonfb.MaxCounterNameLen, len(layout.Counter{}.Name))
 }

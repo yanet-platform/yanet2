@@ -8,7 +8,7 @@ import (
 
 	"go.uber.org/zap/zapcore"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/debugserver"
 	"github.com/yanet-platform/yanet2/common/go/logging"
 	"github.com/yanet-platform/yanet2/common/go/operator"
@@ -182,7 +182,8 @@ func (m *Config) Validate() error {
 		return errors.New("at least one gateway must be configured")
 	}
 	for key, device := range m.LinkMap {
-		if err := commonpb.ValidateDeviceName(fmt.Sprintf("link_map[%q]", key), device); err != nil {
+		field := fmt.Sprintf("link_map[%q]", key)
+		if err := commonfb.ValidateTargetName(field, []byte(device), commonfb.MaxDeviceNameLen); err != nil {
 			return err
 		}
 	}
@@ -293,7 +294,7 @@ type StaticNeighbourConfig struct {
 }
 
 func (m *StaticNeighbourConfig) Validate() error {
-	return commonpb.ValidateDeviceName("device", m.Device)
+	return commonfb.ValidateTargetName("device", []byte(m.Device), commonfb.MaxDeviceNameLen)
 }
 
 // NetlinkMonitorConfig configures the kernel neighbour discovery via

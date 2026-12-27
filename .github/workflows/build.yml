@@ -12,7 +12,6 @@ on:
       - "subprojects/**"
       - ".gitmodules"
       # The Go code generated from these schemas is a build product.
-      - "**.proto"
       - "**.fbs"
       - ".github/actions/flatc/**"
       - "common/commonfb/flatc-version"
@@ -36,7 +35,6 @@ on:
       - ".github/actions/apt-failover/**"
       - ".github/actions/go-modcache/**"
       - ".github/actions/go-buildcache/**"
-      - ".github/actions/protoc/**"
       - ".github/actions/cli-inputs/**"
       - "tests/functional/**"
       # The Rust module SDK is a workspace of its own that neither meson nor
@@ -56,7 +54,6 @@ on:
       - "subprojects/**"
       - ".gitmodules"
       # The Go code generated from these schemas is a build product.
-      - "**.proto"
       - "**.fbs"
       - ".github/actions/flatc/**"
       - "common/commonfb/flatc-version"
@@ -80,7 +77,6 @@ on:
       - ".github/actions/apt-failover/**"
       - ".github/actions/go-modcache/**"
       - ".github/actions/go-buildcache/**"
-      - ".github/actions/protoc/**"
       - ".github/actions/cli-inputs/**"
       - "tests/functional/**"
       # The Rust module SDK is a workspace of its own that neither meson nor
@@ -237,9 +233,6 @@ jobs:
           key: cli-ok-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.hash }}
           lookup-only: true
 
-      - uses: ./.github/actions/protoc
-        if: steps.built.outputs.cache-hit != 'true'
-        timeout-minutes: 5
       - uses: ./.github/actions/flatc
         if: steps.built.outputs.cache-hit != 'true'
 
@@ -401,9 +394,6 @@ jobs:
             !target/ci/*.d
           key: cli-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.hash }}
 
-      - uses: ./.github/actions/protoc
-        if: steps.binaries.outputs.cache-hit != 'true'
-        timeout-minutes: 5
       - uses: ./.github/actions/flatc
         if: steps.binaries.outputs.cache-hit != 'true'
 

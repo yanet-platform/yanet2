@@ -2,7 +2,7 @@
 name: yanet-module-new
 description: >-
   Create and integrate a new in-tree YANET2 module under modules/<name>/:
-  dataplane, native shared-memory controlplane, generated Go views, protobuf,
+  dataplane, native shared-memory controlplane, generated Go views, FlatBuffers,
   Rust CLI, fuzz target, tests and every registration surface. Use when
   scaffolding a module or checking that a new one is registered everywhere.
 ---
@@ -34,8 +34,8 @@ modules/<name>/
     dataplane.h
     meson.build
   controlplane/
-    <name>pb/          # the .proto and its generated Go code
-      meson.build
+    <name>fb/v1/
+      <name>.fbs       # RPC service and message tables
     <name>shm/         # builds and frees the shared-memory configuration without cgo
       build.go
       build_test.go
@@ -46,7 +46,6 @@ modules/<name>/
     mod.go
     service.go
     service_test.go
-    meson.build
   cli/
     Cargo.toml
     build.rs
@@ -105,7 +104,8 @@ static void
 
 ## Controlplane
 
-- Define the protobuf service in `<name>pb/` from the requested operations, following the neighboring module's package and `go_package` convention. Its Meson target generates the Go code beside the sources into the source tree, where `*.pb.go` is ignored; never commit the generated files.
+- Define the `rpc_service` and its request and response tables in `<name>fb/v1/<name>.fbs`. Follow the neighboring module's FlatBuffers namespace and include shared types as needed.
+- Add the repository-relative schema path without `.fbs` to `FB_SERVICES` in `common/commonfb/flatbuffers.mk`. Run `make flatbuffers-go` to generate Go types, verifiers and gRPC bindings. The shared Meson target `common-flatbuffers` already belongs to `go_codegen_targets`. Keep generated `*.fb.go` and `*.bfbs` files out of Git.
 - The Go views of the C structures come from `controlplane/native/layout`. Add `#include "modules/<name>/dataplane/config.h"` to `controlplane/native/layout/c/types.c`, add the configuration struct to `native_layout_roots` in `controlplane/native/layout/meson.build`, and add the module's enum constants to `native_layout_modules` when the Go side names them. `make native-layout` generates the views into the source tree; never write them by hand.
 - `<name>shm.NewConfig` builds a configuration in an agent's memory without cgo, in the order the dataplane's C reads it. Check the module name with `cpconfig.CheckModuleNames` and refuse caps and malformed input before allocating; exhaustion is `shmalloc.ErrNoMemory`. After `cpconfig.InitModule`, one deferred destroy frees what a failed build took.
 - `<name>shm.FreeConfig` frees with `cpconfig.TryDestroyModule` and `cpconfig.DestroyReleased`, which returns the agent's hold so a superseded configuration is reclaimed.
@@ -115,6 +115,7 @@ static void
 ## CLI
 
 - The crate lives in `modules/<name>/cli` and its binary is `yanet-cli-<name>`; model it on `modules/dscp/cli`.
+- Generate the client from the same schema with `ync_build::flatbuffers` in `build.rs`.
 - Root `Cargo.toml` lists workspace members one by one: add `modules/<name>/cli`.
 
 ## Fuzzing
@@ -136,6 +137,7 @@ A module is wired in these places; a miss in any of them builds green and ships 
 | Meson subdirectories | `modules/<name>/meson.build` and `subdir('<name>')` in `modules/meson.build` |
 | Dataplane library | `dataplane_module_deps` in `modules/<name>/dataplane/meson.build` |
 | Dataplane startup | the module's snake_case type in `default_modules`, `dataplane/dataplane.c` |
+| FlatBuffers service | `FB_SERVICES` in `common/commonfb/flatbuffers.mk` |
 | Go views | `controlplane/native/layout/c/types.c` and `native_layout_roots` in `controlplane/native/layout/meson.build` |
 | Bundle configuration | an optional field in `ModulesConfig`, `controlplane/bundle/cfg.go` |
 | Bundle service | the service factory in `controlplane/bundle/bundle.go` |
