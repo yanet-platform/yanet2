@@ -17,9 +17,9 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
+	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -303,13 +303,13 @@ func Test_Writer_Read_RecordsAMiss(t *testing.T) {
 		},
 		{
 			name:  "the message has no document",
-			entry: yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "route-mpls", Name: "mpls0", Path: "configs/route-mpls/mpls0.json"},
+			entry: yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "rib", Name: "main", Path: "configs/rib/main.json"},
 			read: func(context.Context) (proto.Message, error) {
-				return &routemplspb.ShowConfigResponse{
-					Rules: []*routemplspb.Rule{{Prefix: &commonpb.IPPrefix{}}},
+				return &operatorpb.ShowRoutesResponse{
+					Routes: []*operatorpb.Route{{Prefix: &commonpb.IPPrefix{}}},
 				}, nil
 			},
-			missed: "config route-mpls/mpls0: encode: json:",
+			missed: "config rib/main: encode: json:",
 			reason: "missing network prefix",
 		},
 	}
@@ -368,7 +368,7 @@ func Test_ObjectPath_KeepsEveryNameAFileOfItsOwn(t *testing.T) {
 // for both would hold one object under the name of the other.
 func Test_ObjectPath_KeepsTheEscapeOfANameFromThatName(t *testing.T) {
 	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "route-mpls", "a/b")
-	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/route-mpls/"), ".json")
+	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/route-mpls/"), ".fb")
 	require.NotEqual(t, "a/b", literal)
 
 	// Every name of the list makes a file name of its own, whatever the
@@ -392,19 +392,19 @@ func Test_Writer_RefusesTwoObjectsUnderOneFile(t *testing.T) {
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
-	first := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "route-mpls", Name: "one", Path: "configs/route-mpls/one.json"}
-	second := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "route-mpls", Name: "two", Path: "configs/route-mpls/one.json"}
+	first := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "rib", Name: "one", Path: "configs/rib/one.json"}
+	second := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "rib", Name: "two", Path: "configs/rib/one.json"}
 
-	require.NoError(t, writer.Capture(first, &routemplspb.ShowConfigResponse{Name: "one"}))
-	err = writer.Capture(second, &routemplspb.ShowConfigResponse{Name: "two"})
+	require.NoError(t, writer.Capture(first, &operatorpb.ShowRoutesRequest{Name: "one"}))
+	err = writer.Capture(second, &operatorpb.ShowRoutesRequest{Name: "two"})
 
-	require.ErrorContains(t, err, "configs/route-mpls/one.json is the file of an object captured before")
+	require.ErrorContains(t, err, "configs/rib/one.json is the file of an object captured before")
 	manifest, err := writer.Finish()
 	require.NoError(t, err)
 	require.Equal(t, []yanetsnap.Entry{first}, manifest.Files)
 
 	// The file still holds the first object alone.
-	stored := &routemplspb.ShowConfigResponse{}
+	stored := &operatorpb.ShowRoutesRequest{}
 	document, err := os.ReadFile(filepath.Join(directory, first.Path))
 	require.NoError(t, err)
 	require.NoError(t, yanetsnap.Decode(document, stored))

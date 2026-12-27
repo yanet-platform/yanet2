@@ -138,6 +138,49 @@ choice: {value: example}
 	require.Error(t, err)
 }
 
+// Test_Method_PrefixTable verifies that a CIDR string obeys the external
+// table's required fields and counts toward the nesting limit.
+func Test_Method_PrefixTable(t *testing.T) {
+	const source = `
+namespace common.commonfb.v1;
+attribute "yaml_network_string";
+struct IPv4Prefix { addr:uint; prefix_len:uint; }
+struct IPv6Prefix { hi:ulong; lo:ulong; prefix_len:uint; }
+table IPPrefix { v4:IPv4Prefix (required); v6:IPv6Prefix; }
+table Node { child:Node; prefix:IPPrefix (yaml_network_string); }
+rpc_service Prefixes { Store(Node):Node; }
+`
+	directory := t.TempDir()
+	path := filepath.Join(directory, "prefix.fbs")
+	require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
+	compile := exec.CommandContext(t.Context(), "flatc", "-b", "--schema", "--bfbs-builtins", "-o", directory, path)
+	output, err := compile.CombinedOutput()
+	require.NoError(t, err, string(output))
+	data, err := os.ReadFile(filepath.Join(directory, "prefix.bfbs"))
+	require.NoError(t, err)
+	schema, err := dynamic.Parse(data)
+	require.NoError(t, err)
+	method, err := schema.Lookup("common.commonfb.v1.Prefixes/Store")
+	require.NoError(t, err)
+	require.NotNil(t, method)
+
+	_, err = method.Build(map[string]any{"prefix": map[string]any{"v4": "192.0.2.0/24"}})
+	require.ErrorContains(t, err, "expected a CIDR string")
+	_, err = method.Build(map[string]any{"prefix": "2001:db8::/32"})
+	require.ErrorContains(t, err, "v4 is required")
+
+	root := map[string]any{"prefix": "192.0.2.0/24"}
+	// The leaf Node and its IPPrefix occupy the last two levels.
+	for range xflatbuffers.MaxTableDepth - 2 {
+		root = map[string]any{"child": root}
+	}
+	builder, err := method.Build(root)
+	require.NoError(t, err)
+	require.True(t, method.InitFlatBuffer(builder.FinishedBytes()))
+	_, err = method.Build(map[string]any{"child": root})
+	require.ErrorContains(t, err, "table nesting")
+}
+
 // Test_Method_TableDepth verifies that recursive input stays within the
 // receiving verifier's limit before a new request replaces the last one.
 func Test_Method_TableDepth(t *testing.T) {

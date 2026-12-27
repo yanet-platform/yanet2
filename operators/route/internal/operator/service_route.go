@@ -14,7 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
@@ -584,7 +584,7 @@ func (m *RouteService) newSessions(ribRef *rib.RIB, mplsRef *rib.MPLSRIB) (uint6
 // mplsRoute turns a route whose label the dataplane cannot carry into a
 // withdraw, so it neither displaces a valid route nor fails the push.
 func (m *RouteService) mplsRoute(route rib.Route) rib.Route {
-	if !route.ToRemove && route.Label() > routemplspb.MaxMPLSLabel {
+	if !route.ToRemove && route.Label() > routemplsfb.MaxMPLSLabel {
 		m.log.Warn("mpls label out of range, treating the route as withdrawn",
 			zap.Stringer("prefix", route.Prefix),
 			zap.Uint32("label", route.Label()),

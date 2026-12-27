@@ -147,6 +147,12 @@ the ring binding, filter, mode, snapshot length and rate, including an
 empty filter and a zero rate. Recapture snapshots containing
 `configs/pdump/*.json`.
 
+For route-mpls, the binary `ShowConfig` response is also a complete
+`CreateConfig` request. Replay replaces the table, including an empty
+one. Verification sorts by prefix and preserves the order of next hops
+within each ECMP group. Recapture snapshots containing
+`configs/route-mpls/*.json`.
+
 A snapshot has this layout:
 
 ```
@@ -155,7 +161,8 @@ configs/acl/<name>.fb               configs/blackhole/<name>.fb
 configs/decap/<name>.fb             configs/dscp/<name>.fb
 configs/forward/<name>.fb           configs/fwstate/<name>.fb
 configs/mirror/<name>.fb            configs/nat64/<name>.fb
-configs/pdump/<name>.fb             configs/unrdup/<name>.fb
+configs/pdump/<name>.fb             configs/route-mpls/<name>.fb
+configs/unrdup/<name>.fb
 configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb

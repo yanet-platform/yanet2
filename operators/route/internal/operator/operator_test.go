@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
@@ -30,7 +31,7 @@ import (
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	op "github.com/yanet-platform/yanet2/operators/route/internal/operator"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
@@ -49,7 +50,7 @@ type fakeGateway struct {
 	fibError        error
 	functionError   error
 	functionUpdates int
-	mplsTables      []*routemplspb.CreateConfigRequest
+	mplsTables      []*routemplsfb.CreateConfigRequest
 	mplsError       error
 	// mplsHold, when set, keeps every route-mpls table write waiting until
 	// it is closed or the write's context ends.
@@ -81,18 +82,18 @@ func (m *fakeGateway) failMPLSWrites(err error) {
 }
 
 // receivedMPLSTables snapshots the attempted route-mpls table writes.
-func (m *fakeGateway) receivedMPLSTables() []*routemplspb.CreateConfigRequest {
+func (m *fakeGateway) receivedMPLSTables() []*routemplsfb.CreateConfigRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]*routemplspb.CreateConfigRequest(nil), m.mplsTables...)
+	return append([]*routemplsfb.CreateConfigRequest(nil), m.mplsTables...)
 }
 
 // recordMPLSTable records attempted route-mpls table writes even when they
 // fail.
-func (m *fakeGateway) recordMPLSTable(request *routemplspb.CreateConfigRequest) error {
+func (m *fakeGateway) recordMPLSTable(request *routemplsfb.CreateConfigRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.mplsTables = append(m.mplsTables, proto.Clone(request).(*routemplspb.CreateConfigRequest))
+	m.mplsTables = append(m.mplsTables, request)
 	return m.mplsError
 }
 
@@ -184,7 +185,7 @@ func (m *gatewayRouteServer) UpdateFIB(
 // gatewayRouteMPLSServer records the route-mpls tables pushed to the fake
 // gateway.
 type gatewayRouteMPLSServer struct {
-	routemplspb.UnimplementedRouteMPLSServiceServer
+	routemplsfb.UnimplementedRouteMPLSServiceServer
 
 	gateway *fakeGateway
 }
@@ -193,8 +194,8 @@ type gatewayRouteMPLSServer struct {
 // held.
 func (m *gatewayRouteMPLSServer) CreateConfig(
 	ctx context.Context,
-	req *routemplspb.CreateConfigRequest,
-) (*routemplspb.CreateConfigResponse, error) {
+	req *routemplsfb.CreateConfigRequest,
+) (*xgrpc.FlatBuffer[routemplsfb.CreateConfigResponse], error) {
 	if hold := m.gateway.mplsWriteHold(); hold != nil {
 		select {
 		case <-hold:
@@ -202,7 +203,9 @@ func (m *gatewayRouteMPLSServer) CreateConfig(
 			return nil, ctx.Err()
 		}
 	}
-	return &routemplspb.CreateConfigResponse{}, m.gateway.recordMPLSTable(req)
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routemplsfb.CreateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routemplsfb.CreateConfigResponse](builder), m.gateway.recordMPLSTable(req)
 }
 
 // gatewayFunctionServer serves the functions the fake gateway holds.
@@ -267,7 +270,7 @@ func serveFakeGateway(t *testing.T, listener net.Listener) *fakeGateway {
 	ynfb.RegisterGatewayServer(server, gateway)
 	ynfb.RegisterFunctionServiceServer(server, &gatewayFunctionServer{gateway: gateway})
 	routepb.RegisterRouteServiceServer(server, &gatewayRouteServer{gateway: gateway})
-	routemplspb.RegisterRouteMPLSServiceServer(server, &gatewayRouteMPLSServer{gateway: gateway})
+	routemplsfb.RegisterRouteMPLSServiceServer(server, &gatewayRouteMPLSServer{gateway: gateway})
 	var workers errgroup.Group
 	workers.Go(func() error {
 		// A test that never reaches the gateway may stop it before it
@@ -916,8 +919,8 @@ func Test_Operator_MPLS_LoopApartFromL3(t *testing.T) {
 		settle()
 		tables := gateway.receivedMPLSTables()
 		require.Len(t, tables, 1)
-		require.Equal(t, "route0", tables[0].GetName())
-		require.Len(t, tables[0].GetRules(), 1)
+		require.Equal(t, "route0", string(tables[0].Name()))
+		require.Equal(t, 1, tables[0].RulesLength())
 		writes, _ := gateway.receivedWrites()
 		require.Len(t, writes, len(fibWrites), "a VPN flush must not republish the FIB")
 
@@ -985,8 +988,8 @@ func Test_Operator_MPLS_SnapshotAfterSlowPush(t *testing.T) {
 		for _, gateway := range []*fakeGateway{slow, fast} {
 			tables := gateway.receivedMPLSTables()
 			require.Len(t, tables, 2)
-			require.Len(t, tables[0].GetRules(), 1)
-			require.Len(t, tables[1].GetRules(), 3)
+			require.Equal(t, 1, tables[0].RulesLength())
+			require.Equal(t, 3, tables[1].RulesLength())
 		}
 		_, err = feed.CloseAndRecv()
 		require.NoError(t, err)
@@ -1056,7 +1059,7 @@ func Test_Operator_MPLS_LastRouteWithdrawnKeepsTable(t *testing.T) {
 		settle()
 		tables := gateway.receivedMPLSTables()
 		require.Len(t, tables, 1)
-		require.Len(t, tables[0].GetRules(), 1)
+		require.Equal(t, 1, tables[0].RulesLength())
 		require.Equal(t, readinessfb.StateSTATE_READY, mplsState())
 
 		require.NoError(t, feed.Send(vpnRoute(true)))

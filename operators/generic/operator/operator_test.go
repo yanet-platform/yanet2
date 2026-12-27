@@ -40,9 +40,10 @@ import (
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
+	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 
 	_ "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
@@ -56,10 +57,10 @@ func decodeConfig(t *testing.T, raw string) *operator.Config {
 	return cfg
 }
 
-// routeMPLSInstance spells a one-gateway route-mpls instance pushing one module
+// routeInstance spells a one-gateway route instance pushing one module
 // config, with a one-chain function referencing it.
-func routeMPLSInstance(path string) string {
-	return moduleInstance("route-mpls", routeMPLSCreateMethod, path)
+func routeInstance(path string) string {
+	return moduleInstance("route", insertRouteMethod, path)
 }
 
 // moduleInstance binds a single module to a one-chain function.
@@ -88,8 +89,8 @@ functions:
 // Test_NewOperator_BindsNameFromEntry verifies that a payload file without
 // a name constructs, the entry's name bound into the request.
 func Test_NewOperator_BindsNameFromEntry(t *testing.T) {
-	path := writeModuleConfig(t, "rules: [{prefix: 2001:db8::/32}]\n")
-	cfg := decodeConfig(t, routeMPLSInstance(path))
+	path := writeModuleConfig(t, "prefix: 2001:db8::/32\n")
+	cfg := decodeConfig(t, routeInstance(path))
 
 	runnable, err := operator.NewOperator(cfg)
 	require.NoError(t, err)
@@ -99,12 +100,12 @@ func Test_NewOperator_BindsNameFromEntry(t *testing.T) {
 // Test_NewOperator_RejectsMismatchedFileName verifies that a file naming
 // another config than its entry is refused, not rebound.
 func Test_NewOperator_RejectsMismatchedFileName(t *testing.T) {
-	path := writeModuleConfig(t, "name: route-mpls1\nrules: [{prefix: 2001:db8::/32}]\n")
-	cfg := decodeConfig(t, routeMPLSInstance(path))
+	path := writeModuleConfig(t, "name: route1\nprefix: 2001:db8::/32\n")
+	cfg := decodeConfig(t, routeInstance(path))
 
 	_, err := operator.NewOperator(cfg)
 
-	require.ErrorContains(t, err, `names config "route-mpls1", but the entry is named "route-mpls0"`)
+	require.ErrorContains(t, err, `names config "route1", but the entry is named "route0"`)
 }
 
 // Test_NewOperator_ReadsModuleNameField verifies that a request naming
@@ -207,13 +208,13 @@ func Test_NewOperator_ConstructsForUnlinkedModule(t *testing.T) {
 // without the entry's service is refused with the service named, although
 // this binary links it.
 func Test_NewOperator_RejectsSetWithoutMethod(t *testing.T) {
-	cfg := decodeConfig(t, routeMPLSInstance(writeModuleConfig(t, "rules: [{prefix: 2001:db8::/32}]\n")))
+	cfg := decodeConfig(t, routeInstance(writeModuleConfig(t, "prefix: 2001:db8::/32\n")))
 	cfg.Configs[0].Descriptors = writeDescriptorSet(t, unlinkedModule())
 
 	_, err := operator.NewOperator(cfg)
 
 	require.ErrorContains(t, err,
-		`configs[0]: service "modules.route_mpls.controlplane.routemplspb.v1.RouteMPLSService" is not in the descriptor set`)
+		`configs[0]: service "operators.route.operatorpb.v1.RouteService" is not in the descriptor set`)
 }
 
 // Test_NewOperator_RejectsUnreadableDescriptorSet verifies that a missing
@@ -233,13 +234,14 @@ func Test_NewOperator_RejectsUnreadableDescriptorSet(t *testing.T) {
 type pollingGateway struct {
 	ynfb.UnimplementedGatewayServer
 	ynfb.UnimplementedFunctionServiceServer
-	routemplspb.UnimplementedRouteMPLSServiceServer
+	operatorpb.UnimplementedRouteServiceServer
 
 	forward      forwardServer
 	nat64        nat64Server
 	unrdup       unrdupServer
 	fwstate      fwstateServer
 	pdump        pdumpServer
+	mpls         routeMPLSServer
 	mu           sync.Mutex
 	requests     []proto.Message
 	aclUpdates   []aclUpdate
@@ -253,8 +255,8 @@ func (m *pollingGateway) Register(ctx context.Context, req *ynfb.RegisterRequest
 	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
 }
 
-func (m *pollingGateway) CreateConfig(ctx context.Context, req *routemplspb.CreateConfigRequest) (*routemplspb.CreateConfigResponse, error) {
-	return &routemplspb.CreateConfigResponse{}, m.Record(req)
+func (m *pollingGateway) InsertRoute(ctx context.Context, req *operatorpb.InsertRouteRequest) (*operatorpb.InsertRouteResponse, error) {
+	return &operatorpb.InsertRouteResponse{}, m.Record(req)
 }
 
 func (m *pollingGateway) Get(ctx context.Context, req *ynfb.GetFunctionRequest) (*xgrpc.FlatBuffer[ynfb.GetFunctionResponse], error) {
@@ -452,6 +454,21 @@ func (m *fwstateServer) UpdateConfig(
 	return xgrpc.TakeFlatBuffer[fwstatefb.UpdateConfigResponse](builder), nil
 }
 
+// routeMPLSServer keeps the most recent full replacement for inspection.
+type routeMPLSServer struct {
+	routemplsfb.UnimplementedRouteMPLSServiceServer
+	request atomic.Pointer[routemplsfb.CreateConfigRequest]
+}
+
+func (m *routeMPLSServer) CreateConfig(
+	ctx context.Context, request *routemplsfb.CreateConfigRequest,
+) (*xgrpc.FlatBuffer[routemplsfb.CreateConfigResponse], error) {
+	m.request.Store(request)
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routemplsfb.CreateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routemplsfb.CreateConfigResponse](builder), nil
+}
+
 // pdumpServer keeps the received patch so the caller can check presence.
 type pdumpServer struct {
 	pdumpfb.UnimplementedPdumpServiceServer
@@ -492,7 +509,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	}))
 	ynfb.RegisterGatewayServer(server, gateway)
 	ynfb.RegisterFunctionServiceServer(server, gateway)
-	routemplspb.RegisterRouteMPLSServiceServer(server, gateway)
+	operatorpb.RegisterRouteServiceServer(server, gateway)
 	decapfb.RegisterDecapServiceServer(server, decapServer{Gateway: gateway})
 	dscpfb.RegisterDscpServiceServer(server, dscpServer{Gateway: gateway})
 	forwardfb.RegisterForwardServiceServer(server, &gateway.forward)
@@ -500,6 +517,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	unrdupfb.RegisterUnrdupServiceServer(server, &gateway.unrdup)
 	fwstatefb.RegisterFWStateServiceServer(server, &gateway.fwstate)
 	pdumpfb.RegisterPdumpServiceServer(server, &gateway.pdump)
+	routemplsfb.RegisterRouteMPLSServiceServer(server, &gateway.mpls)
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -557,9 +575,9 @@ func Test_NewOperator_PollsAtomicReplacement(t *testing.T) {
 			name = "module loaded from descriptors"
 		}
 		t.Run(name, func(t *testing.T) {
-			path := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
-			cfg := decodeConfig(t, routeMPLSInstance(path))
-			replacement := "rules: [{prefix: 2001:db8:2::/48}]\n"
+			path := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
+			cfg := decodeConfig(t, routeInstance(path))
+			replacement := "prefix: 2001:db8:2::/48\n"
 			var files *protoregistry.Files
 			if described {
 				require.NoError(t, os.WriteFile(path, []byte("hop_limit: 64\n"), 0o644))
@@ -593,17 +611,17 @@ func Test_NewOperator_PollsAtomicReplacement(t *testing.T) {
 // Test_NewOperator_PollingSkipsEquivalentFiles verifies that unchanged bytes
 // and formatting-only changes do not trigger extra gateway applies.
 func Test_NewOperator_PollingSkipsEquivalentFiles(t *testing.T) {
-	path := writeModuleConfig(t, "rules: [{prefix: 2001:db8::/32}]\n")
+	path := writeModuleConfig(t, "prefix: 2001:db8::/32\n")
 	gateway, endpoint := startPollingGateway(t, nil)
-	cfg := pollConfig(decodeConfig(t, routeMPLSInstance(path)), endpoint)
+	cfg := pollConfig(decodeConfig(t, routeInstance(path)), endpoint)
 	runnable, err := operator.NewOperator(cfg)
 	require.NoError(t, err)
 	runPollingOperator(t, runnable)
 	waitForRequests(t, gateway, 1)
 
 	for _, data := range []string{
-		"rules: [{prefix: 2001:db8::/32}]\n",
-		"# Formatting only.\nrules:\n  - prefix: 2001:db8::/32\n",
+		"prefix: 2001:db8::/32\n",
+		"# Formatting only.\nprefix: 2001:db8::/32\n",
 	} {
 		replaceConfig(t, path, data)
 		require.Never(t, func() bool { return len(gateway.Requests()) > 1 }, 5*cfg.PollInterval, 5*time.Millisecond)
@@ -613,19 +631,19 @@ func Test_NewOperator_PollingSkipsEquivalentFiles(t *testing.T) {
 // Test_NewOperator_PollingDisabled verifies that the default keeps applying
 // the startup request after the file changes.
 func Test_NewOperator_PollingDisabled(t *testing.T) {
-	path := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
+	path := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
 	gateway, endpoint := startPollingGateway(t, nil)
-	cfg := decodeConfig(t, routeMPLSInstance(path))
+	cfg := decodeConfig(t, routeInstance(path))
 	cfg.Gateways[0].Endpoint = xcfg.MustNonEmptyString(endpoint)
 	cfg.Reconcile.Interval = xcfg.MustNonZero(20 * time.Millisecond)
 	runnable, err := operator.NewOperator(cfg)
 	require.NoError(t, err)
-	replaceConfig(t, path, "rules: [{prefix: 2001:db8:2::/48}]\n")
+	replaceConfig(t, path, "prefix: 2001:db8:2::/48\n")
 	runPollingOperator(t, runnable)
 
 	for _, request := range waitForRequests(t, gateway, 4) {
-		tunnel := request.(*routemplspb.CreateConfigRequest)
-		require.Equal(t, "2001:db8:1::/48", tunnel.GetRules()[0].GetPrefix().AsLogValue())
+		route := request.(*operatorpb.InsertRouteRequest)
+		require.Equal(t, "2001:db8:1::/48", route.GetPrefix().AsLogValue())
 	}
 }
 
@@ -636,25 +654,25 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 		name string
 		data string
 	}{
-		{name: "malformed YAML", data: "rules: ["},
-		{name: "invalid address", data: "rules: [{prefix: not-a-prefix}]"},
+		{name: "malformed YAML", data: "prefix: ["},
+		{name: "invalid address", data: "prefix: not-a-prefix"},
 		{name: "different config name", data: "name: another\n"},
 		{name: "file absent"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			first := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
-			second := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
+			first := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
+			second := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
 			gateway, endpoint := startPollingGateway(t, nil)
-			cfg := pollConfig(decodeConfig(t, routeMPLSInstance(first)), endpoint)
+			cfg := pollConfig(decodeConfig(t, routeInstance(first)), endpoint)
 			cfg.Reconcile.Interval = xcfg.MustNonZero(20 * time.Millisecond)
 			cfg.Configs = append(cfg.Configs, operator.ModuleConfig{
-				Name: xcfg.MustNonEmptyString("route-mpls1"), Method: cfg.Configs[0].Method, File: xcfg.MustNonEmptyString(second),
+				Name: xcfg.MustNonEmptyString("route1"), Method: cfg.Configs[0].Method, File: xcfg.MustNonEmptyString(second),
 			})
 			core, observed := observer.New(zap.WarnLevel)
 			runnable, err := operator.NewOperator(cfg, operator.WithLog(zap.New(core)))
 			require.NoError(t, err)
-			replaceConfig(t, first, "rules: [{prefix: 2001:db8:2::/48}]\n")
+			replaceConfig(t, first, "prefix: 2001:db8:2::/48\n")
 			if tc.data == "" {
 				require.NoError(t, os.Remove(second))
 			} else {
@@ -663,21 +681,21 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 			runPollingOperator(t, runnable)
 			require.Eventually(t, func() bool { return observed.Len() > 0 }, 5*time.Second, 5*time.Millisecond)
 			for _, request := range waitForRequests(t, gateway, 4) {
-				tunnel := request.(*routemplspb.CreateConfigRequest)
-				require.Equal(t, "2001:db8:1::/48", tunnel.GetRules()[0].GetPrefix().AsLogValue())
+				route := request.(*operatorpb.InsertRouteRequest)
+				require.Equal(t, "2001:db8:1::/48", route.GetPrefix().AsLogValue())
 			}
 
-			require.NoError(t, os.WriteFile(second+".next", []byte("rules: [{prefix: 2001:db8:2::/48}]\n"), 0o644))
+			require.NoError(t, os.WriteFile(second+".next", []byte("prefix: 2001:db8:2::/48\n"), 0o644))
 			require.NoError(t, os.Rename(second+".next", second))
 			require.Eventually(t, func() bool {
 				changed := map[string]bool{}
 				for _, request := range gateway.Requests() {
-					tunnel := request.(*routemplspb.CreateConfigRequest)
-					if tunnel.GetRules()[0].GetPrefix().AsLogValue() == "2001:db8:2::/48" {
-						changed[tunnel.GetName()] = true
+					route := request.(*operatorpb.InsertRouteRequest)
+					if route.GetPrefix().AsLogValue() == "2001:db8:2::/48" {
+						changed[route.GetName()] = true
 					}
 				}
-				return changed["route-mpls0"] && changed["route-mpls1"]
+				return changed["route0"] && changed["route1"]
 			}, 5*time.Second, 5*time.Millisecond)
 		})
 	}
@@ -686,10 +704,10 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 // Test_NewOperator_PollingPreemptsGatewayBackoff verifies that a file update
 // reaches a recovered gateway without waiting for its scheduled retry.
 func Test_NewOperator_PollingPreemptsGatewayBackoff(t *testing.T) {
-	path := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
+	path := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
 	gateway, endpoint := startPollingGateway(t, nil)
 	gateway.SetFailure(status.Error(codes.Unavailable, "gateway unavailable"))
-	cfg := pollConfig(decodeConfig(t, routeMPLSInstance(path)), endpoint)
+	cfg := pollConfig(decodeConfig(t, routeInstance(path)), endpoint)
 	core, observed := observer.New(zap.WarnLevel)
 	runnable, err := operator.NewOperator(cfg, operator.WithLog(zap.New(core)))
 	require.NoError(t, err)
@@ -698,10 +716,10 @@ func Test_NewOperator_PollingPreemptsGatewayBackoff(t *testing.T) {
 	require.Eventually(t, func() bool { return observed.Len() > 0 }, 5*time.Second, 5*time.Millisecond)
 
 	gateway.SetFailure(nil)
-	replaceConfig(t, path, "rules: [{prefix: 2001:db8:2::/48}]\n")
+	replaceConfig(t, path, "prefix: 2001:db8:2::/48\n")
 	requests := waitForRequests(t, gateway, 2)
-	tunnel := requests[1].(*routemplspb.CreateConfigRequest)
-	require.Equal(t, "2001:db8:2::/48", tunnel.GetRules()[0].GetPrefix().AsLogValue())
+	route := requests[1].(*operatorpb.InsertRouteRequest)
+	require.Equal(t, "2001:db8:2::/48", route.GetPrefix().AsLogValue())
 }
 
 // Test_NewOperator_DecapPrefixes verifies that polling accepts CIDR strings
@@ -1008,6 +1026,60 @@ func Test_NewOperator_NAT64InvalidAddress(t *testing.T) {
 	}
 }
 
+// Test_NewOperator_RouteMPLS verifies that both CIDR families and the
+// tunnel endpoints are decoded from strings with the entry name bound.
+func Test_NewOperator_RouteMPLS(t *testing.T) {
+	path := writeModuleConfig(t, `
+rules:
+  - prefix: 10.1.2.3/8
+    nexthop: {kind: ACTION_KIND_TUNNEL, source_ip: 192.0.2.1, destination_ip: 192.0.2.2, label: 1048575, weight: 1}
+  - prefix: "2001:db8:1::1/48"
+    nexthop: {kind: 1, source_ip: "2001:db8::1", destination_ip: "2001:db8::2", weight: 3}
+`)
+	gateway, endpoint := startPollingGateway(t, nil)
+	config := decodeConfig(t, moduleInstance("route-mpls", routemplsfb.RouteMPLSService_CreateConfig_FullMethodName, path))
+	runnable, err := operator.NewOperator(
+		pollConfig(config, endpoint), operator.WithFlatBuffers(routemplsfb.RouteMPLSService_BinarySchema),
+	)
+	require.NoError(t, err)
+	runPollingOperator(t, runnable)
+	require.Eventually(t, func() bool { return gateway.mpls.request.Load() != nil }, 5*time.Second, 5*time.Millisecond)
+	request := gateway.mpls.request.Load()
+	require.Equal(t, "route-mpls0", string(request.Name()))
+	require.Equal(t, 2, request.RulesLength())
+	for idx, expected := range []struct {
+		network, source, destination string
+		label                        uint32
+		weight                       uint64
+	}{
+		{"10.0.0.0/8", "192.0.2.1", "192.0.2.2", 1048575, 1},
+		{"2001:db8:1::/48", "2001:db8::1", "2001:db8::2", 0, 3},
+	} {
+		var rule routemplsfb.Rule
+		require.True(t, request.Rules(&rule, idx))
+		prefix, err := rule.Prefix(nil).ToPrefix()
+		require.NoError(t, err)
+		require.Equal(t, netip.MustParsePrefix(expected.network), prefix)
+		path := rule.Nexthop(nil)
+		source, destination, err := path.TunnelEndpoints()
+		require.NoError(t, err)
+		require.Equal(t, netip.MustParseAddr(expected.source), source)
+		require.Equal(t, netip.MustParseAddr(expected.destination), destination)
+		require.Equal(t, routemplsfb.ActionKindACTION_KIND_TUNNEL, path.Kind())
+		require.Equal(t, expected.label, path.Label())
+		require.Equal(t, expected.weight, path.Weight())
+	}
+}
+
+// Test_NewOperator_RouteMPLSInvalidPrefix verifies that a non-CIDR value
+// cannot silently produce a rule with no selected address family.
+func Test_NewOperator_RouteMPLSInvalidPrefix(t *testing.T) {
+	path := writeModuleConfig(t, "rules: [{prefix: 192.0.2.1/33}]")
+	config := decodeConfig(t, moduleInstance("route-mpls", routemplsfb.RouteMPLSService_CreateConfig_FullMethodName, path))
+	_, err := operator.NewOperator(config, operator.WithFlatBuffers(routemplsfb.RouteMPLSService_BinarySchema))
+	require.ErrorContains(t, err, "prefix")
+}
+
 // Test_NewOperator_PdumpPartialUpdate verifies that a patch clears the
 // filter and rate while keeping the ring binding and packet length.
 func Test_NewOperator_PdumpPartialUpdate(t *testing.T) {
@@ -1187,10 +1259,10 @@ rules:
 func Test_NewOperator_MixedSchemas(t *testing.T) {
 	for _, source := range []string{"linked", "external"} {
 		t.Run(source, func(t *testing.T) {
-			first := writeModuleConfig(t, "rules: [{prefix: 2001:db8:1::/48}]\n")
+			first := writeModuleConfig(t, "prefix: 2001:db8:1::/48\n")
 			second := writeModuleConfig(t, "rules: [{kind: L2, actions: [{kind: Deny}]}]\n")
 			gateway, endpoint := startPollingGateway(t, nil)
-			cfg := pollConfig(decodeConfig(t, routeMPLSInstance(first)), endpoint)
+			cfg := pollConfig(decodeConfig(t, routeInstance(first)), endpoint)
 			config := operator.ModuleConfig{
 				Name:   xcfg.MustNonEmptyString("edge"),
 				Method: xcfg.MustNonEmptyString(aclfb.ACLService_UpdateConfig_FullMethodName),
@@ -1214,11 +1286,11 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 			}, 5*time.Second, 5*time.Millisecond)
 			initial := aclUpdate{Name: "edge", Action: aclfb.ActionKindDeny}
 			require.Equal(t, []aclUpdate{initial}, gateway.ACLUpdates())
-			require.Equal(t, "2001:db8:1::/48", gateway.Requests()[0].(*routemplspb.CreateConfigRequest).GetRules()[0].GetPrefix().AsLogValue())
+			require.Equal(t, "2001:db8:1::/48", gateway.Requests()[0].(*operatorpb.InsertRouteRequest).GetPrefix().AsLogValue())
 
 			const updated = "rules: [{kind: L2, actions: [{kind: Pass}]}]\n"
 			replaceConfig(t, second, "name: other\n"+updated)
-			replaceConfig(t, first, "rules: [{prefix: 2001:db8:2::/48}]\n")
+			replaceConfig(t, first, "prefix: 2001:db8:2::/48\n")
 			require.Eventually(t, func() bool {
 				return observed.Len() >= 2
 			}, 5*time.Second, 5*time.Millisecond)
@@ -1229,7 +1301,7 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 				return len(gateway.Requests()) == 2 && len(gateway.ACLUpdates()) == 2
 			}, 5*time.Second, 5*time.Millisecond)
 			require.Equal(t, []aclUpdate{initial, {Name: "edge", Action: aclfb.ActionKindPass}}, gateway.ACLUpdates())
-			require.Equal(t, "2001:db8:2::/48", gateway.Requests()[1].(*routemplspb.CreateConfigRequest).GetRules()[0].GetPrefix().AsLogValue())
+			require.Equal(t, "2001:db8:2::/48", gateway.Requests()[1].(*operatorpb.InsertRouteRequest).GetPrefix().AsLogValue())
 		})
 	}
 }
@@ -1237,7 +1309,7 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 // Test_NewOperator_ExternalSchemaWins verifies that an explicit schema
 // cannot silently fall back to a linked method.
 func Test_NewOperator_ExternalSchemaWins(t *testing.T) {
-	cfg := decodeConfig(t, routeMPLSInstance(writeModuleConfig(t, "{}")))
+	cfg := decodeConfig(t, routeInstance(writeModuleConfig(t, "{}")))
 	path := filepath.Join(t.TempDir(), "external.bfbs")
 	cfg.Configs[0].Descriptors = path
 	require.NoError(t, os.WriteFile(path, []byte(aclfb.ACLService_BinarySchema), 0o600))

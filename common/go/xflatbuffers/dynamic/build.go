@@ -42,6 +42,7 @@ type element struct {
 	PutPrefix     func(*flatbuffers.Builder, netip.Prefix) error
 	PutNetwork    func(*flatbuffers.Builder, string) error
 	AddressString bool
+	PrefixString  bool
 }
 
 func (m *encoder) element(field *reflection.Field) (element, error) {
@@ -66,6 +67,11 @@ func (m *encoder) element(field *reflection.Field) (element, error) {
 				return element{}, fmt.Errorf("incompatible IP address layout")
 			}
 			result.AddressString = true
+		} else if string(object.Name()) == "common.commonfb.v1.IPPrefix" && field.AttributesByKey(&attribute, "yaml_network_string") {
+			if object.IsStruct() || object.FieldsLength() != 2 {
+				return element{}, fmt.Errorf("incompatible IP prefix layout")
+			}
+			result.PrefixString = true
 		} else if object.IsStruct() {
 			result.Size, result.Align = int(object.Bytesize()), int(object.Minalign())
 			switch string(object.Name()) {
@@ -231,6 +237,28 @@ func (m *encoder) reference(item element, value any) (flatbuffers.UOffsetT, erro
 		}
 		return commonfb.PutIPAddress(m.Builder, address), nil
 	}
+	if item.PrefixString {
+		prefix, err := parsePrefix(value)
+		if err != nil {
+			return 0, err
+		}
+		family := "v6"
+		if prefix.Addr().Is4() {
+			family = "v4"
+		}
+		var field reflection.Field
+		if !item.Object.FieldsByKey(&field, family) || field.Deprecated() || field.Type(nil).BaseType() != reflection.BaseTypeObj {
+			return 0, fmt.Errorf("incompatible IP prefix layout")
+		}
+		child, err := m.element(&field)
+		if err != nil {
+			return 0, err
+		}
+		if child.PutPrefix == nil {
+			return 0, fmt.Errorf("incompatible IP prefix family %s", family)
+		}
+		return m.Table(item.Object, map[string]any{family: value})
+	}
 	if item.Object != nil {
 		return m.Table(item.Object, value)
 	}
@@ -315,11 +343,7 @@ func (m *encoder) inline(item element, value any) error {
 		return item.PutNetwork(m.Builder, text)
 	}
 	if item.PutPrefix != nil {
-		text, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("expected a CIDR string")
-		}
-		prefix, err := netip.ParsePrefix(text)
+		prefix, err := parsePrefix(value)
 		if err != nil {
 			return err
 		}
@@ -367,6 +391,14 @@ func (m *encoder) write(data []byte, item element, value any) error {
 		}
 	}
 	return nil
+}
+
+func parsePrefix(value any) (netip.Prefix, error) {
+	text, ok := value.(string)
+	if !ok {
+		return netip.Prefix{}, fmt.Errorf("expected a CIDR string")
+	}
+	return netip.ParsePrefix(text)
 }
 
 func parseAddress(value any) (netip.Addr, error) {

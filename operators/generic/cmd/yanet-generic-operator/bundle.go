@@ -6,6 +6,5 @@ package main
 // A module built outside this tree is configured through the descriptor
 // set its instance entry names, with no bundle of its own.
 import (
-	_ "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	_ "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )

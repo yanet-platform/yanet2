@@ -14,13 +14,13 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/operator"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
-// routeMPLSFile returns a linked service descriptor with imports.
-func routeMPLSFile() *descriptorpb.FileDescriptorProto {
+// routeFile returns a linked service descriptor with imports.
+func routeFile() *descriptorpb.FileDescriptorProto {
 	return protodesc.ToFileDescriptorProto(
-		(&routemplspb.CreateConfigRequest{}).ProtoReflect().Descriptor().ParentFile(),
+		(&operatorpb.InsertRouteRequest{}).ProtoReflect().Descriptor().ParentFile(),
 	)
 }
 
@@ -39,23 +39,23 @@ func writeDescriptorSet(t *testing.T, files ...*descriptorpb.FileDescriptorProto
 // written without its imports resolves them among the linked files, and
 // that its method takes a dynamic request of the set's type.
 func Test_LoadDescriptorSet_ResolvesImportsAmongLinkedFiles(t *testing.T) {
-	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, routeMPLSFile()))
+	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, routeFile()))
 	require.NoError(t, err)
 
-	request, err := operator.NewMethodRequest(routemplspb.RouteMPLSService_CreateConfig_FullMethodName, files)
+	request, err := operator.NewMethodRequest(operatorpb.RouteService_InsertRoute_FullMethodName, files)
 	require.NoError(t, err)
 	dynamic, ok := request.(*dynamicpb.Message)
 	require.True(t, ok, "got %T", request)
 	require.Equal(
-		t, protoreflect.FullName("modules.route_mpls.controlplane.routemplspb.v1.CreateConfigRequest"), dynamic.Descriptor().FullName(),
+		t, protoreflect.FullName("operators.route.operatorpb.v1.InsertRouteRequest"), dynamic.Descriptor().FullName(),
 	)
 }
 
 // Test_LoadDescriptorSet_PrefersFilesOfTheSet verifies that an import the
 // set holds is taken from the set, not from the linked files.
 func Test_LoadDescriptorSet_PrefersFilesOfTheSet(t *testing.T) {
-	module := routeMPLSFile()
-	linked := (&routemplspb.CreateConfigRequest{}).ProtoReflect().Descriptor().ParentFile().Imports().Get(0)
+	module := routeFile()
+	linked := (&operatorpb.InsertRouteRequest{}).ProtoReflect().Descriptor().ParentFile().Imports().Get(0)
 	imported := protodesc.ToFileDescriptorProto(linked.FileDescriptor)
 	imported.MessageType = append(imported.MessageType, &descriptorpb.DescriptorProto{Name: new("SetOnly")})
 
@@ -104,18 +104,18 @@ func Test_NewMethodRequest_RejectsServiceOutsideTheSet(t *testing.T) {
 	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, common))
 	require.NoError(t, err)
 
-	_, err = operator.NewMethodRequest(routemplspb.RouteMPLSService_CreateConfig_FullMethodName, files)
+	_, err = operator.NewMethodRequest(operatorpb.RouteService_InsertRoute_FullMethodName, files)
 
-	require.ErrorContains(t, err, `service "modules.route_mpls.controlplane.routemplspb.v1.RouteMPLSService" is not in the descriptor set`)
+	require.ErrorContains(t, err, `service "operators.route.operatorpb.v1.RouteService" is not in the descriptor set`)
 }
 
 // Test_StaticModuleOperator_PushesThroughDescriptorSet verifies that a
 // target resolved in a set sends its dynamic request as given, its reply
 // read into a dynamic message.
 func Test_StaticModuleOperator_PushesThroughDescriptorSet(t *testing.T) {
-	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, routeMPLSFile()))
+	files, err := operator.LoadDescriptorSet(writeDescriptorSet(t, routeFile()))
 	require.NoError(t, err)
-	target := routeMPLSTarget("fn:one")
+	target := routeTarget("fn:one")
 	want := target.Request
 	request, err := operator.NewMethodRequest(target.Method, files)
 	require.NoError(t, err)

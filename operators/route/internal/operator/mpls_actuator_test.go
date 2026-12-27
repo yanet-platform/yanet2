@@ -49,10 +49,10 @@ func Test_MPLSActuator_Apply_PushesEveryTableWhole(t *testing.T) {
 
 	tables := gateway.receivedMPLSTables()
 	require.Len(t, tables, 2)
-	require.Equal(t, "mpls0", tables[0].GetName())
-	require.Len(t, tables[0].GetRules(), 2)
-	require.Equal(t, "mpls1", tables[1].GetName())
-	require.Len(t, tables[1].GetRules(), 1)
+	require.Equal(t, "mpls0", string(tables[0].Name()))
+	require.Equal(t, 2, tables[0].RulesLength())
+	require.Equal(t, "mpls1", string(tables[1].Name()))
+	require.Equal(t, 1, tables[1].RulesLength())
 
 	writes, _ := gateway.receivedWrites()
 	require.Empty(t, writes, "the MPLS actuator must not touch the FIB")
@@ -71,6 +71,29 @@ func Test_MPLSActuator_Apply_EmptyTableRefused(t *testing.T) {
 	err := actuator.Apply(requestContext(t), snapshot)
 	require.ErrorContains(t, err, `MPLS table "mpls1" has no routes`)
 	require.Empty(t, gateway.receivedMPLSTables(), "no table may be published beside an empty one")
+}
+
+// Test_MPLSActuator_Apply_InvalidPrefixes verifies that a table left empty
+// after skipping invalid routes blocks all writes. A later valid route
+// still builds a complete replacement for that table.
+func Test_MPLSActuator_Apply_InvalidPrefixes(t *testing.T) {
+	gateway, endpoint := startFakeGateway(t)
+	actuator := newTestMPLSActuator(t, endpoint)
+
+	snapshot := op.MPLSSnapshot{Tables: map[string][]*rib.Route{
+		"mpls0": {testMPLSRoute("10.0.0.0/24", "198.51.100.1", 100, 0)},
+		"mpls1": {{}},
+	}}
+	err := actuator.Apply(requestContext(t), snapshot)
+	require.ErrorContains(t, err, `MPLS table "mpls1" has no valid rules`)
+	require.Empty(t, gateway.receivedMPLSTables())
+
+	snapshot.Tables["mpls1"] = append(snapshot.Tables["mpls1"], testMPLSRoute("10.1.0.0/24", "198.51.100.2", 200, 0))
+	require.NoError(t, actuator.Apply(requestContext(t), snapshot))
+	tables := gateway.receivedMPLSTables()
+	require.Len(t, tables, 2)
+	require.Equal(t, "mpls1", string(tables[1].Name()))
+	require.Equal(t, 1, tables[1].RulesLength())
 }
 
 // Test_MPLSActuator_Apply_NoTablesPublishesNothing verifies that a snapshot

@@ -15,7 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 )
 
@@ -24,7 +24,7 @@ import (
 type MPLSActuator struct {
 	name        string
 	conn        *grpc.ClientConn
-	client      routemplspb.RouteMPLSServiceClient
+	client      *routemplsfb.RouteMPLSServiceClient
 	sources     MPLSConfig
 	pushTimeout time.Duration
 	log         *zap.Logger
@@ -55,7 +55,7 @@ func NewMPLSActuator(
 	return &MPLSActuator{
 		name:        cfg.Name,
 		conn:        conn,
-		client:      routemplspb.NewRouteMPLSServiceClient(conn),
+		client:      routemplsfb.NewRouteMPLSServiceClient(conn),
 		sources:     sources,
 		pushTimeout: opts.PushTimeout,
 		log:         log,
@@ -94,13 +94,14 @@ func (m *MPLSActuator) Apply(ctx context.Context, snapshot MPLSSnapshot) error {
 
 // mplsTable is one route-mpls config ready to push.
 type mplsTable struct {
-	Name  string
-	Rules []*routemplspb.Rule
+	Name      string
+	Request   *xgrpc.FlatBuffer[routemplsfb.CreateConfigRequest]
+	RuleCount int
 }
 
 // buildTable refuses a table without rules.
 func (m *MPLSActuator) buildTable(name string, routes []*rib.Route) (mplsTable, error) {
-	rules, skipped := BuildMPLSRules(routes, m.sources)
+	request, count, skipped := BuildMPLSTable(name, routes, m.sources)
 	if len(skipped) > 0 {
 		m.log.Warn("left MPLS routes with an invalid prefix out of the table",
 			zap.String("name", name),
@@ -111,30 +112,27 @@ func (m *MPLSActuator) buildTable(name string, routes []*rib.Route) (mplsTable, 
 	switch {
 	case len(routes) == 0:
 		return mplsTable{}, fmt.Errorf("gateway %q MPLS table %q has no routes", m.name, name)
-	case len(rules) == 0:
+	case count == 0:
 		return mplsTable{}, fmt.Errorf(
 			"gateway %q MPLS table %q has no valid rules: %d routes skipped",
 			m.name, name, len(skipped),
 		)
 	}
-	return mplsTable{Name: name, Rules: rules}, nil
+	return mplsTable{Name: name, Request: request, RuleCount: count}, nil
 }
 
 func (m *MPLSActuator) push(ctx context.Context, table mplsTable) error {
 	ctx, cancel := context.WithTimeout(ctx, m.pushTimeout)
 	defer cancel()
 
-	_, err := m.client.CreateConfig(ctx, &routemplspb.CreateConfigRequest{
-		Name:  table.Name,
-		Rules: table.Rules,
-	})
+	_, err := m.client.CreateConfig(ctx, table.Request)
 	if err != nil {
 		return err
 	}
 
 	m.log.Debug("pushed MPLS table to gateway",
 		zap.String("name", table.Name),
-		zap.Int("rules", len(table.Rules)),
+		zap.Int("rules", table.RuleCount),
 	)
 	return nil
 }

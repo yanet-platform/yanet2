@@ -7,7 +7,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
-	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 )
 
 const (
@@ -30,7 +30,7 @@ func WithReadyDeadline(deadline time.Time) Option {
 }
 
 // RouteMPLSModule is the controlplane part of the route-mpls module that owns
-// shared memory and exposes the routemplspb.RouteMPLSService gRPC surface.
+// shared memory and exposes the routemplsfb.RouteMPLSService gRPC surface.
 type RouteMPLSModule struct {
 	*modulebase.Base
 }
@@ -43,8 +43,8 @@ func NewRouteMPLSModule(cfg *Config, options ...Option) (*RouteMPLSModule, error
 	}
 
 	service := NewRouteMPLSService(NewBackend(base.NativeAgent()), WithRouteMPLSServiceLog(base.Log()))
-	base.AddService(routemplspb.RouteMPLSService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		routemplspb.RegisterRouteMPLSServiceServer(server, service)
+	base.AddService(routemplsfb.RouteMPLSService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		routemplsfb.RegisterRouteMPLSServiceServer(server, service)
 	})
 
 	return &RouteMPLSModule{Base: base}, nil

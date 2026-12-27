@@ -16,7 +16,7 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -174,6 +174,21 @@ func Test_Restore_ReplaysAGeneratorHoldingNoFrame(t *testing.T) {
 	require.Equal(t, map[string]uint64{"tg0": 1000}, generator.rates)
 }
 
+// captureMPLS records one complete table under its manifest name.
+func captureMPLS(t *testing.T, writer *yanetsnap.Writer, name string, rules ...*routemplsfb.RuleT) {
+	t.Helper()
+	entry := yanetsnap.Entry{
+		Kind: yanetsnap.KindConfig, Type: "route-mpls", Name: name,
+		Path:    yanetsnap.ObjectPath(yanetsnap.KindConfig, "route-mpls", name),
+		Service: routemplsfb.RouteMPLSService_ServiceDesc.ServiceName, Method: "ShowConfig",
+	}
+	require.NoError(t, writer.ReadFlatBuffer(t.Context(), entry, func(ctx context.Context) ([]byte, error) {
+		builder := flatbuffers.NewBuilder(0)
+		builder.Finish((&routemplsfb.ShowConfigResponseT{Name: name, Rules: rules}).Pack(builder))
+		return builder.FinishedBytes(), nil
+	}))
+}
+
 // Test_Restore_KeepGoing_AttemptsEveryObject verifies that a failed write
 // ends the replay where it happened unless asked to keep going, and that
 // keep-going reaches every object of every section (maps, rings, configs,
@@ -199,10 +214,7 @@ func Test_Restore_KeepGoing_AttemptsEveryObject(t *testing.T) {
 			captureRing(t, writer, name)
 		}
 		for _, name := range []string{"a0", "a1"} {
-			require.NoError(t, writer.Capture(yanetsnap.Entry{
-				Kind: yanetsnap.KindConfig, Type: "route-mpls", Name: name,
-				Path: yanetsnap.ObjectPath(yanetsnap.KindConfig, "route-mpls", name),
-			}, &routemplspb.ShowConfigResponse{}))
+			captureMPLS(t, writer, name)
 		}
 		for _, name := range []string{"fn:one", "fn:two"} {
 			entry := yanetsnap.Entry{

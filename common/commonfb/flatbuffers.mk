@@ -24,11 +24,12 @@ FWSTATE_FB := modules/fwstate/controlplane/fwstatefb/v1
 FWSTATEMAP_FB := objects/fwstate/controlplane/fwstatemapfb/v1
 RING_FB := objects/ring/controlplane/ringfb/v1
 PDUMP_FB := modules/pdump/controlplane/pdumpfb/v1
+ROUTEMPLS_FB := modules/route-mpls/controlplane/routemplsfb/v1
 FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
 	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
 	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \
 	$(NAT64_FB)/nat64 $(UNRDUP_FB)/unrdup $(FWSTATEMAP_FB)/fwstatemap $(FWSTATE_FB)/fwstate \
-	$(RING_FB)/ring $(PDUMP_FB)/pdump
+	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
 METRICS_FB := common/metricsfb/v1
 METRICS_SERVICES := controlplane/ynfb/v1 $(ACL_FB) $(FORWARD_FB) \
