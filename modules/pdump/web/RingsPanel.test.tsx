@@ -85,7 +85,7 @@ describe('RingsPanel create form', () => {
         const createButton = container.querySelector('.yn-table-action-btn:not(.yn-table-action-btn--delete)');
         fireEvent.click(createButton!);
 
-        await waitFor(() => expect(onCreate).toHaveBeenCalledWith('ring0', 1048576, undefined));
+        await waitFor(() => expect(onCreate).toHaveBeenCalledWith('ring0', 1048576n, undefined));
         const [nameInput, capacityInput] = container.querySelectorAll('input');
         expect((nameInput as HTMLInputElement).value).toBe('ring0');
         expect((capacityInput as HTMLInputElement).value).toBe('1048576');
@@ -129,8 +129,8 @@ describe('RingsPanel ring list', () => {
         const { container } = render(
             <RingsPanel
                 rings={[
-                    { name: 'small', capacity: String(PDUMP_MIN_RING_CAPACITY / 2) },
-                    { name: 'fits', capacity: PDUMP_MIN_RING_CAPACITY },
+                    { name: 'small', capacity: BigInt(PDUMP_MIN_RING_CAPACITY / 2), publish_batch: 8 },
+                    { name: 'fits', capacity: BigInt(PDUMP_MIN_RING_CAPACITY), publish_batch: 8 },
                 ]}
                 loading={false}
                 busy={false}

@@ -302,7 +302,7 @@ const PdumpPage: React.FC = () => {
         refetch();
     }, [refetch]);
 
-    const handleCreateRing = useCallback(async (name: string, capacity: number, publishBatch?: number): Promise<boolean> => {
+    const handleCreateRing = useCallback(async (name: string, capacity: bigint, publishBatch?: number): Promise<boolean> => {
         setRingMutationBusy(true);
         try {
             return await createRing(name, capacity, publishBatch);
@@ -595,7 +595,7 @@ const PdumpPage: React.FC = () => {
                                         isCapturing={capture.isCapturing}
                                         isCaptureActive={capture.liveConfig === currentConfig}
                                         packetCount={packets.length}
-                                        lostRecords={capture.lossByConfig[currentConfig] ?? 0}
+                                        lostRecords={capture.lossByConfig[currentConfig] ?? 0n}
                                         ppsHistory={ppsHistory}
                                         onStartCapture={() => handleStartCapture(currentConfig)}
                                         onStopCapture={handleStopCapture}

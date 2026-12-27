@@ -5,12 +5,12 @@ use std::{env, fs, path::PathBuf};
 /// is named by.
 ///
 /// It is the one input outside the crate a CLI build reads besides the
-/// protos, so the CI key of the built CLI names it too.
+/// schema, so the CI key of the built CLI names it too.
 const MODE_HEADER: &str = "../../../modules/pdump/dataplane/mode.h";
 
 fn main() -> Result<(), Box<dyn Error>> {
-    ync_build::client("../../..", &["objects/ring/controlplane/ringpb/v1/ring.proto"])
-        .serialize()
+    ync_build::flatbuffers("../../..", "objects/ring/controlplane/ringfb/v1/ring.fbs")
+        .serialize(&["objects.ring.controlplane.ringfb.v1.ShowRingResponse"])
         .compile()?;
 
     let out = PathBuf::from(env::var("OUT_DIR")?);

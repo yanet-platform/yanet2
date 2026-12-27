@@ -3,7 +3,7 @@ import { useAsyncData } from '@yanet/core/hooks/useAsyncData';
 import { useConfigListCache } from '@yanet/core/hooks/useConfigListCache';
 import { pdumpApi } from '@yanet/core/api/pdump';
 import { ring, type RingInfo, type RingRecord } from '@yanet/core/api/ring';
-import { base64ToUint8Array, compareNatural, parsePacket, toaster } from '@yanet/core/utils';
+import { compareNatural, parsePacket, toaster } from '@yanet/core/utils';
 import type { PdumpConfigInfo, CapturedPacket } from './types';
 
 const MAX_PACKETS = 5000;
@@ -75,8 +75,8 @@ export const usePdumpConfigs = () => {
 /** Lists rings, and provisions create/delete; a pdump config links one by name. */
 export const useRings = () => {
     const fetchRings = useCallback(async (): Promise<RingInfo[]> => {
-        const response = await ring.listRings();
-        return [...(response.rings ?? [])].sort((a, b) => compareNatural(a.name ?? '', b.name ?? ''));
+        const rings = await ring.listRings();
+        return rings.sort((a, b) => compareNatural(a.name, b.name));
     }, []);
 
     const { data, loading, error, refetch } = useAsyncData<RingInfo[]>({
@@ -85,7 +85,7 @@ export const useRings = () => {
         errorMessage: 'Failed to load rings',
     });
 
-    const createRing = useCallback(async (name: string, capacity: number, publishBatch?: number): Promise<boolean> => {
+    const createRing = useCallback(async (name: string, capacity: bigint, publishBatch?: number): Promise<boolean> => {
         try {
             await ring.createRing({ name, capacity, publish_batch: publishBatch });
             toaster.success('pdump-ring-create', `Ring "${name}" created`);
@@ -177,17 +177,17 @@ export const usePdumpCapture = (paused: boolean) => {
         packets: [],
     });
     const intervalRef = useRef<number | null>(null);
-    const [lossByConfig, setLossByConfig] = useState<Record<string, number>>({});
-    const pendingLoss = useRef(0);
+    const [lossByConfig, setLossByConfig] = useState<Record<string, bigint>>({});
+    const pendingLoss = useRef(0n);
 
     const flushLoss = useCallback(() => {
         const count = pendingLoss.current;
-        if (count === 0) return;
-        pendingLoss.current = 0;
+        if (count === 0n) return;
+        pendingLoss.current = 0n;
         const name = bufferRef.current.configName;
         setLossByConfig(prev => ({
             ...prev,
-            [name]: Math.min(Number.MAX_SAFE_INTEGER, (prev[name] ?? 0) + count),
+            [name]: (prev[name] ?? 0n) + count,
         }));
     }, []);
 
@@ -238,7 +238,7 @@ export const usePdumpCapture = (paused: boolean) => {
         abortControllerRef.current = abortController;
 
         bufferRef.current = { configName, packets: [] };
-        setLossByConfig(prev => ({ ...prev, [configName]: 0 }));
+        setLossByConfig(prev => ({ ...prev, [configName]: 0n }));
 
         setState((prev) => ({
             ...prev,
@@ -302,36 +302,24 @@ export const usePdumpCapture = (paused: boolean) => {
                 },
                 onMessage: (record: RingRecord) => {
                     if (abortController.signal.aborted) return;
-                    pendingLoss.current += Number(record.lost_before ?? 0);
+                    pendingLoss.current += record.lostBefore();
                     if (pausedRef.current) return;
-                    const packetData = record.data
-                        ? base64ToUint8Array(record.data)
-                        : new Uint8Array(0);
-                    const parsed = parsePacket(packetData);
-
-                    // Strip record.data (the raw base64 string) from the stored record:
-                    // PacketDrawer reads only record.meta.* fields; all byte-level display
-                    // uses parsed.raw (Uint8Array). At snaplen=16384 the base64 string is
-                    // ~22 KB; dropping it saves ~110 MB across MAX_PACKETS=5000 packets.
-                    const slimRecord: RingRecord = record.data
-                        ? { ...record, data: undefined }
-                        : record;
-
-                    // record.meta.timestamp is typed number | string, like the other
-                    // 64-bit wire fields in web/src/core/api/; the current gateway sends
-                    // a bare JSON number, and Number() normalises either branch. new Date
-                    // truncates the result to whole milliseconds, which is all this
-                    // Date's consumers need (e.g. PacketDrawer renders
-                    // fractionalSecondDigits: 3, PacketTable sorts by time). Code that
-                    // needs the sub-millisecond digits reads meta.timestamp directly, as
-                    // pcap.ts does.
+                    const meta = record.meta()!;
+                    const data = record.dataArray() ?? new Uint8Array(0);
+                    if (meta.dataSize() !== data.length) throw new Error('Capture size differs from payload length');
+                    // A pinned packet may outlive its batch. Keep only the metadata
+                    // values and a private copy of this packet's bytes.
+                    const timestampNs = meta.timestamp();
                     const capturedPacket: CapturedPacket = {
                         id: packetIdRef.current++,
-                        timestamp: record.meta?.timestamp
-                            ? new Date(Number(record.meta.timestamp) / 1000000)
-                            : new Date(),
-                        record: slimRecord,
-                        parsed,
+                        timestamp: new Date(Number(timestampNs / 1_000_000n)),
+                        timestampNs,
+                        packetLen: meta.packetLen(),
+                        workerIdx: meta.workerIdx(),
+                        pipelineIdx: meta.pipelineIdx(),
+                        queue: meta.queue(),
+                        deviceId: meta.deviceId(),
+                        parsed: parsePacket(data.slice()),
                     };
 
                     // Hot path: in-place push is safe because bufferRef is consumed at

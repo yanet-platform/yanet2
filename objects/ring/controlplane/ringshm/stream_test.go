@@ -5,6 +5,7 @@ package ringshm_test
 import (
 	"context"
 	"encoding/binary"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -222,19 +223,28 @@ func runStream(t *testing.T, stream *ringshm.Stream) {
 	})
 }
 
-// recv waits for the stream's next record, failing the test when none
-// arrives in time.
-func recv(t *testing.T, stream *ringshm.Stream) ringshm.CaptureRecord {
+// recvBatch waits for one nonempty delivery.
+func recvBatch(t *testing.T, stream *ringshm.Stream) []ringshm.CaptureRecord {
 	t.Helper()
 
 	select {
-	case capture, ok := <-stream.Records():
-		require.True(t, ok, "the stream ended before its record arrived")
-		return capture
+	case batch, ok := <-stream.Batches():
+		require.True(t, ok, "the stream ended before its batch arrived")
+		require.NotEmpty(t, batch)
+		return batch
 	case <-time.After(5 * time.Second):
-		t.Fatal("no record arrived in time")
-		return ringshm.CaptureRecord{}
+		t.Fatal("no batch arrived in time")
+		return nil
 	}
+}
+
+// recv expects one capture from a worker with no other data ready.
+func recv(t *testing.T, stream *ringshm.Stream) ringshm.CaptureRecord {
+	t.Helper()
+
+	batch := recvBatch(t, stream)
+	require.Len(t, batch, 1)
+	return batch[0]
 }
 
 // taken returns every record the stream holds so far, without waiting for
@@ -243,11 +253,11 @@ func taken(stream *ringshm.Stream) []ringshm.CaptureRecord {
 	var records []ringshm.CaptureRecord
 	for {
 		select {
-		case capture, ok := <-stream.Records():
+		case batch, ok := <-stream.Batches():
 			if !ok {
 				return records
 			}
-			records = append(records, capture)
+			records = append(records, batch...)
 		default:
 			return records
 		}
@@ -287,6 +297,94 @@ func Test_Stream_DecodesCaptureHeaderFields(t *testing.T) {
 	require.Equal(t, []byte{0xaa}, capture.Data)
 }
 
+// Test_Stream_Batches verifies that a single read preserves order and
+// splits captures at the batch limit.
+func Test_Stream_Batches(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{
+		{"single", 1},
+		{"full", 1024},
+		{"full and tail", 1025},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := &stubSource{}
+			stream, err := ringshm.NewStream([]ringshm.RecordSource{source}, stubSourceCapacity)
+			require.NoError(t, err)
+			for idx := range tc.count {
+				payload := newCaptureRecord(2, 0, binary.LittleEndian.AppendUint16(nil, uint16(idx)))
+				source.push(newRecordFrame(payload, uint32(idx)))
+			}
+			runStream(t, stream)
+
+			for start := 0; start < tc.count; start += 1024 {
+				batch := recvBatch(t, stream)
+				require.Len(t, batch, min(tc.count-start, 1024))
+				for idx, capture := range batch {
+					require.Equal(t, uint16(start+idx), binary.LittleEndian.Uint16(capture.Data))
+					require.Zero(t, capture.Lost)
+				}
+			}
+		})
+	}
+}
+
+// Test_Stream_Batches_CaptureLength verifies that a maximum-size capture
+// can span two reads.
+//
+// An oversized capture must leave the following valid packet readable.
+func Test_Stream_Batches_CaptureLength(t *testing.T) {
+	const readSize = 32 * int(layout.MbufMaxSize)
+	source := &stubSource{data: make([]byte, readSize+256*1024)}
+	stream, err := ringshm.NewStream([]ringshm.RecordSource{source}, uint32(len(source.data)))
+	require.NoError(t, err)
+
+	maximum := newCaptureRecord(math.MaxUint16, 0, make([]byte, math.MaxUint16))
+	var count uint32
+	for source.write.Load() <= uint64(readSize) {
+		source.push(newRecordFrame(maximum, count))
+		count++
+	}
+	source.push(newRecordFrame(append(maximum, 1), count))
+	source.push(newRecordFrame(newCaptureRecord(1, 0, []byte{7}), count+1))
+	runStream(t, stream)
+
+	var received uint32
+	for received <= count {
+		size := 0
+		for _, capture := range recvBatch(t, stream) {
+			if received < count {
+				require.Len(t, capture.Data, math.MaxUint16)
+			} else {
+				require.Equal(t, []byte{7}, capture.Data)
+			}
+			require.Zero(t, capture.Lost)
+			size += len(capture.Data)
+			received++
+		}
+		require.LessOrEqual(t, size, readSize+math.MaxUint16)
+	}
+	require.Equal(t, count+1, received)
+}
+
+// Test_Stream_Batches_LossAcrossBoundary verifies that a malformed record
+// at the end of one chunk carries both adjacent gaps into the next batch.
+func Test_Stream_Batches_LossAcrossBoundary(t *testing.T) {
+	source := &stubSource{}
+	stream, err := ringshm.NewStream([]ringshm.RecordSource{source}, stubSourceCapacity)
+	require.NoError(t, err)
+	for idx := range ringshm.MaxBatchRecords - 1 {
+		source.push(newRecordFrame(newCaptureRecord(0, 0, nil), uint32(idx)))
+	}
+	source.push(newRecordFrame(brokenCaptureRecord(), ringshm.MaxBatchRecords+3))
+	source.push(newRecordFrame(newCaptureRecord(0, 0, nil), ringshm.MaxBatchRecords+7))
+	runStream(t, stream)
+
+	require.Len(t, recvBatch(t, stream), ringshm.MaxBatchRecords-1)
+	require.Equal(t, uint64(7), recv(t, stream).Lost)
+}
+
 // Test_Stream_NewStream_RefusesCapacityBelowRecordFrame verifies that a
 // ring too small for one record frame gets no stream.
 func Test_Stream_NewStream_RefusesCapacityBelowRecordFrame(t *testing.T) {
@@ -312,8 +410,8 @@ func Test_Stream_StartsAtWritePositionSkipsHistory(t *testing.T) {
 		"a record written before the stream opened must never arrive")
 
 	select {
-	case capture, ok := <-stream.Records():
-		t.Fatalf("the stream delivered another record %q (ended %t)", capture.Data, !ok)
+	case batch, ok := <-stream.Batches():
+		t.Fatalf("the stream delivered %d more records (ended %t)", len(batch), !ok)
 	case <-time.After(5 * wakerMaxInterval):
 	}
 }
@@ -466,24 +564,21 @@ func Test_Stream_ReportsLostRecords(t *testing.T) {
 			}
 			runStream(t, stream)
 
-			lost := make([]uint64, 0, len(tc.lost))
-			for range tc.lost {
-				lost = append(lost, recv(t, stream).Lost)
+			var lost []uint64
+			for _, capture := range recvBatch(t, stream) {
+				lost = append(lost, capture.Lost)
 			}
 			require.Equal(t, tc.lost, lost)
 		})
 	}
 }
 
-// Test_Stream_Run_ClosesRecordsAndStopsPolling verifies that once a stream
-// ran to its end its records channel is closed and nothing polls its
-// sources any more.
+// Test_Stream_Run_ClosesRecordsAndStopsPolling verifies that a stopped
+// stream closes the batch channel and releases its sources.
 //
-// The waker polls a source on its own schedule; a caller that reuses or
-// frees that memory right after the stream returned must never race with a
-// poll still in flight. The source's write position carries no
-// synchronization of its own, so a waker still running would trip the race
-// detector on the plain write below.
+// The caller may reuse the ring's memory as soon as the stream returns.
+// Writing the position without synchronization exposes any lingering
+// poll to the race detector.
 func Test_Stream_Run_ClosesRecordsAndStopsPolling(t *testing.T) {
 	source := &raceSource{}
 	stream, err := ringshm.NewStream([]ringshm.RecordSource{source}, ringshm.RecordFrameSize)
@@ -500,27 +595,22 @@ func Test_Stream_Run_ClosesRecordsAndStopsPolling(t *testing.T) {
 
 	source.write = 1
 
-	capture, ok := <-stream.Records()
+	capture, ok := <-stream.Batches()
 	require.False(t, ok, "the records channel must be closed, got %v", capture)
 }
 
-// Test_Stream_Run_ReturnsUnderABlockedReader verifies that Run returns on
-// the end of its context while a reader is blocked handing a record on, and
-// that the reader then leaves the record.
+// Test_Stream_Run_ReturnsUnderABlockedReader verifies that cancellation
+// releases a reader blocked on a full batch queue.
 //
-// A caller that frees the ring's memory once Run returned, as a delete of
-// the ring does, must not wait for whoever takes the records, who may be a
-// slow client.
+// Ring deletion must be able to reclaim memory while a client is slow.
 func Test_Stream_Run_ReturnsUnderABlockedReader(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		source := &heldSource{}
 		stream, err := ringshm.NewStream([]ringshm.RecordSource{source}, stubSourceCapacity)
 		require.NoError(t, err)
 
-		// One record more than the stream buffers, all written before the
-		// stream runs: the reader takes them in one read, hands on the
-		// first sixteen and blocks on the last.
-		for idx := range 17 {
+		// The first batch fills the queue and the last record blocks.
+		for idx := range ringshm.MaxBatchRecords + 1 {
 			source.records = append(source.records,
 				newRecordFrame(newCaptureRecord(1, 0, []byte{byte(idx)}), uint32(idx))...)
 		}
@@ -537,7 +627,7 @@ func Test_Stream_Run_ReturnsUnderABlockedReader(t *testing.T) {
 		cancel()
 		_ = group.Wait()
 
-		require.Len(t, taken(stream), 16, "the reader must leave the record it was blocked on")
+		require.Len(t, taken(stream), ringshm.MaxBatchRecords, "the reader must leave the record it was blocked on")
 	})
 }
 
@@ -575,19 +665,21 @@ func Test_Stream_Run_ReturnsFromASourceThatNeverRunsDry(t *testing.T) {
 	require.Empty(t, taken(stream), "a record that is no capture is never handed on")
 }
 
-// Test_Stream_Waker_BusyReaderBacksOff verifies that a reader blocked on a
-// consumer that takes nothing does not keep the waker polling at its
-// fastest rate.
+// Test_Stream_Waker_BusyReaderBacksOff verifies that polling backs off
+// while a full batch queue blocks the reader.
 //
-// The polls over the record the reader cannot take find its wake-up
-// unconsumed, which is not a fresh one: at most the first of them, when the
-// reader still waited for a wake-up, resets the interval. Every later one
-// doubles it again up to the cap, where it stays.
+// Only a fresh wake-up resets the interval. While the pending wake-up
+// stays unread, successive polls double the interval up to its cap.
 func Test_Stream_Waker_BusyReaderBacksOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		source := &pollClock{}
 		stream, err := ringshm.NewStream([]ringshm.RecordSource{source}, stubSourceCapacity)
 		require.NoError(t, err)
+
+		// One full batch fills the queue. The next one must wait for it.
+		for idx := range ringshm.MaxBatchRecords + 1 {
+			source.push(newRecordFrame(newCaptureRecord(1, 0, []byte{byte(idx)}), uint32(idx)))
+		}
 
 		ctx, cancel := context.WithCancel(t.Context())
 		var group errgroup.Group
@@ -595,16 +687,10 @@ func Test_Stream_Waker_BusyReaderBacksOff(t *testing.T) {
 			stream.Run(ctx)
 			return nil
 		})
-		// One record more than the stream buffers, all read at once: the
-		// reader hands on the first sixteen and stops on the last, taking
-		// nothing after it.
-		for idx := range 17 {
-			source.push(newRecordFrame(newCaptureRecord(1, 0, []byte{byte(idx)}), uint32(idx)))
-		}
 
 		time.Sleep(5 * wakerMaxInterval)
 		late := time.Now()
-		source.push(newRecordFrame(newCaptureRecord(1, 0, []byte("late")), 17))
+		source.push(newRecordFrame(newCaptureRecord(1, 0, []byte("late")), ringshm.MaxBatchRecords+1))
 		time.Sleep(8 * wakerMaxInterval)
 		cancel()
 		_ = group.Wait()
@@ -625,7 +711,7 @@ func Test_Stream_Waker_BusyReaderBacksOff(t *testing.T) {
 			"only the poll that first finds the record may poll at the start interval")
 		require.Equal(t, wakerMaxInterval, intervals[len(intervals)-1],
 			"the waker must back off to its cap while the record stays unread")
-		require.Len(t, taken(stream), 16, "the reader must stop on the record after the buffered ones")
+		require.Len(t, taken(stream), ringshm.MaxBatchRecords, "the reader must stop on the record after the buffered ones")
 	})
 }
 

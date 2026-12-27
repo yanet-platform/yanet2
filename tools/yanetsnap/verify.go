@@ -454,7 +454,7 @@ func indexRings(snapshot *Snapshot) map[string]string {
 	}
 	rings := map[string]string{}
 	for _, captured := range snapshot.Rings {
-		rings[captured.GetName()] = fmt.Sprintf("%d/%d", captured.GetCapacity(), captured.GetPublishBatch())
+		rings[string(captured.Name())] = fmt.Sprintf("%d/%d", captured.Capacity(), captured.PublishBatch())
 	}
 	for name := range unread(snapshot, KindRing) {
 		rings[name] = ""

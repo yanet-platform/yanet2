@@ -3,21 +3,16 @@ use std::{env, fs, path::PathBuf};
 
 /// The dataplane header that defines the capture mode bits.
 ///
-/// It is the one input outside the crate a CLI build reads besides the protos,
+/// It is the one input outside the crate a CLI build reads besides the schemas,
 /// so the CI key of the built CLI names it too.
 const MODE_HEADER: &str = "../dataplane/mode.h";
 
 fn main() -> Result<(), Box<dyn Error>> {
-    ync_build::client(
-        "../../..",
-        &[
-            "modules/pdump/controlplane/pdumppb/v1/pdump.proto",
-            "objects/ring/controlplane/ringpb/v1/ring.proto",
-        ],
-    )
-    .with(|builder| builder.protoc_arg("--experimental_allow_proto3_optional"))
-    .serialize()
-    .compile()?;
+    ync_build::flatbuffers("../../..", "objects/ring/controlplane/ringfb/v1/ring.fbs").compile()?;
+    ync_build::client("../../..", &["modules/pdump/controlplane/pdumppb/v1/pdump.proto"])
+        .with(|builder| builder.protoc_arg("--experimental_allow_proto3_optional"))
+        .serialize()
+        .compile()?;
 
     let out = PathBuf::from(env::var("OUT_DIR")?);
     fs::write(

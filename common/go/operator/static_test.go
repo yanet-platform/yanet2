@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -24,7 +25,6 @@ import (
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
 )
 
 // fakeGateway accepts registrations and records route-mpls configurations
@@ -201,7 +201,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		},
 		{
 			name:    "streaming method",
-			targets: []operator.StaticTarget{{Method: ringpb.RingService_ReadRecords_FullMethodName}},
+			targets: []operator.StaticTarget{{Method: healthpb.Health_Watch_FullMethodName}},
 			wantErr: "is streaming",
 		},
 		{

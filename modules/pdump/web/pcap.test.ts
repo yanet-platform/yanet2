@@ -5,17 +5,17 @@ import type { CapturedPacket } from './types';
 const makePacket = (options: {
     raw: Uint8Array;
     timestamp: Date;
-    metaTimestamp?: number;
+    metaTimestamp: bigint;
     packetLen?: number;
 }): CapturedPacket => ({
     id: 0,
     timestamp: options.timestamp,
-    record: {
-        meta: {
-            timestamp: options.metaTimestamp,
-            packet_len: options.packetLen,
-        },
-    },
+    timestampNs: options.metaTimestamp,
+    packetLen: options.packetLen ?? options.raw.length,
+    workerIdx: 0,
+    pipelineIdx: 0,
+    queue: 0,
+    deviceId: 0,
     parsed: {
         payloadOffset: 0,
         payloadLength: options.raw.length,
@@ -44,33 +44,26 @@ const readPacketHeader = (buffer: ArrayBuffer, offset: number) => {
     };
 };
 
-// meta.timestamp is typed number | string (RingRecordMeta in web/src/core/api/ring.ts).
-// The current gateway sends it as a bare JSON number: encoding/json marshals the
-// wire uint64 as a plain number, and JSON.parse rounds it to the nearest
-// representable double (~128 ns at epoch-nanosecond magnitude). The numeric
-// literals below are exact doubles chosen so the fixtures reflect what
-// production actually delivers, with no silent rounding hidden in the test
-// source.
 describe('createPcapBuffer', () => {
     it('keeps sub-millisecond resolution the arrival Date would truncate', () => {
         const packet = makePacket({
             raw: new Uint8Array([1, 2, 3]),
             timestamp: new Date(1754049600123),
-            metaTimestamp: 1754049600123456768,
+            metaTimestamp: 1754049600123456789n,
         });
 
         const buffer = createPcapBuffer([packet]);
         const header = readPacketHeader(buffer, 24);
 
         expect(header.tsSec).toBe(1754049600);
-        expect(header.tsFrac).toBe(123456768);
+        expect(header.tsFrac).toBe(123456789);
     });
 
     it('handles a zero nanosecond remainder', () => {
         const packet = makePacket({
             raw: new Uint8Array([1]),
             timestamp: new Date(1754049600000),
-            metaTimestamp: 1754049600000000000,
+            metaTimestamp: 1754049600000000000n,
         });
 
         const buffer = createPcapBuffer([packet]);
@@ -84,21 +77,21 @@ describe('createPcapBuffer', () => {
         const packet = makePacket({
             raw: new Uint8Array([1]),
             timestamp: new Date(1754049600999),
-            metaTimestamp: 1754049600999998976,
+            metaTimestamp: 1754049600999999999n,
         });
 
         const buffer = createPcapBuffer([packet]);
         const header = readPacketHeader(buffer, 24);
 
         expect(header.tsSec).toBe(1754049600);
-        expect(header.tsFrac).toBe(999998976);
+        expect(header.tsFrac).toBe(999999999);
     });
 
     it('writes a nanosecond-resolution pcap global header', () => {
         const packet = makePacket({
             raw: new Uint8Array([1, 2]),
             timestamp: new Date(1754049600123),
-            metaTimestamp: 1754049600123456768,
+            metaTimestamp: 1754049600123456789n,
         });
 
         const buffer = createPcapBuffer([packet]);
@@ -111,17 +104,18 @@ describe('createPcapBuffer', () => {
         expect(header.linktype).toBe(1);
     });
 
-    it('falls back to the arrival Date when the dataplane timestamp is absent', () => {
+    it('keeps a zero dataplane timestamp even when the arrival Date is later', () => {
         const packet = makePacket({
             raw: new Uint8Array([1]),
             timestamp: new Date(1754049600123),
+            metaTimestamp: 0n,
         });
 
         const buffer = createPcapBuffer([packet]);
         const header = readPacketHeader(buffer, 24);
 
-        expect(header.tsSec).toBe(1754049600);
-        expect(header.tsFrac).toBe(123000000);
+        expect(header.tsSec).toBe(0);
+        expect(header.tsFrac).toBe(0);
     });
 
     it('writes payload and lengths correctly across multiple records', () => {
@@ -130,13 +124,13 @@ describe('createPcapBuffer', () => {
         const packetA = makePacket({
             raw: rawA,
             timestamp: new Date(1754049600000),
-            metaTimestamp: 1754049600000000000,
+            metaTimestamp: 1754049600000000000n,
             packetLen: 10,
         });
         const packetB = makePacket({
             raw: rawB,
             timestamp: new Date(1754049601000),
-            metaTimestamp: 1754049601000000000,
+            metaTimestamp: 1754049601000000000n,
         });
 
         const buffer = createPcapBuffer([packetA, packetB]);

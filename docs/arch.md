@@ -334,6 +334,26 @@ Recapture [snapshots](../tools/README.md) containing `configs/fwstate/*.json`.
 Keep the old binaries, operator configuration and snapshots together
 for rollback.
 
+## Upgrading ring clients
+
+Upgrade the control plane, gateway, generic operator, CLI, web UI and
+snapshot tools together. Replace `objects.ring.controlplane.ringpb.v1.RingService`
+with `objects.ring.controlplane.ringfb.v1.RingService` in clients, access
+policies and generic operator method paths. Use the built-in ring schema
+or supply the matching `ring.bfbs`. Pdump configuration still uses protobuf.
+
+[All five methods](../objects/ring/controlplane/ringfb/v1/ring.fbs) require
+`application/grpc+flatbuffers` over gRPC and `application/flatbuffers` for
+HTTP requests. [ReadRecords](ring.md#reading-a-ring) returns a binary
+`application/x-flatbuffers-stream` over HTTP. Decode each message as
+`RecordBatch` and process its `records` vector in order. The old protobuf
+and JSON clients cannot call the new service.
+
+Reapply ring definitions before pdump configurations and check them with
+`yanet-cli-ring list`. Recapture [snapshots](../tools/README.md) containing
+`objects/ring/*.json`. Keep old binaries, operator configuration and
+snapshots together for rollback.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -364,6 +384,7 @@ rm -f modules/nat64/controlplane/nat64pb/v1/nat64.pb.go modules/nat64/controlpla
 rm -f modules/unrdup/controlplane/unrduppb/v1/unrdup.pb.go modules/unrdup/controlplane/unrduppb/v1/unrdup_grpc.pb.go
 rm -f modules/fwstate/controlplane/fwstatepb/v1/fwstate.pb.go modules/fwstate/controlplane/fwstatepb/v1/fwstate_grpc.pb.go
 rm -f objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.pb.go objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap_grpc.pb.go
+rm -f objects/ring/controlplane/ringpb/v1/ring.pb.go objects/ring/controlplane/ringpb/v1/ring_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go
 ```

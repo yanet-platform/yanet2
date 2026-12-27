@@ -218,10 +218,11 @@ NAT64_FB := modules/nat64/controlplane/nat64fb/v1
 UNRDUP_FB := modules/unrdup/controlplane/unrdupfb/v1
 FWSTATE_FB := modules/fwstate/controlplane/fwstatefb/v1
 FWSTATEMAP_FB := objects/fwstate/controlplane/fwstatemapfb/v1
+RING_FB := objects/ring/controlplane/ringfb/v1
 FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
 	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
 	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \
-	$(NAT64_FB)/nat64 $(UNRDUP_FB)/unrdup $(FWSTATEMAP_FB)/fwstatemap $(FWSTATE_FB)/fwstate
+	$(NAT64_FB)/nat64 $(UNRDUP_FB)/unrdup $(FWSTATEMAP_FB)/fwstatemap $(FWSTATE_FB)/fwstate $(RING_FB)/ring
 FB_INPUTS := common/commonfb/flatc-version Makefile
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
 METRICS_FB := common/metricsfb/v1
@@ -256,7 +257,7 @@ flatbuffers-go: $(COMMON_FB)/all.fb.go $(FB_MESSAGES)/messages.fb.go $(FB_MESSAG
 flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_BUILD_DIR)/$(DECAP_FB)/decap.bfbs \
 	$(FB_BUILD_DIR)/$(FORWARD_FB)/forward.bfbs $(FB_BUILD_DIR)/$(FWSTATE_FB)/fwstate.bfbs $(FB_BUILD_DIR)/$(FWSTATEMAP_FB)/fwstatemap.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs $(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs \
-	$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs \
+	$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs $(FB_BUILD_DIR)/$(RING_FB)/ring.bfbs \
 	$(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs $(FB_BUILD_DIR)/$(VLAN_FB)/vlan.bfbs \
 	$(FB_BUILD_DIR)/$(VXLAN_FB)/vxlan.bfbs $(FB_BUILD_DIR)/$(TRAFGEN_FB)/trafgen.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/function.bfbs $(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs $(FBGEN) | check-flatc
@@ -264,14 +265,14 @@ flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_BUIL
 	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(ACL_FB)/acl.fbs $(FORWARD_FB)/forward.fbs
 	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(YN_FB)/web.fbs $(PLAIN_FB)/plain.fbs $(VLAN_FB)/vlan.fbs \
 		$(VXLAN_FB)/vxlan.fbs $(TRAFGEN_FB)/trafgen.fbs $(DECAP_FB)/decap.fbs \
-		$(FWSTATE_FB)/fwstate.fbs $(FWSTATEMAP_FB)/fwstatemap.fbs $(COMMON_FB)/all.fbs
+		$(FWSTATE_FB)/fwstate.fbs $(FWSTATEMAP_FB)/fwstatemap.fbs $(RING_FB)/ring.fbs $(COMMON_FB)/all.fbs
 	node_modules/.bin/tsc --target es2020 --module esnext --moduleResolution bundler --baseUrl node_modules \
 		--strict --skipLibCheck --declaration --outDir "$(FB_WEB)" --rootDir "$(FB_BUILD_DIR)/ts" \
 		"$(FB_BUILD_DIR)/ts/common/commonfb/v1.ts" "$(FB_BUILD_DIR)/ts/common/filterfb/v1.ts" \
 		"$(FB_BUILD_DIR)/ts/modules/acl/controlplane/aclfb/v1.ts" "$(FB_BUILD_DIR)/ts/$(YN_FB).ts" \
 		"$(FB_BUILD_DIR)/ts/$(PLAIN_FB).ts" "$(FB_BUILD_DIR)/ts/$(VLAN_FB).ts" "$(FB_BUILD_DIR)/ts/$(VXLAN_FB).ts" \
 		"$(FB_BUILD_DIR)/ts/$(TRAFGEN_FB).ts" "$(FB_BUILD_DIR)/ts/$(DECAP_FB).ts" "$(FB_BUILD_DIR)/ts/$(FORWARD_FB).ts" \
-		"$(FB_BUILD_DIR)/ts/$(FWSTATE_FB).ts" "$(FB_BUILD_DIR)/ts/$(FWSTATEMAP_FB).ts" \
+		"$(FB_BUILD_DIR)/ts/$(FWSTATE_FB).ts" "$(FB_BUILD_DIR)/ts/$(FWSTATEMAP_FB).ts" "$(FB_BUILD_DIR)/ts/$(RING_FB).ts" \
 		"$(FB_BUILD_DIR)/ts/messages/v1/request.ts" "$(FB_BUILD_DIR)/ts/messages/v1/response.ts"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/messages.ts" "$<"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/acl.ts" "$(FB_BUILD_DIR)/acl.bfbs"
@@ -279,6 +280,7 @@ flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_BUIL
 	"$(FBGEN)" -ts -out "$(FB_WEB)/forward.ts" "$(FB_BUILD_DIR)/$(FORWARD_FB)/forward.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/fwstate.ts" "$(FB_BUILD_DIR)/$(FWSTATE_FB)/fwstate.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/fwstatemap.ts" "$(FB_BUILD_DIR)/$(FWSTATEMAP_FB)/fwstatemap.bfbs"
+	"$(FBGEN)" -ts -out "$(FB_WEB)/ring.ts" "$(FB_BUILD_DIR)/$(RING_FB)/ring.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/inspect.ts" "$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/counters.ts" "$(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/device.ts" "$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs"
@@ -299,6 +301,7 @@ flatbuffers-ts-link:
 		test -f "$(FB_WEB)/forward.ts" && \
 		test -f "$(FB_WEB)/fwstate.ts" && \
 		test -f "$(FB_WEB)/fwstatemap.ts" && \
+		test -f "$(FB_WEB)/ring.ts" && \
 		test -f "$(FB_WEB)/inspect.ts" && \
 		test -f "$(FB_WEB)/counters.ts" && \
 		test -f "$(FB_WEB)/device.ts" && \

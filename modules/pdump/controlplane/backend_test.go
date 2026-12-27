@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -19,7 +20,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpftest"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
@@ -64,13 +65,13 @@ func newTestBackend(t *testing.T) *backendFixture {
 	require.NoError(t, err)
 	delivery := cpconfig.WithDelivery(dataplane.Deliver)
 	ringService := ring.NewRingService(owner, ring.WithUpdateOptions(delivery))
-	_, err = ringService.CreateRing(t.Context(), &ringpb.CreateRingRequest{
+	_, err = ringService.CreateRing(t.Context(), fbtest.Receive(ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
 		Name:     "capture-ring",
 		Capacity: uint64(pdumpshm.MinRingCapacity),
-	})
+	})))
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := ringService.DeleteRing(t.Context(), &ringpb.DeleteRingRequest{Name: "capture-ring"})
+		_, err := ringService.DeleteRing(t.Context(), fbtest.Receive(ringfb.NewDeleteRingRequest("capture-ring")))
 		require.NoError(t, err)
 	})
 	return &backendFixture{

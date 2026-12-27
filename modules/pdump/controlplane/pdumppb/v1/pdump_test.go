@@ -9,7 +9,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 )
 
 // Test_ShowConfigRequest_Validate verifies that an empty or nil request is
@@ -131,15 +131,15 @@ func Test_SetConfigRequest_Validate(t *testing.T) {
 			name: "ring_name is overlong",
 			request: &pdumppb.SetConfigRequest{
 				Name:   "pdump0",
-				Config: &pdumppb.Config{RingName: new(strings.Repeat("r", ringpb.MaxRingNameLen))},
+				Config: &pdumppb.Config{RingName: new(strings.Repeat("r", ringfb.MaxRingNameLen))},
 			},
-			message: fmt.Sprintf("config: ring_name must be shorter than %d bytes", ringpb.MaxRingNameLen),
+			message: fmt.Sprintf("config: ring_name must be shorter than %d bytes", ringfb.MaxRingNameLen),
 		},
 		{
 			name: "ring_name at the longest accepted length",
 			request: &pdumppb.SetConfigRequest{
 				Name:   "pdump0",
-				Config: &pdumppb.Config{RingName: new(strings.Repeat("r", ringpb.MaxRingNameLen-1))},
+				Config: &pdumppb.Config{RingName: new(strings.Repeat("r", ringfb.MaxRingNameLen-1))},
 			},
 		},
 		{

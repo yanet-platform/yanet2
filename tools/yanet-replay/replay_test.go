@@ -313,7 +313,7 @@ func Test_Whole_RefusesASnapshotThatMissesAnObject(t *testing.T) {
 	// A ring, the listing of the rings and the view of the workers are
 	// missed on top of them.
 	snapshot.Manifest.Files = append(snapshot.Manifest.Files,
-		yanetsnap.Entry{Kind: yanetsnap.KindRing, Name: "ring0", Path: "objects/ring/ring0.json",
+		yanetsnap.Entry{Kind: yanetsnap.KindRing, Name: "ring0", Path: "objects/ring/ring0.fb",
 			Error: "rings ring0: away"},
 		yanetsnap.Entry{Kind: yanetsnap.KindRing, Path: "objects/ring",
 			Attributes: map[string]string{"class": "rings"}, Error: "rings: away"},

@@ -29,25 +29,24 @@ describe('resolveRingNameForSubmit', () => {
     });
 });
 
-describe('ringFitsPdump', () => {
-    it('accepts a ring of at least the pdump minimum, whether capacity arrives as a number or a string', () => {
-        expect(ringFitsPdump({ name: 'a', capacity: PDUMP_MIN_RING_CAPACITY })).toBe(true);
-        expect(ringFitsPdump({ name: 'a', capacity: String(PDUMP_MIN_RING_CAPACITY * 2) })).toBe(true);
-    });
+const minimum = BigInt(PDUMP_MIN_RING_CAPACITY);
 
-    it('rejects a smaller or unknown capacity', () => {
-        expect(ringFitsPdump({ name: 'a', capacity: PDUMP_MIN_RING_CAPACITY / 2 })).toBe(false);
-        expect(ringFitsPdump({ name: 'a' })).toBe(false);
-        expect(ringFitsPdump({ name: 'a', capacity: 'junk' })).toBe(false);
+describe('ringFitsPdump', () => {
+    it('requires at least the pdump minimum capacity', () => {
+        const ring = { name: 'a', publish_batch: 8 };
+        expect(ringFitsPdump({ ...ring, capacity: minimum })).toBe(true);
+        expect(ringFitsPdump({ ...ring, capacity: minimum * 2n })).toBe(true);
+        expect(ringFitsPdump({ ...ring, capacity: minimum - 1n })).toBe(false);
+        expect(ringFitsPdump({ ...ring, capacity: 0n })).toBe(false);
     });
 });
 
 describe('buildRingOptions', () => {
     const rings = [
-        { name: 'ring10', capacity: PDUMP_MIN_RING_CAPACITY },
-        { name: 'small', capacity: 4096 },
-        { name: 'ring2', capacity: PDUMP_MIN_RING_CAPACITY },
-        { capacity: PDUMP_MIN_RING_CAPACITY },
+        { name: 'ring10', capacity: minimum, publish_batch: 8 },
+        { name: 'small', capacity: 4096n, publish_batch: 8 },
+        { name: 'ring2', capacity: minimum, publish_batch: 8 },
+        { name: '', capacity: minimum, publish_batch: 8 },
     ];
 
     it('sorts by name naturally, skips nameless rings and disables a ring too small for pdump', () => {

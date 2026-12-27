@@ -9,7 +9,7 @@ interface ConfigStripProps {
     isCapturing: boolean;
     isCaptureActive: boolean;
     packetCount: number;
-    lostRecords: number;
+    lostRecords: bigint;
     ppsHistory: number[];
     onStartCapture: () => void;
     onStopCapture: () => void;
@@ -83,11 +83,11 @@ const ConfigStrip: React.FC<ConfigStripProps> = ({
                     <span className="pdump-stat__label">Packets</span>
                     <span className="pdump-stat__value">{packetCount.toLocaleString()}</span>
                 </div>
-                {lostRecords > 0 && (
+                {lostRecords > 0n && (
                     <div className="pdump-stat" title="Capture records lost from worker rings since this capture started">
                         <span className="pdump-stat__label">Ring loss</span>
                         <span className="pdump-stat__value pdump-stat__value--loss">
-                            {lostRecords >= Number.MAX_SAFE_INTEGER && '≥'}{lostRecords.toLocaleString()}
+                            {lostRecords.toLocaleString()}
                         </span>
                     </div>
                 )}

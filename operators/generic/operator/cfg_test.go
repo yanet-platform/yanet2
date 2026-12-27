@@ -12,6 +12,8 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
+	_ "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 )
 
@@ -20,6 +22,7 @@ import (
 var shippedInstanceConfigs = []string{
 	"../etc/yanet2/generic-operator.d/forward-default.yaml",
 	"../etc/yanet2/generic-operator.d/decap-default.yaml",
+	"../etc/yanet2/generic-operator.d/pdump-default.yaml",
 }
 
 // Test_Config_PollInterval verifies that polling is opt-in and that an invalid
@@ -85,7 +88,11 @@ func Test_ShippedInstanceConfigs_ConstructEndToEnd(t *testing.T) {
 			}
 
 			runnable, err := operator.NewOperator(cfg,
-				operator.WithFlatBuffers(decapfb.DecapService_BinarySchema, forwardfb.ForwardService_BinarySchema),
+				operator.WithFlatBuffers(
+					decapfb.DecapService_BinarySchema,
+					forwardfb.ForwardService_BinarySchema,
+					ringfb.RingService_BinarySchema,
+				),
 			)
 			require.NoError(t, err)
 			require.NoError(t, runnable.Close())

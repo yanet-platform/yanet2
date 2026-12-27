@@ -1,11 +1,11 @@
 use args::{DeleteCmd, ModeCmd, SetConfigCmd, ShowConfigCmd};
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::CompletionCandidate;
+use flatbuffers::FlatBufferBuilder;
 use pdumppb::{
     DeleteConfigRequest, ListConfigsRequest, ShowConfigRequest, ShowConfigResponse,
     pdump_service_client::PdumpServiceClient, pdump_service_server::SERVICE_NAME,
 };
-use ringpb::{ListRingsRequest, ring_service_client::RingServiceClient};
 use tonic::codec::CompressionEncoding;
 use ync::{
     GlobalArgs,
@@ -13,6 +13,7 @@ use ync::{
     completion, display,
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
 
 use crate::pdumppb::SetConfigRequest;
@@ -25,10 +26,11 @@ pub mod pdumppb {
     tonic::include_proto!("modules.pdump.controlplane.pdumppb.v1");
 }
 
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod ringpb {
-    tonic::include_proto!("objects.ring.controlplane.ringpb.v1");
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/ring_client.rs"));
 }
+
+use self::wire::{objects::ring::controlplane::ringfb::v_1 as ringfb, ring_service_client::RingServiceClient};
 
 /// How to create a config: every config captures into a ring that must
 /// already exist.
@@ -186,13 +188,17 @@ fn config_candidates() -> Vec<CompletionCandidate> {
 
 fn ring_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, ring_client, async move |mut client| {
+        let mut builder = FlatBufferBuilder::new();
+        let root = ringfb::ListRingsRequest::create(&mut builder, &ringfb::ListRingsRequestArgs {});
         Ok(client
-            .list_rings(ListRingsRequest {})
+            .list_rings(FlatRequest::finish(builder, root))
             .await?
             .into_inner()
-            .rings
-            .into_iter()
-            .map(|ring| ring.name)
+            .root()
+            .rings()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|ring| ring.name().map(str::to_owned))
             .collect())
     })
 }

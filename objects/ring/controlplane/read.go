@@ -8,7 +8,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
@@ -54,21 +55,17 @@ func (m *RingService) newReading(entry *ringEntry) (*ringshm.Stream, error) {
 	return ringshm.NewStream(sources, entry.Object.Capacity(), ringshm.WithStreamLog(m.log))
 }
 
-// runReading hands every record read from the ring to the receiver until
-// the read ends, then leaves the ring's readers.
+// runReading releases the ring as soon as its readers stop, even if a
+// slow client is still receiving a batch.
 //
-// The read ends when the context ends, when the ring is deleted, when the
-// service shuts down, or when a record cannot be sent. It returns once
-// nothing reads the ring any more, so a delete waiting for the read goes on
-// as soon as it does, whether or not the receiver is still taking its last
-// record: a record is a copy and holds no ring memory. A record that could
-// not be sent is the result, a deleted ring reports NotFound, and any other
-// end reports nothing.
+// A batch owns its bytes. Cancellation, deletion, shutdown or a failed
+// send stops the readers. A send failure takes precedence over NotFound
+// when the ring was deleted during the send.
 func (m *RingService) runReading(
 	ctx context.Context,
 	entry *ringEntry,
 	reading *ringshm.Stream,
-	send func(*ringpb.Record) error,
+	send func(*xgrpc.FlatBuffer[ringfb.RecordBatch]) error,
 ) error {
 	ctx, cancel := entry.Reading(ctx)
 	defer cancel()
@@ -81,14 +78,8 @@ func (m *RingService) runReading(
 		return nil
 	})
 
-	var sendErr error
-	for capture := range reading.Records() {
-		err := send(recordProto(capture))
-		if err == nil {
-			continue
-		}
-		// A receiver that takes no more records ends the read.
-		sendErr = err
+	sendErr := sendBatches(reading.Batches(), send)
+	if sendErr != nil {
 		cancel()
 	}
 	group.Wait()
@@ -104,20 +95,16 @@ func (m *RingService) runReading(
 	return nil
 }
 
-// ReadRecords streams the captured packets written into the named ring.
+// ReadRecords streams batches of new captures from the named ring.
 //
-// The read starts at the ring's write position and every stream reads
-// through its own positions, so streams do not disturb one another. The
-// response headers arrive once the stream is open: whatever is written into
-// the ring from then on reaches the client. The stream continues until the
-// client disconnects, the service shuts down, the ring is deleted or a
-// record cannot be sent. A deleted ring ends it with NotFound, as a read of
-// an unknown ring starts, so a client restarts the same way after either.
+// The response headers signal that independent readers are in position
+// at each worker's current write position. A missing ring or deletion
+// during a read ends the stream with NotFound.
 func (m *RingService) ReadRecords(
-	req *ringpb.ReadRecordsRequest,
-	stream grpc.ServerStreamingServer[ringpb.Record],
+	req *ringfb.ReadRecordsRequest,
+	stream grpc.ServerStreamingServer[xgrpc.FlatBuffer[ringfb.RecordBatch]],
 ) error {
-	entry, reading, err := m.openReading(req.GetName())
+	entry, reading, err := m.openReading(string(req.Name()))
 	if err != nil {
 		return err
 	}
@@ -142,22 +129,4 @@ func (m *RingService) ReadRecords(
 // be released once the callers have drained.
 func (m *RingService) Shutdown() {
 	m.stop()
-}
-
-// recordProto is the record a stream hands a client for one captured
-// packet.
-func recordProto(capture ringshm.CaptureRecord) *ringpb.Record {
-	return &ringpb.Record{
-		Meta: &ringpb.RecordMeta{
-			Timestamp:   capture.Timestamp,
-			DataSize:    uint32(len(capture.Data)),
-			PacketLen:   capture.PacketLen,
-			WorkerIdx:   capture.WorkerIdx,
-			PipelineIdx: capture.PipelineIdx,
-			Queue:       uint32(capture.Queue),
-			DeviceId:    uint32(capture.DeviceId),
-		},
-		Data:       capture.Data,
-		LostBefore: capture.Lost,
-	}
 }

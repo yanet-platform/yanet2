@@ -23,7 +23,7 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 )
 
 // The classes of objects a capture lists before it reads their objects
@@ -162,7 +162,7 @@ type Snapshot struct {
 	Devices   []Config
 	Frames    map[string]*trafgenfb.ShowPacketsResponse
 	Maps      []Map
-	Rings     []*ringpb.RingInfo
+	Rings     []*ringfb.RingInfo
 	// Issues lists every object the capture missed, in the order the
 	// manifest records them.
 	Issues []string
@@ -320,7 +320,7 @@ func ObjectPath(kind, objectType, name string) string {
 func (m Modules) ObjectPath(kind, objectType, name string) string {
 	extension := ".json"
 	if kind == KindFunction || kind == KindPipeline ||
-		kind == KindDevice || kind == KindFrames || kind == KindMap ||
+		kind == KindDevice || kind == KindFrames || kind == KindMap || kind == KindRing ||
 		kind == KindConfig && m[objectType].FlatBuffers != nil {
 		extension = ".fb"
 	}
@@ -593,18 +593,34 @@ func (m *Snapshot) load(entry Entry) error {
 		m.Maps = append(m.Maps, Map{Name: entry.Name, Kind: kind, Stats: &stats})
 		return nil
 	}
-	message, err := readMessage(filepath.Join(m.Dir, entry.Path), newMessage(entry, m.modules))
+	if entry.Kind == KindRing {
+		data, err := m.readBinary(entry, ringfb.RingService_ServiceDesc.ServiceName, "ShowRing")
+		if err != nil {
+			return err
+		}
+		var response ringfb.ShowRingResponse
+		if !response.InitFlatBuffer(data) {
+			return fmt.Errorf("decode %s: invalid ring FlatBuffer", entry.Path)
+		}
+		info := response.Ring(nil)
+		if info == nil {
+			return fmt.Errorf("%s: missing ring description", entry.Path)
+		}
+		if name := string(info.Name()); name != entry.Name {
+			return fmt.Errorf("%s: file contains ring %q, expected %q", entry.Path, name, entry.Name)
+		}
+		m.Rings = append(m.Rings, info)
+		return nil
+	}
+	var target proto.Message
+	if kind := m.modules[entry.Type]; entry.Kind == KindConfig && kind.NewRead != nil {
+		target = kind.NewRead()
+	}
+	message, err := readMessage(filepath.Join(m.Dir, entry.Path), target)
 	if err != nil {
 		return err
 	}
-	switch typed := message.(type) {
-	case *ringpb.ShowRingResponse:
-		m.Rings = append(m.Rings, typed.GetRing())
-	default:
-		if entry.Kind == KindConfig {
-			m.Configs = append(m.Configs, Config{Type: entry.Type, Name: entry.Name, Response: message})
-		}
-	}
+	m.Configs = append(m.Configs, Config{Type: entry.Type, Name: entry.Name, Response: message})
 	return nil
 }
 
@@ -624,19 +640,6 @@ func (m *Snapshot) loadConfig(
 		m.Devices = append(m.Devices, captured)
 	} else {
 		m.Configs = append(m.Configs, captured)
-	}
-	return nil
-}
-
-// newMessage returns the empty message an entry holds.
-func newMessage(entry Entry, modules Modules) proto.Message {
-	switch entry.Kind {
-	case KindRing:
-		return &ringpb.ShowRingResponse{}
-	case KindConfig:
-		if kind, ok := modules[entry.Type]; ok && kind.NewRead != nil {
-			return kind.NewRead()
-		}
 	}
 	return nil
 }

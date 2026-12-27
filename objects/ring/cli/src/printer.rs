@@ -14,43 +14,31 @@ use pnet_packet::{
     vlan::VlanPacket,
 };
 
-use crate::{dump_mode, ringpb};
+use crate::{dump_mode, fb::RecordMeta};
 
-/// Pretty prints a record's metadata in a concise, single-line format.
-///
-/// # Arguments
-///
-/// * `writer` - A writer to output the formatted text to.
-/// * `meta` - The metadata field from a ring record.
-pub fn pretty_print_metadata_concise<W: Write>(mut writer: W, meta: &ringpb::RecordMeta) -> io::Result<()> {
-    // Format: W:worker_idx P:pipeline_idx DEV:device_id
+/// Timestamps in text output are relative to the first packet.
+pub fn pretty_print_metadata_concise<W: Write>(mut writer: W, meta: &RecordMeta, elapsed_ns: u64) -> io::Result<()> {
     write!(
         writer,
         "{} Q:{} W:{} P:{} DEV:{} ",
-        format_duration_ns(meta.timestamp),
-        dump_mode::to_char(meta.queue),
-        meta.worker_idx,
-        meta.pipeline_idx,
-        meta.device_id
+        format_duration_ns(elapsed_ns),
+        dump_mode::to_char(meta.queue()),
+        meta.worker_idx(),
+        meta.pipeline_idx(),
+        meta.device_id()
     )
 }
 
-/// Pretty prints a record's metadata in a detailed format.
-///
-/// # Arguments
-///
-/// * `writer` - A writer to output the formatted text to.
-/// * `meta` - The metadata field from a ring record.
-pub fn pretty_print_metadata<W: Write>(mut writer: W, meta: &ringpb::RecordMeta) -> io::Result<()> {
-    let ts = format_duration_ns(meta.timestamp);
+pub fn pretty_print_metadata<W: Write>(mut writer: W, meta: &RecordMeta, elapsed_ns: u64) -> io::Result<()> {
+    let ts = format_duration_ns(elapsed_ns);
     writeln!(writer, "--- Packet Metadata ---")?;
     writeln!(writer, "  Timestamp:      {ts}")?;
-    writeln!(writer, "  Packet Length:  {}", meta.packet_len)?;
-    writeln!(writer, "  Worker Index:   {}", meta.worker_idx)?;
-    writeln!(writer, "  Pipeline Index: {}", meta.pipeline_idx)?;
-    writeln!(writer, "  Data Size:      {}", meta.data_size)?;
-    writeln!(writer, "  Device ID:       {}", meta.device_id)?;
-    writeln!(writer, "  Packet Queue:   {}", dump_mode::to_str(meta.queue))?;
+    writeln!(writer, "  Packet Length:  {}", meta.packet_len())?;
+    writeln!(writer, "  Worker Index:   {}", meta.worker_idx())?;
+    writeln!(writer, "  Pipeline Index: {}", meta.pipeline_idx())?;
+    writeln!(writer, "  Data Size:      {}", meta.data_size())?;
+    writeln!(writer, "  Device ID:       {}", meta.device_id())?;
+    writeln!(writer, "  Packet Queue:   {}", dump_mode::to_str(meta.queue()))?;
     writeln!(writer, "----------------------")?;
     Ok(())
 }
@@ -1607,44 +1595,28 @@ mod tests {
 
     #[test]
     fn test_print_metadata_concise() {
-        let mut meta = ringpb::RecordMeta {
-            timestamp: 1234567890,
-            data_size: 1000,
-            packet_len: 1500,
-            worker_idx: 1,
-            pipeline_idx: 2,
-            queue: dump_mode::INPUT,
-            device_id: 4,
-        };
+        let meta = RecordMeta::new(0, 1000, 1500, 1, 2, dump_mode::INPUT, 4);
 
         let mut output = Vec::new();
-        pretty_print_metadata_concise(&mut output, &meta).unwrap();
+        pretty_print_metadata_concise(&mut output, &meta, 1_234_567_890).unwrap();
 
         let output_str = String::from_utf8(output.clone()).unwrap();
-        assert_eq!(output_str, "00:00:01.234.567 Q:I W:1 P:2 DEV:4 ");
+        assert_eq!("00:00:01.234.567 Q:I W:1 P:2 DEV:4 ", output_str);
 
-        meta.queue = dump_mode::DROPS;
+        let meta = RecordMeta::new(0, 1000, 1500, 1, 2, dump_mode::DROPS, 4);
         output.clear();
-        pretty_print_metadata_concise(&mut output, &meta).unwrap();
+        pretty_print_metadata_concise(&mut output, &meta, 1_234_567_890).unwrap();
 
         let output_str = String::from_utf8(output).unwrap();
-        assert_eq!(output_str, "00:00:01.234.567 Q:D W:1 P:2 DEV:4 ");
+        assert_eq!("00:00:01.234.567 Q:D W:1 P:2 DEV:4 ", output_str);
     }
 
     #[test]
     fn test_pretty_print_metadata() {
-        let meta = ringpb::RecordMeta {
-            timestamp: 1234567890,
-            data_size: 1000,
-            packet_len: 1500,
-            worker_idx: 1,
-            pipeline_idx: 2,
-            queue: dump_mode::DROPS,
-            device_id: 4,
-        };
+        let meta = RecordMeta::new(0, 1000, 1500, 1, 2, dump_mode::DROPS, 4);
 
         let mut output = Vec::new();
-        pretty_print_metadata(&mut output, &meta).unwrap();
+        pretty_print_metadata(&mut output, &meta, 1_234_567_890).unwrap();
 
         let output_str = String::from_utf8(output).unwrap();
         let expected = "\
@@ -1663,18 +1635,10 @@ mod tests {
 
     #[test]
     fn test_pretty_print_metadata_with_drops() {
-        let meta = ringpb::RecordMeta {
-            timestamp: 1234567890,
-            data_size: 1000,
-            packet_len: 1500,
-            worker_idx: 1,
-            pipeline_idx: 2,
-            queue: dump_mode::DROPS,
-            device_id: 4,
-        };
+        let meta = RecordMeta::new(0, 1000, 1500, 1, 2, dump_mode::DROPS, 4);
 
         let mut output = Vec::new();
-        pretty_print_metadata(&mut output, &meta).unwrap();
+        pretty_print_metadata(&mut output, &meta, 1_234_567_890).unwrap();
 
         let output_str = String::from_utf8(output).unwrap();
         assert!(output_str.contains("Packet Queue:   DROPS"));

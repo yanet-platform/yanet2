@@ -13,59 +13,68 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm/pdumptest"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 )
 
 // recordsTimeout bounds how long a test waits for the records of a stream;
 // the waker polls an idle ring no later than ten milliseconds after a write.
 const recordsTimeout = 30 * time.Second
 
-// openRecords starts a stream of the named ring's records and waits until
-// the service opened its readers, which the stream's response headers
-// announce.
-//
-// Whatever is written into the ring after it returns reaches the stream. It
-// fails the test when the service refuses the stream.
+// openRecords waits for response headers so the first test packet is
+// written after all readers are in position.
 func openRecords(
 	t *testing.T,
 	ctx context.Context,
-	client ringpb.RingServiceClient,
+	client *ringfb.RingServiceClient,
 	name string,
-) ringpb.RingService_ReadRecordsClient {
+) grpc.ServerStreamingClient[ringfb.RecordBatch] {
 	t.Helper()
 
-	stream, err := client.ReadRecords(ctx, &ringpb.ReadRecordsRequest{Name: name})
+	stream, err := client.ReadRecords(ctx, ringfb.NewReadRecordsRequest(name))
 	require.NoError(t, err)
 	_, err = stream.Header()
 	require.NoError(t, err)
 	return stream
 }
 
-// recvRecord waits for the stream's next record, failing the test when the
-// stream ends or its context expires first.
-func recvRecord(t *testing.T, stream ringpb.RingService_ReadRecordsClient) *ringpb.Record {
+// requireRecords checks delivery order regardless of how many packets
+// were ready when each batch started.
+func requireRecords(t *testing.T, stream grpc.ServerStreamingClient[ringfb.RecordBatch], packets ...[]byte) {
 	t.Helper()
 
-	record, err := stream.Recv()
-	require.NoError(t, err, "no record arrived before the stream ended")
-	return record
+	for len(packets) > 0 {
+		batch, err := stream.Recv()
+		require.NoError(t, err)
+		count := batch.RecordsLength()
+		require.Positive(t, count)
+		require.LessOrEqual(t, count, len(packets))
+		for idx := range count {
+			var record ringfb.Record
+			require.True(t, batch.Records(&record, idx))
+			requireRecord(t, &record, packets[idx])
+		}
+		packets = packets[count:]
+	}
 }
 
-// requireRecord fails unless the record is the packet a capture kept of the
-// frame the fixture wrote: the bytes, their number, the whole frame's
-// length and the worker that captured it, with nothing lost before it.
-func requireRecord(t *testing.T, record *ringpb.Record, packet []byte) {
+// requireRecord checks the captured prefix, original frame length and
+// worker metadata for a packet delivered without preceding losses.
+func requireRecord(t *testing.T, record *ringfb.Record, packet []byte) {
 	t.Helper()
 
-	require.Equal(t, packet, record.GetData())
-	require.Equal(t, uint32(len(packet)), record.GetMeta().GetDataSize())
-	require.Equal(t, uint32(pdumptest.MinFrameSize), record.GetMeta().GetPacketLen())
-	require.Equal(t, uint32(0), record.GetMeta().GetWorkerIdx())
-	require.Equal(t, pdumpshm.DefaultMode, record.GetMeta().GetQueue())
-	require.Equal(t, uint64(0), record.GetLostBefore())
-	require.Positive(t, record.GetMeta().GetTimestamp())
+	meta := record.Meta(nil)
+	require.NotNil(t, meta)
+	require.Equal(t, packet, record.DataBytes())
+	require.Equal(t, uint32(len(packet)), meta.DataSize())
+	require.Equal(t, uint32(pdumptest.MinFrameSize), meta.PacketLen())
+	require.Equal(t, uint32(0), meta.WorkerIdx())
+	require.Equal(t, pdumpshm.DefaultMode, meta.Queue())
+	require.Equal(t, uint64(0), record.LostBefore())
+	require.Positive(t, meta.Timestamp())
 }
 
 // requireQuiet fails when a fresh stream of the named ring delivers a
@@ -83,11 +92,10 @@ func (m *ringFixture) requireQuiet(t *testing.T, name string) {
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err), "the quiet stream must end on its own deadline")
 }
 
-// heldStream is a server stream whose first send holds its record until the
-// test lets it go, as the stream of a client that takes no record does.
+// heldStream simulates a slow client that disconnects after one batch.
 //
-// The held send succeeds once it goes, as if the client had caught up.
-// Every later send fails, as if the client had gone.
+// The first send waits for the test to release it or cancel the stream.
+// Later sends fail immediately.
 type heldStream struct {
 	grpc.ServerStream
 
@@ -95,8 +103,8 @@ type heldStream struct {
 	opened  chan struct{}
 	sending chan struct{}
 	goOn    chan struct{}
-	// first marks the send still to hold.
-	first bool
+	sent    []*xgrpc.FlatBuffer[ringfb.RecordBatch]
+	failure error
 }
 
 // newHeldStream returns a stream of the context that holds its first send.
@@ -106,7 +114,7 @@ func newHeldStream(ctx context.Context) *heldStream {
 		opened:  make(chan struct{}),
 		sending: make(chan struct{}),
 		goOn:    make(chan struct{}),
-		first:   true,
+		failure: errors.New("the client is gone"),
 	}
 }
 
@@ -130,16 +138,19 @@ func (m *heldStream) requireOpened(t *testing.T) {
 	}
 }
 
-// Send holds the first record. The stream's handler is the only caller, so
-// the flag needs no lock.
-func (m *heldStream) Send(*ringpb.Record) error {
-	if !m.first {
-		return errors.New("the client is gone")
+// Send retains the messages for inspection after the handler returns.
+func (m *heldStream) Send(batch *xgrpc.FlatBuffer[ringfb.RecordBatch]) error {
+	m.sent = append(m.sent, batch)
+	if len(m.sent) > 1 {
+		return m.failure
 	}
-	m.first = false
 	close(m.sending)
-	<-m.goOn
-	return nil
+	select {
+	case <-m.goOn:
+		return nil
+	case <-m.ctx.Done():
+		return m.ctx.Err()
+	}
 }
 
 // requireSending fails the test unless a send of the stream was called.
@@ -188,8 +199,7 @@ func Test_RingService_ReadRecords_StreamsCapturedPackets(t *testing.T) {
 	second := fixture.write(t, "captures", 2)
 	fixture.capture.Unlink()
 
-	requireRecord(t, recvRecord(t, stream), first)
-	requireRecord(t, recvRecord(t, stream), second)
+	requireRecords(t, stream, first, second)
 }
 
 // Test_RingService_ReadRecords_UnknownName_NotFound verifies that reading a
@@ -197,7 +207,7 @@ func Test_RingService_ReadRecords_StreamsCapturedPackets(t *testing.T) {
 func Test_RingService_ReadRecords_UnknownName_NotFound(t *testing.T) {
 	fixture := newRingFixture(t)
 
-	stream, err := fixture.client.ReadRecords(t.Context(), &ringpb.ReadRecordsRequest{Name: "missing"})
+	stream, err := fixture.client.ReadRecords(t.Context(), ringfb.NewReadRecordsRequest("missing"))
 	require.NoError(t, err)
 	_, err = stream.Recv()
 
@@ -210,7 +220,7 @@ func Test_RingService_ReadRecords_UnknownName_NotFound(t *testing.T) {
 func Test_RingService_ReadRecords_RejectsInvalidRequest(t *testing.T) {
 	fixture := newRingFixture(t)
 
-	stream, err := fixture.client.ReadRecords(t.Context(), &ringpb.ReadRecordsRequest{Name: "a\x00b"})
+	stream, err := fixture.client.ReadRecords(t.Context(), ringfb.NewReadRecordsRequest("a\x00b"))
 	require.NoError(t, err)
 	_, err = stream.Recv()
 
@@ -231,7 +241,7 @@ func Test_RingService_ReadRecords_StartsAtWritePosition(t *testing.T) {
 	after := fixture.write(t, "captures", 2)
 	fixture.capture.Unlink()
 
-	requireRecord(t, recvRecord(t, stream), after)
+	requireRecords(t, stream, after)
 	fixture.requireQuiet(t, "captures")
 }
 
@@ -250,10 +260,8 @@ func Test_RingService_ReadRecords_StreamsAreIndependent(t *testing.T) {
 	two := fixture.write(t, "captures", 2)
 	fixture.capture.Unlink()
 
-	requireRecord(t, recvRecord(t, first), one)
-	requireRecord(t, recvRecord(t, first), two)
-	requireRecord(t, recvRecord(t, second), one)
-	requireRecord(t, recvRecord(t, second), two)
+	requireRecords(t, first, one, two)
+	requireRecords(t, second, one, two)
 }
 
 // Test_RingService_ReadRecords_DeleteRingEndsStreamWithNotFound verifies
@@ -264,7 +272,7 @@ func Test_RingService_ReadRecords_DeleteRingEndsStreamWithNotFound(t *testing.T)
 	fixture.create(t, "captures", 4096)
 	stream := openRecords(t, t.Context(), fixture.client, "captures")
 	packet := fixture.write(t, "captures", 1)
-	requireRecord(t, recvRecord(t, stream), packet)
+	requireRecords(t, stream, packet)
 	fixture.capture.Unlink()
 
 	require.NoError(t, fixture.delete(t, "captures"), "a stream must not hold its ring from a delete")
@@ -283,7 +291,7 @@ func Test_RingService_ReadRecords_ReadsTheRingUnderTheNameAfterADelete(t *testin
 	fixture.create(t, "captures", 4096)
 	old := openRecords(t, t.Context(), fixture.client, "captures")
 	packet := fixture.write(t, "captures", 1)
-	requireRecord(t, recvRecord(t, old), packet)
+	requireRecords(t, old, packet)
 	fixture.capture.Unlink()
 
 	require.NoError(t, fixture.delete(t, "captures"))
@@ -295,17 +303,14 @@ func Test_RingService_ReadRecords_ReadsTheRingUnderTheNameAfterADelete(t *testin
 	reopened := openRecords(t, t.Context(), fixture.client, "captures")
 	packet = fixture.write(t, "captures", 2)
 	fixture.capture.Unlink()
-	requireRecord(t, recvRecord(t, reopened), packet)
+	requireRecords(t, reopened, packet)
 }
 
-// Test_RingService_ReadRecords_SlowReaderDoesNotDelayDelete verifies that a
-// client that takes no record off its stream does not hold up the delete of
-// the ring it reads.
+// Test_RingService_ReadRecords_SlowReaderDoesNotDelayDelete verifies that
+// deletion can finish while a client is still receiving a batch.
 //
-// The delete ends the stream's read and returns once the read stopped
-// reading the ring. The record the stream is still sending is a copy and
-// keeps no ring memory, so the delete does not wait for the client to take
-// it.
+// The pending batch owns its bytes, so only the readers must stop before
+// the service can release the ring.
 func Test_RingService_ReadRecords_SlowReaderDoesNotDelayDelete(t *testing.T) {
 	fixture := newRingFixture(t)
 	fixture.create(t, "captures", 4096)
@@ -313,7 +318,7 @@ func Test_RingService_ReadRecords_SlowReaderDoesNotDelayDelete(t *testing.T) {
 	held := newHeldStream(t.Context())
 	ended := make(chan error, 1)
 	go func() {
-		ended <- fixture.service.ReadRecords(&ringpb.ReadRecordsRequest{Name: "captures"}, held)
+		ended <- fixture.service.ReadRecords(fbtest.Receive(ringfb.NewReadRecordsRequest("captures")), held)
 	}()
 	// A stream opens at the ring's write position, so the record must come
 	// after the stream did.
@@ -326,7 +331,7 @@ func Test_RingService_ReadRecords_SlowReaderDoesNotDelayDelete(t *testing.T) {
 	// return.
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err := fixture.client.DeleteRing(ctx, &ringpb.DeleteRingRequest{Name: "captures"})
+	_, err := fixture.client.DeleteRing(ctx, ringfb.NewDeleteRingRequest("captures"))
 	require.NoError(t, err, "the delete must not wait for a client that takes no record")
 	require.Empty(t, fixture.list(t))
 
@@ -347,7 +352,7 @@ func Test_RingService_ReadRecords_UnopenedStreamLeavesRingDeletable(t *testing.T
 	fixture.create(t, "captures", 4096)
 
 	err := fixture.service.ReadRecords(
-		&ringpb.ReadRecordsRequest{Name: "captures"}, newUnopenedStream(t.Context()),
+		fbtest.Receive(ringfb.NewReadRecordsRequest("captures")), newUnopenedStream(t.Context()),
 	)
 	require.Error(t, err, "a stream that cannot be opened fails its read")
 
@@ -355,7 +360,7 @@ func Test_RingService_ReadRecords_UnopenedStreamLeavesRingDeletable(t *testing.T
 	// would never return.
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err = fixture.client.DeleteRing(ctx, &ringpb.DeleteRingRequest{Name: "captures"})
+	_, err = fixture.client.DeleteRing(ctx, ringfb.NewDeleteRingRequest("captures"))
 	require.NoError(t, err, "the delete must not wait for a read that could not be run")
 	require.Empty(t, fixture.list(t))
 }
@@ -372,7 +377,7 @@ func Test_RingService_ReadRecords_ShutdownEndsStreamsWithoutError(t *testing.T) 
 	t.Cleanup(cancel)
 	stream := openRecords(t, ctx, fixture.client, "captures")
 	packet := fixture.write(t, "captures", 1)
-	requireRecord(t, recvRecord(t, stream), packet)
+	requireRecords(t, stream, packet)
 	fixture.capture.Unlink()
 
 	fixture.service.Shutdown()
@@ -391,14 +396,14 @@ func Test_RingService_ReadRecords_AbandonedStreamLeavesRingToANewOne(t *testing.
 	ctx, cancel := context.WithCancel(t.Context())
 	abandoned := openRecords(t, ctx, fixture.client, "captures")
 	packet := fixture.write(t, "captures", 1)
-	requireRecord(t, recvRecord(t, abandoned), packet)
+	requireRecords(t, abandoned, packet)
 
 	cancel()
 
 	reopened := openRecords(t, t.Context(), fixture.client, "captures")
 	packet = fixture.write(t, "captures", 2)
 	fixture.capture.Unlink()
-	requireRecord(t, recvRecord(t, reopened), packet)
+	requireRecords(t, reopened, packet)
 }
 
 // Test_RingService_ReadRecords_ClientCancellationEndsRead verifies that a
@@ -416,7 +421,7 @@ func Test_RingService_ReadRecords_ClientCancellationEndsRead(t *testing.T) {
 	stream := newHeldStream(ctx)
 	ended := make(chan error, 1)
 	go func() {
-		ended <- fixture.service.ReadRecords(&ringpb.ReadRecordsRequest{Name: "captures"}, stream)
+		ended <- fixture.service.ReadRecords(fbtest.Receive(ringfb.NewReadRecordsRequest("captures")), stream)
 	}()
 	stream.requireOpened(t)
 

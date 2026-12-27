@@ -75,11 +75,18 @@ export const pdumpApi = {
     ): void => {
         pdumpService
             .callWithBody<ShowConfigResponse>('ShowConfig', { name }, { signal })
-            .then((response) => {
+            .then(async (response) => {
                 if (signal?.aborted) return;
                 const ringName = response.config?.ring_name ?? '';
                 callbacks.onRing?.(ringName);
-                ring.readRecords(ringName, callbacks, signal);
+                for await (const batch of ring.readRecords(ringName, { signal })) {
+                    const count = batch.recordsLength();
+                    for (let idx = 0; idx < count; idx++) {
+                        if (signal?.aborted) return;
+                        callbacks.onMessage(batch.records(idx)!);
+                    }
+                }
+                if (!signal?.aborted) callbacks.onEnd?.();
             })
             .catch((error: unknown) => {
                 if (signal?.aborted) return;

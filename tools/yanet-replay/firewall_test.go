@@ -39,7 +39,7 @@ import (
 	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -269,8 +269,11 @@ func Test_Replay_SnapshotRoundTrip_Ring(t *testing.T) {
 		Devices:   []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
 	}}
 	snapshot := writeSnapshot(t, instance, unboundPort, snapshotEntry{
-		entry:   yanetsnap.Entry{Kind: yanetsnap.KindRing, Name: "ring0", Path: "objects/ring/ring0.json"},
-		message: &ringpb.ShowRingResponse{Ring: &ringpb.RingInfo{Name: "ring0", Capacity: 4096, PublishBatch: 32}},
+		entry: yanetsnap.Entry{
+			Kind: yanetsnap.KindRing, Name: "ring0", Path: "objects/ring/ring0.fb",
+			Service: ringfb.RingService_ServiceDesc.ServiceName, Method: "ShowRing",
+		},
+		binary: snaptest.Ring("ring0", 4096, 32).Table().Bytes,
 	})
 
 	replayed := newInstance(t, planHarness(snapshot, nil, 0), "")
@@ -278,11 +281,13 @@ func Test_Replay_SnapshotRoundTrip_Ring(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, report.Unsupported)
 
-	response, err := ringpb.NewRingServiceClient(replayed.Connection()).ShowRing(ctx,
-		&ringpb.ShowRingRequest{Name: "ring0"})
+	_, err = snapshot.Restore(ctx, replayed.Connection(), yanetsnap.RestoreOptions{})
 	require.NoError(t, err)
-	require.Equal(t, uint64(4096), response.GetRing().GetCapacity())
-	require.Equal(t, uint32(32), response.GetRing().GetPublishBatch())
+	client := ringfb.NewRingServiceClient(replayed.Connection())
+	response, err := client.ShowRing(ctx, ringfb.NewShowRingRequest("ring0"))
+	require.NoError(t, err)
+	require.Equal(t, uint64(4096), response.Ring(nil).Capacity())
+	require.Equal(t, uint32(32), response.Ring(nil).PublishBatch())
 	require.Empty(t, yanetsnap.Compare(snapshot, captureOf(t, ctx, replayed),
 		yanetsnap.CompareOptions{Messages: true}))
 }
@@ -760,7 +765,7 @@ func Test_PlanHarness_LoadsObjectsOfTheCapture(t *testing.T) {
 			Devices:   []*ynfb.DeviceInfoT{{Type: "plain", Name: "port0", Index: 0}},
 		}),
 		Maps:  []yanetsnap.Map{{Name: "nat0", Kind: fwstatemapfb.KindNAT64}},
-		Rings: []*ringpb.RingInfo{{Name: "ring0"}},
+		Rings: []*ringfb.RingInfo{snaptest.Ring("ring0", 4096, 8).Ring(nil)},
 	}
 
 	plan := planHarness(snapshot, nil, 0)

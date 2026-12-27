@@ -1,4 +1,4 @@
-package ringpb_test
+package ringfb_test
 
 import (
 	"strings"
@@ -6,12 +6,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 )
 
-// Test_ValidateRingName checks the C object-name rules.
-//
-// It also checks that the error names the caller's field.
+// Test_ValidateRingName verifies that errors identify the invalid field.
 func Test_ValidateRingName(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -20,20 +19,21 @@ func Test_ValidateRingName(t *testing.T) {
 		message  string
 	}{
 		{name: "empty", field: "name", message: "name is required"},
+		{name: "invalid UTF-8", field: "name", ringName: "\xff", message: "name must be valid UTF-8"},
 		{name: "contains NUL", field: "name", ringName: "a\x00b", message: "name must not contain NUL"},
 		{
 			name:     "at byte limit",
 			field:    "name",
-			ringName: strings.Repeat("a", ringpb.MaxRingNameLen),
+			ringName: strings.Repeat("a", ringfb.MaxRingNameLen),
 			message:  "name must be shorter than 80 bytes",
 		},
-		{name: "longest accepted", field: "name", ringName: strings.Repeat("a", ringpb.MaxRingNameLen-1)},
+		{name: "longest accepted", field: "name", ringName: strings.Repeat("a", ringfb.MaxRingNameLen-1)},
 		{name: "caller's field", field: "ring_name", message: "ring_name is required"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ringpb.ValidateRingName(tc.field, tc.ringName)
+			err := ringfb.ValidateRingName(tc.field, []byte(tc.ringName))
 			if tc.message == "" {
 				require.NoError(t, err)
 				return
@@ -43,11 +43,8 @@ func Test_ValidateRingName(t *testing.T) {
 	}
 }
 
-// Test_CreateRingRequest_Validate checks the name, capacity and publish
-// batch rules of a create.
-//
-// Test_ValidateRingName covers the name rules in detail. A publish batch of
-// 0 means the default.
+// Test_CreateRingRequest_Validate verifies that a capacity cannot truncate
+// to a smaller ring and the batch stays within the writer's limits.
 func Test_CreateRingRequest_Validate(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -75,11 +72,11 @@ func Test_CreateRingRequest_Validate(t *testing.T) {
 		{name: "large power of two", capacity: 1 << 30},
 		{name: "unset publish batch", capacity: 64, batch: 0},
 		{name: "one record batch", capacity: 64, batch: 1},
-		{name: "maximum publish batch", capacity: 64, batch: ringpb.MaxPublishBatch},
+		{name: "maximum publish batch", capacity: 64, batch: ringfb.MaxPublishBatch},
 		{
 			name:     "publish batch above maximum",
 			capacity: 64,
-			batch:    ringpb.MaxPublishBatch + 1,
+			batch:    ringfb.MaxPublishBatch + 1,
 			message:  "publish_batch 1025 must be at most 1024 records",
 		},
 	}
@@ -90,8 +87,10 @@ func Test_CreateRingRequest_Validate(t *testing.T) {
 			if ringName == "" {
 				ringName = "ring0"
 			}
-			req := &ringpb.CreateRingRequest{Name: ringName, Capacity: tc.capacity, PublishBatch: tc.batch}
-			err := req.Validate()
+			request := fbtest.Receive(ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
+				Name: ringName, Capacity: tc.capacity, PublishBatch: tc.batch,
+			}))
+			err := request.Validate()
 			if tc.message == "" {
 				require.NoError(t, err)
 				return
@@ -101,24 +100,26 @@ func Test_CreateRingRequest_Validate(t *testing.T) {
 	}
 }
 
-// Test_CreateRingRequest_PublishBatchOrDefault checks that an unset publish
+// Test_CreateRingRequest_PublishBatchOrDefault verifies that an unset publish
 // batch becomes the default and a set one is kept.
 func Test_CreateRingRequest_PublishBatchOrDefault(t *testing.T) {
-	require.Equal(t, uint32(ringpb.DefaultPublishBatch), (&ringpb.CreateRingRequest{}).PublishBatchOrDefault())
-	require.Equal(t, uint32(32), (&ringpb.CreateRingRequest{PublishBatch: 32}).PublishBatchOrDefault())
+	unset := fbtest.Receive(ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{}))
+	explicit := fbtest.Receive(ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{PublishBatch: 32}))
+	require.Equal(t, uint32(ringfb.DefaultPublishBatch), unset.PublishBatchOrDefault())
+	require.Equal(t, uint32(32), explicit.PublishBatchOrDefault())
 }
 
-// Test_ShowAndDeleteRequests_ValidateName checks that show and delete apply
+// Test_ShowAndDeleteRequests_ValidateName verifies that show and delete apply
 // the name rules to their name field.
 func Test_ShowAndDeleteRequests_ValidateName(t *testing.T) {
-	require.EqualError(t, (&ringpb.ShowRingRequest{Name: "a\x00b"}).Validate(), "name must not contain NUL")
-	require.EqualError(t, (&ringpb.DeleteRingRequest{Name: "a\x00b"}).Validate(), "name must not contain NUL")
+	require.EqualError(t, fbtest.Receive(ringfb.NewShowRingRequest("a\x00b")).Validate(), "name must not contain NUL")
+	require.EqualError(t, fbtest.Receive(ringfb.NewDeleteRingRequest("a\x00b")).Validate(), "name must not contain NUL")
 }
 
-// Test_ReadRecordsRequest_ValidateName checks that reading a ring applies
+// Test_ReadRecordsRequest_ValidateName verifies that reading a ring applies
 // the name rules to its name field.
 func Test_ReadRecordsRequest_ValidateName(t *testing.T) {
-	require.EqualError(t, (&ringpb.ReadRecordsRequest{}).Validate(), "name is required")
-	require.EqualError(t, (&ringpb.ReadRecordsRequest{Name: "a\x00b"}).Validate(), "name must not contain NUL")
-	require.NoError(t, (&ringpb.ReadRecordsRequest{Name: "captures"}).Validate())
+	require.EqualError(t, fbtest.Receive(ringfb.NewReadRecordsRequest("")).Validate(), "name is required")
+	require.EqualError(t, fbtest.Receive(ringfb.NewReadRecordsRequest("a\x00b")).Validate(), "name must not contain NUL")
+	require.NoError(t, fbtest.Receive(ringfb.NewReadRecordsRequest("captures")).Validate())
 }

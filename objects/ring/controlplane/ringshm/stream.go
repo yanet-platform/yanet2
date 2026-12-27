@@ -5,6 +5,8 @@ package ringshm
 import (
 	"context"
 	"encoding/binary"
+	"math"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -21,11 +23,9 @@ const captureHeaderSize = uint32(unsafe.Sizeof(layout.PdumpRecordHdr{}))
 // captureMagic is the value the capture header of a record opens with.
 const captureMagic = uint32(layout.PdumpRecordMagic)
 
-// readChunkBytes is how many bytes one read pulls from a worker's ring
-// before its records are handed on.
+// readChunkBytes bounds the work of one read from a busy worker.
 //
-// It is thirty-two largest snapshots, so one very busy worker cannot starve
-// the others for long.
+// The budget scales with the configured packet buffer size.
 const readChunkBytes = 32 * uint32(layout.MbufMaxSize)
 
 // wakerStartInterval is the waker's poll interval right after any poll found
@@ -36,9 +36,11 @@ const wakerStartInterval = 100 * time.Microsecond
 // waker's interval to, so an idle ring polls at most this often.
 const wakerMaxInterval = 10 * time.Millisecond
 
-// recordBufferSize bounds how far a stream's readers run ahead of the code
-// taking its records.
-const recordBufferSize = 16
+// MaxBatchRecords bounds the number of captures in one worker's batch.
+//
+// A read may finish a packet started by the previous read. That packet
+// can add up to 65535 bytes of data beyond the current read's byte limit.
+const MaxBatchRecords = 1024
 
 // CaptureRecord is one captured packet read from a worker's ring.
 type CaptureRecord struct {
@@ -65,15 +67,10 @@ type CaptureRecord struct {
 	Data []byte
 }
 
-// parseCapture decodes the capture header at the front of a record's
-// payload.
-//
-// It reports false for a payload shorter than the header or one whose
-// header does not open with the magic, so a caller drops the record instead
-// of trusting bytes that are not a capture. The packet bytes are the payload
-// behind the header.
+// parseCapture rejects invalid headers and captures longer than the
+// pdump writer's 16-bit length field permits.
 func parseCapture(payload []byte) (capture CaptureRecord, ok bool) {
-	if uint64(len(payload)) < uint64(captureHeaderSize) {
+	if len(payload) < int(captureHeaderSize) || len(payload) > int(captureHeaderSize)+math.MaxUint16 {
 		return CaptureRecord{}, false
 	}
 	if binary.LittleEndian.Uint32(payload[0:4]) != captureMagic {
@@ -99,7 +96,7 @@ func parseCapture(payload []byte) (capture CaptureRecord, ok bool) {
 // stream ran to its end.
 type Stream struct {
 	readers []*Reader
-	records chan CaptureRecord
+	batches chan []CaptureRecord
 	log     *zap.Logger
 }
 
@@ -146,27 +143,24 @@ func NewStream(sources []RecordSource, capacity uint32, options ...StreamOption)
 
 	return &Stream{
 		readers: readers,
-		records: make(chan CaptureRecord, recordBufferSize),
+		batches: make(chan []CaptureRecord, 1),
 		log:     opts.Log,
 	}, nil
 }
 
-// Records returns the channel the stream hands its records to.
+// Batches preserves capture order within each worker.
 //
-// The records arrive in the order their reader read them, so the records of
-// different workers interleave. The channel closes once the stream ran to
-// its end.
-func (m *Stream) Records() <-chan CaptureRecord {
-	return m.records
+// The receiver owns each batch. Batches from different workers can
+// interleave. The channel closes when all readers have stopped.
+func (m *Stream) Batches() <-chan []CaptureRecord {
+	return m.batches
 }
 
 // Run reads the worker rings until the context ends.
 //
-// A record without a capture header is dropped and counted, never fatal:
-// the writer's own alignment keeps the later records of a ring on frame
-// boundaries. The stream logs only the first drop of a worker and its total
-// once the worker's reader stops. Run returns only after nothing reads the
-// sources any more, and it closes the records channel.
+// The reader skips malformed captures and logs the first drop and the
+// final count per worker. Once the stream returns, all readers and the
+// poller have stopped and the caller can release the ring's memory.
 func (m *Stream) Run(ctx context.Context) {
 	wakers := newWakers(len(m.readers))
 	var group errgroup.Group
@@ -183,7 +177,7 @@ func (m *Stream) Run(ctx context.Context) {
 		})
 	}
 	_ = group.Wait()
-	close(m.records)
+	close(m.batches)
 }
 
 // readWorker hands one worker's records to the stream until the context
@@ -205,28 +199,40 @@ func (m *Stream) readWorker(ctx context.Context, idx int, reader *Reader, waker 
 	var lost uint64
 	var delivered bool
 	for {
-		for _, record := range reader.Read(readChunkBytes) {
-			if delivered {
-				lost += uint64(record.Lost)
-			}
-			capture, ok := parseCapture(record.Bytes)
-			if !ok {
-				if malformed == 0 {
-					m.log.Warn("dropped the first malformed ring record in this stream",
-						zap.Int("worker", idx),
-						zap.Int("len", len(record.Bytes)),
-					)
+		// Forward partial batches immediately. Splitting large reads gives
+		// other workers a chance to send between batches.
+		for chunk := range slices.Chunk(reader.Read(readChunkBytes), MaxBatchRecords) {
+			var batch []CaptureRecord
+			for pos, record := range chunk {
+				if delivered {
+					lost += uint64(record.Lost)
 				}
-				malformed++
+				capture, ok := parseCapture(record.Bytes)
+				if !ok {
+					if malformed == 0 {
+						m.log.Warn("dropped the first malformed ring record in this stream",
+							zap.Int("worker", idx),
+							zap.Int("len", len(record.Bytes)),
+						)
+					}
+					malformed++
+					continue
+				}
+				if batch == nil {
+					batch = make([]CaptureRecord, 0, len(chunk)-pos)
+				}
+				capture.Lost = lost
+				batch = append(batch, capture)
+				delivered = true
+				lost = 0
+			}
+			if len(batch) == 0 {
 				continue
 			}
-			capture.Lost = lost
 			select {
 			case <-ctx.Done():
 				return
-			case m.records <- capture:
-				delivered = true
-				lost = 0
+			case m.batches <- batch:
 			}
 		}
 		if reader.HasMore() {

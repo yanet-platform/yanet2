@@ -45,12 +45,12 @@ const PacketDrawer: React.FC<PacketDrawerProps> = ({
     const metaSection = packet ? (
         <Section kind="meta" title="Capture" sub={configName ?? undefined}>
             <KV k="Time" v={formatTime(packet.timestamp)} />
-            <KV k="Worker" v={packet.record.meta?.worker_idx ?? 'N/A'} />
-            <KV k="Queue" v={packet.record.meta?.queue ?? 'N/A'} />
-            <KV k="Device" v={packet.record.meta?.device_id ?? 'N/A'} />
+            <KV k="Worker" v={packet.workerIdx} />
+            <KV k="Queue" v={packet.queue} />
+            <KV k="Device" v={packet.deviceId} />
             <KV
                 k="Length"
-                v={`${packet.record.meta?.packet_len ?? packet.parsed.raw.length} bytes (captured ${packet.record.meta?.data_size ?? packet.parsed.raw.length})`}
+                v={`${packet.packetLen} bytes (captured ${packet.parsed.raw.length})`}
             />
         </Section>
     ) : undefined;

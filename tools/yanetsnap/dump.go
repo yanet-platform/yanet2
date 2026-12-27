@@ -16,7 +16,7 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 )
 
 // DumpOptions tunes a capture.
@@ -269,25 +269,31 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		}
 	}
 
-	ringService := ringpb.NewRingServiceClient(connection)
+	ringService := ringfb.NewRingServiceClient(connection)
 	var ringTrailer metadata.MD
-	rings, err := ringService.ListRings(ctx, &ringpb.ListRingsRequest{}, grpc.Trailer(&ringTrailer))
+	rings, err := ringService.ListRings(ctx, ringfb.NewListRingsRequest(), grpc.Trailer(&ringTrailer))
 	switch {
 	case notServed(err, ringTrailer):
 		progress("the gateway serves no ring service")
 	case err != nil:
 		listingMissed(writer, &problems, Entry{Kind: KindRing, Path: "objects/ring"}, ClassRings, err)
 	default:
-		for _, info := range rings.GetRings() {
-			name := info.GetName()
-			if _, err := capture(ctx, writer, progress, Entry{
+		for idx := range rings.RingsLength() {
+			var info ringfb.RingInfo
+			rings.Rings(&info, idx)
+			name := string(info.Name())
+			if err := captureBinary(Entry{
 				Kind:    KindRing,
 				Path:    ObjectPath(KindRing, "ring", name),
 				Name:    name,
-				Service: ringpb.RingService_ServiceDesc.ServiceName,
+				Service: ringfb.RingService_ServiceDesc.ServiceName,
 				Method:  "ShowRing",
-			}, func(ctx context.Context) (proto.Message, error) {
-				return ringService.ShowRing(ctx, &ringpb.ShowRingRequest{Name: name})
+			}, func(ctx context.Context) ([]byte, error) {
+				response, err := ringService.ShowRing(ctx, ringfb.NewShowRingRequest(name))
+				if err != nil {
+					return nil, err
+				}
+				return response.Table().Bytes, nil
 			}); err != nil {
 				problems = append(problems, err.Error())
 			}

@@ -17,7 +17,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
-	ringpb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringpb/v1"
+	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 )
 
 // RestoreOptions tunes a replay.
@@ -111,34 +111,22 @@ func (m *Snapshot) restoreSection(
 			}
 			client := fwstatemapfb.NewFWStateMapServiceClient(connection)
 			err := m.apply(ctx, report, progress, section, captured.Name, func(ctx context.Context) error {
-				return create(ctx,
-					func(ctx context.Context) error {
-						_, err := client.CreateMap(ctx, fwstatemapfb.NewCreateMapRequest(request))
-						return err
-					},
-					func(ctx context.Context) (bool, error) { return sameMap(ctx, client, request) },
-				)
+				return createMap(ctx, client, request)
 			})
 			if err != nil && !options.KeepGoing {
 				return err
 			}
 		}
 	case SectionRings:
+		client := ringfb.NewRingServiceClient(connection)
 		for _, captured := range m.Rings {
-			request := &ringpb.CreateRingRequest{
-				Name:         captured.GetName(),
-				Capacity:     captured.GetCapacity(),
-				PublishBatch: captured.GetPublishBatch(),
-			}
-			client := ringpb.NewRingServiceClient(connection)
-			err := m.apply(ctx, report, progress, section, captured.GetName(), func(ctx context.Context) error {
-				return create(ctx,
-					func(ctx context.Context) error {
-						_, err := client.CreateRing(ctx, request)
-						return err
-					},
-					func(ctx context.Context) (bool, error) { return sameRing(ctx, client, request) },
-				)
+			name := string(captured.Name())
+			err := m.apply(ctx, report, progress, section, name, func(ctx context.Context) error {
+				_, err := client.CreateRing(ctx, ringfb.NewCreateRingRequest(&ringfb.CreateRingRequestT{
+					Name: name, Capacity: captured.Capacity(), PublishBatch: captured.PublishBatch(),
+					AllowExisting: true,
+				}))
+				return err
 			})
 			if err != nil && !options.KeepGoing {
 				return err
@@ -298,25 +286,17 @@ func (m *Snapshot) restoreDevices(
 	return nil
 }
 
-// create applies a write that adds an object, which the target may hold
-// already.
-//
-// A map and a ring are added, not replaced. A target that holds one of
-// the name keeps it when it is the captured one, so a replay onto a
-// gateway that already serves the configuration changes nothing. One
-// that differs fails the write: configs link the object, and it is not
-// replaced behind their back. A ring the ring service does not manage is
-// the exception: the create replaces it, and nothing of it is compared.
-func create(
+// A replay may keep a map only when its family and dimensions match.
+func createMap(
 	ctx context.Context,
-	write func(context.Context) error,
-	same func(context.Context) (bool, error),
+	client *fwstatemapfb.FWStateMapServiceClient,
+	request *fwstatemapfb.CreateMapRequestT,
 ) error {
-	err := write(ctx)
+	_, err := client.CreateMap(ctx, fwstatemapfb.NewCreateMapRequest(request))
 	if status.Code(err) != codes.AlreadyExists {
 		return err
 	}
-	identical, err := same(ctx)
+	identical, err := sameMap(ctx, client, request)
 	if err != nil {
 		return fmt.Errorf("the target holds an object of that name which does not read back: %s", describeError(err))
 	}
@@ -356,22 +336,6 @@ func sameMap(
 			statistics.ExtraBucketCount() == request.ExtraBucketCount, nil
 	}
 	return false, nil
-}
-
-// sameRing reports whether the ring of a request a target holds is the
-// one the request creates.
-func sameRing(
-	ctx context.Context,
-	client ringpb.RingServiceClient,
-	request *ringpb.CreateRingRequest,
-) (bool, error) {
-	response, err := client.ShowRing(ctx, &ringpb.ShowRingRequest{Name: request.GetName()})
-	if err != nil {
-		return false, err
-	}
-	ring := response.GetRing()
-	return ring.GetCapacity() == request.GetCapacity() &&
-		ring.GetPublishBatch() == request.GetPublishBatch(), nil
 }
 
 // apply runs one write and accounts for its outcome.
