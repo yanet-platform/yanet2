@@ -7,7 +7,7 @@ import (
 
 	"go.uber.org/zap/zapcore"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/debugserver"
 	"github.com/yanet-platform/yanet2/common/go/logging"
 	"github.com/yanet-platform/yanet2/common/go/operator"
@@ -81,7 +81,7 @@ func (m *Config) Validate() error {
 		return err
 	}
 	for key, device := range m.LinkMap {
-		if err := commonpb.ValidateDeviceName(fmt.Sprintf("link_map[%q]", key), device); err != nil {
+		if err := commonfb.ValidateTargetName(fmt.Sprintf("link_map[%q]", key), []byte(device), commonfb.MaxDeviceNameLen); err != nil {
 			return err
 		}
 	}

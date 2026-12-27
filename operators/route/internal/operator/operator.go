@@ -16,6 +16,7 @@ import (
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
+	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
@@ -215,8 +216,8 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 			return operatorpb.RouteService_ServiceDesc.ServiceName
 		},
 		func(s *grpc.Server) string {
-			operatorpb.RegisterNeighbourServiceServer(s, neighbourSvc)
-			return operatorpb.NeighbourService_ServiceDesc.ServiceName
+			operatorfb.RegisterNeighbourServiceServer(s, neighbourSvc)
+			return operatorfb.NeighbourService_ServiceDesc.ServiceName
 		},
 		func(s *grpc.Server) string {
 			operatorpb.RegisterRouteOperatorServiceServer(s, operatorSvc)
@@ -236,10 +237,13 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 		workers = append(workers, mpls.Runners()...)
 	}
 
+	// A whole neighbour table travels in one RPC. Match the gateway limit.
+	server := cfg.Server
+	server.MaxReceiveMessageSize = 256 * 1024 * 1024
 	app := operator.NewOperator(
 		gateways,
 		desired.Latest(),
-		operator.WithGRPCServer(cfg.Server, services...),
+		operator.WithGRPCServer(server, services...),
 		operator.WithListener(opts.Listener),
 		operator.WithGatewayDialOptions(opts.GatewayDialOptions...),
 		operator.WithReadiness("route", tracker),

@@ -6,18 +6,18 @@ import (
 	"fmt"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
-	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
+	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
 )
 
 // publicationScope is ready once the receiver acknowledged a publication.
@@ -26,7 +26,7 @@ const publicationScope = "publication"
 type publisherTarget struct {
 	Name       string
 	Connection *grpc.ClientConn
-	Client     operatorpb.NeighbourServiceClient
+	Client     *operatorfb.NeighbourServiceClient
 }
 
 // Publisher replaces one table through alternate transports to the same receiver.
@@ -80,7 +80,7 @@ func NewPublisher(cfg *Config, tracker *readiness.Tracker, options ...PublisherO
 		}
 		m.targets = append(m.targets, publisherTarget{
 			Name: gateway.Name, Connection: connection,
-			Client: operatorpb.NewNeighbourServiceClient(connection),
+			Client: operatorfb.NewNeighbourServiceClient(connection),
 		})
 	}
 	return m, nil
@@ -93,10 +93,7 @@ func NewPublisher(cfg *Config, tracker *readiness.Tracker, options ...PublisherO
 // The first acknowledged publication makes the sidecar ready, and later
 // failures leave it so.
 func (m *Publisher) Apply(ctx context.Context, snapshot neigh.NexthopCacheView) error {
-	request := &operatorpb.SwapNeighboursRequest{
-		Table:   m.tableName,
-		Entries: neighbourEntriesToProto(snapshot),
-	}
+	request := operatorfb.NewSwapNeighboursRequest(m.tableName, snapshot)
 	var failures error
 	for _, target := range m.targets {
 		if err := ctx.Err(); err != nil {
@@ -105,10 +102,12 @@ func (m *Publisher) Apply(ctx context.Context, snapshot neigh.NexthopCacheView) 
 		attempt, cancel := context.WithTimeout(ctx, m.timeout)
 		_, err := target.Client.SwapNeighbours(attempt, request)
 		if status.Code(err) == codes.NotFound {
-			_, err = target.Client.CreateTable(attempt, &operatorpb.CreateNeighbourTableRequest{
+			builder := flatbuffers.NewBuilder(len(m.tableName))
+			builder.Finish((&operatorfb.CreateNeighbourTableRequestT{
 				Name: m.tableName, DefaultPriority: m.defaultPriority,
-			})
-			if err == nil {
+			}).Pack(builder))
+			_, err = target.Client.CreateTable(attempt, xgrpc.TakeFlatBuffer[operatorfb.CreateNeighbourTableRequest](builder))
+			if err == nil || status.Code(err) == codes.AlreadyExists {
 				_, err = target.Client.SwapNeighbours(attempt, request)
 			}
 		}
@@ -120,25 +119,6 @@ func (m *Publisher) Apply(ctx context.Context, snapshot neigh.NexthopCacheView) 
 		failures = errors.Join(failures, fmt.Errorf("gateway %q: %w", target.Name, err))
 	}
 	return failures
-}
-
-func neighbourEntriesToProto(snapshot neigh.NexthopCacheView) []*operatorpb.NeighbourEntry {
-	neighbours := make([]*operatorpb.NeighbourEntry, 0, snapshot.Len())
-	for entry := range snapshot.Entries() {
-		neighbours = append(
-			neighbours,
-			&operatorpb.NeighbourEntry{
-				NextHop:      commonpb.NewIPAddressFromAddr(entry.NextHop),
-				LinkAddr:     commonpb.NewMACAddressEUI48(entry.HardwareRoute.DestinationMAC),
-				HardwareAddr: commonpb.NewMACAddressEUI48(entry.HardwareRoute.SourceMAC),
-				State:        operatorpb.NeighbourState(entry.State),
-				UpdatedAt:    entry.UpdatedAt.Unix(),
-				Priority:     entry.Priority,
-				Device:       entry.HardwareRoute.Device,
-			},
-		)
-	}
-	return neighbours
 }
 
 // Close releases all outgoing connections.

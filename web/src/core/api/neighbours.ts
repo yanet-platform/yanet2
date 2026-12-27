@@ -1,67 +1,134 @@
-import { createService, type CallOptions } from './client';
-
-// commonpb.MACAddress, serialized by the gateway as a bare EUI-48 string
-// such as "3a:ac:26:9b:5b:f9".
-export type MACAddress = string;
+import { Builder, Encoding, type Offset } from 'flatbuffers';
+import { MACAddress } from '@yanet/flatbuffers/common/commonfb/v1';
+import { NeighbourService } from '@yanet/flatbuffers/neighbour';
+import * as fb from '@yanet/flatbuffers/operators/route/operatorfb/v1';
+import { ipAddressToString, macAddressToString, parseMACAddress, writeIPAddress } from './address';
+import type { CallOptions } from './client';
+import { call, decodeString } from './fb';
 
 export interface Neighbour {
-    // commonpb.IPAddress, serialized by the gateway as a bare IP string.
     next_hop?: string;
-    link_addr?: MACAddress;
-    hardware_addr?: MACAddress;
-    state?: number; // NeighbourState enum
-    updated_at?: string | number; // int64, UNIX timestamp in seconds
+    link_addr?: string;
+    hardware_addr?: string;
+    state?: number;
+    updated_at?: string | number;
     source?: string;
     priority?: number;
     device?: string;
 }
 
 export interface ListNeighboursResponse {
-    neighbours?: Neighbour[];
+    neighbours: Neighbour[];
 }
 
 export interface NeighbourTableInfo {
     name?: string;
     default_priority?: number;
-    entry_count?: string | number; // int64
+    entry_count?: string | number;
     built_in?: boolean;
 }
 
 export interface ListNeighbourTablesResponse {
-    tables?: NeighbourTableInfo[];
+    tables: NeighbourTableInfo[];
 }
 
-const neighbourService = createService('operators.route.operatorpb.v1.NeighbourService');
+const readNeighbour = (entry: fb.NeighbourEntry): Neighbour => {
+    const nextHop = entry.nextHop();
+    const link = entry.linkAddr();
+    const hardware = entry.hardwareAddr();
+    if (!nextHop || !link || !hardware) throw new Error('Missing neighbour address');
+    return {
+        next_hop: ipAddressToString(nextHop),
+        link_addr: macAddressToString(link),
+        hardware_addr: macAddressToString(hardware),
+        state: entry.state(),
+        updated_at: entry.updatedAt().toString(),
+        source: decodeString(entry.source(Encoding.UTF8_BYTES)),
+        priority: entry.priority(),
+        device: decodeString(entry.device(Encoding.UTF8_BYTES)),
+    };
+};
+
+const priority = (value: number): number => {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new RangeError('Invalid neighbour priority');
+    return value;
+};
+
+/** The operator supplies the source, state and timestamp of static entries. */
+const writeNeighbour = (builder: Builder, entry: Neighbour): Offset => {
+    const nextHop = writeIPAddress(builder, entry.next_hop ?? '');
+    const link = parseMACAddress(entry.link_addr ?? '');
+    const hardware = parseMACAddress(entry.hardware_addr ?? '');
+    const device = builder.createString(entry.device ?? '');
+    fb.NeighbourEntry.startNeighbourEntry(builder);
+    fb.NeighbourEntry.addNextHop(builder, nextHop);
+    fb.NeighbourEntry.addLinkAddr(builder, MACAddress.createMACAddress(builder, link));
+    fb.NeighbourEntry.addHardwareAddr(builder, MACAddress.createMACAddress(builder, hardware));
+    fb.NeighbourEntry.addDevice(builder, device);
+    fb.NeighbourEntry.addPriority(builder, priority(entry.priority ?? 0));
+    return fb.NeighbourEntry.endNeighbourEntry(builder);
+};
 
 export const neighbours = {
-    list: (table?: string, options?: CallOptions): Promise<ListNeighboursResponse> => {
-        if (table) {
-            return neighbourService.callWithBody<ListNeighboursResponse>('List', { table }, options);
-        }
-        return neighbourService.call<ListNeighboursResponse>('List', options);
+    list: async (table?: string, options?: CallOptions): Promise<ListNeighboursResponse> => {
+        const builder = new Builder();
+        const name = table ? builder.createString(table) : 0;
+        builder.finish(fb.ListNeighboursRequest.createListNeighboursRequest(builder, name));
+        const response = await call(NeighbourService.List, builder.asUint8Array(), options);
+        const neighbours = Array.from({ length: response.neighboursLength() }, (_, idx) =>
+            readNeighbour(response.neighbours(idx)!));
+        return { neighbours };
     },
 
-    listTables: (options?: CallOptions): Promise<ListNeighbourTablesResponse> => {
-        return neighbourService.call<ListNeighbourTablesResponse>('ListTables', options);
+    listTables: async (options?: CallOptions): Promise<ListNeighbourTablesResponse> => {
+        const builder = new Builder();
+        builder.finish(fb.ListNeighbourTablesRequest.createListNeighbourTablesRequest(builder));
+        const response = await call(NeighbourService.ListTables, builder.asUint8Array(), options);
+        const tables = Array.from({ length: response.tablesLength() }, (_, idx) => {
+            const table = response.tables(idx)!;
+            return {
+                name: decodeString(table.name(Encoding.UTF8_BYTES)),
+                default_priority: table.defaultPriority(),
+                entry_count: table.entryCount().toString(),
+                built_in: table.builtIn(),
+            };
+        });
+        return { tables };
     },
 
-    updateNeighbours: (table: string, entries: Neighbour[], options?: CallOptions): Promise<void> => {
-        return neighbourService.callWithBody<void>('UpdateNeighbours', { table, entries }, options);
+    updateNeighbours: async (table: string, entries: Neighbour[], options?: CallOptions): Promise<void> => {
+        const builder = new Builder();
+        const offsets = entries.map(entry => writeNeighbour(builder, entry));
+        const vector = fb.UpdateNeighboursRequest.createEntriesVector(builder, offsets);
+        builder.finish(fb.UpdateNeighboursRequest.createUpdateNeighboursRequest(builder, builder.createString(table), vector));
+        await call(NeighbourService.UpdateNeighbours, builder.asUint8Array(), options);
     },
 
-    removeNeighbours: (table: string, nextHops: string[], options?: CallOptions): Promise<void> => {
-        return neighbourService.callWithBody<void>('RemoveNeighbours', { table, next_hops: nextHops }, options);
+    removeNeighbours: async (table: string, nextHops: string[], options?: CallOptions): Promise<void> => {
+        const builder = new Builder();
+        const offsets = nextHops.map(address => writeIPAddress(builder, address));
+        const vector = fb.RemoveNeighboursRequest.createNextHopsVector(builder, offsets);
+        builder.finish(fb.RemoveNeighboursRequest.createRemoveNeighboursRequest(builder, builder.createString(table), vector));
+        await call(NeighbourService.RemoveNeighbours, builder.asUint8Array(), options);
     },
 
-    createTable: (name: string, defaultPriority: number, options?: CallOptions): Promise<void> => {
-        return neighbourService.callWithBody<void>('CreateTable', { name, default_priority: defaultPriority }, options);
+    createTable: async (name: string, defaultPriority: number, options?: CallOptions): Promise<void> => {
+        const builder = new Builder();
+        builder.finish(fb.CreateNeighbourTableRequest.createCreateNeighbourTableRequest(
+            builder, builder.createString(name), priority(defaultPriority)));
+        await call(NeighbourService.CreateTable, builder.asUint8Array(), options);
     },
 
-    updateTable: (name: string, defaultPriority: number, options?: CallOptions): Promise<void> => {
-        return neighbourService.callWithBody<void>('UpdateTable', { name, default_priority: defaultPriority }, options);
+    updateTable: async (name: string, defaultPriority: number, options?: CallOptions): Promise<void> => {
+        const builder = new Builder();
+        builder.finish(fb.UpdateNeighbourTableRequest.createUpdateNeighbourTableRequest(
+            builder, builder.createString(name), priority(defaultPriority)));
+        await call(NeighbourService.UpdateTable, builder.asUint8Array(), options);
     },
 
-    removeTable: (name: string, options?: CallOptions): Promise<void> => {
-        return neighbourService.callWithBody<void>('RemoveTable', { name }, options);
+    removeTable: async (name: string, options?: CallOptions): Promise<void> => {
+        const builder = new Builder();
+        builder.finish(fb.RemoveNeighbourTableRequest.createRemoveNeighbourTableRequest(builder, builder.createString(name)));
+        await call(NeighbourService.RemoveTable, builder.asUint8Array(), options);
     },
 };

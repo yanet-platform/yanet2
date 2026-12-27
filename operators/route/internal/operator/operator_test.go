@@ -20,9 +20,11 @@ import (
 	"google.golang.org/grpc/experimental"
 	"google.golang.org/grpc/status"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/operator"
+	"github.com/yanet-platform/yanet2/common/go/rcucache"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
@@ -438,10 +440,10 @@ func Test_Operator_UnflushedRoute_ReachesGateway(t *testing.T) {
 		cfg.Static.Routes = []op.StaticRouteConfig{staticPath("10.10.0.0/24", "192.0.2.1")}
 		connection := runMemoryOperator(t, network, cfg)
 
-		_, err := operatorpb.NewNeighbourServiceClient(connection).SwapNeighbours(requestContext(t), &operatorpb.SwapNeighboursRequest{
-			Table:   "static",
-			Entries: entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries(),
-		}, grpc.WaitForReady(true))
+		entries := neighbourEntries("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0")
+		_, err := operatorfb.NewNeighbourServiceClient(connection).SwapNeighbours(
+			requestContext(t), swapRequest("static", entries), grpc.WaitForReady(true),
+		)
 		require.NoError(t, err)
 		paths := []neigh.HardwareRoute{{
 			SourceMAC:      [6]byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55},
@@ -543,26 +545,19 @@ func Test_Operator_StaticResolution_ReadinessLifecycle(t *testing.T) {
 		require.Contains(t, reason.Message, module)
 		require.Contains(t, reason.Message, prefix.String())
 
-		neighbours := operatorpb.NewNeighbourServiceClient(conn)
-		publication := &operatorpb.SwapNeighboursRequest{
-			Table: "static",
-			Entries: []*operatorpb.NeighbourEntry{{
-				NextHop:      commonpb.NewIPAddressFromAddr(nexthop),
-				LinkAddr:     commonpb.NewMACAddressEUI48([6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}),
-				HardwareAddr: commonpb.NewMACAddressEUI48([6]byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}),
-				Device:       "eth0",
-			}},
-		}
-		_, err = neighbours.UpdateNeighbours(requestContext(t), &operatorpb.UpdateNeighboursRequest{
-			Table: "static", Entries: publication.GetEntries(),
+		neighbours := operatorfb.NewNeighbourServiceClient(conn)
+		entries := neighbourEntries(nexthop.String(), [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}, "eth0")
+		update := packNeighbourRequest[operatorfb.UpdateNeighboursRequest](&operatorfb.UpdateNeighboursRequestT{
+			TableName: "static", Entries: entries,
 		})
+		_, err = neighbours.UpdateNeighbours(requestContext(t), update)
 		require.NoError(t, err)
 		waitForState(readinessfb.StateSTATE_READY, expected)
 
-		_, err = neighbours.SwapNeighbours(requestContext(t), &operatorpb.SwapNeighboursRequest{Table: "static"})
+		_, err = neighbours.SwapNeighbours(requestContext(t), swapRequest("static", nil))
 		require.NoError(t, err)
 		waitForState(readinessfb.StateSTATE_DEGRADED, expected)
-		_, err = neighbours.SwapNeighbours(requestContext(t), publication)
+		_, err = neighbours.SwapNeighbours(requestContext(t), swapRequest("static", entries))
 		require.NoError(t, err)
 		waitForState(readinessfb.StateSTATE_READY, expected)
 
@@ -576,8 +571,8 @@ func Test_Operator_StaticResolution_ReadinessLifecycle(t *testing.T) {
 		})
 		require.NoError(t, err)
 		waitForState(readinessfb.StateSTATE_DEGRADED, expected)
-		publication.Entries[0].LinkAddr = commonpb.NewMACAddressEUI48([6]byte{2, 0, 0, 0, 0, 42})
-		_, err = neighbours.SwapNeighbours(requestContext(t), publication)
+		entries[0].LinkAddr = commonfb.NewMACAddressEUI48([6]byte{2, 0, 0, 0, 0, 42})
+		_, err = neighbours.SwapNeighbours(requestContext(t), swapRequest("static", entries))
 		require.NoError(t, err)
 
 		expected[prefix.String()][0].DestinationMAC = [6]byte{2, 0, 0, 0, 0, 42}
@@ -609,17 +604,17 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 		}
 		config.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
 		connection := runMemoryOperator(t, network, config)
-		neighbours := operatorpb.NewNeighbourServiceClient(connection)
+		neighbours := operatorfb.NewNeighbourServiceClient(connection)
 		readiness := operatorfb.NewReadinessServiceClient(connection)
 		metrics := operatorfb.NewMetricsServiceClient(connection)
-		first := entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries()
-		second := entryRequest("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 2}, "eth1").GetEntries()
-		changedSecond := entryRequest("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 22}, "eth1").GetEntries()
-		latestSecond := entryRequest("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 33}, "eth1").GetEntries()
+		first := neighbourEntries("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0")
+		second := neighbourEntries("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 2}, "eth1")
+		changedSecond := neighbourEntries("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 22}, "eth1")
+		latestSecond := neighbourEntries("192.0.2.2", [6]byte{2, 0, 0, 0, 0, 33}, "eth1")
 		var firstRequest *routefb.UpdateFIBRequest
 		for idx, tc := range []struct {
 			name        string
-			entries     []*operatorpb.NeighbourEntry
+			entries     []*operatorfb.NeighbourEntryT
 			state       readinessfb.State
 			firstReady  bool
 			destination [6]byte
@@ -646,9 +641,9 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 			},
 		} {
 			t.Logf("step %d: %s", idx+1, tc.name)
-			_, err := neighbours.SwapNeighbours(requestContext(t), &operatorpb.SwapNeighboursRequest{
-				Table: "static", Entries: tc.entries,
-			}, grpc.WaitForReady(true))
+			_, err := neighbours.SwapNeighbours(
+				requestContext(t), swapRequest("static", tc.entries), grpc.WaitForReady(true),
+			)
 			require.NoError(t, err)
 			settle()
 			ctx := requestContext(t)
@@ -730,18 +725,18 @@ func Test_Operator_StaticResolution_IndependentGateways(t *testing.T) {
 // Test_Operator_ExternalNeighbours_RefreshesAcceptedObservations verifies that
 // complete publications refresh readiness independently of forwarding changes.
 func Test_Operator_ExternalNeighbours_RefreshesAcceptedObservations(t *testing.T) {
-	entries := entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries()
+	entries := neighbourEntries("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0")
 	cases := []struct {
 		name string
 		// before are the publications accepted ahead of the one under test.
-		before  [][]*operatorpb.NeighbourEntry
-		entries []*operatorpb.NeighbourEntry
+		before  [][]*operatorfb.NeighbourEntryT
+		entries []*operatorfb.NeighbourEntryT
 	}{
 		{name: "first empty observation"},
 		{name: "first populated observation", entries: entries},
-		{name: "identical populated observation", before: [][]*operatorpb.NeighbourEntry{entries}, entries: entries},
-		{name: "withdrawal observation", before: [][]*operatorpb.NeighbourEntry{entries}},
-		{name: "identical empty observation", before: [][]*operatorpb.NeighbourEntry{nil}},
+		{name: "identical populated observation", before: [][]*operatorfb.NeighbourEntryT{entries}, entries: entries},
+		{name: "withdrawal observation", before: [][]*operatorfb.NeighbourEntryT{entries}},
+		{name: "identical empty observation", before: [][]*operatorfb.NeighbourEntryT{nil}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -765,28 +760,63 @@ func Test_Operator_ExternalNeighbours_RefreshesAcceptedObservations(t *testing.T
 	}
 }
 
+// Test_Operator_ExternalNeighbours_LargeSnapshot verifies that a table beyond
+// the default 4 MiB gRPC receive limit survives publication and readback.
+func Test_Operator_ExternalNeighbours_LargeSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := startNeighbourPublisher(t).Neighbours
+		const count = 70_000
+		entries := make(map[netip.Addr]neigh.NeighbourEntry, count)
+		entry := neigh.NeighbourEntry{
+			NextHop: netip.MustParseAddr("10.0.0.1"),
+			HardwareRoute: neigh.HardwareRoute{
+				SourceMAC:      [6]byte{2, 0, 0, 0, 0, 1},
+				DestinationMAC: [6]byte{2, 0, 0, 0, 0, 2},
+				Device:         "eth0",
+			},
+			UpdatedAt: time.Now(),
+			State:     neigh.NeighbourStatePermanent,
+		}
+		for range count {
+			entries[entry.NextHop] = entry
+			entry.NextHop = entry.NextHop.Next()
+		}
+		snapshot := operatorfb.NewSwapNeighboursRequest("publisher", rcucache.NewCache(entries).View())
+		_, err := client.SwapNeighbours(requestContext(t), snapshot)
+		require.NoError(t, err)
+
+		request := packNeighbourRequest[operatorfb.ListNeighboursRequest](&operatorfb.ListNeighboursRequestT{
+			TableName: "publisher",
+		})
+		response, err := client.List(requestContext(t), request, grpc.MaxCallRecvMsgSize(256*1024*1024))
+		require.NoError(t, err)
+		require.Equal(t, count, response.NeighboursLength())
+	})
+}
+
 // Test_Operator_ExternalNeighbours_RefusedPublicationKeepsObservation
 // verifies that a refused or cancelled publication leaves the last
 // successful observation intact.
 func Test_Operator_ExternalNeighbours_RefusedPublicationKeepsObservation(t *testing.T) {
-	invalid := entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries()
-	invalid[0].NextHop = &commonpb.IPAddress{Addr: []byte{1, 2, 3}}
+	invalid := neighbourEntries("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0")
+	invalid[0].NextHop = &commonfb.IPAddressT{Addr: []byte{1, 2, 3}}
 	cases := []struct {
 		name    string
-		request *operatorpb.SwapNeighboursRequest
+		request *xgrpc.FlatBuffer[operatorfb.SwapNeighboursRequest]
 		// cancelled sends the request on a context cancelled beforehand.
 		cancelled bool
 		code      codes.Code
 	}{
-		{name: "unknown table", request: &operatorpb.SwapNeighboursRequest{Table: "missing"}, code: codes.NotFound},
-		{name: "invalid snapshot", request: &operatorpb.SwapNeighboursRequest{Table: "publisher", Entries: invalid}, code: codes.InvalidArgument},
-		{name: "cancelled publication", request: &operatorpb.SwapNeighboursRequest{Table: "publisher"}, cancelled: true, code: codes.Canceled},
+		{name: "unknown table", request: swapRequest("missing", nil), code: codes.NotFound},
+		{name: "missing table name", request: swapRequest("", nil), code: codes.InvalidArgument},
+		{name: "invalid snapshot", request: swapRequest("publisher", invalid), code: codes.InvalidArgument},
+		{name: "cancelled publication", request: swapRequest("publisher", nil), cancelled: true, code: codes.Canceled},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				publisher := startNeighbourPublisher(t)
-				publisher.Publish(t, entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries())
+				publisher.Publish(t, neighbourEntries("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0"))
 				previous := publisher.ReadScope(t)
 
 				time.Sleep(time.Second)
@@ -807,7 +837,7 @@ func Test_Operator_ExternalNeighbours_RefusedPublicationKeepsObservation(t *test
 // neighbourPublisher is an operator without a netlink monitor and the
 // neighbour table publisher an external publisher owns on it.
 type neighbourPublisher struct {
-	Neighbours operatorpb.NeighbourServiceClient
+	Neighbours *operatorfb.NeighbourServiceClient
 	readiness  *operatorfb.ReadinessServiceClient
 }
 
@@ -829,14 +859,15 @@ func startNeighbourPublisher(t *testing.T) *neighbourPublisher {
 	config.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
 	connection := runMemoryOperator(t, network, config)
 	publisher := &neighbourPublisher{
-		Neighbours: operatorpb.NewNeighbourServiceClient(connection),
+		Neighbours: operatorfb.NewNeighbourServiceClient(connection),
 		readiness:  operatorfb.NewReadinessServiceClient(connection),
 	}
 
 	previous := publisher.ReadScope(t)
 	require.Equal(t, readinessfb.StateSTATE_READY, previous.State)
 	time.Sleep(time.Second)
-	_, err := publisher.Neighbours.CreateTable(requestContext(t), &operatorpb.CreateNeighbourTableRequest{Name: "publisher"})
+	create := packNeighbourRequest[operatorfb.CreateNeighbourTableRequest](&operatorfb.CreateNeighbourTableRequestT{Name: "publisher"})
+	_, err := publisher.Neighbours.CreateTable(requestContext(t), create)
 	require.NoError(t, err)
 	require.Equal(t, previous, publisher.ReadScope(t), "table metadata is not an observation")
 
@@ -845,13 +876,11 @@ func startNeighbourPublisher(t *testing.T) *neighbourPublisher {
 
 // Publish replaces the whole publisher table with entries a second of fake
 // time after the previous call.
-func (m *neighbourPublisher) Publish(t *testing.T, entries []*operatorpb.NeighbourEntry) {
+func (m *neighbourPublisher) Publish(t *testing.T, entries []*operatorfb.NeighbourEntryT) {
 	t.Helper()
 
 	time.Sleep(time.Second)
-	_, err := m.Neighbours.SwapNeighbours(requestContext(t), &operatorpb.SwapNeighboursRequest{
-		Table: "publisher", Entries: entries,
-	})
+	_, err := m.Neighbours.SwapNeighbours(requestContext(t), swapRequest("publisher", entries))
 	require.NoError(t, err)
 }
 
@@ -888,10 +917,10 @@ func Test_Operator_MPLS_LoopApartFromL3(t *testing.T) {
 		cfg.MPLS = testMPLSSources
 		connection := runMemoryOperator(t, network, cfg)
 
-		_, err := operatorpb.NewNeighbourServiceClient(connection).SwapNeighbours(requestContext(t), &operatorpb.SwapNeighboursRequest{
-			Table:   "static",
-			Entries: entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries(),
-		}, grpc.WaitForReady(true))
+		entries := neighbourEntries("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0")
+		_, err := operatorfb.NewNeighbourServiceClient(connection).SwapNeighbours(
+			requestContext(t), swapRequest("static", entries), grpc.WaitForReady(true),
+		)
 		require.NoError(t, err)
 		settle()
 		fibWrites, _ := gateway.receivedWrites()
@@ -1093,10 +1122,10 @@ func Test_Operator_MPLS_DisabledWithoutSources(t *testing.T) {
 		cfg.Static.Routes = []op.StaticRouteConfig{staticPath("10.10.0.0/24", "192.0.2.1")}
 		connection := runMemoryOperator(t, network, cfg)
 
-		_, err := operatorpb.NewNeighbourServiceClient(connection).SwapNeighbours(requestContext(t), &operatorpb.SwapNeighboursRequest{
-			Table:   "static",
-			Entries: entryRequest("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0").GetEntries(),
-		}, grpc.WaitForReady(true))
+		entries := neighbourEntries("192.0.2.1", [6]byte{2, 0, 0, 0, 0, 1}, "eth0")
+		_, err := operatorfb.NewNeighbourServiceClient(connection).SwapNeighbours(
+			requestContext(t), swapRequest("static", entries), grpc.WaitForReady(true),
+		)
 		require.NoError(t, err)
 		settle()
 		fibWrites, _ := gateway.receivedWrites()

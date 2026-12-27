@@ -2981,15 +2981,14 @@ version = "0.8.0"
 dependencies = [
  "clap",
  "clap_complete",
+ "flatbuffers 26.12.11",
  "netip",
- "prost",
  "serde",
  "serde_json",
  "tabled",
  "tonic",
  "yanet-cli",
  "yanet-cli-build",
- "yanet-commonpb",
 ]
 
 [[package]]

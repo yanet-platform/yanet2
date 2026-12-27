@@ -1,10 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.27.1-alpine AS build
-
-RUN apk add --no-cache make protobuf protobuf-dev
-RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11 \
-    && go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1
+FROM ghcr.io/yanet-platform/yanet2-ci@sha256:76666050878acd610e80b3f1357288db0968372277448532badbc973c24b2f0c AS build
 
 WORKDIR /src
 
@@ -13,7 +9,7 @@ RUN go mod download
 
 COPY . .
 
-RUN make proto-go \
+RUN make proto-go flatbuffers-go \
     && CGO_ENABLED=0 go build -trimpath -o /yanet-neighbour-sidecar \
         ./operators/neighbour-sidecar/cmd/yanet-neighbour-sidecar
 
