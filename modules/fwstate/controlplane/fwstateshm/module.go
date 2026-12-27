@@ -240,7 +240,9 @@ func copyEndpoints(config *layout.FwstateModuleConfig, sync *SyncConfig) error {
 // networkOrder returns a port as a field holding it in network byte order
 // reads.
 func networkOrder(port uint16) uint16 {
-	return binary.NativeEndian.Uint16(binary.BigEndian.AppendUint16(nil, port))
+	var bytes [2]byte
+	binary.BigEndian.PutUint16(bytes[:], port)
+	return binary.NativeEndian.Uint16(bytes[:])
 }
 
 // FreeModule frees a fwstate configuration no generation holds, as the

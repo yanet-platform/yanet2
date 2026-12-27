@@ -18,6 +18,7 @@ import (
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
@@ -81,6 +82,49 @@ func (m aclConfig) Restore(ctx context.Context, connection grpc.ClientConnInterf
 
 func (m aclConfig) Equal(other BinaryConfig) bool {
 	config, ok := other.(aclConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+type fwstateModule struct{}
+
+func (m fwstateModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := fwstatefb.NewFWStateServiceClient(connection).ShowConfig(ctx, fwstatefb.NewShowConfigRequest(name, false))
+	if err != nil {
+		return nil, err
+	}
+	if string(response.Name()) != name {
+		return nil, fmt.Errorf("received fwstate %q, expected %q", response.Name(), name)
+	}
+	return response.Table().Bytes, nil
+}
+
+// Reads have the update layout. Only a full replacement is safe to replay
+// onto a target that might already have links and sync settings.
+func (m fwstateModule) Load(name string, data []byte) (BinaryConfig, error) {
+	var request fwstatefb.UpdateConfigRequest
+	if !request.InitFlatBuffer(data) {
+		return nil, fmt.Errorf("invalid fwstate FlatBuffer")
+	}
+	if err := request.ValidateSnapshot(); err != nil {
+		return nil, err
+	}
+	if string(request.Name()) != name {
+		return nil, fmt.Errorf("file contains fwstate %q, expected %q", request.Name(), name)
+	}
+	return fwstateConfig(data), nil
+}
+
+type fwstateConfig []byte
+
+func (m fwstateConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := fwstatefb.NewFWStateServiceClient(connection).UpdateConfig(
+		ctx, xgrpc.WrapFlatBuffer[fwstatefb.UpdateConfigRequest](m),
+	)
+	return err
+}
+
+func (m fwstateConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(fwstateConfig)
 	return ok && bytes.Equal(m, config)
 }
 

@@ -32,22 +32,20 @@ breaking:
     # under the gate.
     RPC_NO_DELETE:
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
-    # Remove these exceptions once the fwstate map migration reaches the base.
+    # Remove these exceptions once the fwstate migrations reach the base.
     PACKAGE_NO_DELETE:
+      - modules/fwstate/controlplane/fwstatepb/v1/fwstate.proto
       - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
     PACKAGE_ENUM_NO_DELETE:
       - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
     PACKAGE_SERVICE_NO_DELETE:
+      - modules/fwstate/controlplane/fwstatepb/v1/fwstate.proto
       - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
     PACKAGE_MESSAGE_NO_DELETE:
+      - modules/fwstate/controlplane/fwstatepb/v1/fwstate.proto
       - objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.proto
       - modules/pdump/controlplane/pdumppb/v1/pdump.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto
     RPC_SAME_REQUEST_TYPE:
       - operators/route/operatorpb/v1/route.proto
-  ignore:
-    # TODO: drop once the endpoint-list cutover (#3224) reaches main; the
-    # flat source/multicast/unicast fields are replaced by the repeated
-    # endpoints message.
-    - modules/fwstate/controlplane/fwstatepb/v1/fwstate.proto

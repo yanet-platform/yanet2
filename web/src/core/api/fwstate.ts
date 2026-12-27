@@ -1,74 +1,105 @@
-import { createService, type CallOptions } from './client';
+import { Builder, Encoding, type Offset } from 'flatbuffers';
+import type { IPv6Address as WireAddress } from '@yanet/flatbuffers/common/commonfb/v1';
+import { FWStateService } from '@yanet/flatbuffers/fwstate';
+import * as fb from '@yanet/flatbuffers/modules/fwstate/controlplane/fwstatefb/v1';
+import { bigIntToBytes, formatIPFromBytes, IPv6Address } from '../utils/netip';
+import type { CallOptions } from './client';
+import { call, decodeString } from './fb';
+import { vector } from './filterWire';
 
-export interface SyncEndpoint {
-    // commonpb.IPAddress, serialized by the gateway as a bare IP string.
-    src_addr?: string;
-    dst_addr?: string;
-    port?: number;
-}
-
-export interface SyncListenEndpoint {
-    // commonpb.IPAddress, serialized by the gateway as a bare IP string.
-    dst_addr?: string;
-    port?: number;
-}
-
-export interface SyncConfig {
-    // Emission destinations; a carried update replaces the whole list, an
-    // empty one clearing it.
-    endpoints?: SyncEndpoint[];
-    // Receive destinations; independent of the emission endpoints, a
-    // carried update replaces the whole list, an empty one clearing it.
-    listeners?: SyncListenEndpoint[];
-    tcp_syn_ack?: number;
-    tcp_syn?: number;
-    tcp_fin?: number;
-    tcp?: number;
-    udp?: number;
-    default?: number;
-    // Largest emitted sync packet in bytes, IPv6+UDP headers included; 0
-    // selects the service default of 1500.
+interface SyncConfig {
+    // Supplying sync_config replaces both lists, even if either is omitted.
+    endpoints?: { src_addr: string; dst_addr: string; port: number }[];
+    listeners?: { dst_addr: string; port: number }[];
+    tcp_syn_ack?: bigint;
+    tcp_syn?: bigint;
+    tcp_fin?: bigint;
+    tcp?: bigint;
+    udp?: bigint;
+    default?: bigint;
+    sync_suppress_timeout?: bigint;
     sync_mtu?: number;
 }
 
-export interface ShowConfigResponse {
-    name?: string;
-    map_name_v4?: string;
-    map_name_v6?: string;
-    sync_config?: SyncConfig;
-}
-
-import type { ListConfigsResponse } from './shared';
-export type { ListConfigsResponse };
-
-export interface ShowConfigRequest {
-    name?: string;
-    ok_if_not_found?: boolean;
-}
-
 export interface UpdateConfigRequest {
-    name?: string;
+    name: string;
     map_name_v4?: string;
     map_name_v6?: string;
     sync_config?: SyncConfig;
 }
 
-export interface DeleteConfigRequest {
-    name?: string;
-}
+export const formatSyncAddress = (address: WireAddress): string =>
+    formatIPFromBytes(bigIntToBytes((address.hi() << 64n) | address.lo(), 16));
 
-const fwStateService = createService('modules.fwstate.controlplane.fwstatepb.v1.FWStateService');
+const parseAddress = (text: string): bigint => {
+    const address = IPv6Address.parse(text);
+    if (!address.ok) throw new RangeError('Invalid IPv6 address ' + text);
+    return address.value.toBigInt();
+};
+
+const uint32 = (value: number): number => {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new RangeError('Invalid port or MTU');
+    return value;
+};
+
+const timeout = (value?: bigint): bigint | null => {
+    if (value === undefined) return null;
+    if (BigInt.asUintN(64, value) !== value) throw new RangeError('Invalid sync timeout');
+    return value;
+};
+
+const writeSyncConfig = (builder: Builder, sync: SyncConfig): Offset => {
+    const endpoints = vector(builder, sync.endpoints, fb.SyncConfig.startEndpointsVector, endpoint => {
+        const src = parseAddress(endpoint.src_addr);
+        const dst = parseAddress(endpoint.dst_addr);
+        fb.SyncEndpoint.createSyncEndpoint(builder, src >> 64n, BigInt.asUintN(64, src),
+            dst >> 64n, BigInt.asUintN(64, dst), uint32(endpoint.port));
+    });
+    const listeners = vector(builder, sync.listeners, fb.SyncConfig.startListenersVector, listener => {
+        const dst = parseAddress(listener.dst_addr);
+        fb.SyncListenEndpoint.createSyncListenEndpoint(builder, dst >> 64n, BigInt.asUintN(64, dst), uint32(listener.port));
+    });
+    return fb.SyncConfig.createSyncConfig(builder, endpoints, listeners,
+        timeout(sync.tcp_syn_ack), timeout(sync.tcp_syn), timeout(sync.tcp_fin), timeout(sync.tcp),
+        timeout(sync.udp), timeout(sync.default), timeout(sync.sync_suppress_timeout),
+        sync.sync_mtu === undefined ? null : uint32(sync.sync_mtu));
+};
 
 export const fwstate = {
-    listConfigs: (options?: CallOptions): Promise<ListConfigsResponse> =>
-        fwStateService.call<ListConfigsResponse>('ListConfigs', options),
+    listConfigs: async (options?: CallOptions): Promise<string[]> => {
+        const builder = new Builder();
+        builder.finish(fb.ListConfigsRequest.createListConfigsRequest(builder));
+        const response = await call(FWStateService.ListConfigs, builder.asUint8Array(), options);
+        return Array.from({ length: response.configsLength() }, (_, idx) =>
+            decodeString(response.configs(idx, Encoding.UTF8_BYTES)));
+    },
 
-    showConfig: (request: ShowConfigRequest, options?: CallOptions): Promise<ShowConfigResponse> =>
-        fwStateService.callWithBody<ShowConfigResponse>('ShowConfig', request, options),
+    showConfig: async (request: { name: string; ok_if_not_found?: boolean }, options?: CallOptions) => {
+        const builder = new Builder();
+        builder.finish(fb.ShowConfigRequest.createShowConfigRequest(builder,
+            builder.createString(request.name), request.ok_if_not_found ?? false));
+        return call(FWStateService.ShowConfig, builder.asUint8Array(), options);
+    },
 
-    updateConfig: (request: UpdateConfigRequest, options?: CallOptions): Promise<void> =>
-        fwStateService.callWithBody<void>('UpdateConfig', request, options),
+    updateConfig: async (request: UpdateConfigRequest, options?: CallOptions): Promise<void> => {
+        const builder = new Builder();
+        const name = builder.createString(request.name);
+        // An omitted link stays untouched. An explicit empty string unlinks it.
+        const v4 = request.map_name_v4 === undefined ? 0 : builder.createString(request.map_name_v4);
+        const v6 = request.map_name_v6 === undefined ? 0 : builder.createString(request.map_name_v6);
+        const sync = request.sync_config ? writeSyncConfig(builder, request.sync_config) : 0;
+        fb.UpdateConfigRequest.startUpdateConfigRequest(builder);
+        fb.UpdateConfigRequest.addName(builder, name);
+        fb.UpdateConfigRequest.addMapNameV4(builder, v4);
+        fb.UpdateConfigRequest.addMapNameV6(builder, v6);
+        fb.UpdateConfigRequest.addSyncConfig(builder, sync);
+        builder.finish(fb.UpdateConfigRequest.endUpdateConfigRequest(builder));
+        await call(FWStateService.UpdateConfig, builder.asUint8Array(), options);
+    },
 
-    deleteConfig: (request: DeleteConfigRequest, options?: CallOptions): Promise<void> =>
-        fwStateService.callWithBody<void>('DeleteConfig', request, options),
+    deleteConfig: async ({ name }: { name: string }, options?: CallOptions): Promise<void> => {
+        const builder = new Builder();
+        builder.finish(fb.DeleteConfigRequest.createDeleteConfigRequest(builder, builder.createString(name)));
+        await call(FWStateService.DeleteConfig, builder.asUint8Array(), options);
+    },
 };

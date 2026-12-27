@@ -122,6 +122,12 @@ per configuration using the name from the manifest. Repeated restores
 reuse that request. Recapture snapshots containing `configs/decap/*.json`,
 `configs/dscp/*.json` or `configs/nat64/*.json`.
 
+For fwstate, replay checks the name, both map links, all timeouts, the
+MTU and the sync destinations in each binary `ShowConfig` response.
+It sends the captured bytes to `UpdateConfig` unchanged. An empty map
+name explicitly removes any previous link for that family. Recapture
+snapshots containing `configs/fwstate/*.json`.
+
 Each fwstate map file stores the binary `GetMapStats` response. Replay
 uses the name and kind from the manifest and the index size and extra
 bucket count from the captured statistics. Live entries and NAT64 sessions
@@ -134,8 +140,9 @@ A snapshot has this layout:
 instance.fb    devices.fb    services.fb  workers.fb  manifest.json
 configs/acl/<name>.fb               configs/blackhole/<name>.fb
 configs/decap/<name>.fb             configs/dscp/<name>.fb
-configs/forward/<name>.fb            configs/mirror/<name>.fb
-configs/nat64/<name>.fb             configs/unrdup/<name>.fb
+configs/forward/<name>.fb           configs/fwstate/<name>.fb
+configs/mirror/<name>.fb            configs/nat64/<name>.fb
+configs/unrdup/<name>.fb
 configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb

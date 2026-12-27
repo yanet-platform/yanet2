@@ -7,16 +7,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
-	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
 )
 
@@ -152,9 +151,7 @@ func TestFWStateDeleteKeepsSameNamedACLConfig(t *testing.T) {
 	))
 	require.NoError(t, err)
 
-	_, err = service.DeleteConfig(t.Context(), &fwstatepb.DeleteConfigRequest{
-		Name: configName,
-	})
+	_, err = service.DeleteConfig(t.Context(), fbtest.Receive(fwstatefb.NewDeleteConfigRequest(configName)))
 	require.NoError(t, err)
 
 	require.True(t, isPublished(t, agent, "acl", configName))
@@ -195,7 +192,7 @@ func TestFWStateDeleteReferencedConfigRefused(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateDevices(agent.Instance, []*layout.CpDevice{device}, harness.deliver()))
 
-	_, err = service.DeleteConfig(t.Context(), &fwstatepb.DeleteConfigRequest{Name: configName})
+	_, err = service.DeleteConfig(t.Context(), fbtest.Receive(fwstatefb.NewDeleteConfigRequest(configName)))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.True(t, isPublished(t, agent, fwstateModuleType, configName))
 }
@@ -211,15 +208,14 @@ func TestFWStateUpdateUnknownMapNameRejected(t *testing.T) {
 	maps := newFWStateTestMaps(t, harness, agent, "maps", 1024)
 	service := newTestService(harness, agent)
 
-	request := validDeleteTestUpdateRequest(configName, maps.v4Name(), maps.v6Name())
-	request.MapNameV6 = new("no-such-map")
+	request := validDeleteTestUpdateRequest(configName, maps.v4Name(), "no-such-map")
 
 	_, err := service.UpdateConfig(t.Context(), request)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Contains(t, err.Error(), "no-such-map")
 	require.Contains(t, err.Error(), "linked object")
 
-	_, err = service.ShowConfig(t.Context(), &fwstatepb.ShowConfigRequest{Name: configName})
+	_, err = service.ShowConfig(t.Context(), fbtest.Receive(fwstatefb.NewShowConfigRequest(configName, false)))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -229,35 +225,16 @@ func TestDeleteModuleConfigUsesRegisteredType(t *testing.T) {
 	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-agent-instance")
 	maps := newFWStateTestMaps(t, harness, agent, configName, 1024)
 	backend := fwstate.NewBackend(agent, harness.deliver())
-	config, err := backend.NewConfig(
-		configName,
-		validDeleteTestUpdateRequest(configName, maps.v4Name(), maps.v6Name()).SyncConfig,
-		maps.v4Name(),
-		maps.v6Name(),
-	)
+	request := validDeleteTestUpdateRequest(configName, maps.v4Name(), maps.v6Name())
+	handle, err := backend.Update(configName, request.Merge(nil))
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = config.Free() })
-	_, err = backend.Update(configName, config)
-	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, handle.Free()) })
 
 	require.NoError(t, backend.Delete(configName))
 	require.False(t, isPublished(t, agent, fwstateModuleType, configName))
 }
 
-func validDeleteTestUpdateRequest(name, fw4MapName, fw6MapName string) *fwstatepb.UpdateConfigRequest {
-	addr := func() *commonpb.IPv6Address {
-		return commonpb.NewIPv6Address([16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
-	}
-	return &fwstatepb.UpdateConfigRequest{
-		Name:      name,
-		MapNameV4: new(fw4MapName),
-		MapNameV6: new(fw6MapName),
-		SyncConfig: &fwstatepb.SyncConfig{
-			Endpoints: []*fwstatepb.SyncEndpoint{{
-				SrcAddr: addr(),
-				DstAddr: addr(),
-				Port:    proto.Uint32(9999),
-			}},
-		},
-	}
+// validDeleteTestUpdateRequest links both maps and enables one endpoint.
+func validDeleteTestUpdateRequest(name, mapV4, mapV6 string) *fwstatefb.UpdateConfigRequest {
+	return endpointRequest(name, mapV4, mapV6, 9999)
 }

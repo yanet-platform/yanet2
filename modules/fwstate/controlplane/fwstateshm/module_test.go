@@ -18,7 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 )
 
@@ -139,12 +139,12 @@ func Test_NewModule_WritesSettings(t *testing.T) {
 // other timeouts only these defaults now hold.
 func Test_DefaultSyncConfig_MatchesRequestDefaults(t *testing.T) {
 	defaults := fwstateshm.DefaultSyncConfig()
-	request := fwstatepb.DefaultSyncConfig()
+	request := fwstatefb.DefaultSyncConfig()
 
 	require.Equal(t, fwstateshm.SyncConfig{
-		TcpSynAck: request.GetTcpSynAck(), TcpSyn: request.GetTcpSyn(), TcpFin: request.GetTcpFin(),
-		Tcp: request.GetTcp(), Udp: request.GetUdp(), Default: request.GetDefault(),
-		SyncSuppressTimeout: request.GetSyncSuppressTimeout(), SyncMTU: uint16(request.GetSyncMtu()),
+		TcpSynAck: *request.TcpSynAck, TcpSyn: *request.TcpSyn, TcpFin: *request.TcpFin,
+		Tcp: *request.Tcp, Udp: *request.Udp, Default: *request.Default,
+		SyncSuppressTimeout: *request.SyncSuppressTimeout, SyncMTU: uint16(*request.SyncMtu),
 	}, defaults)
 	require.Equal(t, uint64(layout.FwStateDefaultTimeout), defaults.Tcp)
 	require.Equal(t, uint16(layout.FwstateSyncDefaultMtu), defaults.SyncMTU)
@@ -156,8 +156,8 @@ func Test_DefaultSyncConfig_MatchesRequestDefaults(t *testing.T) {
 // validated against are the dataplane's: the largest TTL a state stores
 // and the smallest sync MTU.
 func Test_RequestLimits_MatchDataplane(t *testing.T) {
-	require.Equal(t, fwstatepb.TTL48Max, fwstateshm.TTL48Max)
-	require.Equal(t, fwstatepb.MinSyncMTU, uint32(fwstateshm.MinSyncMTU))
+	require.Equal(t, fwstatefb.TTL48Max, fwstateshm.TTL48Max)
+	require.Equal(t, fwstatefb.MinSyncMTU, uint32(fwstateshm.MinSyncMTU))
 }
 
 // Test_NewModule_LinksNamedMaps verifies that a configuration marks the

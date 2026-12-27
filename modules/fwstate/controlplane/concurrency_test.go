@@ -11,8 +11,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
-	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 )
 
 const fwstateConcurrencyTimeout = 5 * time.Second
@@ -90,25 +91,24 @@ func concurrencyUpdateRequest(
 	name string,
 	maps fwstateTestMaps,
 	port uint32,
-) *fwstatepb.UpdateConfigRequest {
-	request := validDeleteTestUpdateRequest(name, maps.v4Name(), maps.v6Name())
-	request.SyncConfig.Endpoints[0].Port = new(port)
-	return request
+) *fwstatefb.UpdateConfigRequest {
+	return endpointRequest(name, maps.v4Name(), maps.v6Name(), port)
 }
 
 // firstEndpointPort reads the port of a snapshot's single sync endpoint.
-func firstEndpointPort(syncConfig *fwstatepb.SyncConfig) uint32 {
-	endpoints := syncConfig.GetEndpoints()
-	if len(endpoints) == 0 {
+func firstEndpointPort(settings *fwstatefb.SyncConfig) uint32 {
+	var endpoint fwstatefb.SyncEndpoint
+	if settings.EndpointsLength() == 0 {
 		return 0
 	}
-	return endpoints[0].GetPort()
+	settings.Endpoints(&endpoint, 0)
+	return endpoint.Port()
 }
 
 func publishConfig(
 	t *testing.T,
 	service *fwstate.FWStateService,
-	request *fwstatepb.UpdateConfigRequest,
+	request *fwstatefb.UpdateConfigRequest,
 ) {
 	t.Helper()
 	_, err := service.UpdateConfig(t.Context(), request)
@@ -132,10 +132,11 @@ func requirePublishedConfig(
 	want fwstateStateSnapshot,
 ) {
 	t.Helper()
-	show, err := service.ShowConfig(t.Context(), &fwstatepb.ShowConfigRequest{Name: want.name})
+	response, err := service.ShowConfig(t.Context(), fbtest.Receive(fwstatefb.NewShowConfigRequest(want.name, false)))
 	require.NoError(t, err)
-	require.Equal(t, want.mapNameV4, show.GetMapNameV4())
-	require.Equal(t, want.port, firstEndpointPort(show.GetSyncConfig()))
+	show := fbtest.Receive(response)
+	require.Equal(t, want.mapNameV4, string(show.MapNameV4()))
+	require.Equal(t, want.port, firstEndpointPort(show.SyncConfig(nil)))
 }
 
 func TestFWStateReadsDoNotWaitForUpdate(t *testing.T) {
@@ -160,12 +161,16 @@ func TestFWStateReadsDoNotWaitForUpdate(t *testing.T) {
 	})
 	waitFor(t, updateEntered, "UpdateConfig did not acquire the mutation lock")
 	readsDone := runAsync(tasks, func() error {
-		show, err := service.ShowConfig(t.Context(), &fwstatepb.ShowConfigRequest{Name: name})
-		if err != nil || show.GetMapNameV4() != mapsA.v4Name() ||
-			firstEndpointPort(show.GetSyncConfig()) != 9999 {
+		response, err := service.ShowConfig(t.Context(), fbtest.Receive(fwstatefb.NewShowConfigRequest(name, false)))
+		if err != nil {
+			return err
+		}
+		show := fbtest.Receive(response)
+		if string(show.MapNameV4()) != mapsA.v4Name() ||
+			firstEndpointPort(show.SyncConfig(nil)) != 9999 {
 			return fmt.Errorf("ShowConfig did not return the old state: %v", err)
 		}
-		if _, err = service.ListConfigs(t.Context(), &fwstatepb.ListConfigsRequest{}); err != nil {
+		if _, err = service.ListConfigs(t.Context(), fbtest.Receive(fwstatefb.NewListConfigsRequest())); err != nil {
 			return err
 		}
 		_, err = service.Metrics()
@@ -188,8 +193,7 @@ func TestFWStateUpdateRollbackKeepsPublishedConfig(t *testing.T) {
 	// A map name that resolves to no published object fails the update
 	// at the generation install with FailedPrecondition naming the map,
 	// leaving the previous config in place.
-	failing := concurrencyUpdateRequest(name, mapsB, 10000)
-	failing.MapNameV4 = new("no-such-map")
+	failing := endpointRequest(name, "no-such-map", mapsB.v6Name(), 10000)
 	_, err := service.UpdateConfig(t.Context(), failing)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Contains(t, err.Error(), "no-such-map")
@@ -224,7 +228,7 @@ func TestFWStateMutationsRemainSerialized(t *testing.T) {
 	waitFor(t, updateEntered, "UpdateConfig did not reach its pause point")
 
 	deleteDone := runAsync(tasks, func() error {
-		_, err := service.DeleteConfig(t.Context(), &fwstatepb.DeleteConfigRequest{Name: name})
+		_, err := service.DeleteConfig(t.Context(), fbtest.Receive(fwstatefb.NewDeleteConfigRequest(name)))
 		return err
 	})
 	requireEvent("delete", "waiting")
@@ -260,11 +264,12 @@ func TestFWStateConcurrentReadersUpdateAndDelete(t *testing.T) {
 		group.Go(func() error {
 			<-start
 			for range 20 {
-				show, err := service.ShowConfig(t.Context(), &fwstatepb.ShowConfigRequest{Name: name})
+				response, err := service.ShowConfig(t.Context(), fbtest.Receive(fwstatefb.NewShowConfigRequest(name, false)))
 				if err == nil {
+					show := fbtest.Receive(response)
 					snapshot := fwstateStateSnapshot{
-						mapNameV4: show.GetMapNameV4(),
-						port:      firstEndpointPort(show.GetSyncConfig()),
+						mapNameV4: string(show.MapNameV4()),
+						port:      firstEndpointPort(show.SyncConfig(nil)),
 					}
 					if _, ok := allowedSnapshots[snapshot]; !ok {
 						return fmt.Errorf("ShowConfig returned invalid snapshot %v", snapshot)
@@ -288,11 +293,11 @@ func TestFWStateConcurrentReadersUpdateAndDelete(t *testing.T) {
 				return err
 			}
 		}
-		_, err := service.DeleteConfig(t.Context(), &fwstatepb.DeleteConfigRequest{Name: name})
+		_, err := service.DeleteConfig(t.Context(), fbtest.Receive(fwstatefb.NewDeleteConfigRequest(name)))
 		return err
 	})
 	close(start)
 	require.NoError(t, group.Wait())
-	_, err := service.ShowConfig(t.Context(), &fwstatepb.ShowConfigRequest{Name: name})
+	_, err := service.ShowConfig(t.Context(), fbtest.Receive(fwstatefb.NewShowConfigRequest(name, false)))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }

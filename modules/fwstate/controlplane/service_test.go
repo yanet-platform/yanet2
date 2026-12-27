@@ -13,16 +13,15 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
-	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	fwstatemap "github.com/yanet-platform/yanet2/objects/fwstate/controlplane"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	"github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapshm"
@@ -36,39 +35,31 @@ func Test_FWStateService_UpdateConfig_SetsAllFieldsAndClearsSync(t *testing.T) {
 	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, name)
 	maps := newFWStateTestMaps(t, harness, agent, name, 1024)
 	service := newTestService(harness, agent)
-	syncConfig := &fwstatepb.SyncConfig{
-		Endpoints: []*fwstatepb.SyncEndpoint{
-			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: proto.Uint32(9999)},
-			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: proto.Uint32(10000)},
+	syncConfig := &fwstatefb.SyncConfigT{
+		Listeners: []*fwstatefb.SyncListenEndpointT{syncListener},
+		Endpoints: []*fwstatefb.SyncEndpointT{
+			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: 9999},
+			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: 10000},
 		},
-		TcpSynAck: proto.Uint64(11), TcpSyn: proto.Uint64(12),
-		TcpFin: proto.Uint64(13), Tcp: proto.Uint64(14), Udp: proto.Uint64(15),
-		Default: proto.Uint64(16), SyncSuppressTimeout: proto.Uint64(17),
-		SyncMtu: proto.Uint32(9000),
+		TcpSynAck: new(uint64(11)), TcpSyn: new(uint64(12)),
+		TcpFin: new(uint64(13)), Tcp: new(uint64(14)), Udp: new(uint64(15)),
+		Default: new(uint64(16)), SyncSuppressTimeout: new(uint64(17)),
+		SyncMtu: new(uint32(9000)),
 	}
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name:       name,
-		MapNameV4:  new(maps.v4Name()),
-		MapNameV6:  new(maps.v6Name()),
-		SyncConfig: syncConfig,
-	})
+	publishConfig(t, service, updateRequest(name, new(maps.v4Name()), new(maps.v6Name()), syncConfig))
 	stored := showConfig(t, service, name)
-	require.Equal(t, maps.v4Name(), stored.GetMapNameV4())
-	require.Equal(t, maps.v6Name(), stored.GetMapNameV6())
-	require.True(t, proto.Equal(syncConfig, stored.GetSyncConfig()), "got %v", stored.GetSyncConfig())
+	require.Equal(t, maps.v4Name(), stored.MapNameV4)
+	require.Equal(t, maps.v6Name(), stored.MapNameV6)
+	require.Equal(t, syncConfig, stored.SyncConfig)
 
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name:      name,
-		MapNameV6: new(""),
-		SyncConfig: &fwstatepb.SyncConfig{
-			Listeners: syncConfig.GetListeners(),
-		},
-	})
+	publishConfig(t, service, updateRequest(name, nil, new(""), &fwstatefb.SyncConfigT{
+		Listeners: syncConfig.Listeners,
+	}))
 	stored = showConfig(t, service, name)
-	require.Empty(t, stored.GetMapNameV6())
-	require.Equal(t, maps.v4Name(), stored.GetMapNameV4())
-	require.Empty(t, stored.GetSyncConfig().GetEndpoints())
-	require.Equal(t, syncConfig.GetTcp(), stored.GetSyncConfig().GetTcp())
+	require.Empty(t, stored.MapNameV6)
+	require.Equal(t, maps.v4Name(), stored.MapNameV4)
+	require.Empty(t, stored.SyncConfig.Endpoints)
+	require.Equal(t, *syncConfig.Tcp, *stored.SyncConfig.Tcp)
 }
 
 // Test_FWStateService_UpdateConfig_ConcurrentWritesPreserveBothChanges
@@ -77,14 +68,11 @@ func Test_FWStateService_UpdateConfig_ConcurrentWritesPreserveBothChanges(t *tes
 	const name = "update-concurrent"
 	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, name)
 	service := newTestService(harness, agent)
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name:       name,
-		SyncConfig: &fwstatepb.SyncConfig{Tcp: proto.Uint64(60e9), Udp: proto.Uint64(30e9)},
-	})
+	publishConfig(t, service, updateRequest(name, nil, nil, &fwstatefb.SyncConfigT{Tcp: new(uint64(60e9)), Udp: new(uint64(30e9))}))
 
-	requests := []*fwstatepb.UpdateConfigRequest{
-		{Name: name, SyncConfig: &fwstatepb.SyncConfig{Tcp: proto.Uint64(120e9)}},
-		{Name: name, SyncConfig: &fwstatepb.SyncConfig{Udp: proto.Uint64(45e9)}},
+	requests := []*fwstatefb.UpdateConfigRequest{
+		updateRequest(name, nil, nil, &fwstatefb.SyncConfigT{Tcp: new(uint64(120e9))}),
+		updateRequest(name, nil, nil, &fwstatefb.SyncConfigT{Udp: new(uint64(45e9))}),
 	}
 	start := make(chan struct{})
 	var writers errgroup.Group
@@ -97,9 +85,9 @@ func Test_FWStateService_UpdateConfig_ConcurrentWritesPreserveBothChanges(t *tes
 	}
 	close(start)
 	require.NoError(t, writers.Wait())
-	stored := showConfig(t, service, name).GetSyncConfig()
-	require.EqualValues(t, 120e9, stored.GetTcp())
-	require.EqualValues(t, 45e9, stored.GetUdp())
+	stored := showConfig(t, service, name).SyncConfig
+	require.EqualValues(t, 120e9, *stored.Tcp)
+	require.EqualValues(t, 45e9, *stored.Udp)
 }
 
 // Test_FWStateService_UpdateConfig_ZeroValuesOverwriteAndAbsentFieldsKeep
@@ -110,30 +98,21 @@ func Test_FWStateService_UpdateConfig_ZeroValuesOverwriteAndAbsentFieldsKeep(t *
 	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, name)
 	maps := newFWStateTestMaps(t, harness, agent, name, 1024)
 	service := newTestService(harness, agent)
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name:       name,
-		MapNameV4:  new(maps.v4Name()),
-		MapNameV6:  new(maps.v6Name()),
-		SyncConfig: &fwstatepb.SyncConfig{SyncSuppressTimeout: proto.Uint64(8e9)},
-	})
+	publishConfig(t, service, updateRequest(name, new(maps.v4Name()), new(maps.v6Name()), &fwstatefb.SyncConfigT{SyncSuppressTimeout: new(uint64(8e9))}))
 	before := showConfig(t, service, name)
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name:      name,
-		MapNameV4: new(""),
-		SyncConfig: &fwstatepb.SyncConfig{
-			SyncSuppressTimeout: proto.Uint64(0),
-			Udp:                 proto.Uint64(0),
-		},
-	})
+	publishConfig(t, service, updateRequest(name, new(""), nil, &fwstatefb.SyncConfigT{
+		SyncSuppressTimeout: new(uint64(0)),
+		Udp:                 new(uint64(0)),
+	}))
 	stored := showConfig(t, service, name)
-	require.Empty(t, stored.GetMapNameV4())
-	require.Equal(t, before.GetMapNameV6(), stored.GetMapNameV6())
-	require.Zero(t, stored.GetSyncConfig().GetSyncSuppressTimeout())
-	require.Zero(t, stored.GetSyncConfig().GetUdp())
-	require.Equal(t, before.GetSyncConfig().GetTcp(), stored.GetSyncConfig().GetTcp())
+	require.Empty(t, stored.MapNameV4)
+	require.Equal(t, before.MapNameV6, stored.MapNameV6)
+	require.Zero(t, *stored.SyncConfig.SyncSuppressTimeout)
+	require.Zero(t, *stored.SyncConfig.Udp)
+	require.Equal(t, *before.SyncConfig.Tcp, *stored.SyncConfig.Tcp)
 
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{Name: name})
-	require.True(t, proto.Equal(stored, showConfig(t, service, name)))
+	publishConfig(t, service, updateRequest(name, nil, nil, nil))
+	require.Equal(t, stored, showConfig(t, service, name))
 }
 
 // Test_FWStateService_UpdateConfig_EndpointListReplacesWholesale verifies
@@ -143,47 +122,35 @@ func Test_FWStateService_UpdateConfig_EndpointListReplacesWholesale(t *testing.T
 	const name = "update-endpoints"
 	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, name)
 	service := newTestService(harness, agent)
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name: name,
-		SyncConfig: &fwstatepb.SyncConfig{
-			Endpoints: []*fwstatepb.SyncEndpoint{
-				{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: proto.Uint32(9999)},
-				{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: proto.Uint32(10000)},
-			},
+	publishConfig(t, service, updateRequest(name, nil, nil, &fwstatefb.SyncConfigT{
+		Endpoints: []*fwstatefb.SyncEndpointT{
+			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: 9999},
+			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: 10000},
 		},
-	})
-	before := showConfig(t, service, name).GetSyncConfig()
+	}))
+	before := showConfig(t, service, name).SyncConfig
 
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name: name,
-		SyncConfig: &fwstatepb.SyncConfig{
-			Endpoints: before.GetEndpoints(),
-			Udp:       proto.Uint64(30e9),
+	publishConfig(t, service, updateRequest(name, nil, nil, &fwstatefb.SyncConfigT{
+		Endpoints: before.Endpoints,
+		Udp:       new(uint64(30e9)),
+	}))
+	stored := showConfig(t, service, name).SyncConfig
+	require.Len(t, stored.Endpoints, 2, "an update restating the list keeps it")
+	require.EqualValues(t, 30e9, *stored.Udp)
+
+	publishConfig(t, service, updateRequest(name, nil, nil, &fwstatefb.SyncConfigT{
+		Endpoints: []*fwstatefb.SyncEndpointT{
+			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: 10001},
 		},
-	})
-	stored := showConfig(t, service, name).GetSyncConfig()
-	require.Len(t, stored.GetEndpoints(), 2, "an update restating the list keeps it")
-	require.EqualValues(t, 30e9, stored.GetUdp())
+	}))
+	stored = showConfig(t, service, name).SyncConfig
+	require.Len(t, stored.Endpoints, 1)
+	require.EqualValues(t, 10001, stored.Endpoints[0].Port)
 
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name: name,
-		SyncConfig: &fwstatepb.SyncConfig{
-			Endpoints: []*fwstatepb.SyncEndpoint{
-				{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: proto.Uint32(10001)},
-			},
-		},
-	})
-	stored = showConfig(t, service, name).GetSyncConfig()
-	require.Len(t, stored.GetEndpoints(), 1)
-	require.EqualValues(t, 10001, stored.GetEndpoints()[0].GetPort())
-
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name:       name,
-		SyncConfig: &fwstatepb.SyncConfig{Udp: proto.Uint64(31e9)},
-	})
-	stored = showConfig(t, service, name).GetSyncConfig()
-	require.Empty(t, stored.GetEndpoints(), "a carried update without endpoints clears the list")
-	require.EqualValues(t, 31e9, stored.GetUdp())
+	publishConfig(t, service, updateRequest(name, nil, nil, &fwstatefb.SyncConfigT{Udp: new(uint64(31e9))}))
+	stored = showConfig(t, service, name).SyncConfig
+	require.Empty(t, stored.Endpoints, "a carried update without endpoints clears the list")
+	require.EqualValues(t, 31e9, *stored.Udp)
 }
 
 // Test_FWStateService_UpdateConfig_InvalidMergedConfigDoesNotPublish verifies
@@ -193,52 +160,60 @@ func Test_FWStateService_UpdateConfig_InvalidMergedConfigDoesNotPublish(t *testi
 	const name = "update-invalid-merged"
 	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, name)
 	service := newTestService(harness, agent)
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name: name,
-		SyncConfig: &fwstatepb.SyncConfig{
-			Tcp:                 new(fwstatepb.TTL48Max),
-			SyncSuppressTimeout: proto.Uint64(0),
-		},
-	})
+	publishConfig(t, service, updateRequest(name, nil, nil, &fwstatefb.SyncConfigT{
+		Tcp:                 new(fwstatefb.TTL48Max),
+		SyncSuppressTimeout: new(uint64(0)),
+	}))
 	before := showConfig(t, service, name)
 
 	cases := []struct {
 		name       string
-		syncConfig *fwstatepb.SyncConfig
+		syncConfig *fwstatefb.SyncConfigT
 	}{
 		{
 			name: "port without stored addresses",
-			syncConfig: &fwstatepb.SyncConfig{Endpoints: []*fwstatepb.SyncEndpoint{
-				{Port: proto.Uint32(9999)},
+			syncConfig: &fwstatefb.SyncConfigT{Endpoints: []*fwstatefb.SyncEndpointT{
+				{SrcAddr: &commonfb.IPv6AddressT{}, DstAddr: &commonfb.IPv6AddressT{}, Port: 9999},
 			}},
 		},
 		{
 			name: "addresses without a stored port",
-			syncConfig: &fwstatepb.SyncConfig{Endpoints: []*fwstatepb.SyncEndpoint{
+			syncConfig: &fwstatefb.SyncConfigT{Endpoints: []*fwstatefb.SyncEndpointT{
 				{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr()},
 			}},
 		},
 		{
 			name:       "suppression overflows stored timeout",
-			syncConfig: &fwstatepb.SyncConfig{SyncSuppressTimeout: proto.Uint64(1)},
+			syncConfig: &fwstatefb.SyncConfigT{SyncSuppressTimeout: new(uint64(1))},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{
-				Name:       name,
-				SyncConfig: tc.syncConfig,
-			})
+			_, err := service.UpdateConfig(t.Context(), updateRequest(name, nil, nil, tc.syncConfig))
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
-			require.True(t, proto.Equal(before, showConfig(t, service, name)))
+			require.Equal(t, before, showConfig(t, service, name))
 		})
 	}
 }
 
+// updateRequest preserves absent fields and explicitly empty map names.
+func updateRequest(name string, mapV4, mapV6 *string, syncConfig *fwstatefb.SyncConfigT) *fwstatefb.UpdateConfigRequest {
+	return fbtest.Receive(fwstatefb.NewUpdateConfigRequest(name, mapV4, mapV6, syncConfig))
+}
+
+// endpointRequest links both maps and sets one emission destination.
+func endpointRequest(name, mapV4, mapV6 string, port uint32) *fwstatefb.UpdateConfigRequest {
+	return updateRequest(name, &mapV4, &mapV6, &fwstatefb.SyncConfigT{
+		Endpoints: []*fwstatefb.SyncEndpointT{{
+			SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: port,
+		}},
+	})
+}
+
 // syncTestAddr is the address both ends of a test sync destination use;
 // only its presence matters to the validation under test.
-func syncTestAddr() *commonpb.IPv6Address {
-	return commonpb.NewIPv6Address([16]byte{
+func syncTestAddr() *commonfb.IPv6AddressT {
+	return commonfb.NewIPv6Address([16]byte{
 		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
 	})
 }
@@ -250,15 +225,15 @@ func showConfig(
 	testingTB testing.TB,
 	service *fwstate.FWStateService,
 	name string,
-) *fwstatepb.ShowConfigResponse {
+) *fwstatefb.ShowConfigResponseT {
 	testingTB.Helper()
 
 	response, err := service.ShowConfig(
-		testingTB.Context(), &fwstatepb.ShowConfigRequest{Name: name},
+		testingTB.Context(), fbtest.Receive(fwstatefb.NewShowConfigRequest(name, false)),
 	)
 	require.NoError(testingTB, err)
 
-	return response
+	return fbtest.Receive(response).UnPack()
 }
 
 // Test_FWStateService_UpdateConfig_CreatesConfigWithoutSyncOrMaps
@@ -272,20 +247,18 @@ func Test_FWStateService_UpdateConfig_CreatesConfigWithoutSyncOrMaps(t *testing.
 	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-bare")
 	service := newTestService(harness, agent)
 
-	_, err := service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{
-		Name: configName,
-	})
+	_, err := service.UpdateConfig(t.Context(), updateRequest(configName, nil, nil, nil))
 	require.NoError(t, err)
 	require.True(t, isPublished(t, agent, fwstateModuleType, configName))
 
 	stored := showConfig(t, service, configName)
-	require.Empty(t, stored.GetMapNameV4())
-	require.Empty(t, stored.GetMapNameV6())
-	require.Empty(t, stored.GetSyncConfig().GetEndpoints())
+	require.Empty(t, stored.MapNameV4)
+	require.Empty(t, stored.MapNameV6)
+	require.Empty(t, stored.SyncConfig.Endpoints)
 
 	// The timeouts are not part of the sync destination and always carry
 	// the defaults, so an unconfigured config is still a usable one.
-	require.NotZero(t, stored.GetSyncConfig().GetUdp())
+	require.NotZero(t, *stored.SyncConfig.Udp)
 }
 
 // Test_FWStateService_UpdateConfig_AttachesMapsAndSyncLater verifies
@@ -297,32 +270,25 @@ func Test_FWStateService_UpdateConfig_AttachesMapsAndSyncLater(t *testing.T) {
 	maps := newFWStateTestMaps(t, harness, agent, "attach-later", 1024)
 	service := newTestService(harness, agent)
 
-	_, err := service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{
-		Name: configName,
-	})
+	_, err := service.UpdateConfig(t.Context(), updateRequest(configName, nil, nil, nil))
 	require.NoError(t, err)
 
-	_, err = service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{
-		Name:      configName,
-		MapNameV4: new(maps.v4Name()),
-		MapNameV6: new(maps.v6Name()),
-		SyncConfig: &fwstatepb.SyncConfig{
-			Endpoints: []*fwstatepb.SyncEndpoint{{
-				SrcAddr: syncTestAddr(),
-				DstAddr: syncTestAddr(),
-				Port:    proto.Uint32(syncTestPort),
-			}},
-		},
-	})
+	_, err = service.UpdateConfig(t.Context(), updateRequest(configName, new(maps.v4Name()), new(maps.v6Name()), &fwstatefb.SyncConfigT{
+		Endpoints: []*fwstatefb.SyncEndpointT{{
+			SrcAddr: syncTestAddr(),
+			DstAddr: syncTestAddr(),
+			Port:    syncTestPort,
+		}},
+	}))
 	require.NoError(t, err)
 
 	stored := showConfig(t, service, configName)
-	require.Equal(t, maps.v4Name(), stored.GetMapNameV4())
-	require.Equal(t, maps.v6Name(), stored.GetMapNameV6())
-	endpoints := stored.GetSyncConfig().GetEndpoints()
+	require.Equal(t, maps.v4Name(), stored.MapNameV4)
+	require.Equal(t, maps.v6Name(), stored.MapNameV6)
+	endpoints := stored.SyncConfig.Endpoints
 	require.Len(t, endpoints, 1)
-	require.EqualValues(t, syncTestPort, endpoints[0].GetPort())
-	require.Equal(t, syncTestAddr().ToAddr().As16(), endpoints[0].GetDstAddr().ToAddr().As16())
+	require.EqualValues(t, syncTestPort, endpoints[0].Port)
+	require.Equal(t, syncTestAddr(), endpoints[0].DstAddr)
 }
 
 // Test_FWStateService_UpdateConfig_ClearsLastSyncEndpoint verifies that
@@ -340,14 +306,11 @@ func Test_FWStateService_UpdateConfig_ClearsLastSyncEndpoint(t *testing.T) {
 	))
 	require.NoError(t, err)
 
-	_, err = service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{
-		Name:       configName,
-		SyncConfig: &fwstatepb.SyncConfig{},
-	})
+	_, err = service.UpdateConfig(t.Context(), updateRequest(configName, nil, nil, &fwstatefb.SyncConfigT{}))
 	require.NoError(t, err)
 
 	stored := showConfig(t, service, configName)
-	require.Empty(t, stored.GetSyncConfig().GetEndpoints())
+	require.Empty(t, stored.SyncConfig.Endpoints)
 }
 
 // Test_FWStateService_UpdateConfig_KeepsUnnamedLinksAndUntouchedSync
@@ -373,29 +336,22 @@ func Test_FWStateService_UpdateConfig_KeepsUnnamedLinksAndUntouchedSync(t *testi
 	// A timeout-only update: no map name, and a sync config naming no
 	// destination. The carried config replaces the lists whole, so naming
 	// none clears them.
-	_, err = service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{
-		Name:       configName,
-		SyncConfig: &fwstatepb.SyncConfig{Udp: proto.Uint64(udpTimeout)},
-	})
+	_, err = service.UpdateConfig(t.Context(), updateRequest(configName, nil, nil, &fwstatefb.SyncConfigT{Udp: new(uint64(udpTimeout))}))
 	require.NoError(t, err)
 
 	stored := showConfig(t, service, configName)
-	require.Equal(t, maps.v4Name(), stored.GetMapNameV4())
-	require.Equal(t, maps.v6Name(), stored.GetMapNameV6())
-	require.EqualValues(t, udpTimeout, stored.GetSyncConfig().GetUdp())
-	require.Empty(t, stored.GetSyncConfig().GetEndpoints())
+	require.Equal(t, maps.v4Name(), stored.MapNameV4)
+	require.Equal(t, maps.v6Name(), stored.MapNameV6)
+	require.EqualValues(t, udpTimeout, *stored.SyncConfig.Udp)
+	require.Empty(t, stored.SyncConfig.Endpoints)
 
 	// An update carrying no sync settings at all keeps them too.
-	_, err = service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{
-		Name:      configName,
-		MapNameV4: new(maps.v4Name()),
-		MapNameV6: new(maps.v6Name()),
-	})
+	_, err = service.UpdateConfig(t.Context(), updateRequest(configName, new(maps.v4Name()), new(maps.v6Name()), nil))
 	require.NoError(t, err)
 
 	stored = showConfig(t, service, configName)
-	require.EqualValues(t, udpTimeout, stored.GetSyncConfig().GetUdp())
-	require.Empty(t, stored.GetSyncConfig().GetEndpoints())
+	require.EqualValues(t, udpTimeout, *stored.SyncConfig.Udp)
+	require.Empty(t, stored.SyncConfig.Endpoints)
 }
 
 // Test_FWStateService_UpdateConfig_DefaultSyncMTU verifies that a config
@@ -404,9 +360,9 @@ func Test_FWStateService_UpdateConfig_DefaultSyncMTU(t *testing.T) {
 	const name = "update-default-mtu"
 	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, name)
 	service := newTestService(harness, agent)
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{Name: name})
+	publishConfig(t, service, updateRequest(name, nil, nil, nil))
 
-	require.Equal(t, uint32(1500), showConfig(t, service, name).GetSyncConfig().GetSyncMtu())
+	require.Equal(t, uint32(1500), *showConfig(t, service, name).SyncConfig.SyncMtu)
 }
 
 // Test_FWStateService_ShowConfig_MissingConfig verifies that a missing config
@@ -414,16 +370,15 @@ func Test_FWStateService_UpdateConfig_DefaultSyncMTU(t *testing.T) {
 func Test_FWStateService_ShowConfig_MissingConfig(t *testing.T) {
 	service := fwstate.NewFWStateService(nil)
 
-	_, err := service.ShowConfig(t.Context(), &fwstatepb.ShowConfigRequest{Name: "missing"})
+	_, err := service.ShowConfig(t.Context(), fbtest.Receive(fwstatefb.NewShowConfigRequest("missing", false)))
 	require.Equal(t, codes.NotFound, status.Code(err))
 
-	response, err := service.ShowConfig(t.Context(), &fwstatepb.ShowConfigRequest{
-		Name:         "missing",
-		OkIfNotFound: true,
-	})
+	response, err := service.ShowConfig(t.Context(), fbtest.Receive(fwstatefb.NewShowConfigRequest("missing", true)))
 	require.NoError(t, err)
 	require.NotNil(t, response)
-	require.Empty(t, response.GetName())
+	empty := fbtest.Receive(response)
+	require.Empty(t, empty.Name())
+	require.Nil(t, empty.SyncConfig(nil))
 }
 
 // Test_FWStateService_UpdateConfig_ReportsRefusalStatuses verifies that an
@@ -435,30 +390,24 @@ func Test_FWStateService_UpdateConfig_ReportsRefusalStatuses(t *testing.T) {
 	const name = "update-refused"
 	harness, agent := newDeleteTestHarness(t, []string{"fwstate"}, name)
 	service := newTestService(harness, agent)
-	publishConfig(t, service, &fwstatepb.UpdateConfigRequest{
-		Name:       name,
-		SyncConfig: &fwstatepb.SyncConfig{Udp: proto.Uint64(45e9)},
-	})
+	publishConfig(t, service, updateRequest(name, nil, nil, &fwstatefb.SyncConfigT{Udp: new(uint64(45e9))}))
 	before := showConfig(t, service, name)
 
-	_, err := service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{Name: strings.Repeat("f", 80)})
+	_, err := service.UpdateConfig(t.Context(), updateRequest(strings.Repeat("f", 80), nil, nil, nil))
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 
 	restore := nativetest.LeaveOnly(t, &agent.Agent.BlockAllocator)
-	_, err = service.UpdateConfig(t.Context(), &fwstatepb.UpdateConfigRequest{
-		Name:       name,
-		SyncConfig: &fwstatepb.SyncConfig{Udp: proto.Uint64(46e9)},
-	})
+	_, err = service.UpdateConfig(t.Context(), updateRequest(name, nil, nil, &fwstatefb.SyncConfigT{Udp: new(uint64(46e9))}))
 	restore()
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
-	require.True(t, proto.Equal(before, showConfig(t, service, name)))
+	require.Equal(t, before, showConfig(t, service, name))
 	require.True(t, isPublished(t, agent, fwstateModuleType, name))
 }
 
 // syncListener is the listener the restart test's config claims sync on.
-var syncListener = &fwstatepb.SyncListenEndpoint{
-	DstAddr: commonpb.NewIPv6Address(netip.MustParseAddr("ff02::1").As16()),
-	Port:    proto.Uint32(9999),
+var syncListener = &fwstatefb.SyncListenEndpointT{
+	DstAddr: commonfb.NewIPv6Address(netip.MustParseAddr("ff02::1").As16()),
+	Port:    9999,
 }
 
 // syncFrame returns an external sync packet to the restart test's listener
@@ -521,12 +470,7 @@ func supersededCount(owner *agent.Agent, name string) int {
 // published holds what it built.
 func Test_FWStateService_UpdateConfig_AfterRestart(t *testing.T) {
 	harness, earlier := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate")
-	request := &fwstatepb.UpdateConfigRequest{
-		Name:       "fw0",
-		MapNameV4:  new("state-v4"),
-		MapNameV6:  new("state-v6"),
-		SyncConfig: &fwstatepb.SyncConfig{Listeners: []*fwstatepb.SyncListenEndpoint{syncListener}},
-	}
+	request := updateRequest("fw0", new("state-v4"), new("state-v6"), &fwstatefb.SyncConfigT{Listeners: []*fwstatefb.SyncListenEndpointT{syncListener}})
 	createMaps := func(owner *agent.Agent) *fwstatemap.FWStateMapService {
 		maps := fwstatemap.NewFWStateMapService(owner, fwstatemap.WithUpdateOptions(harness.deliver()))
 		for _, kind := range []fwstatemapfb.Kind{fwstatemapfb.KindV4, fwstatemapfb.KindV6} {
@@ -577,7 +521,7 @@ func Test_FWStateService_UpdateConfig_AfterRestart(t *testing.T) {
 
 	// Only the last packet reached the replacement map.
 	list := fwstatemapfb.NewListEntriesRequest(&fwstatemapfb.ListEntriesRequestT{
-		MapName: request.GetMapNameV4(), IncludeExpired: true,
+		MapName: string(request.MapNameV4()), IncludeExpired: true,
 	})
 	response, err := maps.ListEntries(t.Context(), fbtest.Receive(list))
 	require.NoError(t, err)

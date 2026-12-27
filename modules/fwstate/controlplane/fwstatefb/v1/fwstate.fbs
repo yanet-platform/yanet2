@@ -1,0 +1,79 @@
+include "common/commonfb/v1/ipv6addr.fbs";
+
+namespace modules.fwstate.controlplane.fwstatefb.v1;
+
+attribute "yaml_address_string";
+
+rpc_service FWStateService {
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+}
+
+/// Each locally emitted sync packet goes to every endpoint.
+struct SyncEndpoint {
+  src_addr:common.commonfb.v1.IPv6Address (yaml_address_string);
+  dst_addr:common.commonfb.v1.IPv6Address (yaml_address_string);
+  port:uint;
+}
+
+/// A listener claims incoming IPv6 UDP packets independently of emission.
+struct SyncListenEndpoint {
+  dst_addr:common.commonfb.v1.IPv6Address (yaml_address_string);
+  port:uint;
+}
+
+/// Supplying sync settings replaces both lists in full. An omitted or
+/// empty list clears it. Omitted scalars retain their previous values.
+///
+/// Timeouts are in nanoseconds. Each effective timeout includes the
+/// suppression window and must fit in 48 bits.
+table SyncConfig {
+  endpoints:[SyncEndpoint];
+  listeners:[SyncListenEndpoint];
+  tcp_syn_ack:ulong = null;
+  tcp_syn:ulong = null;
+  tcp_fin:ulong = null;
+  tcp:ulong = null;
+  udp:ulong = null;
+  default:ulong = null;
+  sync_suppress_timeout:ulong = null;
+  /// Maximum IPv6 packet size in bytes, headers included. Zero selects 1500.
+  sync_mtu:uint = null;
+}
+
+/// A missing map name keeps the link. An empty name unlinks that family.
+/// A missing sync table leaves all sync settings intact.
+table UpdateConfigRequest {
+  name:string;
+  map_name_v4:string;
+  map_name_v6:string;
+  sync_config:SyncConfig;
+}
+
+table UpdateConfigResponse {}
+
+table ShowConfigRequest {
+  name:string;
+  ok_if_not_found:bool;
+}
+
+/// Published configurations use the update layout with both map names
+/// and all scalar settings present, including empty names and zero values.
+///
+/// A tolerated lookup miss returns an empty table.
+table ShowConfigResponse {
+  name:string;
+  map_name_v4:string;
+  map_name_v6:string;
+  sync_config:SyncConfig;
+}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }

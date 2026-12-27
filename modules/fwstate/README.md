@@ -20,6 +20,43 @@ control plane holds. After a control-plane restart, send the full fwstate
 config, including the map names, on the first update even if the dataplane
 still runs the previous config.
 
+## Configuration updates
+
+The [configuration service](controlplane/fwstatefb/v1/fwstate.fbs)
+uses FlatBuffers. For a generic operator entry, set `method` to
+`/modules.fwstate.controlplane.fwstatefb.v1.FWStateService/UpdateConfig`.
+The operator supplies the configuration name. The following file links
+both maps, sends sync packets to a multicast group and listens on that group.
+
+```yaml
+map_name_v4: fw4
+map_name_v6: fw6
+sync_config:
+  endpoints:
+    - {src_addr: "2001:db8::1", dst_addr: "ff02::1", port: 9999}
+  listeners:
+    - {dst_addr: "ff02::1", port: 9999}
+  tcp_syn_ack: 120000000000
+  tcp_syn: 120000000000
+  tcp_fin: 120000000000
+  tcp: 120000000000
+  udp: 30000000000
+  default: 16000000000
+  sync_suppress_timeout: 0
+  sync_mtu: 1500
+```
+
+Omit a map name to keep the current link or send `""` to unlink that
+family. Omitting `sync_config` keeps all synchronization settings.
+Supplying it replaces **both** lists. A missing or empty list clears
+its previous entries. Individual timeouts and the MTU keep their values
+when omitted. Timeouts use nanoseconds, including an explicit zero.
+An MTU of zero selects 1500 bytes.
+
+Go callers can use `fwstatefb.NewUpdateConfigRequest` to preserve the
+difference between a nil map name and a pointer to an empty string.
+The generated Go object API omits empty strings when packing.
+
 ## Synchronization pipeline placement
 
 ACL writes a sync record for every allowed packet that creates or refreshes

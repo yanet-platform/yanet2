@@ -15,6 +15,7 @@ import (
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
@@ -23,10 +24,11 @@ import (
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
-	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
+	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64config"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
+	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -110,21 +112,27 @@ func (m *binaryMirror) UpdateConfig(
 
 // snapshotFWState records the map link that must precede the ACL update.
 type snapshotFWState struct {
-	fwstatepb.UnimplementedFWStateServiceServer
+	fwstatefb.UnimplementedFWStateServiceServer
 	writes chan<- string
 }
 
 func (m *snapshotFWState) ShowConfig(
-	ctx context.Context, request *fwstatepb.ShowConfigRequest,
-) (*fwstatepb.ShowConfigResponse, error) {
-	return &fwstatepb.ShowConfigResponse{Name: request.GetName(), MapNameV4: "state4"}, nil
+	ctx context.Context, request *fwstatefb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[fwstatefb.ShowConfigResponse], error) {
+	update := fwstatefb.NewUpdateConfigRequest(string(request.Name()), new("state4"), nil, &fwstatefb.SyncConfigT{
+		Tcp: new(uint64(0)), SyncMtu: new(uint32(0)),
+	})
+	image := fbtest.Receive(update).Merge(nil)
+	return xgrpc.WrapFlatBuffer[fwstatefb.ShowConfigResponse](image.Table().Bytes), nil
 }
 
 func (m *snapshotFWState) UpdateConfig(
-	ctx context.Context, request *fwstatepb.UpdateConfigRequest,
-) (*fwstatepb.UpdateConfigResponse, error) {
-	m.writes <- request.GetName() + "/" + request.GetMapNameV4()
-	return &fwstatepb.UpdateConfigResponse{}, nil
+	ctx context.Context, request *fwstatefb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[fwstatefb.UpdateConfigResponse], error) {
+	m.writes <- string(request.Table().Bytes)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&fwstatefb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatefb.UpdateConfigResponse](builder), nil
 }
 
 // aclImage builds one rule with a shared state map link.
@@ -162,7 +170,7 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 		aclfb.RegisterACLServiceServer(server, &binaryACL{data: image, writes: writes})
 		forwardfb.RegisterForwardServiceServer(server, &binaryForward{writes: writes})
 		mirrorfb.RegisterMirrorServiceServer(server, &binaryMirror{writes: writes})
-		fwstatepb.RegisterFWStateServiceServer(server, &snapshotFWState{writes: writes})
+		fwstatefb.RegisterFWStateServiceServer(server, &snapshotFWState{writes: writes})
 	})
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "source")
@@ -178,9 +186,16 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	mirrorImage, err := os.ReadFile(filepath.Join(directory, "configs/mirror/copy.fb"))
 	require.NoError(t, err)
-	document, err := os.ReadFile(filepath.Join(directory, "configs/fwstate/fw.json"))
+	stateImage, err := os.ReadFile(filepath.Join(directory, "configs/fwstate/fw.fb"))
 	require.NoError(t, err)
-	require.JSONEq(t, `{"name":"fw","map_name_v4":"state4"}`, string(document))
+	var update fwstatefb.UpdateConfigRequest
+	require.True(t, update.InitFlatBuffer(stateImage))
+	require.Equal(t, "fw", string(update.Name()))
+	require.Equal(t, "state4", string(update.MapNameV4()))
+	require.NotNil(t, update.MapNameV6())
+	require.Empty(t, update.MapNameV6())
+	require.Equal(t, new(uint64(0)), update.SyncConfig(nil).Tcp())
+	require.Equal(t, new(uint32(0)), update.SyncConfig(nil).SyncMtu())
 
 	snapshot, err := yanetsnap.Load(directory)
 	require.NoError(t, err)
@@ -191,7 +206,7 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 4, report.Applied)
 		require.Len(t, writes, 4)
-		require.Equal(t, "fw/state4", <-writes)
+		require.Equal(t, stateImage, []byte(<-writes))
 		require.Equal(t, image, []byte(<-writes))
 		require.Equal(t, forwardImage, []byte(<-writes))
 		require.Equal(t, mirrorImage, []byte(<-writes))
@@ -222,6 +237,43 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 			require.NoError(t, os.WriteFile(forwardPath, tc.data, 0o600))
 			snapshot, err := yanetsnap.Load(directory)
 			require.ErrorContains(t, err, "configs/forward/out.fb")
+			require.Nil(t, snapshot)
+		})
+	}
+}
+
+// Test_FlatBuffers_RejectsPartialFWState verifies that loading a partial
+// update cannot leave stale settings or map links on a replay target.
+func Test_FlatBuffers_RejectsPartialFWState(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "fwstate", Name: "fw"}},
+	}}
+	connection := dialFake(t, inspected, func(server *grpc.Server) {
+		fwstatefb.RegisterFWStateServiceServer(server, &snapshotFWState{})
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	image := func(name string, link *string, syncConfig *fwstatefb.SyncConfigT) []byte {
+		return fbtest.Receive(fwstatefb.NewUpdateConfigRequest(name, link, new(""), syncConfig)).Table().Bytes
+	}
+	defaults := fwstatefb.DefaultSyncConfig()
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated configuration", image("fw", new(""), defaults)[:12]},
+		{"different configuration name", image("other", new(""), defaults)},
+		{"missing link", image("fw", nil, defaults)},
+		{"missing sync settings", image("fw", new(""), nil)},
+		{"partial sync settings", image("fw", new(""), &fwstatefb.SyncConfigT{SyncMtu: new(uint32(0))})},
+		{"protobuf document", []byte(`{"name":"fw"}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(filepath.Join(directory, "configs/fwstate/fw.fb"), tc.data, 0o600))
+			snapshot, err := yanetsnap.Load(directory)
+			require.ErrorContains(t, err, "configs/fwstate/fw.fb")
 			require.Nil(t, snapshot)
 		})
 	}
@@ -263,13 +315,13 @@ func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
 func Test_FlatBuffers_FailedRead(t *testing.T) {
 	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
 		CpConfigs: []*ynfb.CPConfigInfoT{
-			{Type: "acl", Name: "edge"}, {Type: "blackhole", Name: "drop"}, {Type: "fwstate", Name: "fw"},
+			{Type: "acl", Name: "edge"}, {Type: "blackhole", Name: "drop"}, {Type: "route-mpls", Name: "mpls"},
 		},
 	}}
 	connection := dialFake(t, inspected, func(server *grpc.Server) {
 		aclfb.RegisterACLServiceServer(server, &binaryACL{data: aclImage("other", aclfb.ActionKindPass)})
 		blackholefb.RegisterBlackholeServiceServer(server, &binaryBlackhole{name: "other"})
-		fwstatepb.RegisterFWStateServiceServer(server, &snapshotFWState{})
+		routemplspb.RegisterRouteMPLSServiceServer(server, &fakeRouteMPLS{})
 	})
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "source")
@@ -283,7 +335,7 @@ func Test_FlatBuffers_FailedRead(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, snapshot.Manifest.Complete)
 	require.Len(t, snapshot.Missed(), 2)
-	require.NotNil(t, snapshot.ConfigResponse("fwstate", "fw"))
+	require.NotNil(t, snapshot.ConfigResponse("route-mpls", "mpls"))
 }
 
 // binaryBlackhole serves a fixed name and records the updates sent on replay.

@@ -304,8 +304,7 @@ In clients and access policies, replace
 `objects.fwstate.controlplane.fwstatemapfb.v1.FWStateMapService`.
 [All six methods](../objects/fwstate/controlplane/fwstatemapfb/v1/fwstatemap.fbs)
 use `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
-over HTTP. The separate fwstate module configuration service still uses
-Protobuf.
+over HTTP.
 
 Check the maps with `yanet-cli-fwstatemap list`. In a `ListMaps` response,
 check that `maps` and `kinds` have equal lengths before pairing them by
@@ -315,6 +314,24 @@ the signed 64-bit `index` back while `has_more` is true. A change in
 
 Recapture [snapshots](../tools/README.md) containing
 `objects/fwstatemap/*.json`. Keep the old binaries and snapshots together
+for rollback.
+
+## Upgrading fwstate configuration clients
+
+Upgrade the control plane, gateway, generic operator, CLI, web UI and
+snapshot tools together. In clients, access policies and generic operator
+method paths, replace `modules.fwstate.controlplane.fwstatepb.v1.FWStateService`
+with `modules.fwstate.controlplane.fwstatefb.v1.FWStateService`.
+[All four methods](../modules/fwstate/controlplane/fwstatefb/v1/fwstate.fbs)
+use `application/grpc+flatbuffers` over gRPC and `application/flatbuffers`
+over HTTP. Use the built-in schema or replace an external descriptor set
+with the matching `fwstate.bfbs`.
+
+Send a [complete configuration](../modules/fwstate/README.md#configuration-updates)
+after restart. Check the map links and synchronization settings with
+`yanet-cli-fwstate list` and `yanet-cli-fwstate show --name <name>`.
+Recapture [snapshots](../tools/README.md) containing `configs/fwstate/*.json`.
+Keep the old binaries, operator configuration and snapshots together
 for rollback.
 
 ## Rebuilding Go clients
@@ -345,6 +362,7 @@ rm -f modules/forward/controlplane/forwardpb/v1/forward.pb.go modules/forward/co
 rm -f modules/mirror/controlplane/mirrorpb/v1/mirror.pb.go modules/mirror/controlplane/mirrorpb/v1/mirror_grpc.pb.go
 rm -f modules/nat64/controlplane/nat64pb/v1/nat64.pb.go modules/nat64/controlplane/nat64pb/v1/nat64_grpc.pb.go
 rm -f modules/unrdup/controlplane/unrduppb/v1/unrdup.pb.go modules/unrdup/controlplane/unrduppb/v1/unrdup_grpc.pb.go
+rm -f modules/fwstate/controlplane/fwstatepb/v1/fwstate.pb.go modules/fwstate/controlplane/fwstatepb/v1/fwstate_grpc.pb.go
 rm -f objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.pb.go objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 make proto-go flatbuffers-go

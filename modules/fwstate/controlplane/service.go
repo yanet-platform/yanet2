@@ -3,6 +3,7 @@ package fwstate
 import (
 	"context"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -10,9 +11,9 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
-	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstateshm"
 )
 
@@ -96,14 +97,9 @@ const (
 	moduleType = "fwstate"
 )
 
-// FWStateServiceName and MetricsServiceName are the fully-qualified gRPC
-// service names exposed by this module, derived from the generated service
-// descriptors so they cannot drift from the proto definitions.
-//
-// They are used to scope the module's [grpcmetrics.ServerMetrics] to its own
-// services when several modules share a single [grpc.Server].
+// The two service names scope the module's metrics on a shared server.
 var (
-	FWStateServiceName        = fwstatepb.FWStateService_ServiceDesc.ServiceName
+	FWStateServiceName        = fwstatefb.FWStateService_ServiceDesc.ServiceName
 	FWStateMetricsServiceName = fwstatefb.MetricsService_ServiceDesc.ServiceName
 )
 
@@ -117,18 +113,19 @@ func (m crudObserver) ObserveMutation(operation, phase string) {
 	m.observer.ObserveFWStateMutation(operation, phase)
 }
 
+// Backend publishes complete snapshots and reads counters from one generation.
+type Backend interface {
+	Update(name string, config *fwstatefb.ShowConfigResponse) (crud.Handle, error)
+	Delete(name string) error
+	ModuleCounters(names []string) ([]CounterView, error)
+}
+
 // FWStateService implements the gRPC service for FWState management.
 type FWStateService struct {
-	fwstatepb.UnimplementedFWStateServiceServer
+	fwstatefb.UnimplementedFWStateServiceServer
 
-	// core owns the published configs and the superseded ones whose
-	// free was refused because a live configuration generation still
-	// referenced them. It retries those on the next update, and nothing
-	// else remembers them. The core serializes whole mutations per name,
-	// publish included, while its read side guards the entries alone and
-	// is never held across a shared-memory call, so read paths stay
-	// responsive while a publish is slow.
-	core *crud.Core[*FwStateConfig]
+	// The immutable read snapshot outlives the shared-memory handle.
+	core *crud.Core[*fwstatefb.ShowConfigResponse]
 
 	backend Backend
 
@@ -157,7 +154,7 @@ func NewFWStateService(
 	}
 
 	m := &FWStateService{
-		core:    crud.NewCore[*FwStateConfig](backend, coreOptions...),
+		core:    crud.NewCore(backend, coreOptions...),
 		backend: backend,
 		log:     opts.Log,
 	}
@@ -178,111 +175,75 @@ func (m *FWStateService) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 	return m.metrics.UnaryServerInterceptor()
 }
 
-func labeler(fullMethod string, req any) metrics.Labels {
-	switch r := req.(type) {
-	case *fwstatepb.UpdateConfigRequest:
-		return metrics.Labels{"config": r.GetName()}
-	case *fwstatepb.DeleteConfigRequest:
-		return metrics.Labels{"config": r.GetName()}
-	case *fwstatepb.ShowConfigRequest:
-		return metrics.Labels{"config": r.GetName()}
-	default:
-		return nil
+func labeler(fullMethod string, request any) metrics.Labels {
+	if named, ok := request.(interface{ Name() []byte }); ok {
+		return metrics.Labels{"config": string(named.Name())}
 	}
+	return nil
 }
 
 func (m *FWStateService) UpdateConfig(
 	ctx context.Context,
-	req *fwstatepb.UpdateConfigRequest,
-) (*fwstatepb.UpdateConfigResponse, error) {
-	name := req.GetName()
-
+	request *fwstatefb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[fwstatefb.UpdateConfigResponse], error) {
+	name := string(request.Name())
 	m.log.Debug("update fwstate config", zap.String("config", name))
 
-	err := m.core.Mutate(name, func(current *FwStateConfig, ok bool) (*FwStateConfig, error) {
-		return m.prepareUpdate(name, current, req)
+	err := m.core.Mutate(name, func(current *fwstatefb.ShowConfigResponse, ok bool) (*fwstatefb.ShowConfigResponse, error) {
+		next := request.Merge(current)
+		if err := next.SyncConfig(nil).ValidateMerged(); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid sync config: %v", err)
+		}
+		return next, nil
 	})
 	if err != nil {
 		return nil, crud.PublishError(name, err, fwstateshm.ErrInvalidConfig)
 	}
 
-	m.log.Info("successfully updated FWState module", zap.String("config", name))
-	return &fwstatepb.UpdateConfigResponse{}, nil
-}
-
-// prepareUpdate builds the replacement config for name in one step.
-//
-// The old config's sync settings and map links propagate, the request
-// merges over them, and the resulting map names are declared as object
-// links. The mutation lock stays held so the old handle cannot
-// disappear mid-construction.
-func (m *FWStateService) prepareUpdate(
-	name string,
-	oldConfig *FwStateConfig,
-	req *fwstatepb.UpdateConfigRequest,
-) (*FwStateConfig, error) {
-	mapNameV4, mapNameV6 := mergedMapNames(oldConfig, req)
-	// Validate the merged sync config before any shared-memory state is touched.
-	syncConfig := mergedSyncConfig(oldConfig, req.GetSyncConfig())
-	if err := syncConfig.ValidateMerged(); err != nil {
-		m.log.Error("invalid sync config", zap.String("config", name), zap.Error(err))
-		return nil, status.Errorf(codes.InvalidArgument, "invalid sync config: %v", err)
-	}
-
-	// The construction only allocates and initializes the replacement
-	// and declares the map-name links: the names resolve against
-	// published objects when the new generation installs, so an unknown
-	// name surfaces from the publish, not from here.
-	newConfig, err := m.backend.NewConfig(name, syncConfig, mapNameV4, mapNameV6)
-	if err != nil {
-		m.log.Error("failed to build fwstate config", zap.String("config", name), zap.Error(err))
-		return nil, err
-	}
-
-	return newConfig, nil
+	m.log.Info("updated fwstate module", zap.String("config", name))
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&fwstatefb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatefb.UpdateConfigResponse](builder), nil
 }
 
 func (m *FWStateService) ShowConfig(
 	ctx context.Context,
-	req *fwstatepb.ShowConfigRequest,
-) (*fwstatepb.ShowConfigResponse, error) {
-	name := req.GetName()
-
+	request *fwstatefb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[fwstatefb.ShowConfigResponse], error) {
+	name := string(request.Name())
 	config, ok := m.core.Get(name)
 	if !ok {
-		if req.GetOkIfNotFound() {
-			return &fwstatepb.ShowConfigResponse{}, nil
+		if !request.OkIfNotFound() {
+			return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 		}
-		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
+		builder := flatbuffers.NewBuilder(32)
+		builder.Finish((&fwstatefb.ShowConfigResponseT{}).Pack(builder))
+		return xgrpc.TakeFlatBuffer[fwstatefb.ShowConfigResponse](builder), nil
 	}
-
-	response := &fwstatepb.ShowConfigResponse{
-		Name:       name,
-		MapNameV4:  config.MapNameV4(),
-		MapNameV6:  config.MapNameV6(),
-		SyncConfig: config.GetSyncConfig(),
-	}
-
-	return response, nil
+	return xgrpc.WrapFlatBuffer[fwstatefb.ShowConfigResponse](config.Table().Bytes), nil
 }
 
 func (m *FWStateService) ListConfigs(
 	ctx context.Context,
-	req *fwstatepb.ListConfigsRequest,
-) (*fwstatepb.ListConfigsResponse, error) {
-	return &fwstatepb.ListConfigsResponse{Configs: m.core.List()}, nil
+	request *fwstatefb.ListConfigsRequest,
+) (*xgrpc.FlatBuffer[fwstatefb.ListConfigsResponse], error) {
+	builder := flatbuffers.NewBuilder(128)
+	builder.Finish((&fwstatefb.ListConfigsResponseT{Configs: m.core.List()}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatefb.ListConfigsResponse](builder), nil
 }
 
 func (m *FWStateService) DeleteConfig(
 	ctx context.Context,
-	req *fwstatepb.DeleteConfigRequest,
-) (*fwstatepb.DeleteConfigResponse, error) {
-	name := req.GetName()
+	request *fwstatefb.DeleteConfigRequest,
+) (*xgrpc.FlatBuffer[fwstatefb.DeleteConfigResponse], error) {
+	name := string(request.Name())
 
 	if err := m.core.Delete(name); err != nil {
 		return nil, crud.DeleteError(name, err)
 	}
 
-	m.log.Info("successfully deleted FWState module config", zap.String("name", name))
-	return &fwstatepb.DeleteConfigResponse{}, nil
+	m.log.Info("deleted fwstate module config", zap.String("name", name))
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&fwstatefb.DeleteConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[fwstatefb.DeleteConfigResponse](builder), nil
 }

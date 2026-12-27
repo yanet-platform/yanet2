@@ -42,7 +42,6 @@ import (
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	"github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
-	fwstatepb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatepb/v1"
 	"github.com/yanet-platform/yanet2/modules/mirror/controlplane"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane"
@@ -266,7 +265,7 @@ var moduleBuilders = map[string]moduleBuilder{
 		service := fwstate.NewFWStateService(fwstate.NewBackend(owner, cpconfig.WithDelivery(deliver)), fwstate.WithLog(options.Log))
 		return newModuleService("fwstate",
 			registration{fwstate.FWStateServiceName, func(server *grpc.Server) {
-				fwstatepb.RegisterFWStateServiceServer(server, service)
+				fwstatefb.RegisterFWStateServiceServer(server, service)
 			}},
 			registration{fwstate.FWStateMetricsServiceName, func(server *grpc.Server) {
 				fwstatefb.RegisterMetricsServiceServer(server, fwstate.NewMetricsService(service, maps))
