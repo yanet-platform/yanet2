@@ -21,6 +21,11 @@ lint:
 breaking:
   use:
     - PACKAGE
-  # The route operator now ships only FlatBuffers schemas.
-  ignore:
-    - operators/route/operatorpb/v1
+  ignore_only:
+    # Remove these exceptions once the L3B v1 migration reaches the base.
+    PACKAGE_NO_DELETE:
+      - modules/l3b/controlplane/l3bpb/v1/l3b.proto
+    PACKAGE_SERVICE_NO_DELETE:
+      - modules/l3b/controlplane/l3bpb/v1/l3b.proto
+    PACKAGE_MESSAGE_NO_DELETE:
+      - modules/l3b/controlplane/l3bpb/v1/l3b.proto

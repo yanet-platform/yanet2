@@ -9,7 +9,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/modulebase"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
 )
 
 // Option configures the L3BModule constructor.
@@ -43,7 +43,7 @@ func WithUpdateOptions(updates ...cpconfig.UpdateOption) Option {
 	}
 }
 
-// L3BModule serves the unchanged v1 API through the native control plane.
+// L3BModule serves the v1 API through the native control plane.
 type L3BModule struct{ *modulebase.Base }
 
 func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
@@ -56,8 +56,8 @@ func NewL3BModule(config *Config, options ...Option) (*L3BModule, error) {
 		return nil, err
 	}
 	service := NewL3BService(NewBackend(base.NativeAgent(), opts.UpdateOptions...))
-	base.AddService(l3bpb.L3BService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		l3bpb.RegisterL3BServiceServer(server, service)
+	base.AddService(l3bfb.L3bService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		l3bfb.RegisterL3bServiceServer(server, service)
 	})
 	return &L3BModule{Base: base}, nil
 }

@@ -1,8 +1,11 @@
 use core::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    ync_build::client("../../..", &["modules/l3b/controlplane/l3bpb/v1/l3b.proto"])
-        .with(|builder| builder.message_attribute(".", "#[derive(Serialize)]"))
+    ync_build::flatbuffers("../../..", "modules/l3b/controlplane/l3bfb/v1/l3b.fbs")
+        .serialize(&[
+            "modules.l3b.controlplane.l3bfb.v1.GetServiceResponse",
+            "modules.l3b.controlplane.l3bfb.v1.ListSessionsResponse",
+        ])
         .compile()?;
     ync_build::client("../../..", &["modules/l3b/controlplane/l3bpb/v2/l3b.proto"])
         .with(|mut builder| {

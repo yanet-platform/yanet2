@@ -63,3 +63,28 @@ func (m *IPv6Network) ToBiContiguous() (xnetip.BiContiguous, error) {
 	}
 	return block, nil
 }
+
+// NewIPNetwork preserves the family and mask of a tunnel's source network.
+func NewIPNetwork(network xnetip.Network) *IPNetworkT {
+	if ipv4, ok := network.IPv4(); ok {
+		return &IPNetworkT{V4: NewIPv4Network(ipv4)}
+	}
+	ipv6, _ := network.IPv6()
+	return &IPNetworkT{V6: NewIPv6Network(ipv6)}
+}
+
+// ToNetwork requires one address family and normalizes arbitrary masks.
+func (m *IPNetwork) ToNetwork() (xnetip.Network, error) {
+	if m == nil {
+		return xnetip.Network{}, errors.New("missing IP network")
+	}
+	ipv4, ipv6 := m.V4(nil), m.V6(nil)
+	switch {
+	case ipv4 != nil && ipv6 == nil:
+		return xnetip.NetworkFrom(ipv4.Addr(nil).ToAddr(), ipv4.Mask(nil).ToAddr())
+	case ipv6 != nil && ipv4 == nil:
+		return xnetip.NetworkFrom(ipv6.Addr(nil).ToAddr(), ipv6.Mask(nil).ToAddr())
+	default:
+		return xnetip.Network{}, errors.New("expected exactly one IP network family")
+	}
+}

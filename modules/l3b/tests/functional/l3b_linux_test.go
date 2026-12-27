@@ -14,18 +14,18 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 	"github.com/yanet-platform/yanet2/tests/functional/framework"
@@ -172,19 +172,19 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 			harness, agent := setupL3bHarness(t, "port0", "test")
 			wirePipeline(t, harness, agent, "port0", "test")
 			backend := l3b.NewBackend(agent.Native, agent.Delivery)
-			request := &l3bpb.VirtualService{
+			request := &l3bfb.VirtualServiceT{
 				Name:             "svc",
 				SessionIndexSize: 64,
-				SourceFilterRules: []*l3bpb.SourceFilterRule{{
-					Net4S:      []*commonpb.IPv4Network{commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("0.0.0.0/0"))},
-					PortRanges: []*filterpb.PortRange{{From: 1, To: 65535}},
+				SourceFilterRules: []*l3bfb.SourceFilterRuleT{{
+					Net4s:      []*commonfb.IPv4NetworkT{commonfb.NewIPv4Network(xnetip.MustParseNetwork4("0.0.0.0/0"))},
+					PortRanges: []*filterfb.PortRangeT{{From: 1, To: 65535}},
 				}},
-				RealServers: []*l3bpb.RealServer{
-					{DestinationAddress: []byte{172, 16, 0, 10}, SourceNetwork: commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("192.0.2.0/24"))},
-					{DestinationAddress: []byte{172, 16, 0, 11}, SourceNetwork: commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("192.0.2.0/24"))},
+				RealServers: []*l3bfb.RealServerT{
+					{DestinationAddress: []byte{172, 16, 0, 10}, SourceNetwork: commonfb.NewIPNetwork(xnetip.MustParseNetwork("192.0.2.0/24"))},
+					{DestinationAddress: []byte{172, 16, 0, 11}, SourceNetwork: commonfb.NewIPNetwork(xnetip.MustParseNetwork("192.0.2.0/24"))},
 				},
 			}
-			require.NoError(t, backend.CreateService(request))
+			require.NoError(t, backend.CreateService(fbtest.Receive(l3bfb.NewCreateServiceRequest(request)).Service(nil)))
 			require.NoError(t, backend.UpdateRealServerWeight("svc", 1, 0))
 			require.NoError(t, backend.UpdateRealServerState("svc", 0, true))
 			require.NoError(t, backend.UpdateRealServerState("svc", 1, true))
@@ -209,7 +209,7 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []uint64{1}, link)
 
-			replacement := proto.Clone(request).(*l3bpb.VirtualService)
+			replacement := *request
 			replacement.IndexMask = 1
 			replacement.SchedulerFlags = objectshm.SchedulerCounter
 			for idx := range 3 {
@@ -221,14 +221,14 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 				before := readServiceState(t, agent, "svc")
 				capacity := agent.BlockAllocatorFreeSize()
 				restore := nativetest.LeaveOnly(t, &agent.Native.Agent.BlockAllocator, tc.blocks...)
-				err = backend.UpdateService(replacement)
+				err = backend.UpdateService(fbtest.Receive(l3bfb.NewUpdateServiceRequest(&replacement)).Service(nil))
 				restore()
 				require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 				require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
 				require.Equal(t, before, readServiceState(t, agent, "svc"))
 				view, err := backend.GetService("svc")
 				require.NoError(t, err)
-				require.True(t, proto.Equal(accepted, view))
+				require.Equal(t, accepted, view)
 				require.Equal(t, []string{"svc"}, backend.ListServices())
 				preserved, next, _, err := backend.ListSessions("svc", 0, 100)
 				require.NoError(t, err)
@@ -238,7 +238,7 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 				require.Equal(t, "172.16.0.10", outerDestination(t, harness, servicePacket(t, uint16(20000+idx))))
 			}
 			previous := readServiceState(t, agent, "svc")
-			require.NoError(t, backend.UpdateService(replacement))
+			require.NoError(t, backend.UpdateService(fbtest.Receive(l3bfb.NewUpdateServiceRequest(&replacement)).Service(nil)))
 			current := readServiceState(t, agent, "svc")
 			require.NotEqual(t, previous.Service, current.Service)
 			require.Equal(t, previous.Table, current.Table)
@@ -246,8 +246,9 @@ func Test_L3bBackend_AllocationFailurePreservesActiveState(t *testing.T) {
 			require.Equal(t, previous.Counters, current.Counters)
 			view, err := backend.GetService("svc")
 			require.NoError(t, err)
-			require.EqualValues(t, 1, view.GetIndexMask())
-			require.Zero(t, view.RealServers[1].Weight)
+			response := fbtest.Receive(view).UnPack()
+			require.EqualValues(t, 1, response.IndexMask)
+			require.Zero(t, response.RealServers[1].Weight)
 			require.Equal(t, "172.16.0.10", outerDestination(t, harness, flow))
 			require.Equal(t, "172.16.0.10", outerDestination(t, harness, servicePacket(t, 54321)))
 			sessions, next, _, err := backend.ListSessions("svc", 0, 100)

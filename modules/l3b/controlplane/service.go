@@ -3,10 +3,13 @@ package l3b
 import (
 	"context"
 
+	flatbuffers "github.com/google/flatbuffers/go"
+
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
 )
 
 // backendError preserves a gRPC status returned by the backend and wraps any
@@ -23,7 +26,7 @@ func backendError(err error) error {
 
 // L3BService implements the L3BService gRPC server.
 type L3BService struct {
-	l3bpb.UnimplementedL3BServiceServer
+	l3bfb.UnimplementedL3bServiceServer
 
 	backend Backend
 }
@@ -38,154 +41,157 @@ func NewL3BService(backend Backend) *L3BService {
 // CreateService creates a named virtual service.
 func (m *L3BService) CreateService(
 	ctx context.Context,
-	req *l3bpb.CreateServiceRequest,
-) (*l3bpb.CreateServiceResponse, error) {
-	service := req.GetService()
+	req *l3bfb.CreateServiceRequest,
+) (*xgrpc.FlatBuffer[l3bfb.CreateServiceResponse], error) {
+	service := req.Service(nil)
 	if err := m.backend.CreateService(service); err != nil {
 		return nil, backendError(err)
 	}
 
-	return &l3bpb.CreateServiceResponse{}, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&l3bfb.CreateServiceResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.CreateServiceResponse](builder), nil
 }
 
 // UpdateService replaces an existing named virtual service.
 func (m *L3BService) UpdateService(
 	ctx context.Context,
-	req *l3bpb.UpdateServiceRequest,
-) (*l3bpb.UpdateServiceResponse, error) {
-	service := req.GetService()
+	req *l3bfb.UpdateServiceRequest,
+) (*xgrpc.FlatBuffer[l3bfb.UpdateServiceResponse], error) {
+	service := req.Service(nil)
 	if err := m.backend.UpdateService(service); err != nil {
 		return nil, backendError(err)
 	}
 
-	return &l3bpb.UpdateServiceResponse{}, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&l3bfb.UpdateServiceResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.UpdateServiceResponse](builder), nil
 }
 
 // DeleteService removes a named virtual service.
 func (m *L3BService) DeleteService(
 	ctx context.Context,
-	req *l3bpb.DeleteServiceRequest,
-) (*l3bpb.DeleteServiceResponse, error) {
-	name := req.GetName()
+	req *l3bfb.DeleteServiceRequest,
+) (*xgrpc.FlatBuffer[l3bfb.DeleteServiceResponse], error) {
+	name := string(req.Name())
 	if err := m.backend.DeleteService(name); err != nil {
 		return nil, backendError(err)
 	}
 
-	return &l3bpb.DeleteServiceResponse{Deleted: true}, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&l3bfb.DeleteServiceResponseT{Deleted: true}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.DeleteServiceResponse](builder), nil
 }
 
 // ListServices returns the names of all virtual services.
 func (m *L3BService) ListServices(
 	ctx context.Context,
-	req *l3bpb.ListServicesRequest,
-) (*l3bpb.ListServicesResponse, error) {
-	return &l3bpb.ListServicesResponse{Services: m.backend.ListServices()}, nil
+	req *l3bfb.ListServicesRequest,
+) (*xgrpc.FlatBuffer[l3bfb.ListServicesResponse], error) {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&l3bfb.ListServicesResponseT{Services: m.backend.ListServices()}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.ListServicesResponse](builder), nil
 }
 
 // UpdateModuleConfig installs destination filters and services into a named
 // module configuration.
 func (m *L3BService) UpdateModuleConfig(
 	ctx context.Context,
-	req *l3bpb.UpdateModuleConfigRequest,
-) (*l3bpb.UpdateModuleConfigResponse, error) {
-	config := req.GetConfig()
+	req *l3bfb.UpdateModuleConfigRequest,
+) (*xgrpc.FlatBuffer[l3bfb.UpdateModuleConfigResponse], error) {
+	config := req.Config(nil)
 	if err := m.backend.UpdateModuleConfig(config); err != nil {
 		return nil, backendError(err)
 	}
 
-	return &l3bpb.UpdateModuleConfigResponse{}, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&l3bfb.UpdateModuleConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.UpdateModuleConfigResponse](builder), nil
 }
 
 // ListModuleConfigs returns the names of all module configurations.
 func (m *L3BService) ListModuleConfigs(
 	ctx context.Context,
-	req *l3bpb.ListModuleConfigsRequest,
-) (*l3bpb.ListModuleConfigsResponse, error) {
-	return &l3bpb.ListModuleConfigsResponse{Configs: m.backend.ListModuleConfigs()}, nil
+	req *l3bfb.ListModuleConfigsRequest,
+) (*xgrpc.FlatBuffer[l3bfb.ListModuleConfigsResponse], error) {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&l3bfb.ListModuleConfigsResponseT{Configs: m.backend.ListModuleConfigs()}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.ListModuleConfigsResponse](builder), nil
 }
 
 // UpdateRealServerState enables or disables a real server within a named
 // virtual service.
 func (m *L3BService) UpdateRealServerState(
 	ctx context.Context,
-	req *l3bpb.UpdateRealServerStateRequest,
-) (*l3bpb.UpdateRealServerStateResponse, error) {
-	if err := m.backend.UpdateRealServerState(req.GetService(), req.GetRealServerIndex(), req.GetEnabled()); err != nil {
+	req *l3bfb.UpdateRealServerStateRequest,
+) (*xgrpc.FlatBuffer[l3bfb.UpdateRealServerStateResponse], error) {
+	if err := m.backend.UpdateRealServerState(string(req.Service()), req.RealServerIndex(), req.Enabled()); err != nil {
 		return nil, backendError(err)
 	}
 
-	return &l3bpb.UpdateRealServerStateResponse{}, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&l3bfb.UpdateRealServerStateResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.UpdateRealServerStateResponse](builder), nil
 }
 
 // UpdateRealServerWeight sets the weight of a real server within a named
 // virtual service.
 func (m *L3BService) UpdateRealServerWeight(
 	ctx context.Context,
-	req *l3bpb.UpdateRealServerWeightRequest,
-) (*l3bpb.UpdateRealServerWeightResponse, error) {
-	if err := m.backend.UpdateRealServerWeight(req.GetService(), req.GetRealServerIndex(), req.GetWeight()); err != nil {
+	req *l3bfb.UpdateRealServerWeightRequest,
+) (*xgrpc.FlatBuffer[l3bfb.UpdateRealServerWeightResponse], error) {
+	if err := m.backend.UpdateRealServerWeight(string(req.Service()), req.RealServerIndex(), req.Weight()); err != nil {
 		return nil, backendError(err)
 	}
 
-	return &l3bpb.UpdateRealServerWeightResponse{}, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&l3bfb.UpdateRealServerWeightResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.UpdateRealServerWeightResponse](builder), nil
 }
 
 // ListSessions pages through the session records of a named virtual service.
 func (m *L3BService) ListSessions(
 	ctx context.Context,
-	req *l3bpb.ListSessionsRequest,
-) (*l3bpb.ListSessionsResponse, error) {
-	service := req.GetService()
+	req *l3bfb.ListSessionsRequest,
+) (*xgrpc.FlatBuffer[l3bfb.ListSessionsResponse], error) {
+	service := string(req.Service())
 	sessions, nextCursor, nowNs, err := m.backend.ListSessions(
 		service,
-		req.GetCursor(),
-		req.GetLimit(),
+		req.Cursor(),
+		req.Limit(),
 	)
 	if err != nil {
 		return nil, backendError(err)
 	}
 
-	records := make([]*l3bpb.SessionRecord, 0, len(sessions))
-	for _, session := range sessions {
-		var sourceBytes []byte
-		var realBytes []byte
-		if session.SourceAddress.Is4() {
-			octets := session.SourceAddress.As4()
-			sourceBytes = octets[:]
-		} else {
-			octets := session.SourceAddress.As16()
-			sourceBytes = octets[:]
-		}
-		if session.RealAddress.Is4() {
-			octets := session.RealAddress.As4()
-			realBytes = octets[:]
-		} else {
-			octets := session.RealAddress.As16()
-			realBytes = octets[:]
-		}
-
-		records = append(records, &l3bpb.SessionRecord{
-			SourceAddress: sourceBytes,
-			SourcePort:    uint32(session.SourcePort),
-			RealAddress:   realBytes,
-			ExpiresAt:     session.ExpiresAt,
-		})
+	builder := flatbuffers.NewBuilder(0)
+	records := make([]flatbuffers.UOffsetT, len(sessions))
+	for idx, session := range sessions {
+		source := builder.CreateByteVector(session.SourceAddress.AsSlice())
+		real := builder.CreateByteVector(session.RealAddress.AsSlice())
+		l3bfb.SessionRecordStart(builder)
+		l3bfb.SessionRecordAddSourceAddress(builder, source)
+		l3bfb.SessionRecordAddSourcePort(builder, uint32(session.SourcePort))
+		l3bfb.SessionRecordAddRealAddress(builder, real)
+		l3bfb.SessionRecordAddExpiresAt(builder, session.ExpiresAt)
+		records[idx] = l3bfb.SessionRecordEnd(builder)
 	}
-
-	return &l3bpb.ListSessionsResponse{
-		Sessions:   records,
-		NextCursor: nextCursor,
-		NowNs:      nowNs,
-	}, nil
+	page := builder.CreateVectorOfTables(records)
+	l3bfb.ListSessionsResponseStart(builder)
+	l3bfb.ListSessionsResponseAddSessions(builder, page)
+	l3bfb.ListSessionsResponseAddNextCursor(builder, nextCursor)
+	l3bfb.ListSessionsResponseAddNowNs(builder, nowNs)
+	builder.Finish(l3bfb.ListSessionsResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.ListSessionsResponse](builder), nil
 }
 
 // GetService inspects a named virtual service: its scheduler masks and the
 // live real servers with addresses, weights and states.
 func (m *L3BService) GetService(
 	ctx context.Context,
-	req *l3bpb.GetServiceRequest,
-) (*l3bpb.GetServiceResponse, error) {
-	name := req.GetName()
+	req *l3bfb.GetServiceRequest,
+) (*xgrpc.FlatBuffer[l3bfb.GetServiceResponse], error) {
+	name := string(req.Name())
 	response, err := m.backend.GetService(name)
 	if err != nil {
 		return nil, backendError(err)

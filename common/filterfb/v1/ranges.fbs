@@ -1,0 +1,16 @@
+namespace common.filterfb.v1;
+
+struct VlanRange {
+  from:uint;
+  to:uint;
+}
+
+struct ProtoRange {
+  from:uint;
+  to:uint;
+}
+
+struct PortRange {
+  from:uint;
+  to:uint;
+}

@@ -3,23 +3,26 @@ package l3b
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"sort"
 	"sync"
 	"sync/atomic"
 
-	"google.golang.org/protobuf/proto"
-
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/common/go/filterpbconv/v1"
+	"github.com/yanet-platform/xnetip"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/filter"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/cpobject"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
@@ -27,16 +30,16 @@ import (
 // Backend abstracts the shared-memory operations behind the l3b service.
 type Backend interface {
 	// CreateService creates a named virtual service.
-	CreateService(service *l3bpb.VirtualService) error
+	CreateService(service *l3bfb.VirtualService) error
 	// UpdateService replaces an existing named virtual service.
-	UpdateService(service *l3bpb.VirtualService) error
+	UpdateService(service *l3bfb.VirtualService) error
 	// DeleteService removes a named virtual service.
 	DeleteService(name string) error
 	// ListServices returns the names of all virtual services.
 	ListServices() []string
 	// UpdateModuleConfig installs destination filters and services into a
 	// named module configuration and publishes it.
-	UpdateModuleConfig(config *l3bpb.ModuleConfig) error
+	UpdateModuleConfig(config *l3bfb.ModuleConfig) error
 	// ListModuleConfigs returns the names of all module configurations.
 	ListModuleConfigs() []string
 	// UpdateRealServerState enables or disables a real server within a
@@ -53,11 +56,11 @@ type Backend interface {
 		cursor uint64,
 		limit uint32,
 	) ([]objectshm.Session, uint64, uint64, error)
-	// GetService returns an owned snapshot of accepted configuration and state.
+	// GetService returns an immutable snapshot of accepted configuration and state.
 	//
 	// Runtime state and weights become visible after the shared-memory call
 	// returns, including applied changes when a ring rebuild fails.
-	GetService(service string) (*l3bpb.GetServiceResponse, error)
+	GetService(service string) (*xgrpc.FlatBuffer[l3bfb.GetServiceResponse], error)
 }
 
 // freeable is anything this backend owns whose destruction a live
@@ -235,8 +238,8 @@ func (m *managedService) SetRealServerWeight(
 		return fmt.Errorf("%w: %d", errRealServerIndexOutOfRange, realServerIndex)
 	}
 
-	if weight > l3bpb.MaxRealServerWeight {
-		weight = l3bpb.MaxRealServerWeight
+	if weight > l3bfb.MaxRealServerWeight {
+		weight = l3bfb.MaxRealServerWeight
 	}
 
 	m.weights[realServerIndex] = weight
@@ -257,24 +260,29 @@ func (m *managedService) rebuildRing() error {
 	return m.PublishTarget().UpdateRing(RingFromWeights(effective))
 }
 
-// Snapshot builds an owned response from accepted config and applied state.
+// Snapshot builds an immutable response from accepted config and applied state.
 //
 // Stored weights remain visible even when a ring rebuild fails.
-func (m *managedService) Snapshot() *l3bpb.GetServiceResponse {
-	realServers := make([]*l3bpb.RealServerState, 0, len(m.config.RealServers))
+func (m *managedService) Snapshot() *xgrpc.FlatBuffer[l3bfb.GetServiceResponse] {
+	builder := flatbuffers.NewBuilder(0)
+	servers := make([]flatbuffers.UOffsetT, len(m.config.RealServers))
 	for idx, real := range m.config.RealServers {
-		realServers = append(realServers, &l3bpb.RealServerState{
-			DestinationAddress: real.DestinationAddress.AsSlice(),
-			SourceNetwork:      commonpb.NewIPNetworkFrom(real.SourceNet),
-			Weight:             m.weights[idx],
-			Enabled:            m.enabled[idx],
-		})
+		destination := builder.CreateByteVector(real.DestinationAddress.AsSlice())
+		source := commonfb.NewIPNetwork(real.SourceNet).Pack(builder)
+		l3bfb.RealServerStateStart(builder)
+		l3bfb.RealServerStateAddDestinationAddress(builder, destination)
+		l3bfb.RealServerStateAddSourceNetwork(builder, source)
+		l3bfb.RealServerStateAddWeight(builder, m.weights[idx])
+		l3bfb.RealServerStateAddEnabled(builder, m.enabled[idx])
+		servers[idx] = l3bfb.RealServerStateEnd(builder)
 	}
-	return &l3bpb.GetServiceResponse{
-		HashMask:    m.config.HashMask,
-		IndexMask:   m.config.IndexMask,
-		RealServers: realServers,
-	}
+	states := builder.CreateVectorOfTables(servers)
+	l3bfb.GetServiceResponseStart(builder)
+	l3bfb.GetServiceResponseAddHashMask(builder, m.config.HashMask)
+	l3bfb.GetServiceResponseAddIndexMask(builder, m.config.IndexMask)
+	l3bfb.GetServiceResponseAddRealServers(builder, states)
+	builder.Finish(l3bfb.GetServiceResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.GetServiceResponse](builder)
 }
 
 type managedConfig struct {
@@ -298,7 +306,7 @@ type backend struct {
 	writerMu  sync.Mutex
 	mu        sync.RWMutex
 	services  map[string]*managedService
-	snapshots map[string]*l3bpb.GetServiceResponse
+	snapshots map[string]*xgrpc.FlatBuffer[l3bfb.GetServiceResponse]
 	configs   map[string]*managedConfig
 
 	// Retired handles wait for both Go readers and C generations to drain.
@@ -322,7 +330,7 @@ func NewBackendWithSharedMemory(operations SharedMemoryOps) *backend {
 	return &backend{
 		operations: operations,
 		services:   map[string]*managedService{},
-		snapshots:  map[string]*l3bpb.GetServiceResponse{},
+		snapshots:  map[string]*xgrpc.FlatBuffer[l3bfb.GetServiceResponse]{},
 		configs:    map[string]*managedConfig{},
 	}
 }
@@ -353,11 +361,11 @@ func (m *backend) service(name string) (*managedService, bool) {
 	return service, ok
 }
 
-func (m *backend) CreateService(service *l3bpb.VirtualService) error {
-	if service.GetSessionIndexSize() > l3bpb.MaxSessionIndexSize {
-		return status.Errorf(codes.InvalidArgument, "session_index_size must be at most %d", l3bpb.MaxSessionIndexSize)
+func (m *backend) CreateService(service *l3bfb.VirtualService) error {
+	if service.SessionIndexSize() > l3bfb.MaxSessionIndexSize {
+		return status.Errorf(codes.InvalidArgument, "session_index_size must be at most %d", l3bfb.MaxSessionIndexSize)
 	}
-	name := service.GetName()
+	name := string(service.Name())
 
 	m.writerMu.Lock()
 	defer m.writerMu.Unlock()
@@ -377,7 +385,7 @@ func (m *backend) CreateService(service *l3bpb.VirtualService) error {
 
 	workerCount := m.operations.WorkerCount()
 	table, err := m.operations.CreateSessionTable(
-		name, uint16(workerCount), service.GetSessionIndexSize(),
+		name, uint16(workerCount), service.SessionIndexSize(),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create session table %q: %w", name, err)
@@ -401,8 +409,8 @@ func (m *backend) CreateService(service *l3bpb.VirtualService) error {
 	return nil
 }
 
-func (m *backend) UpdateService(service *l3bpb.VirtualService) error {
-	name := service.GetName()
+func (m *backend) UpdateService(service *l3bfb.VirtualService) error {
+	name := string(service.Name())
 
 	m.writerMu.Lock()
 	defer m.writerMu.Unlock()
@@ -521,17 +529,19 @@ func (m *backend) ListServices() []string {
 	return names
 }
 
-func (m *backend) UpdateModuleConfig(config *l3bpb.ModuleConfig) error {
-	name := config.GetName()
+func (m *backend) UpdateModuleConfig(config *l3bfb.ModuleConfig) error {
+	name := string(config.Name())
 
 	m.writerMu.Lock()
 	defer m.writerMu.Unlock()
 
 	// Resolve the service each rule names before building anything; the
 	// rules themselves carry the names into the module configuration.
-	rules := make([]moduleshm.DestinationFilterRule, 0, len(config.GetDestinationFilterRules()))
-	for _, rule := range config.GetDestinationFilterRules() {
-		serviceName := rule.GetService()
+	rules := make([]moduleshm.DestinationFilterRule, 0, config.DestinationFilterRulesLength())
+	var rule l3bfb.DestinationFilterRule
+	for idx := range config.DestinationFilterRulesLength() {
+		config.DestinationFilterRules(&rule, idx)
+		serviceName := string(rule.Service())
 		service, ok := m.service(serviceName)
 		if !ok {
 			return status.Errorf(codes.NotFound, "unknown virtual service %q", serviceName)
@@ -543,17 +553,23 @@ func (m *backend) UpdateModuleConfig(config *l3bpb.ModuleConfig) error {
 			return fmt.Errorf("failed to check virtual service %q: %w", serviceName, err)
 		}
 
-		net6s, err := filterpbconv.ToNet6sFromNetworks(rule.GetNet6S())
+		net6s, err := networks6(rule.Net6sLength(), rule.Net6s)
 		if err != nil {
-			return status.Errorf(codes.InvalidArgument, "invalid net6s: %s", status.Convert(err).Message())
+			return status.Errorf(codes.InvalidArgument, "invalid net6s: %v", err)
 		}
-		net4s, err := filterpbconv.ToNet4sFromNetworks(rule.GetNet4S())
+		net4s, err := networks4(rule.Net4sLength(), rule.Net4s)
 		if err != nil {
-			return status.Errorf(codes.InvalidArgument, "invalid net4s: %s", status.Convert(err).Message())
+			return status.Errorf(codes.InvalidArgument, "invalid net4s: %v", err)
 		}
-		protoRanges, err := filterpbconv.ToProtoRanges(rule.GetProtoRanges())
-		if err != nil {
-			return status.Errorf(codes.InvalidArgument, "invalid proto ranges: %s", status.Convert(err).Message())
+		protoRanges := make(filter.ProtoRanges, rule.ProtoRangesLength())
+		var interval filterfb.ProtoRange
+		for idx := range protoRanges {
+			rule.ProtoRanges(&interval, idx)
+			from, to := interval.From(), interval.To()
+			if from > to || to > math.MaxUint16 {
+				return status.Errorf(codes.InvalidArgument, "invalid protocol range %d..%d", from, to)
+			}
+			protoRanges[idx] = filter.ProtoRange{From: uint16(from), To: uint16(to)}
 		}
 
 		rules = append(rules, moduleshm.DestinationFilterRule{
@@ -714,14 +730,14 @@ func (m *backend) ListSessions(
 	return object.VirtualService().ReadSessions(cursor, limit)
 }
 
-func (m *backend) GetService(service string) (*l3bpb.GetServiceResponse, error) {
+func (m *backend) GetService(service string) (*xgrpc.FlatBuffer[l3bfb.GetServiceResponse], error) {
 	m.mu.RLock()
 	snapshot, ok := m.snapshots[service]
 	m.mu.RUnlock()
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "virtual service %q not found", service)
 	}
-	return proto.Clone(snapshot).(*l3bpb.GetServiceResponse), nil
+	return snapshot, nil
 }
 
 const (
@@ -778,19 +794,55 @@ func RingFromWeights(weights []uint32) []uint32 {
 	return ring
 }
 
+func networks4(count int, read func(*commonfb.IPv4Network, int) bool) ([]xnetip.Contiguous[xnetip.Network4], error) {
+	networks := make([]xnetip.Contiguous[xnetip.Network4], count)
+	var network commonfb.IPv4Network
+	for idx := range networks {
+		read(&network, idx)
+		block, err := network.ToContiguous()
+		if err != nil {
+			return nil, fmt.Errorf("network[%d]: %w", idx, err)
+		}
+		networks[idx] = block
+	}
+	return networks, nil
+}
+
+func networks6(count int, read func(*commonfb.IPv6Network, int) bool) ([]xnetip.BiContiguous, error) {
+	networks := make([]xnetip.BiContiguous, count)
+	var network commonfb.IPv6Network
+	for idx := range networks {
+		read(&network, idx)
+		block, err := network.ToBiContiguous()
+		if err != nil {
+			return nil, fmt.Errorf("network[%d]: %w", idx, err)
+		}
+		networks[idx] = block
+	}
+	return networks, nil
+}
+
 func buildVirtualServiceConfig(
-	service *l3bpb.VirtualService,
+	service *l3bfb.VirtualService,
 ) (objectshm.VirtualServiceConfig, error) {
 	invalid := func(reason string) error {
-		return status.Errorf(codes.InvalidArgument, "invalid virtual service %q: %s", service.GetName(), reason)
+		return status.Errorf(codes.InvalidArgument, "invalid virtual service %q: %s", string(service.Name()), reason)
 	}
 
-	policy := service.GetSessionTimeouts()
+	var timeouts objectshm.SessionTimeouts
+	if policy := service.SessionTimeouts(nil); policy != nil {
+		timeouts = objectshm.SessionTimeouts{
+			TCP: policy.Tcp(), TCPSyn: policy.TcpSyn(), TCPSynAck: policy.TcpSynAck(),
+			TCPFin: policy.TcpFin(), UDP: policy.Udp(), Other: policy.Other(),
+		}
+	}
 
-	realServers := make([]objectshm.RealServer, 0, len(service.GetRealServers()))
+	realServers := make([]objectshm.RealServer, 0, service.RealServersLength())
 	seen := map[netip.Addr]struct{}{}
-	for _, server := range service.GetRealServers() {
-		destinationAddress, ok := netip.AddrFromSlice(server.GetDestinationAddress())
+	var server l3bfb.RealServer
+	for idx := range service.RealServersLength() {
+		service.RealServers(&server, idx)
+		destinationAddress, ok := netip.AddrFromSlice(server.DestinationAddressBytes())
 		if !ok {
 			return objectshm.VirtualServiceConfig{}, invalid("real server destination address is not a valid 4- or 16-byte IP address")
 		}
@@ -799,7 +851,7 @@ func buildVirtualServiceConfig(
 		}
 		seen[destinationAddress] = struct{}{}
 
-		sourceNet, err := server.GetSourceNetwork().ToNetwork()
+		sourceNet, err := server.SourceNetwork(nil).ToNetwork()
 		if err != nil {
 			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid real server source network: %v", err))
 		}
@@ -827,19 +879,27 @@ func buildVirtualServiceConfig(
 		})
 	}
 
-	sourceFilterRules := make([]objectshm.SourceFilterRule, 0, len(service.GetSourceFilterRules()))
-	for _, rule := range service.GetSourceFilterRules() {
-		net6s, err := filterpbconv.ToNet6sFromNetworks(rule.GetNet6S())
+	sourceFilterRules := make([]objectshm.SourceFilterRule, 0, service.SourceFilterRulesLength())
+	var rule l3bfb.SourceFilterRule
+	for idx := range service.SourceFilterRulesLength() {
+		service.SourceFilterRules(&rule, idx)
+		net6s, err := networks6(rule.Net6sLength(), rule.Net6s)
 		if err != nil {
-			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source net6s: %s", status.Convert(err).Message()))
+			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source net6s: %v", err))
 		}
-		net4s, err := filterpbconv.ToNet4sFromNetworks(rule.GetNet4S())
+		net4s, err := networks4(rule.Net4sLength(), rule.Net4s)
 		if err != nil {
-			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source net4s: %s", status.Convert(err).Message()))
+			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source net4s: %v", err))
 		}
-		portRanges, err := filterpbconv.ToPortRanges(rule.GetPortRanges())
-		if err != nil {
-			return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source port ranges: %s", status.Convert(err).Message()))
+		portRanges := make(filter.PortRanges, rule.PortRangesLength())
+		var interval filterfb.PortRange
+		for idx := range portRanges {
+			rule.PortRanges(&interval, idx)
+			from, to := interval.From(), interval.To()
+			if from > to || to > math.MaxUint16 {
+				return objectshm.VirtualServiceConfig{}, invalid(fmt.Sprintf("invalid source port range %d..%d", from, to))
+			}
+			portRanges[idx] = filter.PortRange{From: uint16(from), To: uint16(to)}
 		}
 
 		sourceFilterRules = append(sourceFilterRules, objectshm.SourceFilterRule{
@@ -852,19 +912,12 @@ func buildVirtualServiceConfig(
 	return objectshm.VirtualServiceConfig{
 		SourceFilterRules: sourceFilterRules,
 		RealServers:       realServers,
-		HashMask:          service.GetHashMask(),
-		IndexMask:         service.GetIndexMask(),
-		RingCapacity:      uint32(len(realServers)) * l3bpb.MaxRealServerWeight,
-		SchedulerFlags:    service.GetSchedulerFlags(),
-		Flags:             service.GetFlags(),
-		DSCPFlags:         service.GetDscpFlags(),
-		SessionTimeouts: objectshm.SessionTimeouts{
-			TCP:       policy.GetTcp(),
-			TCPSyn:    policy.GetTcpSyn(),
-			TCPSynAck: policy.GetTcpSynAck(),
-			TCPFin:    policy.GetTcpFin(),
-			UDP:       policy.GetUdp(),
-			Other:     policy.GetOther(),
-		},
+		HashMask:          service.HashMask(),
+		IndexMask:         service.IndexMask(),
+		RingCapacity:      uint32(len(realServers)) * l3bfb.MaxRealServerWeight,
+		SchedulerFlags:    service.SchedulerFlags(),
+		Flags:             service.Flags(),
+		DSCPFlags:         service.DscpFlags(),
+		SessionTimeouts:   timeouts,
 	}, nil
 }

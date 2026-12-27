@@ -75,9 +75,7 @@ publish = false
 # own on top. Any other dependency stays in the manifest of the member that
 # uses it.
 [workspace.dependencies]
-commonpb = { path = "common/rust/commonpb", package = "yanet-commonpb" }
 rules = { path = "common/rust/filter", package = "yanet-filter" }
-filterpb = { path = "common/rust/filterpb", package = "yanet-filterpb" }
 ync = { path = "cli/core", package = "yanet-cli" }
 ync-build = { path = "cli/ync-build", package = "yanet-cli-build" }
 device-client = { path = "cli/device", package = "yanet-cli-device-client" }

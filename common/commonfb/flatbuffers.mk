@@ -26,13 +26,14 @@ RING_FB := objects/ring/controlplane/ringfb/v1
 PDUMP_FB := modules/pdump/controlplane/pdumpfb/v1
 ROUTEMPLS_FB := modules/route-mpls/controlplane/routemplsfb/v1
 ROUTE_FB := modules/route/controlplane/routefb/v1
+L3B_FB := modules/l3b/controlplane/l3bfb/v1
 ROUTE_OPERATOR_FB := operators/route/operatorfb/v1
 BIRD_ADAPTER_FB := operators/bird-adapter/adapterfb/v1
 FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
 	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
 	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \
 	$(NAT64_FB)/nat64 $(UNRDUP_FB)/unrdup $(FWSTATEMAP_FB)/fwstatemap $(FWSTATE_FB)/fwstate \
-	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls $(ROUTE_FB)/route \
+	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls $(ROUTE_FB)/route $(L3B_FB)/l3b \
 	$(ROUTE_OPERATOR_FB)/neighbour $(ROUTE_OPERATOR_FB)/operator $(ROUTE_OPERATOR_FB)/route \
 	$(BIRD_ADAPTER_FB)/bird_import
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
@@ -168,7 +169,7 @@ $(FB_REFLECTION)/reflection.fb.go: go.mod $(FB_INPUTS) | check-flatc
 		-o $(FB_REFLECTION) "$$module/reflection/reflection.fbs"
 
 $(FILTER_FB)/filter.fb.go: $(call fb_inputs,$(FILTER_FB)/filter)
-	flatc --go --gen-onefile --gen-object-api --go-namespace filterfb --filename-suffix .fb \
+	flatc --go --gen-all --gen-onefile --gen-object-api --go-namespace filterfb --filename-suffix .fb \
 		--go-module-name github.com/yanet-platform/yanet2 -I . -o $(@D) $<
 
 $(ACL_FB)/transport.fb.go: $(call fb_inputs,$(ACL_FB)/transport)
