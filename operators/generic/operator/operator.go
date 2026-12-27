@@ -2,14 +2,7 @@
 // module configs and functions its YAML config spells to every gateway.
 package operator
 
-import (
-	"fmt"
-
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
-
-	"github.com/yanet-platform/yanet2/common/go/operator"
-)
+import "github.com/yanet-platform/yanet2/common/go/operator"
 
 // NewOperator builds an instance publishing module configs before functions.
 //
@@ -47,40 +40,4 @@ func NewOperator(cfg *Config, options ...Option) (operator.Runnable, error) {
 		targets,
 		staticOptions...,
 	)
-}
-
-// bindRequestName fills the request's config-naming field with the
-// entry's name, refusing a file that names another config.
-func bindRequestName(request proto.Message, config ModuleConfig) error {
-	message := request.ProtoReflect()
-	descriptor, ok := configNameField(message.Descriptor())
-	if !ok {
-		return nil
-	}
-	name := config.Name.Unwrap()
-	switch got := message.Get(descriptor).String(); got {
-	case "":
-		message.Set(descriptor, protoreflect.ValueOfString(name))
-	case name:
-	default:
-		return fmt.Errorf(
-			"module config %q names config %q, but the entry is named %q",
-			config.File.Unwrap(), got, name,
-		)
-	}
-	return nil
-}
-
-// configNameField finds a supported top-level, singular string naming field,
-// reporting absence when the request declares none.
-func configNameField(descriptor protoreflect.MessageDescriptor) (protoreflect.FieldDescriptor, bool) {
-	for _, field := range []protoreflect.Name{"name", "module_name", "config_name"} {
-		found := descriptor.Fields().ByName(field)
-		if found == nil || found.Kind() != protoreflect.StringKind ||
-			found.IsList() || found.IsMap() {
-			continue
-		}
-		return found, true
-	}
-	return nil, false
 }

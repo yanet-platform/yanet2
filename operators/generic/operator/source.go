@@ -7,9 +7,6 @@ import (
 	"os"
 	"slices"
 
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoregistry"
-
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/dynamic"
 )
@@ -46,24 +43,8 @@ func newFileSource(cfg *Config, schemas []string) (*fileSource, error) {
 		if err != nil {
 			return nil, fmt.Errorf("configs[%d]: %w", idx, err)
 		}
-		if method != nil {
-			sources[idx].Method = method
-			targets = append(targets, operator.StaticTarget{Name: config.Name.Unwrap()})
-			continue
-		}
-		var files *protoregistry.Files
-		if config.Descriptors != "" {
-			loaded, err := operator.LoadDescriptorSet(config.Descriptors)
-			if err != nil {
-				return nil, fmt.Errorf("configs[%d]: %w", idx, err)
-			}
-			files = loaded
-		}
-		targets = append(targets, operator.StaticTarget{
-			Name:        config.Name.Unwrap(),
-			Method:      config.Method.Unwrap(),
-			Descriptors: files,
-		})
+		sources[idx].Method = method
+		targets = append(targets, operator.StaticTarget{Name: config.Name.Unwrap()})
 	}
 	for _, function := range cfg.Functions {
 		targets = append(targets, operator.StaticTarget{
@@ -94,31 +75,16 @@ func (m *fileSource) Reload() ([]operator.StaticTarget, error) {
 			return nil, fmt.Errorf("configs[%d]: failed to read module config %q: %w", idx, path, err)
 		}
 		files[idx].Hash = sha256.Sum256(data)
-		target := targets[idx]
-		if (target.Request != nil || target.Call != nil) && files[idx].Hash == m.files[idx].Hash {
+		if targets[idx].Call != nil && files[idx].Hash == m.files[idx].Hash {
 			continue
 		}
-		if method := files[idx].Method; method != nil {
-			call, payload, err := buildCall(method, config, data)
-			if err != nil {
-				return nil, fmt.Errorf("configs[%d]: module config %q: %w", idx, path, err)
-			}
-			if !bytes.Equal(files[idx].Payload, payload) {
-				files[idx].Payload = payload
-				targets[idx].Call = call
-				changed = true
-			}
-			continue
-		}
-		request, err := decodeRequest(target.Method, path, data, target.Descriptors)
+		call, payload, err := buildCall(files[idx].Method, config, data)
 		if err != nil {
-			return nil, fmt.Errorf("configs[%d]: %w", idx, err)
+			return nil, fmt.Errorf("configs[%d]: module config %q: %w", idx, path, err)
 		}
-		if err := bindRequestName(request, config); err != nil {
-			return nil, fmt.Errorf("configs[%d]: %w", idx, err)
-		}
-		if !proto.Equal(target.Request, request) {
-			targets[idx].Request = request
+		if !bytes.Equal(files[idx].Payload, payload) {
+			files[idx].Payload = payload
+			targets[idx].Call = call
 			changed = true
 		}
 	}
