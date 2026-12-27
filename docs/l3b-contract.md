@@ -6,6 +6,11 @@ Accountable approval is outstanding. The [full MVP specification](l3b-mvp-spec.m
 records integration work, source comparisons and remaining decision boundaries;
 the [observation companion](l3b-observations-contract.md) refines health provenance.
 
+The [FlatBuffers v2 schema](../modules/l3b/controlplane/l3bfb/v2/l3b_v2.fbs)
+defines the wire format of the 27 operations, including the five health RPCs.
+The built-in server currently registers v1 only. The v2 client and the Go
+validators use the same schema.
+
 ## Contents
 
 - [Reading This Contract](#reading-this-contract)
@@ -111,7 +116,7 @@ and deleted versions and all still-accessible resources (sections 6–9).
   Derived elapsed intervals between same-domain monotonic uint64 millisecond
   timestamps retain uint64 range, with no narrowing or truncation to uint32.
   These intervals are not additional configurable durations.
-- No protobuf package, tag, message spelling, C struct layout, attach
+- No C struct layout, attach
   mechanism or final public name is selected here. Final naming stays in
   [#2719](https://github.com/yanet-platform/yanet2/issues/2719). Standalone
   CHASH stays deferred to [#2904](https://github.com/yanet-platform/yanet2/issues/2904);
@@ -130,8 +135,7 @@ and deleted versions and all still-accessible resources (sections 6–9).
 ## 2. Configuration And Observation Inventory (F01-F41)
 
 Each field carries its omitted/present/zero/empty/default/range semantics.
-Section 14 adds the per-field binary protobuf, ProtoJSON and CLI YAML
-representation and the protobuf/C consequences.
+Section 14 describes the FlatBuffers and CLI document formats and the C boundary.
 
 L3B v1 also takes session timeouts in milliseconds. Unlike F13–F18, v1 takes
 `tcp`, `tcp_syn`, `tcp_syn_ack`, `tcp_fin`, `udp`, and `other` as `uint32` fields.
@@ -147,8 +151,8 @@ both planes together: the shared field layout does not distinguish units.
 | F02 | VS VIP, protocol, destination port | Exact decoded address with independently optional protocol and destination port. Absent/null protocol selects TCP+UDP, not arbitrary IP; explicit protocol is TCP or UDP only, and explicit unspecified or unknown values reject. Absent port selects all ports for the selected protocol set; explicit zero is port zero, range 0..65535. One mixed VS shares its incarnation, real set and resources, but actual TCP/UDP distinguishes sessions. Immutable inside a live VS incarnation; an identity change is `FailedPrecondition`, a conflicting candidate is `InvalidArgument` under section 10's global selector-intersection rule. Mapped IPv6 endpoints in a concrete VIP field reject. |
 | F03 | Real destination, family, port | Key is decoded family, address bytes and optional real port inside the VS incarnation; the optional real port domain is 0..65535; absent, zero and other ports stay distinct; no inheritance or implied rewrite; exact duplicate keys reject. Every stored real obeys section 11 DestSet, independently of administrative state, weight or health. |
 | F04 | Real collection and continuity | Explicit nonempty members or explicit empty. Surviving keys keep accepted weights, administrative state, incarnations and pins; removed and readded keys are new and administratively disabled. Authored order is accepted state: a pure reorder advances the token and republishes while preserving surviving state. An explicit empty real collection leaves the VS still classified: traffic directed to it drops at selection rather than falling through to another rule or VS. |
-| F05 | Configured and manual weight | Stored configured-weight domain 0..16777215 for WRR, HASH and WLC; a new or readded real defaults to 1 on omission. Manual weight is mandatory in the API; protobuf presence distinguishes missing from valid uint32 0. Omission is `InvalidArgument`. Zero excludes new selection in every mode. No clamping. |
-| F06 | Administrative and health state | New and readded reals are administratively disabled; effective enablement is administrative enablement AND health eligibility; health never overrides an administrative disable. Manual enabled is mandatory in the API; protobuf presence distinguishes missing from valid false. External checker attempt timeout is configurable uint32 milliseconds, positive 1..4294967295, zero rejected, default 500 ms and operational target 100 ms, bound to checker configuration identity/revision under section 10, not a VS setter. |
+| F05 | Configured and manual weight | Stored configured-weight domain 0..16777215 for WRR, HASH and WLC; a new or readded real defaults to 1 on omission. Manual weight is mandatory in the API; optional scalar presence distinguishes missing from valid uint32 0. Omission is `InvalidArgument`. Zero excludes new selection in every mode. No clamping. |
+| F06 | Administrative and health state | New and readded reals are administratively disabled; effective enablement is administrative enablement AND health eligibility; health never overrides an administrative disable. Manual enabled is mandatory in the API; optional scalar presence distinguishes missing from valid false. External checker attempt timeout is configurable uint32 milliseconds, positive 1..4294967295, zero rejected, default 500 ms and operational target 100 ms, bound to checker configuration identity/revision under section 10, not a VS setter. |
 | F07 | Scheduler | Create and full replacement select WRR, HASH or WLC explicitly; absent, unspecified and unknown values reject; partial real mutations do not resubmit the scheduler. There are no RR/PURR aliases, public hash masks, index masks or scheduler flags that redefine the selected scheduler. Standalone CHASH is deferred to #2904. |
 | F08 | OPS and removed `pure_l3` | OPS is the only public VS flag, a separate boolean omitted as false; other typed booleans remain. TCP-only true is `InvalidArgument`; false/absent is valid. UDP-only and mixed true is retained and acts only on actual UDP. Session/transition rules and validation precedence are in [section 10](#10-scheduler-ops-weights-and-identities). The redundant `pure_l3` switch is rejected; portless mode derives from F02 port absence. |
 | F09 | WLC power | Requested uint32 domain 0..100: absent/0 stores 0 and uses effective 10; 1..100 stores and uses the supplied value. Values >100 are `InvalidArgument`, not clamped or retained. Requested 0 differs from requested 10 in equality/readback. No public `max_weight`; the fixed selector-parameter ceiling 100 is not an input-weight limit. |
@@ -175,7 +179,7 @@ both planes together: the shared field layout does not distinguish units.
 | F31 | Name-list responses | ASCII lexical inventory with a membership-revision, instance, epoch and position cursor; names, revision, completion and next cursor come from one coherent protected membership state per RPC (section 6), not necessarily newest at reply. Create and delete invalidate subsequent continuation requests; content changes alone do not. Bounded output and work, and authoritative recovery gating; an empty response is not recovery success. |
 | F32 | `ListSessions` request | VS name plus limit and opaque cursor; omitted or 0 limit uses the centralized default (initially 100), a positive value up to the maximum (initially 1000) is accepted, a larger value is `InvalidArgument` rather than clamped. An empty cursor starts; an opaque continuation binds purpose, instance, VS incarnation, owner epoch, observed chain generation, finite initial layer watermarks and position. No cursor registry, TTL or between-RPC pin. A changed record limit shapes the next page, not the identity of the query, so it does not invalidate an in-flight continuation. |
 | F33 | `SessionRecord` and `ListSessions` response | Coherent physical records with the flow key including actual TCP/UDP even in a mixed VS, the stored real key and incarnation, the expiry and the layer identity and role; a portless session reports both ports absent rather than fabricated 0. Expiry and the one page clock reading are uint64 milliseconds in the same identified dataplane clock domain; that reading serves both the expiry predicate and the response. The page reports the VS and chain identity. Cross-page duplicates are allowed and no unique-flow or snapshot guarantee is given; `complete` means the captured traversal end, and the next cursor is empty exactly when complete. A successful sparse page may return zero rows and still advance. |
-| F34 | Network, range and transport presence | Decoded family identity, independently optional VS protocol and port, actual session transport, source rules, and explicit-empty top-level collections. F02/F03 bare hosts and F19-F21 raw sources are deliberately different types; generic network normalization must not erase raw source-template bits. Section 14 carries the per-field binary, ProtoJSON and YAML null, empty and missing matrix. |
+| F34 | Network, range and transport presence | Decoded family identity, independently optional VS protocol and port, actual session transport, source rules, and explicit-empty top-level collections. F02/F03 bare hosts and F19-F21 raw sources are deliberately different types; generic network normalization must not erase raw source-template bits. Section 14 carries the per-field binary and YAML null, empty and missing matrix. |
 | F35 | Centralized operational policy | One authoritative location, the `l3b.policy` section of the control-plane configuration, for constants and suitable configurable limits; the CLI uses server defaults and lower layers receive the resolved budget. The initial read limits of 100 default records, 1000 maximum records, 4096 scan steps, a 256 KiB response and a 1024-byte cursor are provisional; the reviewed 4 MiB export cap and 16384 module-binding cap are unqualified. Policy changes are initially restart-required, hard API domains are not adjustable upward, no cap is bypassed automatically, and lowering a limit must not make accepted configuration unreadable. |
 | F36 | VS runtime status | Separate read-only O16 observations: VS identity/configuration context, per-real health/effective enablement/weight, WLC provenance, readiness and cleanup; parent Service remains distinct. Bounded live pages, not an accepted export or cross-page snapshot; accepted VS-config changes abort continuation, runtime-only changes do not. Pending deleted-VS cleanup is incarnation-scoped. Section 6 defines the surface. |
 | F37 | ModuleConfig runtime status | Read-only `GetModuleConfigStatus`: accepted incarnation/token, target publication, authoritative relevant worker cohort and adoption `ADOPTED`, `PENDING`, `UNAVAILABLE` or `NOT_APPLICABLE`; idle workers count. Separate from accepted export, WLC readiness, reader drain and latest-VS acquisition. Section 6 defines availability and provenance. |
@@ -234,8 +238,7 @@ are engineering work.
 ## 3. Operation Inventory (O01-O23)
 
 One public l3b API exposes twenty-two operations; there is no second
-session-table service. The names are contract inventory, not a protobuf
-package, tag or C ABI freeze.
+session-table service. The inventory leaves the C ABI open.
 
 O02–O05, O09–O12, O14 and O16 operate on VSes, not Service groups. O05 lists
 VSes. O09/O10 mutate reals under one owning VS and its expected token.
@@ -291,11 +294,11 @@ Create, prepare and read continuations retain their separate rules there.
 
 | ID | Obligation |
 | --- | --- |
-| C01 Presence and parsing | Optional text null or omission maps to absence before the field default; a required null or absent value rejects; a required boolean or weight retains false or 0; collections are explicit; read-only metadata is rejected as a writable field. Writable F39 strings are distinct: omission/null/empty normalize to empty, strict string types and decoded UTF-8 byte limits apply. Binary protobuf uses presence and oneof where required, not textual null. A full replacement omission is not KEEP. Section 14 carries the field-by-field matrix; F36-F38/O16-O17 semantic states and errors are selected in section 6, while exact binary/text schema and cursor codecs remain preimplementation work, not completed format coverage. |
+| C01 Presence and parsing | Optional text null or omission maps to absence before the field default; a required null or absent value rejects; a required boolean or weight retains false or 0; collections are explicit; read-only metadata is rejected as a writable field. Writable F39 strings are distinct: omission/null/empty normalize to empty, strict string types and decoded UTF-8 byte limits apply. FlatBuffers uses optional scalar fields and explicit collection tables. A full replacement omission is not KEEP. Section 14 carries the field-by-field matrix; F36-F38/O16-O17 semantic states and errors are selected in section 6, while exact binary/text schema and cursor codecs remain preimplementation work, not completed format coverage. |
 | C02 Identity and equality | Exact names, decoded addresses, independently optional VS protocol and ports, actual session transport, incarnations, authored real order, ModuleConfig binding order, the raw requested power and accepted no-op equality agree across clients and C. F39 strings participate in full normalized equality after survivor preservation; the same strings with changed content and arbitrary earlier/new strings are allowed under current CAS, subject to all other rules. Stale-token precedence survives, and semantic equality is not inferred from serialization bytes. |
 | C03 Errors and uncertain outcomes | The complete [section 5 error order](#5-management-surface-permits-and-error-order) keeps error classes distinct and create, prepare and read rules separate. A timeout or lost reply is not non-application; there is no auto-renewal, deduplication or exactly-once promise. |
 | C04 Deadline and publication boundary | Admission and preparation are cancellable; the final section is bounded with no mid-commit rollback; success need not await worker adoption or reclamation. |
-| C05 Protobuf and C boundary | A separate versioned incompatible service and package keeps the product, module and CLI identity; there is no silent old-server fallback and no old mutation bypass. Removed fields and tags are reserved, the creation-envelope size is not the old VirtualService tag 6, and real and session identities and shared-memory changes need explicit ABI treatment. Exact package and tags, generated types, C widths, layout and attach migration stay downstream; no freeze, implicit legacy compatibility, guessed shared-memory layout, rolling upgrade or transparent downgrade promise. |
+| C05 FlatBuffers and C boundary | The v2 service has its own namespace. The client never retries a mutation against a legacy service. The creation envelope holds the initial session count separately from the writable VS fields. Real and session identities and shared-memory changes need explicit ABI treatment. |
 | C06 CLI and direct-client parity | Both use the authoritative permits, tokens, names, timeout and power semantics and the centralized defaults; a complete document or an error is returned, never a partial replacement. O09/O10 target vectors keep their complete atomic, authored-order semantics through both: one request per vector, no splitting into sequential single-target calls and no partial success. An external DSCP conversion must not mask invalid input or merge conflicting shared-real policies. |
 | C07 Readback and query scope | Accepted, intended or effective, and active observations stay distinct; output and scan work are bounded; record lifetime is preserved. F39 is accepted writable configuration, not worker-adoption proof; its changes invalidate configuration-bound export/status cursors, not name membership or session traversal solely by the label. Administrative readiness, WLC freshness and worker convergence are different. There is no requirement to persist confirmation history or expose every internal version. |
 | C08 Acceptance evidence | The service, CLI and conversion boundary cases and the failure, identity and readback examples of section 16 are required obligations, **NOT RUN**; unrelated executions do not verify this contract. Downstream work remains subject to section 17. |
@@ -1681,7 +1684,7 @@ are not exit/re-entry.
   from protected immutable context, and MAY include scope bytes; a mixed VS cannot
   derive actual transport from its wildcard selector or omit that distinction.
   This defines
-  no new namespace, C struct layout, protobuf field numbers, hash encoding,
+  no new namespace, C struct layout, FlatBuffers slots, hash encoding,
   endianness or selected algorithm; the portless selection-hash rule above stays.
 - The real key is the decoded address family, address bytes and optional real
   port inside the VS incarnation. Absent, zero and other port values stay
@@ -1931,49 +1934,36 @@ this Service API.
 
 ## 14. Format Contract
 
-Binary protobuf keeps optional scalar and explicit collection
-presence; ProtoJSON uses the selected protobuf schema, not custom Go
-`encoding/json` methods. CLI YAML uses semantic fields. Serde JSON accepted
-as YAML has YAML semantics and must not be advertised as ProtoJSON.
+The RPC content type is `application/grpc+flatbuffers`. Each message contains
+one unprefixed FlatBuffer of the method's declared type. The receiver checks the
+buffer before reading its fields. Requests and accepted exports reject unknown
+fields at every depth so a replacement cannot silently discard state.
 
-| Code | Binary protobuf | ProtoJSON | CLI YAML | Empty and zero meaning |
-| --- | --- | --- | --- | --- |
-| R | Required scalar, message or selected branch presence | Missing or null rejects after decode | Missing or null rejects | A wrong-shaped `{}`, `[]`, empty string or scalar rejects unless the field row explicitly allows it. |
-| D(x) | Absent optional field means x | Missing or null means x | Missing or null means x | Explicit zero or false is retained unless the row states a zero default; empty string, object or list is not scalar absence. |
-| OPT | Absent differs from present zero | Missing or null means absent | Missing or null means absent | Zero is retained; a malformed empty wrapper rejects. |
-| COL | Required oneof: nonempty members wrapper or empty message | `{members:{items:[...]}}` or `{empty:{}}`; missing, null or unselected rejects | Same semantic branches | `members:{}`, missing, null or `[]` items and null elements reject. Only the explicit empty branch clears; `empty: null` is unselected, not clear. |
-| RO | Not a writable message field | Any known read-only key supplied in input rejects, even null | Same | An observation, not a setter; binary unknown tags are not a general read-only detection mechanism. |
-| X | Removed or unsupported | A known removed key rejects even null or 0 | Same | Separate service version and old-endpoint isolation prevent binary compatibility bypass; no blanket unknown-wire-field rejection promise. |
+| Code | FlatBuffers | CLI YAML | Empty and zero meaning |
+| --- | --- | --- | --- |
+| R | A field whose presence matters uses an optional scalar or a table. | Missing or null rejects. | Empty values reject unless the field row explicitly allows them. |
+| D(x) | An absent field means x. | Missing or null means x. | Explicit zero or false is retained unless the row defines a zero default. |
+| OPT | An absent scalar differs from a present zero. | Missing or null means absent. | Zero is retained. A malformed wrapper rejects. |
+| COL | A `RealList` or `BindingList` table must be present. Its `members` vector may be empty. | A list must be present. | `[]` clears the collection. Missing lists and null elements reject. |
+| RO | The observation belongs to a response. | A read-only key rejects even when null. | Observations cannot set configuration. |
+| X | The field has no slot in this version. | Removed keys reject even when null or zero. | The v2 service has a distinct wire namespace. |
 
-`members`, `items` and `empty` are semantic spellings for examples, not
-reserved tags or a generated schema. An empty length-delimited raw host
-address is not numeric zero. Binary has no null; a direct Go
-caller's nil element is rejected before conversion, never dereferenced.
-
-Parser discipline: reject unknown textual keys (including null), duplicate
-keys including alternate snake/camel spellings, multiple selected choice
-branches, null list elements, type coercions and lossy numeric conversions.
-ProtoJSON admits its defined numeric strings and integral exponent forms, then
-validates the decoded integer domain. YAML integer fields accept nonnegative
-decimal integer scalars only, not booleans, floats or numeric strings; enum
-fields accept declared names or integer values then domain-check, and booleans
-accept true and false only. YAML names, F39 metadata and opaque base64 must be strings. YAML
-merge keys, custom tags and alias expansion are rejected rather than adding an
-unbounded expansion surface. Different lexical forms are acceptable only where
-they decode to the same typed value. Multiple raw occurrences in binary
-protobuf follow protobuf decoding and oneof rules; the service validates the
-resulting selected value, not a fictitious history of discarded fields. The
-duplicate-key and branch rejection above applies to text adapters.
+The CLI uses the same parser for YAML and JSON input documents. Reject unknown
+and duplicate keys, null list elements, type coercions and lossy numeric
+conversions. Integer fields accept nonnegative decimal integer scalars only.
+Enum fields accept declared names or integer values checked against the domain.
+Boolean fields accept true and false. Names, F39 metadata and opaque base64
+values must be strings. Reject merge keys, custom tags and alias expansion.
 
 ### Complete Field Presence Matrix
 
-Codes apply to all three formats above. Validation errors are
+Codes apply to both formats above. Validation errors are
 `InvalidArgument` unless a state or resource error is expressly identified.
 Full replacement applies defaults afresh, never KEEP; partial operations
 contain only their own fields. Ceilings are domains and policy, not
 qualification.
 
-| ID and fields | Presence, empty, zero, defaults and range | Protobuf and C consequences |
+| ID and fields | Presence, empty, zero, defaults and range | FlatBuffers and C consequences |
 | --- | --- | --- |
 | F01 names and references | R string `[A-Za-z0-9_.-]{1,255}`; 1..255 ASCII bytes; empty rejects; exact case, no trim or alias. FQDN spelling is a string identifier without DNS resolution, label validation, case folding or trailing-dot removal. | Validate length before C; preserve the complete name without truncation. NUL-terminated storage needs at least256bytes. The old80-byte storage cannot cover the new domain; CP/DP storage and compatibility changes are implementation/migration work. |
 | F02 VS VIP, protocol, port | VIP R bare host, 4 or 16 decoded bytes; mapped IPv6 rejects. Protocol OPT: absence/null selects TCP+UDP only; explicit TCP or UDP only, explicit unspecified and unknown reject. Port independently OPT uint32 domain 0..65535; absent wildcard, 0 is port zero. | Raw bytes plus family and separate protocol/port presence; no C zero sentinel or unspecified-as-absence mapping. Binary decoding must preserve protocol presence. Identity immutable; global protocol/port-set conflict `InvalidArgument`; current-token identity change `FailedPrecondition`. |
@@ -2003,7 +1993,7 @@ qualification.
 | F27 encapsulation mode | D(IPIP) optional enum; explicit unspecified, unknown or NAT rejects; GRE is supported with the fixed minimal header; key, checksum and sequence inputs are excluded. | Presence is distinct from enum zero; checked C mode mapping. |
 | F28 expected token, real target vector/incarnation, returned identities | Expected token R bytes 1..256. O09/O10 vector R nonempty, no null members; each full F03 key, incarnation R bytes 1..256 and operation value R. Duplicate normalized full keys reject even with different incarnations. Returned object incarnation and token are RO bytes 1..256; link-target incarnations use the same width. | Copied length plus bytes. Structural vector errors precede token checks. Owner absence `NotFound`; stale token `Aborted` before target lookup; then first target error in authored order: missing real `NotFound`, wrong incarnation `Aborted`. Final candidate validated and published atomically; no new vector cap. |
 | F29 prepare kind and name; create token; valid_for_ms | Kind R SERVICE, VIRTUAL_SERVICE or MODULE_CONFIG; name per F01; create token R bytes1..256 bound to exact kind/name/instance/owner context; valid_for_ms RO uint32 milliseconds reports the issuance-fixed configurable duration(default300000). The16384 permit count covers all kinds/issuers. | Missing/empty/oversized token is InvalidArgument; well-shaped unknown/expired/consumed/context-mismatched permit is Aborted for an absent target. Valid existing target is AlreadyExists; recovery or unrepresentable expiry is Unavailable without a grant. Kind is never inferred or migrated implicitly; policy changes do not extend issued permits. |
-| F30 GetVirtualService, GetService and GetModuleConfig request and snapshot | Request R name; cursor D(empty) bytes 0..1024. Response: incarnation and token R nonempty bytes; encoding version R positive uint32; total and offset uint64 with offset <= total; chunk bytes; complete bool; next cursor bytes 0..1024. All response fields are RO. An empty chunk is valid only at completion; an incomplete success must advance the offset. | total <= the configured export cap (initial 4194304); chunk plus envelope <= the response cap (262144); checked size_t copies. Bind object kind as well as identity/context. No mixed snapshot, gap, overlap or overflow. Unknown encoding rejects assembly. O11 contains F40; O22 contains the Service name, not a live member list. |
+| F30 GetVirtualService, GetService and GetModuleConfig request and snapshot | Request R name; cursor D(empty) bytes 0..1024. Response: incarnation and token R nonempty bytes; encoding version R uint32 equal to 2; total and offset uint64 with offset <= total; chunk bytes; complete bool; next cursor bytes 0..1024. All response fields are RO. An empty chunk is valid only at completion; an incomplete success must advance the offset. | total <= the configured export cap (initial 4194304); chunk plus envelope <= the response cap (262144); checked size_t copies. Bind object kind as well as identity/context. No mixed snapshot, gap, overlap or overflow. Unknown encoding rejects assembly. O11 contains F40; O22 contains the Service name, not a live member list. |
 | F31 list names request and response | No owner name; cursor D(empty); limit D(server default); 0 also means the default; a positive value at most the server maximum. Response names per F01 in ASCII lexical order; an empty page is permitted with an advancing cursor; complete if and only if the next cursor is empty. Names, membership revision, complete and next cursor obey section 6's per-RPC coherent-state rule. Membership identity, instance, epoch and position are RO and carried inside the opaque cursor, not a new revision field. | Uses the F32 bounds for lists; no caller position or revision setter; checked counts and bytes; membership invalidation only on create and delete. Bounded coherence failure is Unavailable with no usable partial page/cursor. |
 | F32 ListSessions request | R VS name; cursor D(empty) bytes 0..1024, empty starts; limit D(100 initially); 0 means the default; 1..1000 initially; above the maximum rejects, no clamp. | An opaque cursor, not the old uint64 cursor. The server resolves one policy snapshot per page; an unchanged limit is not required on continuation. |
 | F33 SessionRecord and response | The entire response is RO. Each row exposes the full network key: actual semantic IPv4/IPv6 family, actual TCP/UDP protocol even in a mixed VS, client and VIP addresses, and both ports absent for Portless or both present for Specific, including 0. Mandatory page VS-incarnation context disambiguates logical scope; no per-row scope duplication is required. The separately stored real key and incarnation 1..256 are required, not reconstructed from current real lookup. Decode with record plus page, without GetService or current VS state. expires_at and page_now are uint64 milliseconds in the same identified dataplane clock domain, with no UTC claim; layer identity and front or back role are required; a zero numeric time is representable. Rows may be empty on an incomplete advancing page. | Complete if and only if the next cursor is empty; uint64 clocks and lossless typed identities; no public memory address. An unsafe read is `Unavailable`, an oversized record is `ResourceExhausted`, and a failure yields no usable partial page. |
@@ -2014,9 +2004,19 @@ qualification.
 | F41 Service and filtered membership | Service uses F01 name and F28 incarnation/token. O05 filter is OPT; if present, both F40 identity fields R. O05 rows include VS name/incarnation, not mutable config. O23 observations RO under the existing F37 identity/enum/provenance domains. | Purpose/kind/parent/member-revision-bound bounded pages. Service export excludes membership. Exact schema and status cursor codec remain preimplementation work. |
 | F37 GetModuleConfigStatus | RO accepted incarnation/token, target publication, authoritative worker cohort and typed adoption state under section 6. | No input default/setter, no exclusion of idle workers; codecs/layout remain downstream. |
 | F38 Counter observations | RO semantic identity, accumulation identity, values and provenance in O16 VS/full-key-and-incarnation real groups and O17 module totals/reasons/Echo groups, typed available/unavailable/not-applicable. Full section 6 catalogue includes unimplemented paths; external counters stay external. | Current binding only, shared cells once; no fabricated zero or unknown child attribution, historical aggregation or continuity promise; codecs, layout and implementation of section 6 accumulation-period rollover are technical work under #3121. |
-| F39 VS, real and ModuleConfig metadata | D(empty) protobuf string; ProtoJSON/YAML string, 0..256 decoded UTF-8 bytes, valid UTF-8, no NUL. Missing, textual null and empty normalize to empty on create/full replacement. Reject numeric/bool/object/list coercion; YAML `"10"` is text, 10 rejects. Preserve whitespace, case and Unicode without trim/normalization; no interpretation, uniqueness or inheritance. | Check decoded UTF-8 byte length before C; owned length-delimited data, no truncation or selected physical layout. All strings enter normalized equality after survivor preservation; real strings use owning VS CAS, ModuleConfig its own CAS. Coherent accepted readback, normal admission/publication and existing budgets apply. Partial/runtime/resize/recovery preserve strings; recreation uses newly supplied/default strings. Final wire names/tags/ABI remain downstream. |
+| F39 VS, real and ModuleConfig metadata | D(empty) FlatBuffers string, YAML string, 0..256 decoded UTF-8 bytes, valid UTF-8, no NUL. Missing, textual null and empty normalize to empty on create/full replacement. Reject numeric/bool/object/list coercion; YAML `"10"` is text, 10 rejects. Preserve whitespace, case and Unicode without trim/normalization; no interpretation, uniqueness or inheritance. | Check decoded UTF-8 byte length before C; owned length-delimited data, no truncation or selected physical layout. All strings enter normalized equality after survivor preservation; real strings use owning VS CAS, ModuleConfig its own CAS. Coherent accepted readback, normal admission/publication and existing budgets apply. Partial/runtime/resize/recovery preserve strings; recreation uses newly supplied/default strings. Final wire names/tags/ABI remain downstream. |
 
 ### Byte-Page Framing, Cursor Errors And Read-Only Identities
+
+For encoding version 2, concatenate contiguous `SnapshotPage.chunk` byte
+vectors to obtain one `Snapshot` FlatBuffer. Verify it once after assembly.
+The requested object determines the required union arm. O11 requires
+`VsExport`, O13 requires `ModuleConfigExport` and O22 requires `ServiceExport`.
+Reject other versions, an unexpected union arm or a mismatched object name.
+Preserve the authored order of real servers and bindings. The independent
+`real_state` vector has a strict ascending order by address length and bytes,
+optional port (absent before zero), then incarnation length and bytes. Reject
+duplicate identities. An absent `admin_enabled` conveys an unknown observation.
 
 F28 mutation tokens retain the complete-value non-reuse rule in section 5.
 Response-only incarnation metadata is not an additional expected-incarnation
@@ -2063,14 +2063,10 @@ invent zero. The layer role is exactly front or back; an unknown or
 unspecified role is an invalid response. These are finite semantic types, not
 a shared-memory identity layout or new caller inputs. Opaque page cursors
 carry their required context; internal components need no new caller fields or
-registry. ProtoJSON output emits uint64 as decimal strings; YAML output emits
-lossless nonnegative decimal integer scalars, not quoted numeric strings or
-floating-point values, matching its integer input rules through `UINT64_MAX`.
-Both formats emit bytes as canonical padded base64; input accepts ProtoJSON
-base64 variants and normalizes them to
-decoded bytes. YAML tokens and cursors use the same base64
-convention. Host-address YAML uses unzoned bare IPv4 and IPv6 strings; wire
-host fields carry raw 4 or 16 bytes (ProtoJSON base64), not network messages.
+registry. CLI JSON and YAML emit uint64 as lossless decimal integer
+scalars. Opaque bytes use padded standard base64 on output. The CLI accepts
+standard and URL-safe base64 with or without padding. YAML host addresses
+use unzoned IPv4 and IPv6 strings. The wire format carries 4 or 16 raw bytes.
 Raw IPv6 templates preserve every bit and render without unmapping.
 
 ## 15. Counter Identity
@@ -2102,7 +2098,7 @@ counter tags, wire layouts or implementation-specific hash values.
 These vectors are **NOT RUN**; they supplement, not replace, the independent
 cases below and the packet companion's embedded cases.
 
-- F01 in binary protobuf,ProtoJSON and CLI YAML:1,79,80 and255 ASCII-byte names
+- F01 in FlatBuffers and CLI YAML:1,79,80 and255 ASCII-byte names
   round-trip without truncation; empty and256-byte names reject. Include long
   FQDN spelling and exact references. `svc.example`,`SVC.example` and
   `svc.example.` remain distinct without DNS resolution or normalization at any
@@ -2137,7 +2133,7 @@ cases below and the packet companion's embedded cases.
   uncertain settlement (Unavailable), and delete/recreate Service transfer; no
   destructive retry, obsolete-validator acceptance or identity alias. Full vectors
   and exact provenance are in the observation companion; all remain NOT RUN.
-- F09 through binary protobuf, ProtoJSON and CLI YAML: absent/0 stores requested
+- F09 through FlatBuffers and CLI YAML: absent/0 stores requested
   0 with effective 10; 1 and 100 store and use their supplied value. Requested
   10 and requested 0 remain different accepted values in equality/readback.
   101, 1000 and UINT32_MAX each return `InvalidArgument` without accepted-state,
@@ -2213,7 +2209,7 @@ cases below and the packet companion's embedded cases.
   token and publication; one or several changed members advance once. Resource
   framing must be bounded downstream, not implemented as an invented target cap.
 - F39 boundaries in all three scopes (VS, each real, ModuleConfig), on O02/O03/O06/O07
-  as applicable, in binary protobuf, ProtoJSON and YAML: omission, textual null and
+  as applicable, in FlatBuffers and CLI YAML: omission, textual null and
   empty normalize to empty; binary has no null. Decoded UTF-8 lengths 0, 1, 255 and
   256 accept, 257 rejects with `InvalidArgument` before CAS even with a stale token,
   under the recovery gate. Test ASCII, 128 copies of `é` (256 bytes), 64 copies of
@@ -2222,7 +2218,7 @@ cases below and the packet companion's embedded cases.
   same decoded-byte checks. Reject invalid UTF-8, lone surrogates and embedded NUL,
   including escaped `"\u0000"`, before C; never truncate to fit.
 - F39 types and exact text: YAML `"10"` is text while 10, true, `{}` and `[]`
-  reject, as do numeric/bool/object/list ProtoJSON inputs; string `"null"` stays
+  reject, as do numeric/bool/object/list JSON inputs; string `"null"` stays
   text, not absence. Preserve spaces, tabs, newlines, case and Unicode; `" x "`
   differs from `"x"`, and composed `"é"` differs from decomposed `"e\u0301"`.
   Numeric-, epoch-, hash- and JSON-looking strings stay uninterpreted. Equal
@@ -2756,8 +2752,8 @@ and genuinely distinct values.
 Required discriminating vectors include:
 
 - Optional VS protocol (**NOT RUN**): independently combine absent/null, TCP
-  and UDP with port absent, 0, 443 and 65535 through binary presence, ProtoJSON
-  and YAML. Absence/null means TCP+UDP only; explicit unspecified, unknown, empty
+  and UDP with port absent, 0, 443 and 65535 through FlatBuffers and YAML.
+  Absence/null means TCP+UDP only; explicit unspecified, unknown, empty
   string and wrong types reject. At the same family/VIP, TCP:443 plus UDP:443
   accepts; mixed :443 plus either rejects the whole candidate. Mixed portless
   conflicts with every TCP/UDP port selector; TCP portless plus UDP:443 accepts.
@@ -3054,7 +3050,7 @@ All obligations above are specification obligations, **NOT RUN**.
 - [#2719](https://github.com/yanet-platform/yanet2/issues/2719) owns final
   public naming; [#2904](https://github.com/yanet-platform/yanet2/issues/2904)
   owns the deferred standalone CHASH decision.
-- The exact protobuf package, tags, generated types, C widths, layout
+- The exact C widths, layout
   and attach migration, and the client inventory and migration remain open
   downstream work. Health transport and freshness ownership and scale
   qualification keep their own scopes. Performance work must establish its

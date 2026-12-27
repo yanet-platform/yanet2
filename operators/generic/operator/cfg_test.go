@@ -43,7 +43,7 @@ func Test_Config_PollInterval(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := operator.DefaultConfig()
-			err := xcfg.Decode([]byte(tc.setting+weightInstance("unused.yaml")), cfg, xcfg.WithKnownFields())
+			err := xcfg.Decode([]byte(tc.setting+dscpInstance("unused.yaml")), cfg, xcfg.WithKnownFields())
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return

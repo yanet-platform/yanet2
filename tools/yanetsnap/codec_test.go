@@ -11,33 +11,34 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/sourcecontextpb"
+	"google.golang.org/protobuf/types/known/typepb"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
-// statusPage includes both declared and unknown enum numbers.
-func statusPage() *l3bpb.VsStatusPage {
-	return &l3bpb.VsStatusPage{Reals: []*l3bpb.RealRuntime{
-		{Health: l3bpb.Availability_AVAILABILITY_AVAILABLE, ConfiguredWeight: 6},
-		{Health: l3bpb.Availability(99)},
+// typeDocument includes both declared and unknown enum numbers.
+func typeDocument() *typepb.Type {
+	return &typepb.Type{Fields: []*typepb.Field{
+		{Kind: typepb.Field_TYPE_DOUBLE, Number: 6},
+		{Kind: typepb.Field_Kind(99)},
 	}}
 }
 
 // Test_Encode_DocumentForm verifies that known enums use their name and
 // unknown ones keep their number, with one member per line.
 func Test_Encode_DocumentForm(t *testing.T) {
-	document, err := yanetsnap.Encode(statusPage())
+	document, err := yanetsnap.Encode(typeDocument())
 	require.NoError(t, err)
 
 	for _, fragment := range []string{
-		"{\n  \"reals\": [",
-		"\"health\": \"AVAILABILITY_AVAILABLE\"",
-		"\"health\": 99",
-		"\"configured_weight\": 6",
+		"{\n  \"fields\": [",
+		"\"kind\": \"TYPE_DOUBLE\"",
+		"\"kind\": 99",
+		"\"number\": 6",
 	} {
 		require.Contains(t, string(document), fragment)
 	}
@@ -46,13 +47,13 @@ func Test_Encode_DocumentForm(t *testing.T) {
 // Test_EncodeCompact_SingleLine verifies that the compact form holds the
 // same members on one line.
 func Test_EncodeCompact_SingleLine(t *testing.T) {
-	document, err := yanetsnap.EncodeCompact(statusPage())
+	document, err := yanetsnap.EncodeCompact(typeDocument())
 	require.NoError(t, err)
 
 	lines := strings.Split(strings.TrimSpace(string(document)), "\n")
 	require.Len(t, lines, 1)
-	require.Contains(t, lines[0], `"health":"AVAILABILITY_AVAILABLE"`)
-	require.Contains(t, lines[0], `"configured_weight":6`)
+	require.Contains(t, lines[0], `"kind":"TYPE_DOUBLE"`)
+	require.Contains(t, lines[0], `"number":6`)
 }
 
 // Test_RoundTrip_Message verifies that a document reads back as the
@@ -64,7 +65,7 @@ func Test_RoundTrip_Message(t *testing.T) {
 	document, err := yanetsnap.EncodeCompact(prefix)
 	require.NoError(t, err)
 	require.Equal(t, `"10.1.2.0/24"`, string(document))
-	messages := []proto.Message{statusPage(), prefix}
+	messages := []proto.Message{typeDocument(), prefix}
 	for _, message := range messages {
 		for _, encode := range []func(proto.Message) ([]byte, error){yanetsnap.Encode, yanetsnap.EncodeCompact} {
 			document, err := encode(message)
@@ -97,40 +98,40 @@ func Test_Decode_Enum(t *testing.T) {
 	cases := []struct {
 		name      string
 		document  string
-		want      l3bpb.Availability
+		want      typepb.Field_Kind
 		wantError string
 	}{
 		{
 			name:     "declared name",
-			document: `{"health": "AVAILABILITY_AVAILABLE"}`,
-			want:     l3bpb.Availability_AVAILABILITY_AVAILABLE,
+			document: `{"kind": "TYPE_DOUBLE"}`,
+			want:     typepb.Field_TYPE_DOUBLE,
 		},
 		{
 			name:     "number",
-			document: `{"health": 1}`,
-			want:     l3bpb.Availability_AVAILABILITY_AVAILABLE,
+			document: `{"kind": 1}`,
+			want:     typepb.Field_TYPE_DOUBLE,
 		},
 		{
 			name:     "number no build declares",
-			document: `{"health": 77}`,
-			want:     l3bpb.Availability(77),
+			document: `{"kind": 77}`,
+			want:     typepb.Field_Kind(77),
 		},
 		{
 			name:      "misspelled name",
-			document:  `{"health": "NOPE"}`,
+			document:  `{"kind": "NOPE"}`,
 			wantError: `"NOPE" is not a value of`,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			target := &l3bpb.RealRuntime{}
+			target := &typepb.Field{}
 			err := yanetsnap.Decode([]byte(tc.document), target)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, target.GetHealth())
+			require.Equal(t, tc.want, target.GetKind())
 		})
 	}
 }
@@ -138,8 +139,8 @@ func Test_Decode_Enum(t *testing.T) {
 // Test_Decode_UnknownMember verifies that a member the type does not
 // declare fails the read and names its place in the document.
 func Test_Decode_UnknownMember(t *testing.T) {
-	err := yanetsnap.Decode([]byte(`{"reals": [{"nmae": "server"}]}`), &l3bpb.VsStatusPage{})
-	require.ErrorContains(t, err, `unknown object member name "nmae" within "/reals/0"`)
+	err := yanetsnap.Decode([]byte(`{"fields": [{"nmae": "server"}]}`), &typepb.Type{})
+	require.ErrorContains(t, err, `unknown object member name "nmae" within "/fields/0"`)
 }
 
 // Test_Writer_Capture_StoresNormalizedNetwork verifies that a network the
@@ -187,17 +188,17 @@ func Test_Writer_Capture_RefusesWhatDoesNotEncode(t *testing.T) {
 }
 
 // Test_Encode_KeepsASetEmptyMessage verifies that an explicitly present
-// empty real server reference survives JSON encoding and decoding.
+// empty source context survives JSON encoding and decoding.
 func Test_Encode_KeepsASetEmptyMessage(t *testing.T) {
-	message := &l3bpb.RealRuntime{Real: &l3bpb.RealRef{}}
+	message := &typepb.Type{SourceContext: &sourcecontextpb.SourceContext{}}
 
 	document, err := yanetsnap.Encode(message)
 	require.NoError(t, err)
-	require.Equal(t, "{\n  \"real\": {}\n}", string(document))
+	require.Equal(t, "{\n  \"source_context\": {}\n}", string(document))
 
-	fresh := &l3bpb.RealRuntime{}
+	fresh := &typepb.Type{}
 	require.NoError(t, yanetsnap.Decode(document, fresh))
-	require.NotNil(t, fresh.GetReal())
+	require.NotNil(t, fresh.GetSourceContext())
 	require.True(t, proto.Equal(message, fresh))
 }
 
@@ -227,7 +228,7 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 		{
 			name: "at the top",
 			message: func(t *testing.T) proto.Message {
-				response := &l3bpb.VsStatusPage{}
+				response := &typepb.Type{}
 				withUnknownField(t, response)
 				return response
 			},
@@ -235,9 +236,9 @@ func Test_Writer_Capture_RefusesAFieldThisBuildDoesNotKnow(t *testing.T) {
 		{
 			name: "inside a list",
 			message: func(t *testing.T) proto.Message {
-				rule := &l3bpb.RealRuntime{}
+				rule := &typepb.Field{}
 				withUnknownField(t, rule)
-				return &l3bpb.VsStatusPage{Reals: []*l3bpb.RealRuntime{rule}}
+				return &typepb.Type{Fields: []*typepb.Field{rule}}
 			},
 		},
 		{

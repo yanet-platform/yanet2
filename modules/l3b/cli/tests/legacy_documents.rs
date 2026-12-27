@@ -22,7 +22,7 @@ use tonic::{
 };
 // Production dependencies are exercised through the public executable.
 use {
-    base64 as _, clap as _, flatbuffers as _, http_body as _, log as _, netip as _, prost as _, rules as _, serde as _,
+    base64 as _, clap as _, flatbuffers as _, http_body as _, log as _, netip as _, rules as _, serde as _,
     serde_ignored as _, serde_yaml as _, tabled as _, unsafe_libyaml as _, ync as _,
 };
 

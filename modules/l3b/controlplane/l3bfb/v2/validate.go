@@ -1,4 +1,4 @@
-package l3bpb
+package l3bfb
 
 import (
 	"bytes"
@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"math/bits"
 	"unicode/utf8"
-
-	"google.golang.org/protobuf/proto"
 )
 
 // maxNameLength bounds the public name in a v2 catalogue row.
@@ -29,21 +27,6 @@ const maxRealWeight = 16777215
 
 // maxCursorLength is the published cursor budget.
 const maxCursorLength = 1024
-
-// validateUnknown rejects a message that carries fields the reader does not
-// know.
-//
-// A v2 input with an unknown field cannot be interpreted with the meaning its
-// sender intended, so the call fails instead of silently applying a subset.
-func validateUnknown(field string, message proto.Message) error {
-	if message == nil {
-		return nil
-	}
-	if len(message.ProtoReflect().GetUnknown()) > 0 {
-		return fmt.Errorf("%s carries unknown fields", field)
-	}
-	return nil
-}
 
 // ValidateObjectName checks a name before a direct call to the authority.
 func ValidateObjectName(name string) error {
@@ -257,10 +240,10 @@ func validateSessionCeiling(field string, slots uint32) error {
 
 // realKeyIdentity returns the normalized key used to detect duplicate targets.
 func realKeyIdentity(key *RealKey) string {
-	identity := string(key.GetDestinationAddress())
-	if key.Port != nil {
+	identity := string(key.DestinationAddressBytes())
+	if key.Port() != nil {
 		var encoded [4]byte
-		binary.BigEndian.PutUint32(encoded[:], key.GetPort())
+		binary.BigEndian.PutUint32(encoded[:], *key.Port())
 		return identity + "\x00" + string(encoded[:])
 	}
 	return identity + "\x00"
@@ -268,84 +251,66 @@ func realKeyIdentity(key *RealKey) string {
 
 // Validate checks the object reference fields.
 func (m *ObjectRef) Validate() error {
-	if err := validateUnknown("object_ref", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateIdentity("incarnation", m.GetIncarnation())
+	return validateIdentity("incarnation", m.IncarnationBytes())
 }
 
 // Validate checks the accepted version fields.
 func (m *AcceptedVersion) Validate() error {
-	if err := validateUnknown("accepted_version", m); err != nil {
+	if err := validateIdentity("incarnation", m.IncarnationBytes()); err != nil {
 		return err
 	}
-	if err := validateIdentity("incarnation", m.GetIncarnation()); err != nil {
-		return err
-	}
-	return validateIdentity("token", m.GetToken())
+	return validateIdentity("token", m.TokenBytes())
 }
 
 // Validate checks the virtual service key.
 func (m *VsKey) Validate() error {
-	if err := validateUnknown("key", m); err != nil {
+	if err := validateVipAddress("vip", m.VipBytes()); err != nil {
 		return err
 	}
-	if err := validateVipAddress("vip", m.GetVip()); err != nil {
-		return err
-	}
-	if m.Protocol != nil {
-		switch m.GetProtocol() {
-		case Transport_TRANSPORT_TCP, Transport_TRANSPORT_UDP:
+	if m.Protocol() != nil {
+		switch *m.Protocol() {
+		case TransportTcp, TransportUdp:
 		default:
 			return errors.New("protocol must be tcp or udp")
 		}
 	}
-	return validatePort("port", m.Port)
+	return validatePort("port", m.Port())
 }
 
 // Validate checks the real server key.
 func (m *RealKey) Validate() error {
-	if err := validateUnknown("key", m); err != nil {
-		return err
-	}
 	if err := validateRealDestination(
 		"destination_address",
-		m.GetDestinationAddress(),
+		m.DestinationAddressBytes(),
 	); err != nil {
 		return err
 	}
-	return validatePort("port", m.Port)
+	return validatePort("port", m.Port())
 }
 
 // Validate checks the real server reference.
 func (m *RealRef) Validate() error {
-	if err := validateUnknown("real", m); err != nil {
-		return err
-	}
-	if m.GetKey() == nil {
+	if m.Key(nil) == nil {
 		return errors.New("key is required")
 	}
-	if err := m.GetKey().Validate(); err != nil {
+	if err := m.Key(nil).Validate(); err != nil {
 		return fmt.Errorf("key: %w", err)
 	}
-	return validateIdentity("incarnation", m.GetIncarnation())
+	return validateIdentity("incarnation", m.IncarnationBytes())
 }
 
 // Validate checks the IPv6 source template.
 func (m *Ipv6SourceTemplate) Validate() error {
-	if err := validateUnknown("source_template_ipv6", m); err != nil {
+	if err := validateAddress("address", m.AddressBytes()); err != nil {
 		return err
 	}
-	if err := validateAddress("address", m.GetAddress()); err != nil {
-		return err
-	}
-	if len(m.GetAddress()) != 16 {
+	if len(m.AddressBytes()) != 16 {
 		return errors.New("address must be 16 bytes")
 	}
-	if m.PrefixLength != nil && m.GetPrefixLength() > 128 {
+	if m.PrefixLength() != nil && *m.PrefixLength() > 128 {
 		return fmt.Errorf("prefix_length must be at most %d", 128)
 	}
 	return nil
@@ -361,14 +326,14 @@ func IPv6Source(base []byte, template *Ipv6SourceTemplate) ([16]byte, int) {
 	start := 8
 	if template != nil {
 		prefix := uint32(128)
-		if template.PrefixLength != nil {
-			prefix = template.GetPrefixLength()
+		if template.PrefixLength() != nil {
+			prefix = *template.PrefixLength()
 		}
 		start = int((prefix + 7) / 8)
 		if prefix <= 80 {
-			copy(address[:14], template.GetAddress())
+			copy(address[:14], template.AddressBytes())
 		} else {
-			copy(address[:], template.GetAddress())
+			copy(address[:], template.AddressBytes())
 		}
 	}
 	return address, start
@@ -400,19 +365,16 @@ func validateIPv6Source(base []byte, template *Ipv6SourceTemplate) error {
 
 // Validate checks the writable real server.
 func (m *Real) Validate() error {
-	if err := validateUnknown("real", m); err != nil {
-		return err
-	}
-	if m.GetKey() == nil {
+	if m.Key(nil) == nil {
 		return errors.New("key is required")
 	}
-	if err := m.GetKey().Validate(); err != nil {
+	if err := m.Key(nil).Validate(); err != nil {
 		return fmt.Errorf("key: %w", err)
 	}
-	if err := validateWeight("initial_weight", m.InitialWeight); err != nil {
+	if err := validateWeight("initial_weight", m.InitialWeight()); err != nil {
 		return err
 	}
-	if err := validateMetadata("metadata", m.GetMetadata()); err != nil {
+	if err := validateMetadata("metadata", string(m.Metadata())); err != nil {
 		return err
 	}
 	return nil
@@ -420,18 +382,14 @@ func (m *Real) Validate() error {
 
 // Validate checks that the wrapper and each member are present and unique.
 func (m *RealList) Validate() error {
-	if err := validateUnknown("reals", m); err != nil {
-		return err
-	}
 	keys := map[string]bool{}
-	for idx, member := range m.GetMembers() {
-		if member == nil {
-			return fmt.Errorf("members[%d] is required", idx)
-		}
+	var member Real
+	for idx := range m.MembersLength() {
+		m.Members(&member, idx)
 		if err := member.Validate(); err != nil {
 			return fmt.Errorf("members[%d]: %w", idx, err)
 		}
-		identity := realKeyIdentity(member.GetKey())
+		identity := realKeyIdentity(member.Key(nil))
 		if keys[identity] {
 			return fmt.Errorf("members[%d] duplicates an earlier key", idx)
 		}
@@ -442,18 +400,14 @@ func (m *RealList) Validate() error {
 
 // Validate checks that each binding member is present and unique.
 func (m *BindingList) Validate() error {
-	if err := validateUnknown("bindings", m); err != nil {
-		return err
-	}
 	identities := map[string]bool{}
-	for idx, member := range m.GetMembers() {
-		if member == nil {
-			return fmt.Errorf("members[%d] is required", idx)
-		}
+	var member ObjectRef
+	for idx := range m.MembersLength() {
+		m.Members(&member, idx)
 		if err := member.Validate(); err != nil {
 			return fmt.Errorf("members[%d]: %w", idx, err)
 		}
-		identity := member.GetName() + "\x00" + string(member.GetIncarnation())
+		identity := string(member.Name()) + "\x00" + string(member.IncarnationBytes())
 		if identities[identity] {
 			return fmt.Errorf("members[%d] duplicates an earlier binding", idx)
 		}
@@ -462,93 +416,79 @@ func (m *BindingList) Validate() error {
 	return nil
 }
 
-// Validate checks the timeout container for unknown fields.
-//
-// Every child is optional: absence inherits and an explicit zero is retained,
-// so only a field this version does not know is rejected.
-func (m *SessionTimeouts) Validate() error {
-	return validateUnknown("session_timeouts", m)
-}
-
 // Validate checks the virtual service writable block.
 //
 // Dormant sources still require valid structure. With IPv6 members, every
 // possible client contribution must produce an admissible IPv6 source.
 func (m *VirtualService) Validate() error {
-	if err := validateUnknown("vs", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	if m.GetKey() == nil {
+	if m.Key(nil) == nil {
 		return errors.New("key is required")
 	}
-	if err := m.GetKey().Validate(); err != nil {
+	if err := m.Key(nil).Validate(); err != nil {
 		return fmt.Errorf("key: %w", err)
 	}
-	if m.GetParent() == nil {
+	if m.Parent(nil) == nil {
 		return errors.New("parent is required")
 	}
-	if err := m.GetParent().Validate(); err != nil {
+	if err := m.Parent(nil).Validate(); err != nil {
 		return fmt.Errorf("parent: %w", err)
 	}
-	if m.GetReals() == nil {
+	if m.Reals(nil) == nil {
 		return errors.New("reals is required")
 	}
-	if err := m.GetReals().Validate(); err != nil {
+	if err := m.Reals(nil).Validate(); err != nil {
 		return fmt.Errorf("reals: %w", err)
-	}
-	if timeouts := m.GetSessionTimeouts(); timeouts != nil {
-		if err := timeouts.Validate(); err != nil {
-			return fmt.Errorf("session_timeouts: %w", err)
-		}
 	}
 	// Create and full replacement select a scheduler explicitly; absence is
 	// not a request for a default.
-	if m.Scheduler == nil {
+	if m.Scheduler() == nil {
 		return errors.New("scheduler is required")
 	}
-	switch m.GetScheduler() {
-	case Scheduler_SCHEDULER_WRR,
-		Scheduler_SCHEDULER_HASH,
-		Scheduler_SCHEDULER_WLC:
+	switch *m.Scheduler() {
+	case SchedulerWrr,
+		SchedulerHash,
+		SchedulerWlc:
 	default:
 		return errors.New("scheduler must be wrr, hash or wlc")
 	}
-	if m.WlcPower != nil && m.GetWlcPower() > 100 {
+	if m.WlcPower() != nil && *m.WlcPower() > 100 {
 		return errors.New("wlc_power must be at most 100")
 	}
 	// OPS acts on actual UDP sessions only, so a TCP-only service cannot
 	// enable it.
-	if m.GetOps() && m.GetKey().Protocol != nil &&
-		m.GetKey().GetProtocol() == Transport_TRANSPORT_TCP {
+	if ops, protocol := m.Ops(), m.Key(nil).Protocol(); ops != nil && *ops && protocol != nil && *protocol == TransportTcp {
 		return errors.New("ops requires UDP traffic; a tcp-only service rejects it")
 	}
-	if m.Encapsulation != nil {
-		switch m.GetEncapsulation() {
-		case Encapsulation_ENCAPSULATION_IPIP,
-			Encapsulation_ENCAPSULATION_GRE:
+	if m.Encapsulation() != nil {
+		switch *m.Encapsulation() {
+		case EncapsulationIpip,
+			EncapsulationGre:
 		default:
 			return errors.New("encapsulation must be ipip or gre")
 		}
 	}
-	if m.SourceBaseIpv4 != nil && len(m.GetSourceBaseIpv4()) != 4 {
+	if m.SourceBaseIpv4Bytes() != nil && len(m.SourceBaseIpv4Bytes()) != 4 {
 		return errors.New("source_base_ipv4 must be 4 bytes")
 	}
-	if m.SourceBaseIpv6 != nil && len(m.GetSourceBaseIpv6()) != 16 {
+	if m.SourceBaseIpv6Bytes() != nil && len(m.SourceBaseIpv6Bytes()) != 16 {
 		return errors.New("source_base_ipv6 must be 16 bytes")
 	}
-	if m.SourceOverrideIpv4 != nil && len(m.GetSourceOverrideIpv4()) != 4 {
+	if m.SourceOverrideIpv4Bytes() != nil && len(m.SourceOverrideIpv4Bytes()) != 4 {
 		return errors.New("source_override_ipv4 must be 4 bytes")
 	}
-	for _, member := range m.GetReals().GetMembers() {
-		if len(member.GetKey().GetDestinationAddress()) != 4 {
+	reals := m.Reals(nil)
+	var member Real
+	for idx := range reals.MembersLength() {
+		reals.Members(&member, idx)
+		if len(member.Key(nil).DestinationAddressBytes()) != 4 {
 			continue
 		}
-		field, source := "source_base_ipv4", m.GetSourceBaseIpv4()
-		if m.SourceOverrideIpv4 != nil {
-			field, source = "source_override_ipv4", m.GetSourceOverrideIpv4()
+		field, source := "source_base_ipv4", m.SourceBaseIpv4Bytes()
+		if m.SourceOverrideIpv4Bytes() != nil {
+			field, source = "source_override_ipv4", m.SourceOverrideIpv4Bytes()
 		}
 		// An omitted base selects 0.0.0.0.
 		if source == nil || source[0] == 0 || (source[0] >= 224 && source[0] <= 239) ||
@@ -557,63 +497,58 @@ func (m *VirtualService) Validate() error {
 		}
 		break
 	}
-	if m.GetSourceTemplateIpv6() != nil {
-		if err := m.GetSourceTemplateIpv6().Validate(); err != nil {
+	if m.SourceTemplateIpv6(nil) != nil {
+		if err := m.SourceTemplateIpv6(nil).Validate(); err != nil {
 			return fmt.Errorf("source_template_ipv6: %w", err)
 		}
 	}
-	for _, member := range m.GetReals().GetMembers() {
-		if len(member.GetKey().GetDestinationAddress()) != 16 {
+	for idx := range reals.MembersLength() {
+		reals.Members(&member, idx)
+		if len(member.Key(nil).DestinationAddressBytes()) != 16 {
 			continue
 		}
-		if err := validateIPv6Source(m.GetSourceBaseIpv6(), m.GetSourceTemplateIpv6()); err != nil {
-			if m.GetSourceTemplateIpv6() != nil {
+		if err := validateIPv6Source(m.SourceBaseIpv6Bytes(), m.SourceTemplateIpv6(nil)); err != nil {
+			if m.SourceTemplateIpv6(nil) != nil {
 				return fmt.Errorf("source_template_ipv6: %w", err)
 			}
 			return fmt.Errorf("source_base_ipv6: %w", err)
 		}
 		break
 	}
-	if m.MaxSessionSlots != nil {
+	if m.MaxSessionSlots() != nil {
 		if err := validateSessionCeiling(
 			"max_session_slots",
-			m.GetMaxSessionSlots(),
+			*m.MaxSessionSlots(),
 		); err != nil {
 			return err
 		}
 	}
-	return validateMetadata("metadata", m.GetMetadata())
+	return validateMetadata("metadata", string(m.Metadata()))
 }
 
 // Validate checks the module configuration writable block.
 func (m *ModuleConfig) Validate() error {
-	if err := validateUnknown("config", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	if m.GetBindings() == nil {
+	if m.Bindings(nil) == nil {
 		return errors.New("bindings is required")
 	}
-	if err := m.GetBindings().Validate(); err != nil {
+	if err := m.Bindings(nil).Validate(); err != nil {
 		return err
 	}
-	return validateMetadata("metadata", m.GetMetadata())
+	return validateMetadata("metadata", string(m.Metadata()))
 }
 
 // Validate checks the real server state change and its operation value.
 func (m *SetState) Validate() error {
-	if err := validateUnknown("target", m); err != nil {
-		return err
-	}
-	if m.GetReal() == nil {
+	if m.Real(nil) == nil {
 		return errors.New("real is required")
 	}
-	if err := m.GetReal().Validate(); err != nil {
+	if err := m.Real(nil).Validate(); err != nil {
 		return fmt.Errorf("real: %w", err)
 	}
-	if m.Enabled == nil {
+	if m.Enabled() == nil {
 		return errors.New("enabled is required")
 	}
 	return nil
@@ -621,71 +556,62 @@ func (m *SetState) Validate() error {
 
 // Validate checks the real server weight change and its operation value.
 func (m *SetWeight) Validate() error {
-	if err := validateUnknown("target", m); err != nil {
-		return err
-	}
-	if m.GetReal() == nil {
+	if m.Real(nil) == nil {
 		return errors.New("real is required")
 	}
-	if err := m.GetReal().Validate(); err != nil {
+	if err := m.Real(nil).Validate(); err != nil {
 		return fmt.Errorf("real: %w", err)
 	}
-	if m.Weight == nil {
+	if m.Weight() == nil {
 		return errors.New("weight is required")
 	}
-	return validateWeight("weight", m.Weight)
+	return validateWeight("weight", m.Weight())
 }
 
 // Validate checks the session key family, transport and port pairing.
 func (m *SessionKey) Validate() error {
-	if err := validateUnknown("key", m); err != nil {
-		return err
-	}
-	switch m.GetProtocol() {
-	case Transport_TRANSPORT_TCP, Transport_TRANSPORT_UDP:
+	switch m.Protocol() {
+	case TransportTcp, TransportUdp:
 	default:
 		return errors.New("protocol must be TCP or UDP")
 	}
-	if err := validateAddress("client", m.GetClient()); err != nil {
+	if err := validateAddress("client", m.ClientBytes()); err != nil {
 		return err
 	}
-	if err := validateVipAddress("vip", m.GetVip()); err != nil {
+	if err := validateVipAddress("vip", m.VipBytes()); err != nil {
 		return err
 	}
-	if len(m.GetClient()) != len(m.GetVip()) {
+	if len(m.ClientBytes()) != len(m.VipBytes()) {
 		return errors.New("client and vip must share one address family")
 	}
-	if (m.ClientPort == nil) != (m.VipPort == nil) {
+	if (m.ClientPort() == nil) != (m.VipPort() == nil) {
 		return errors.New("client_port and vip_port are both present or both absent")
 	}
-	if err := validatePort("client_port", m.ClientPort); err != nil {
+	if err := validatePort("client_port", m.ClientPort()); err != nil {
 		return err
 	}
-	return validatePort("vip_port", m.VipPort)
+	return validatePort("vip_port", m.VipPort())
 }
 
 // Validate checks the session record identity and its real.
 func (m *SessionRecord) Validate() error {
-	if err := validateUnknown("records", m); err != nil {
-		return err
-	}
-	if m.GetKey() == nil {
+	if m.Key(nil) == nil {
 		return errors.New("key is required")
 	}
-	if err := m.GetKey().Validate(); err != nil {
+	if err := m.Key(nil).Validate(); err != nil {
 		return fmt.Errorf("key: %w", err)
 	}
-	if m.GetReal() == nil {
+	if m.Real(nil) == nil {
 		return errors.New("real is required")
 	}
-	if err := m.GetReal().Validate(); err != nil {
+	if err := m.Real(nil).Validate(); err != nil {
 		return fmt.Errorf("real: %w", err)
 	}
-	if err := validateIdentity("layer_id", m.GetLayerId()); err != nil {
+	if err := validateIdentity("layer_id", m.LayerIdBytes()); err != nil {
 		return err
 	}
-	switch m.GetLayerRole() {
-	case LayerRole_LAYER_ROLE_FRONT, LayerRole_LAYER_ROLE_BACK:
+	switch m.LayerRole() {
+	case LayerRoleFront, LayerRoleBack:
 		return nil
 	default:
 		return errors.New("layer_role must be front or back")
@@ -697,40 +623,42 @@ func (m *SessionPage) Validate() error {
 	if m == nil {
 		return errors.New("session page is required")
 	}
-	if err := validateUnknown("session_page", m); err != nil {
-		return err
+	if m.Vs(nil) == nil {
+		return errors.New("vs is required")
 	}
-	if err := m.GetVs().Validate(); err != nil {
+	if err := m.Vs(nil).Validate(); err != nil {
 		return fmt.Errorf("vs: %w", err)
 	}
-	if err := validateIdentity("chain_id", m.GetChainId()); err != nil {
+	if err := validateIdentity("chain_id", m.ChainIdBytes()); err != nil {
 		return err
 	}
-	if err := validateIdentity("clock_domain", m.GetClockDomain()); err != nil {
+	if err := validateIdentity("clock_domain", m.ClockDomainBytes()); err != nil {
 		return err
 	}
-	if m.GetComplete() != (len(m.GetNextCursor()) == 0) {
+	if m.Complete() != (len(m.NextCursorBytes()) == 0) {
 		return errors.New("complete must match absence of next_cursor")
 	}
-	if err := validateCursor(m.GetNextCursor()); err != nil {
+	if err := validateCursor(m.NextCursorBytes()); err != nil {
 		return err
 	}
 	var front, back []byte
-	for idx, record := range m.GetRecords() {
+	var record SessionRecord
+	for idx := range m.RecordsLength() {
+		m.Records(&record, idx)
 		if err := record.Validate(); err != nil {
 			return fmt.Errorf("records[%d]: %w", idx, err)
 		}
-		if record.GetExpiresAtMs() <= m.GetNowMs() {
+		if record.ExpiresAtMs() <= m.NowMs() {
 			return fmt.Errorf("records[%d]: session has expired at page time", idx)
 		}
 		layer := &front
-		if record.GetLayerRole() == LayerRole_LAYER_ROLE_BACK {
+		if record.LayerRole() == LayerRoleBack {
 			layer = &back
 		}
-		if *layer != nil && !bytes.Equal(*layer, record.GetLayerId()) {
+		if *layer != nil && !bytes.Equal(*layer, record.LayerIdBytes()) {
 			return fmt.Errorf("records[%d]: conflicting identity for the same layer role", idx)
 		}
-		*layer = record.GetLayerId()
+		*layer = record.LayerIdBytes()
 	}
 	if front != nil && bytes.Equal(front, back) {
 		return errors.New("front and back share one layer identity")
@@ -740,23 +668,20 @@ func (m *SessionPage) Validate() error {
 
 // Validate checks the create permit request.
 func (m *PrepareCreateRequest) Validate() error {
-	if err := validateUnknown("prepare_create", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	if m.Kind == nil {
+	if m.Kind() == nil {
 		return errors.New("kind is required")
 	}
-	switch m.GetKind() {
-	case Kind_KIND_SERVICE,
-		Kind_KIND_VIRTUAL_SERVICE,
-		Kind_KIND_MODULE_CONFIG:
+	switch *m.Kind() {
+	case KindService,
+		KindVirtualService,
+		KindModuleConfig:
 	default:
 		return errors.New("kind must name a creatable object class")
 	}
-	if m.ResolveIncarnation != nil && len(m.ResolveIncarnation) != 32 {
+	if m.ResolveIncarnationBytes() != nil && m.ResolveIncarnationLength() != 32 {
 		return errors.New("resolve_incarnation must contain a planned identity of 32 bytes")
 	}
 	return nil
@@ -764,20 +689,17 @@ func (m *PrepareCreateRequest) Validate() error {
 
 // Validate checks the create request and its permit.
 func (m *CreateVirtualServiceRequest) Validate() error {
-	if err := validateUnknown("create_virtual_service", m); err != nil {
-		return err
-	}
-	if m.GetVs() == nil {
+	if m.Vs(nil) == nil {
 		return errors.New("vs is required")
 	}
-	if err := m.GetVs().Validate(); err != nil {
+	if err := m.Vs(nil).Validate(); err != nil {
 		return fmt.Errorf("vs: %w", err)
 	}
-	if err := validateIdentity("permit", m.GetPermit()); err != nil {
+	if err := validateIdentity("permit", m.PermitBytes()); err != nil {
 		return err
 	}
-	if m.InitialSessionSlots != nil {
-		initial := m.GetInitialSessionSlots()
+	if m.InitialSessionSlots() != nil {
+		initial := *m.InitialSessionSlots()
 		if err := validateCreateSessionSlots(
 			"initial_session_slots",
 			initial,
@@ -785,9 +707,9 @@ func (m *CreateVirtualServiceRequest) Validate() error {
 			return err
 		}
 		// A zero initial size is resolved by the publisher using its profile.
-		if ceiling := m.GetVs().GetMaxSessionSlots(); initial != 0 && ceiling != 0 {
+		if ceiling := m.Vs(nil).MaxSessionSlots(); initial != 0 && ceiling != nil {
 			rounded := max(uint32(16), uint32(1)<<bits.Len32(initial-1))
-			if rounded > ceiling {
+			if rounded > *ceiling {
 				return errors.New("rounded initial_session_slots exceeds max_session_slots")
 			}
 		}
@@ -798,298 +720,233 @@ func (m *CreateVirtualServiceRequest) Validate() error {
 // Validate checks the update request, its expected token and the capacity
 // that every update has to restate.
 func (m *UpdateVirtualServiceRequest) Validate() error {
-	if err := validateUnknown("update_virtual_service", m); err != nil {
-		return err
-	}
-	if m.GetVs() == nil {
+	if m.Vs(nil) == nil {
 		return errors.New("vs is required")
 	}
-	if err := m.GetVs().Validate(); err != nil {
+	if err := m.Vs(nil).Validate(); err != nil {
 		return fmt.Errorf("vs: %w", err)
 	}
-	if m.GetVs().MaxSessionSlots == nil {
+	if m.Vs(nil).MaxSessionSlots() == nil {
 		return errors.New("vs: max_session_slots is required on update")
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateIdentity("expected_token", m.ExpectedTokenBytes())
 }
 
 // Validate checks the delete request and its expected token.
 func (m *DeleteVirtualServiceRequest) Validate() error {
-	if err := validateUnknown("delete_virtual_service", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateIdentity("expected_token", m.ExpectedTokenBytes())
 }
 
 // Validate checks the parent filter and paging bounds.
 func (m *ListVirtualServicesRequest) Validate() error {
-	if err := validateUnknown("list_virtual_services", m); err != nil {
-		return err
-	}
-	if parent := m.GetParent(); parent != nil {
+	if parent := m.Parent(nil); parent != nil {
 		if err := parent.Validate(); err != nil {
 			return fmt.Errorf("parent: %w", err)
 		}
 	}
-	return validateCursor(m.GetCursor())
+	return validateCursor(m.CursorBytes())
 }
 
 // Validate checks the create request and its permit.
 func (m *CreateModuleConfigRequest) Validate() error {
-	if err := validateUnknown("create_module_config", m); err != nil {
-		return err
-	}
-	if m.GetConfig() == nil {
+	if m.Config(nil) == nil {
 		return errors.New("config is required")
 	}
-	if err := m.GetConfig().Validate(); err != nil {
+	if err := m.Config(nil).Validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	return validateIdentity("permit", m.GetPermit())
+	return validateIdentity("permit", m.PermitBytes())
 }
 
 // Validate checks the update request and its expected token.
 func (m *UpdateModuleConfigRequest) Validate() error {
-	if err := validateUnknown("update_module_config", m); err != nil {
-		return err
-	}
-	if m.GetExpectedPublication() != nil || m.AdmitBeforeMs != nil {
-		if len(m.GetExpectedPublication()) != 32 || m.GetAdmitBeforeMs() == 0 {
+	if m.ExpectedPublicationBytes() != nil || m.AdmitBeforeMs() != nil {
+		if len(m.ExpectedPublicationBytes()) != 32 || m.AdmitBeforeMs() == nil || *m.AdmitBeforeMs() == 0 {
 			return errors.New("admission requires publication and deadline")
 		}
 	}
-	if m.GetConfig() == nil {
+	if m.Config(nil) == nil {
 		return errors.New("config is required")
 	}
-	if err := m.GetConfig().Validate(); err != nil {
+	if err := m.Config(nil).Validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateIdentity("expected_token", m.ExpectedTokenBytes())
 }
 
 // Validate checks the listing cursor and limit.
 func (m *ListModuleConfigsRequest) Validate() error {
-	if err := validateUnknown("list_module_configs", m); err != nil {
-		return err
-	}
-	return validateCursor(m.GetCursor())
+	return validateCursor(m.CursorBytes())
 }
 
 // Validate checks the state change request and its targets.
 func (m *UpdateRealServerStateRequest) Validate() error {
-	if err := validateUnknown("update_real_server_state", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	if len(m.GetTargets()) == 0 {
+	if m.TargetsLength() == 0 {
 		return errors.New("targets must not be empty")
 	}
 	keys := map[string]bool{}
-	for idx, target := range m.GetTargets() {
-		if target == nil {
-			return fmt.Errorf("targets[%d] is required", idx)
-		}
+	var target SetState
+	for idx := range m.TargetsLength() {
+		m.Targets(&target, idx)
 		if err := target.Validate(); err != nil {
 			return fmt.Errorf("targets[%d]: %w", idx, err)
 		}
-		identity := realKeyIdentity(target.GetReal().GetKey())
+		identity := realKeyIdentity(target.Real(nil).Key(nil))
 		if keys[identity] {
 			return fmt.Errorf("targets[%d] duplicates an earlier key", idx)
 		}
 		keys[identity] = true
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateIdentity("expected_token", m.ExpectedTokenBytes())
 }
 
 // Validate checks the weight change request and its targets.
 func (m *UpdateRealServerWeightRequest) Validate() error {
-	if err := validateUnknown("update_real_server_weight", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	if len(m.GetTargets()) == 0 {
+	if m.TargetsLength() == 0 {
 		return errors.New("targets must not be empty")
 	}
 	keys := map[string]bool{}
-	for idx, target := range m.GetTargets() {
-		if target == nil {
-			return fmt.Errorf("targets[%d] is required", idx)
-		}
+	var target SetWeight
+	for idx := range m.TargetsLength() {
+		m.Targets(&target, idx)
 		if err := target.Validate(); err != nil {
 			return fmt.Errorf("targets[%d]: %w", idx, err)
 		}
-		identity := realKeyIdentity(target.GetReal().GetKey())
+		identity := realKeyIdentity(target.Real(nil).Key(nil))
 		if keys[identity] {
 			return fmt.Errorf("targets[%d] duplicates an earlier key", idx)
 		}
 		keys[identity] = true
 	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateIdentity("expected_token", m.ExpectedTokenBytes())
 }
 
 // Validate checks the object name and the page cursor.
 func (m *GetVirtualServiceRequest) Validate() error {
-	if err := validateUnknown("get_virtual_service", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateCursor(m.GetCursor())
+	return validateCursor(m.CursorBytes())
 }
 
 // Validate checks the object name, cursor and record limit.
 func (m *ListSessionsRequest) Validate() error {
-	if err := validateUnknown("list_sessions", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateCursor(m.GetCursor())
+	return validateCursor(m.CursorBytes())
 }
 
 // Validate checks the object name and the page cursor.
 func (m *GetModuleConfigRequest) Validate() error {
-	if err := validateUnknown("get_module_config", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateCursor(m.GetCursor())
+	return validateCursor(m.CursorBytes())
 }
 
 // Validate checks the resize request and its requested capacity.
 func (m *ResizeVirtualServiceSessionsRequest) Validate() error {
-	if err := validateUnknown("resize_virtual_service_sessions", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
+	if err := validateIdentity("expected_token", m.ExpectedTokenBytes()); err != nil {
 		return err
 	}
-	if err := validateIdentity("expected_token", m.GetExpectedToken()); err != nil {
-		return err
-	}
-	if m.NewSlots == nil {
+	if m.NewSlots() == nil {
 		return errors.New("new_slots is required")
 	}
-	return validateResizeSessionSlots("new_slots", m.GetNewSlots())
+	return validateResizeSessionSlots("new_slots", *m.NewSlots())
 }
 
 // Validate checks the delete request and its expected token.
 func (m *DeleteModuleConfigRequest) Validate() error {
-	if err := validateUnknown("delete_module_config", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateIdentity("expected_token", m.ExpectedTokenBytes())
 }
 
 // Validate checks the status query and its cursor.
 func (m *GetVirtualServiceStatusRequest) Validate() error {
-	if err := validateUnknown("get_virtual_service_status", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
+	if err := validateCursor(m.CursorBytes()); err != nil {
 		return err
 	}
-	if err := validateCursor(m.GetCursor()); err != nil {
-		return err
-	}
-	return validateOptionalIdentity("incarnation", m.Incarnation)
+	return validateOptionalIdentity("incarnation", m.IncarnationBytes())
 }
 
 // Validate checks the status query and its cursor.
 func (m *GetModuleConfigStatusRequest) Validate() error {
-	if err := validateUnknown("get_module_config_status", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateCursor(m.GetCursor())
+	return validateCursor(m.CursorBytes())
 }
 
 // Validate checks the create request and its permit.
 func (m *CreateServiceRequest) Validate() error {
-	if err := validateUnknown("create_service", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateIdentity("permit", m.GetPermit())
+	return validateIdentity("permit", m.PermitBytes())
 }
 
 // Validate checks the delete request and its expected token.
 func (m *DeleteServiceRequest) Validate() error {
-	if err := validateUnknown("delete_service", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateIdentity("expected_token", m.GetExpectedToken())
+	return validateIdentity("expected_token", m.ExpectedTokenBytes())
 }
 
 // Validate checks the listing cursor and limit.
 func (m *ListServicesRequest) Validate() error {
-	if err := validateUnknown("list_services", m); err != nil {
-		return err
-	}
-	return validateCursor(m.GetCursor())
+	return validateCursor(m.CursorBytes())
 }
 
 // Validate checks the object name and the page cursor.
 func (m *GetServiceRequest) Validate() error {
-	if err := validateUnknown("get_service", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateCursor(m.GetCursor())
+	return validateCursor(m.CursorBytes())
 }
 
 // Validate checks the status query and its cursor.
 func (m *GetServiceStatusRequest) Validate() error {
-	if err := validateUnknown("get_service_status", m); err != nil {
+	if err := validateName("name", string(m.Name())); err != nil {
 		return err
 	}
-	if err := validateName("name", m.GetName()); err != nil {
-		return err
-	}
-	return validateCursor(m.GetCursor())
+	return validateCursor(m.CursorBytes())
 }
 
 // Validate checks the health context identity and its sequence.
 func (m *HealthContext) Validate() error {
-	if err := validateUnknown("context", m); err != nil {
+	if err := validateIdentity("assignment_id", m.AssignmentIdBytes()); err != nil {
 		return err
 	}
-	if err := validateIdentity("assignment_id", m.GetAssignmentId()); err != nil {
+	if err := validateIdentity("activation_id", m.ActivationIdBytes()); err != nil {
 		return err
 	}
-	if err := validateIdentity("activation_id", m.GetActivationId()); err != nil {
+	if err := validateIdentity("stream_id", m.StreamIdBytes()); err != nil {
 		return err
 	}
-	if err := validateIdentity("stream_id", m.GetStreamId()); err != nil {
+	if err := validateIdentity("config_revision", m.ConfigRevisionBytes()); err != nil {
 		return err
 	}
-	if err := validateIdentity("config_revision", m.GetConfigRevision()); err != nil {
-		return err
-	}
-	if m.GetSeq() == 0 {
+	if m.Seq() == 0 {
 		return errors.New("seq starts at 1")
 	}
 	return nil
@@ -1097,28 +954,25 @@ func (m *HealthContext) Validate() error {
 
 // Validate checks the checker evidence identities and its time window.
 func (m *CheckerEvidence) Validate() error {
-	if err := validateUnknown("checks", m); err != nil {
-		return err
-	}
-	if m.GetVs() == nil {
+	if m.Vs(nil) == nil {
 		return errors.New("vs is required")
 	}
-	if err := m.GetVs().Validate(); err != nil {
+	if err := m.Vs(nil).Validate(); err != nil {
 		return fmt.Errorf("vs: %w", err)
 	}
-	if m.GetReal() == nil {
+	if m.Real(nil) == nil {
 		return errors.New("real is required")
 	}
-	if err := m.GetReal().Validate(); err != nil {
+	if err := m.Real(nil).Validate(); err != nil {
 		return fmt.Errorf("real: %w", err)
 	}
-	if err := validateIdentity("checker_id", m.GetCheckerId()); err != nil {
+	if err := validateIdentity("checker_id", m.CheckerIdBytes()); err != nil {
 		return err
 	}
-	if err := validateIdentity("probe_id", m.GetProbeId()); err != nil {
+	if err := validateIdentity("probe_id", m.ProbeIdBytes()); err != nil {
 		return err
 	}
-	if m.GetProbeCompletedMs() < m.GetProbeStartedMs() {
+	if m.ProbeCompletedMs() < m.ProbeStartedMs() {
 		return errors.New("probe_completed_ms precedes probe_started_ms")
 	}
 	return nil
@@ -1126,30 +980,23 @@ func (m *CheckerEvidence) Validate() error {
 
 // Validate checks the stream open request identities.
 func (m *OpenHealthStreamRequest) Validate() error {
-	if err := validateUnknown("open_health_stream", m); err != nil {
+	if err := validateIdentity("assignment_id", m.AssignmentIdBytes()); err != nil {
 		return err
 	}
-	if err := validateIdentity("assignment_id", m.GetAssignmentId()); err != nil {
-		return err
-	}
-	return validateIdentity("activation_id", m.GetActivationId())
+	return validateIdentity("activation_id", m.ActivationIdBytes())
 }
 
 // Validate checks the complete view submission.
 func (m *SubmitHealthViewRequest) Validate() error {
-	if err := validateUnknown("submit_health_view", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
+	if m.Context(nil) == nil {
 		return errors.New("context is required")
 	}
-	if err := m.GetContext().Validate(); err != nil {
+	if err := m.Context(nil).Validate(); err != nil {
 		return fmt.Errorf("context: %w", err)
 	}
-	for idx, check := range m.GetChecks() {
-		if check == nil {
-			return fmt.Errorf("checks[%d] is required", idx)
-		}
+	var check CheckerEvidence
+	for idx := range m.ChecksLength() {
+		m.Checks(&check, idx)
 		if err := check.Validate(); err != nil {
 			return fmt.Errorf("checks[%d]: %w", idx, err)
 		}
@@ -1159,19 +1006,15 @@ func (m *SubmitHealthViewRequest) Validate() error {
 
 // Validate checks the delta submission.
 func (m *SubmitHealthDeltaRequest) Validate() error {
-	if err := validateUnknown("submit_health_delta", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
+	if m.Context(nil) == nil {
 		return errors.New("context is required")
 	}
-	if err := m.GetContext().Validate(); err != nil {
+	if err := m.Context(nil).Validate(); err != nil {
 		return fmt.Errorf("context: %w", err)
 	}
-	for idx, check := range m.GetChecks() {
-		if check == nil {
-			return fmt.Errorf("checks[%d] is required", idx)
-		}
+	var check CheckerEvidence
+	for idx := range m.ChecksLength() {
+		m.Checks(&check, idx)
 		if err := check.Validate(); err != nil {
 			return fmt.Errorf("checks[%d]: %w", idx, err)
 		}
@@ -1181,22 +1024,42 @@ func (m *SubmitHealthDeltaRequest) Validate() error {
 
 // Validate checks the heartbeat context.
 func (m *HeartbeatHealthRequest) Validate() error {
-	if err := validateUnknown("heartbeat_health", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
+	if m.Context(nil) == nil {
 		return errors.New("context is required")
 	}
-	return m.GetContext().Validate()
+	return m.Context(nil).Validate()
 }
 
 // Validate checks the outcome query context.
 func (m *GetHealthOutcomeRequest) Validate() error {
-	if err := validateUnknown("get_health_outcome", m); err != nil {
-		return err
-	}
-	if m.GetContext() == nil {
+	if m.Context(nil) == nil {
 		return errors.New("context is required")
 	}
-	return m.GetContext().Validate()
+	return m.Context(nil).Validate()
+}
+
+// Validate checks one chunk before assembly. Continuity and identity
+// across chunks belong to the reader of a particular export.
+func (m *SnapshotPage) Validate() error {
+	accepted := m.Accepted(nil)
+	if accepted == nil {
+		return errors.New("accepted is required")
+	}
+	if err := accepted.Validate(); err != nil {
+		return fmt.Errorf("accepted: %w", err)
+	}
+	if m.EncodingVersion() != SnapshotEncodingVersion {
+		return fmt.Errorf("unsupported snapshot encoding version %d", m.EncodingVersion())
+	}
+	if m.Offset() > m.TotalBytes() || uint64(m.ChunkLength()) > m.TotalBytes()-m.Offset() {
+		return errors.New("snapshot page exceeds declared size")
+	}
+	if m.Complete() != (uint64(m.ChunkLength()) == m.TotalBytes()-m.Offset()) ||
+		m.Complete() != (m.NextCursorLength() == 0) {
+		return errors.New("inconsistent snapshot completion")
+	}
+	if !m.Complete() && m.ChunkLength() == 0 {
+		return errors.New("incomplete snapshot page makes no progress")
+	}
+	return validateCursor(m.NextCursorBytes())
 }

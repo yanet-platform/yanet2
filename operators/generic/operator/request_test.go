@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	grpctest "google.golang.org/grpc/interop/grpc_testing"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -15,12 +16,13 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	commonoperator "github.com/yanet-platform/yanet2/common/go/operator"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 )
 
 const (
-	weightMethod = l3bpb.L3BService_UpdateRealServerWeight_FullMethodName
+	// The gRPC test service has a linked request with repeated nested fields.
+	linkedUpdateMethod = grpctest.XdsUpdateClientConfigureService_Configure_FullMethodName
+
 	// unlinkedUpdateMethod is the method of a module that only its
 	// descriptor set describes.
 	unlinkedUpdateMethod = "operators.generic.operator.unlinkedpb.UnlinkedService/UpdateConfig"
@@ -123,14 +125,14 @@ func writeModuleConfig(t *testing.T, data string) string {
 // Test_LoadRequest_DecodesSpelledMethodRequest verifies that the file
 // decodes into the request type the spelled method takes.
 func Test_LoadRequest_DecodesSpelledMethodRequest(t *testing.T) {
-	path := writeModuleConfig(t, "name: frontend\ntargets: [{weight: 12}]\n")
-	request, err := operator.LoadRequest(weightMethod, path, nil)
+	path := writeModuleConfig(t, "timeout_sec: 12\nmetadata: [{key: name, value: frontend}]\n")
+	request, err := operator.LoadRequest(linkedUpdateMethod, path, nil)
 	require.NoError(t, err)
-	update, ok := request.(*l3bpb.UpdateRealServerWeightRequest)
+	update, ok := request.(*grpctest.ClientConfigureRequest)
 	require.True(t, ok)
-	require.Equal(t, "frontend", update.GetName())
-	require.Len(t, update.GetTargets(), 1)
-	require.Equal(t, uint32(12), update.GetTargets()[0].GetWeight())
+	require.Equal(t, int32(12), update.GetTimeoutSec())
+	require.Len(t, update.GetMetadata(), 1)
+	require.Equal(t, "frontend", update.GetMetadata()[0].GetValue())
 }
 
 // Test_LoadRequest_DescriptorSetMatchesLinkedTypes verifies that dynamic
@@ -160,20 +162,22 @@ nexthops: [192.0.2.1, "2001:db8::1"]
 // decoders ignore an unknown key without dropping its neighbouring fields.
 func Test_LoadRequest_NestedUnknownKeys(t *testing.T) {
 	path := writeModuleConfig(t, `
-name: frontend
-targets:
-  - weight: 12
+timeout_sec: 12
+metadata:
+  - key: name
+    value: frontend
     future: true
 `)
-	module := protodesc.ToFileDescriptorProto((&l3bpb.UpdateRealServerWeightRequest{}).ProtoReflect().Descriptor().ParentFile())
-	linked, err := operator.LoadRequest(weightMethod, path, nil)
+	module := protodesc.ToFileDescriptorProto(grpctest.File_grpc_testing_test_proto)
+	linked, err := operator.LoadRequest(linkedUpdateMethod, path, nil)
 	require.NoError(t, err)
-	described, err := operator.LoadRequest(weightMethod, path, loadDescriptorSet(t, module))
+	described, err := operator.LoadRequest(linkedUpdateMethod, path, loadDescriptorSet(t, module))
 	require.NoError(t, err)
 	require.IsType(t, &dynamicpb.Message{}, described)
-	targets := linked.(*l3bpb.UpdateRealServerWeightRequest).GetTargets()
-	require.Len(t, targets, 1)
-	require.Equal(t, uint32(12), targets[0].GetWeight())
+	metadata := linked.(*grpctest.ClientConfigureRequest).GetMetadata()
+	require.Len(t, metadata, 1)
+	require.Equal(t, "name", metadata[0].GetKey())
+	require.Equal(t, "frontend", metadata[0].GetValue())
 	require.Equal(t, deterministic(t, linked), deterministic(t, described))
 }
 

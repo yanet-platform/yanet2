@@ -32,7 +32,16 @@ func Verify(buffer []byte, root Table) bool {
 	return m.table(root, 0, 0)
 }
 
+// VerifyStrict rejects additional slots at every depth for contracts in
+// which applying a subset of a replacement would lose state. The schema
+// must describe every slot, including any reserved ones.
+func VerifyStrict(buffer []byte, root Table) bool {
+	m := verifier{buffer: buffer, remaining: uint64(len(buffer)), strict: true}
+	return m.table(root, 0, 0)
+}
+
 type verifier struct {
+	strict    bool
 	buffer    []byte
 	remaining uint64
 }
@@ -72,6 +81,9 @@ func (m *verifier) table(fields Table, position uint64, depth int) bool {
 	}
 	length := uint64(binary.LittleEndian.Uint16(m.buffer[start:]))
 	if length < 4 || length%2 != 0 || !m.contains(start, length) {
+		return false
+	}
+	if m.strict && length > uint64(4+2*len(fields)) {
 		return false
 	}
 	if start < base+4 && base < start+length {

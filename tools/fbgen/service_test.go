@@ -18,6 +18,10 @@ func Test_Generate_MultipleSchemas(t *testing.T) {
 	first, err := compileSchema(t, temporaryDirectory, "first", `
 namespace first.v1;
 
+attribute "reject_unknown_fields";
+table FirstSnapshot (reject_unknown_fields) { payload:FirstPayload; }
+root_type FirstSnapshot;
+
 table FirstRequest { next:FirstRequest; }
 table FirstPayload { value:uint; }
 union FirstResult { FirstPayload }
@@ -27,6 +31,8 @@ rpc_service Other { Lookup(FirstRequest):FirstResponse; }
 `)
 	require.NoError(t, err)
 	require.Contains(t, string(first), "const Other_BinarySchema = First_BinarySchema")
+	require.Contains(t, string(first), "func VerifyFirstSnapshot(buffer []byte) bool {\n\treturn xflatbuffers.VerifyStrict(")
+	require.Contains(t, string(first), "func VerifyFirstRequest(buffer []byte) bool {\n\treturn xflatbuffers.Verify(")
 	require.NoError(t, os.WriteFile(filepath.Join(temporaryDirectory, "first.verify.go"), first, 0o644))
 	second, err := compileSchema(t, temporaryDirectory, "second", `
 namespace second.v1;

@@ -1,210 +1,223 @@
-//! The F30 reference bodies, read by the real binary.
+//! The CLI reads the same fixed F30 snapshots checked by the Go exporter.
 //!
-//! Each body is the version 1 chunk payload of one accepted export, taken
-//! verbatim from `docs`-adjacent reference fixtures: an independent encoder
-//! produced these bytes, not this crate. The stand-in serves them inside a
-//! `SnapshotPage`, so the run covers the page frame, the chain checks, the
-//! export decode and the renderer.
-//!
-//! The bodies are hand-encoded here as well: this file builds the page frames
-//! from wire tags rather than from generated types, so nothing under test
-//! contributes to the bytes it is asked to read.
-//!
-//! Every fixture carries repeated elements that must survive in order.
+//! The stand-in wraps the original bytes in a single page. Only the cases
+//! that vary diagnostic identities build their own snapshots.
 
-use core::{
-    convert::Infallible,
-    future::{Ready, ready},
-    pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
-};
+mod support;
+
+use core::time::Duration;
 use std::{fs, sync::Arc};
 
-use flatbuffers as _;
+use flatbuffers::FlatBufferBuilder;
 use netip as _;
 use rules as _;
+use support::{Page, fb, finish, hex, object, real};
 use tabled as _;
 use tokio::{process::Command, time::timeout};
-use tonic::{
-    body::Body,
-    codegen::{
-        Bytes, Service,
-        http::{HeaderMap, Request, Response, header},
-    },
-    server::NamedService,
-    transport::{Server, server::TcpIncoming},
-};
+use tonic::transport::{Server, server::TcpIncoming};
 
-/// `VsExport`: two reals and two accepted real states.
-const VS_EXPORT: &str = "0a3f8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a170a100a090a04c633640710913f1203b1b2b310c8011800";
+/// Two reals with the second explicitly disabled.
+const VS_EXPORT: &str = "\
+0c 00 00 00 08 00 0a 00 09 00 04 00 08 00 00 00
+10 00 00 00 00 01 0a 00 10 00 0c 00 08 00 04 00
+0a 00 00 00 0c 00 00 00 00 10 00 00 9c 00 00 00
+02 00 00 00 4c 00 00 00 04 00 00 00 c6 ff ff ff
+00 00 00 00 c8 00 00 00 04 00 00 00 14 ff ff ff
+08 00 00 00 0c 00 00 00 03 00 00 00 b1 b2 b3 00
+28 ff ff ff 91 1f 00 00 04 00 00 00 04 00 00 00
+c6 33 64 07 00 00 0a 00 10 00 0c 00 08 00 07 00
+0a 00 00 00 00 00 00 01 64 00 00 00 04 00 00 00
+58 ff ff ff 08 00 00 00 0c 00 00 00 02 00 00 00
+a1 a2 00 00 6c ff ff ff 90 1f 00 00 04 00 00 00
+04 00 00 00 c0 00 02 14 00 00 00 00 0c 00 14 00
+10 00 0c 00 08 00 04 00 0c 00 00 00 10 00 00 00
+70 00 00 00 94 00 00 00 a4 00 00 00 7a ff ff ff
+04 00 00 00 02 00 00 00 2c 00 00 00 04 00 00 00
+b8 ff ff ff c8 00 00 00 04 00 00 00 c4 ff ff ff
+91 1f 00 00 04 00 00 00 04 00 00 00 c6 33 64 07
+00 00 00 00 dc ff ff ff 64 00 00 00 04 00 00 00
+e8 ff ff ff 90 1f 00 00 04 00 00 00 04 00 00 00
+c0 00 02 14 00 00 00 00 08 00 0c 00 08 00 04 00
+08 00 00 00 08 00 00 00 0c 00 00 00 01 00 00 00
+01 00 00 00 06 00 00 00 70 61 72 65 6e 74 00 00
+00 00 06 00 08 00 04 00 06 00 00 00 04 00 00 00
+04 00 00 00 c0 00 02 0a 00 00 00 00 03 00 00 00
+76 73 30 00
+";
 
-/// The same accepted state with one real's administrative state unknown: the
-/// field is absent, so the body is two bytes shorter than the disabled one.
-const VS_EXPORT_UNKNOWN_ADMIN: &str = "0a3f8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c8011080201a150a0f0a090a04c000021410903f1202a1a2106418011a150a100a090a04c633640710913f1203b1b2b310c801";
+/// The same service with no administrative decision for the second real.
+const VS_EXPORT_UNKNOWN_ADMIN: &str = "\
+0c 00 00 00 08 00 0a 00 09 00 04 00 08 00 00 00
+10 00 00 00 00 01 0a 00 10 00 0c 00 08 00 04 00
+0a 00 00 00 0c 00 00 00 00 10 00 00 98 00 00 00
+02 00 00 00 48 00 00 00 04 00 00 00 08 ff ff ff
+c8 00 00 00 04 00 00 00 14 ff ff ff 08 00 00 00
+0c 00 00 00 03 00 00 00 b1 b2 b3 00 28 ff ff ff
+91 1f 00 00 04 00 00 00 04 00 00 00 c6 33 64 07
+00 00 0a 00 10 00 0c 00 08 00 07 00 0a 00 00 00
+00 00 00 01 64 00 00 00 04 00 00 00 58 ff ff ff
+08 00 00 00 0c 00 00 00 02 00 00 00 a1 a2 00 00
+6c ff ff ff 90 1f 00 00 04 00 00 00 04 00 00 00
+c0 00 02 14 00 00 00 00 0c 00 14 00 10 00 0c 00
+08 00 04 00 0c 00 00 00 10 00 00 00 70 00 00 00
+94 00 00 00 a4 00 00 00 7a ff ff ff 04 00 00 00
+02 00 00 00 2c 00 00 00 04 00 00 00 b8 ff ff ff
+c8 00 00 00 04 00 00 00 c4 ff ff ff 91 1f 00 00
+04 00 00 00 04 00 00 00 c6 33 64 07 00 00 00 00
+dc ff ff ff 64 00 00 00 04 00 00 00 e8 ff ff ff
+90 1f 00 00 04 00 00 00 04 00 00 00 c0 00 02 14
+00 00 00 00 08 00 0c 00 08 00 04 00 08 00 00 00
+08 00 00 00 0c 00 00 00 01 00 00 00 01 00 00 00
+06 00 00 00 70 61 72 65 6e 74 00 00 00 00 06 00
+08 00 04 00 06 00 00 00 04 00 00 00 04 00 00 00
+c0 00 02 0a 00 00 00 00 03 00 00 00 76 73 30 00
+";
 
-/// `ModuleConfigExport`: two bindings.
-const MODULE_CONFIG_EXPORT: &str = "0a1e8a01036d63309201150a080a037673301201010a090a0376733112020202";
+/// Bindings retain the order of the two virtual services.
+const MODULE_CONFIG_EXPORT: &str = "\
+0c 00 00 00 08 00 0c 00 0b 00 04 00 08 00 00 00
+08 00 00 00 00 00 00 02 ea ff ff ff 04 00 00 00
+bc ff ff ff 10 00 00 00 60 00 00 00 00 00 06 00
+08 00 04 00 06 00 00 00 04 00 00 00 02 00 00 00
+2c 00 00 00 04 00 00 00 e4 ff ff ff 08 00 00 00
+0c 00 00 00 02 00 00 00 02 02 00 00 03 00 00 00
+76 73 31 00 08 00 0c 00 08 00 04 00 08 00 00 00
+08 00 00 00 0c 00 00 00 01 00 00 00 01 00 00 00
+03 00 00 00 76 73 30 00 03 00 00 00 6d 63 30 00
+";
 
-/// `ServiceExport`: the name.
-const SERVICE_EXPORT: &str = "0a0473766330";
+/// A service snapshot carries only the name.
+const SERVICE_EXPORT: &str = "\
+0c 00 00 00 08 00 0a 00 09 00 04 00 08 00 00 00
+0c 00 00 00 00 03 06 00 08 00 04 00 06 00 00 00
+04 00 00 00 04 00 00 00 73 76 63 30 00 00 00 00
+";
 
-/// One response body: the framed message, then the status trailers.
-struct GrpcBody {
-    data: Option<Bytes>,
-    trailers: Option<HeaderMap>,
-}
-
-impl http_body::Body for GrpcBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        let this = self.get_mut();
-        if let Some(data) = this.data.take() {
-            return Poll::Ready(Some(Ok(http_body::Frame::data(data))));
-        }
-        this.trailers
-            .take()
-            .map(|trailers| Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers)))))
-            .unwrap_or(Poll::Ready(None))
-    }
-}
-
-/// Serves one prepared message on every path of the stand-in service.
 #[derive(Clone)]
-struct Page(Arc<Vec<u8>>);
-
-impl NamedService for Page {
-    const NAME: &'static str = "modules.l3b.controlplane.l3bpb.v2.L3bService";
+struct Observation {
+    address: Vec<u8>,
+    port: Option<u32>,
+    incarnation: Vec<u8>,
+    weight: u32,
+    enabled: Option<bool>,
 }
 
-impl Service<Request<Body>> for Page {
-    type Response = Response<GrpcBody>;
-    type Error = Infallible;
-    type Future = Ready<Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, _: Request<Body>) -> Self::Future {
-        let mut framed = Vec::with_capacity(self.0.len() + 5);
-        framed.push(0u8);
-        framed.extend_from_slice(&(self.0.len() as u32).to_be_bytes());
-        framed.extend_from_slice(&self.0);
-
-        let mut trailers = HeaderMap::new();
-        trailers.insert("grpc-status", "0".parse().expect("a status value"));
-
-        let mut response = Response::new(GrpcBody {
-            data: Some(Bytes::from(framed)),
-            trailers: Some(trailers),
-        });
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            "application/grpc".parse().expect("a content type"),
-        );
-        ready(Ok(response))
+fn real_state(
+    (address, port): (&[u8], Option<u32>),
+    incarnation: &[u8],
+    weight: u32,
+    enabled: Option<bool>,
+) -> Observation {
+    Observation {
+        address: address.to_vec(),
+        port,
+        incarnation: incarnation.to_vec(),
+        weight,
+        enabled,
     }
 }
 
-fn varint(mut value: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return out;
+fn observations() -> [Observation; 2] {
+    [
+        real_state((&[192, 0, 2, 20], Some(8080)), &[0xa1, 0xa2], 100, Some(true)),
+        real_state((&[198, 51, 100, 7], Some(8081)), &[0xb1, 0xb2, 0xb3], 200, Some(false)),
+    ]
+}
+
+fn vs_export(states: &[Observation]) -> Vec<u8> {
+    let mut b = FlatBufferBuilder::new();
+    let args = fb::VsKeyArgs {
+        vip: Some(b.create_vector(&[192u8, 0, 2, 10])),
+        ..Default::default()
+    };
+    let key = fb::VsKey::create(&mut b, &args);
+    let members = observations().map(|item| {
+        let args = fb::RealKeyArgs {
+            destination_address: Some(b.create_vector(&item.address)),
+            port: item.port,
+        };
+        let key = fb::RealKey::create(&mut b, &args);
+        fb::Real::create(
+            &mut b,
+            &fb::RealArgs {
+                key: Some(key),
+                initial_weight: Some(item.weight),
+                metadata: None,
+            },
+        )
+    });
+    let args = fb::RealListArgs {
+        members: Some(b.create_vector(&members)),
+    };
+    let reals = fb::RealList::create(&mut b, &args);
+    let args = fb::VirtualServiceArgs {
+        name: Some(b.create_string("vs0")),
+        key: Some(key),
+        parent: Some(object(&mut b, "parent", &[1])),
+        reals: Some(reals),
+        ..Default::default()
+    };
+    let vs = fb::VirtualService::create(&mut b, &args);
+    let states: Vec<_> = states
+        .iter()
+        .map(|state| {
+            let args = fb::AcceptedRealArgs {
+                real: Some(real(&mut b, &state.address, state.port, &state.incarnation)),
+                configured_weight: state.weight,
+                admin_enabled: state.enabled,
+            };
+            fb::AcceptedReal::create(&mut b, &args)
+        })
+        .collect();
+    let args = fb::VsExportArgs {
+        vs: Some(vs),
+        actual_slots: 4096,
+        real_state: Some(b.create_vector(&states)),
+    };
+    let export = fb::VsExport::create(&mut b, &args);
+    let args = fb::SnapshotArgs {
+        body_type: fb::Export::VsExport,
+        body: Some(export.as_union_value()),
+    };
+    let root = fb::Snapshot::create(&mut b, &args);
+    finish(b, root)
+}
+
+fn response(kind: fb::Export, body: &[u8], encoding_version: u32) -> Vec<u8> {
+    let mut b = FlatBufferBuilder::new();
+    let args = fb::AcceptedVersionArgs {
+        incarnation: Some(b.create_vector(&[1u8])),
+        token: Some(b.create_vector(&[2u8])),
+    };
+    let accepted = fb::AcceptedVersion::create(&mut b, &args);
+    let args = fb::SnapshotPageArgs {
+        accepted: Some(accepted),
+        encoding_version,
+        total_bytes: body.len() as u64,
+        chunk: Some(b.create_vector(body)),
+        complete: true,
+        ..Default::default()
+    };
+    let page = Some(fb::SnapshotPage::create(&mut b, &args));
+    match kind {
+        fb::Export::VsExport => {
+            let root = fb::GetVirtualServiceResponse::create(&mut b, &fb::GetVirtualServiceResponseArgs { page });
+            finish(b, root)
         }
-        out.push(byte | 0x80);
+        fb::Export::ModuleConfigExport => {
+            let root = fb::GetModuleConfigResponse::create(&mut b, &fb::GetModuleConfigResponseArgs { page });
+            finish(b, root)
+        }
+        fb::Export::ServiceExport => {
+            let root = fb::GetServiceResponse::create(&mut b, &fb::GetServiceResponseArgs { page });
+            finish(b, root)
+        }
+        _ => panic!("invalid fixture kind"),
     }
 }
 
-fn field(number: u32, wire: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = varint(u64::from((number << 3) | wire));
-    out.extend_from_slice(payload);
-    out
-}
-
-fn bytes_field(number: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = field(number, 2, &varint(payload.len() as u64));
-    out.extend_from_slice(payload);
-    out
-}
-
-fn varint_field(number: u32, value: u64) -> Vec<u8> {
-    field(number, 0, &varint(value))
-}
-
-/// One page carrying the whole body: one identity, one encoding version, one
-/// total, the body at offset zero and complete.
-fn page(chunk: &str, encoding_version: u64) -> Vec<u8> {
-    page_bytes(&hex(chunk), encoding_version)
-}
-
-fn page_bytes(body: &[u8], encoding_version: u64) -> Vec<u8> {
-    let mut accepted = bytes_field(1, &[0x01]);
-    accepted.extend(bytes_field(2, &[0x02]));
-
-    let mut page = bytes_field(1, &accepted);
-    page.extend(varint_field(2, encoding_version));
-    page.extend(varint_field(3, body.len() as u64));
-    page.extend(varint_field(4, 0));
-    page.extend(bytes_field(5, body));
-    page.extend(varint_field(6, 1));
-    page
-}
-
-/// One `AcceptedReal`, encoded by hand: a real reference, its weight and, when
-/// the state is known, the administrative flag.
-fn real_state(key: (&[u8], Option<u32>), incarnation: &[u8], weight: u32, enabled: Option<bool>) -> Vec<u8> {
-    let (address, port) = key;
-    let mut real_key = bytes_field(1, address);
-    if let Some(port) = port {
-        real_key.extend(varint_field(2, u64::from(port)));
-    }
-    let mut reference = bytes_field(1, &real_key);
-    reference.extend(bytes_field(2, incarnation));
-
-    let mut out = bytes_field(1, &reference);
-    out.extend(varint_field(2, u64::from(weight)));
-    if let Some(enabled) = enabled {
-        out.extend(varint_field(3, u64::from(enabled)));
-    }
-    out
-}
-
-/// The `VirtualService` of the reference export, reused verbatim: the order
-/// tests below vary only the diagnostics, so the descriptor stays the accepted
-/// one.
-const VS_DESCRIPTOR: &str = "8a01037673309201060a04c000020a9a010b0a06706172656e74120101a2011f0a0d0a090a04c000021410903f10640a0e0a090a04c633640710913f10c801";
-
-/// A `VsExport` carrying the reference descriptor and the given real states.
-fn vs_export(real_state: &[Vec<u8>]) -> Vec<u8> {
-    let mut export = bytes_field(1, &hex(VS_DESCRIPTOR));
-    export.extend(varint_field(2, 4096));
-    for state in real_state {
-        export.extend(bytes_field(3, state));
-    }
-    export
-}
-
-fn hex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).expect("a hex digit"))
-        .collect()
-}
-
-/// The response of one read: the page sits in field 1, except the service
-/// response, which reserves 1..16 and carries it in field 17.
-fn response(page_field: u32, page: &[u8]) -> Vec<u8> {
-    bytes_field(page_field, page)
+fn vs_response(body: &[u8]) -> Vec<u8> {
+    response(fb::Export::VsExport, body, 2)
 }
 
 fn binary() -> std::ffi::OsString {
@@ -257,7 +270,7 @@ async fn serve_and_run(message: Vec<u8>, args: &[&str]) -> std::process::Output 
 
 #[tokio::test]
 async fn test_large_response_reaches_the_local_export_limit() {
-    let message = response(1, &page_bytes(&vec![0; 5 << 20], 1));
+    let message = vs_response(&vec![0; 5 << 20]);
     let output = serve_and_run(message, &["vs", "get", "--name", "vs0"]).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
@@ -267,7 +280,7 @@ async fn test_large_response_reaches_the_local_export_limit() {
 #[tokio::test]
 async fn test_the_reference_vs_export_reads_back_through_the_binary() {
     announce_binary();
-    let output = serve_and_run(response(1, &page(VS_EXPORT, 1)), &["vs", "get", "--name", "vs0"]).await;
+    let output = serve_and_run(vs_response(&hex(VS_EXPORT)), &["vs", "get", "--name", "vs0"]).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(Some(0), output.status.code(), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -292,7 +305,7 @@ async fn test_the_reference_vs_export_reads_back_through_the_binary() {
 async fn test_the_reference_module_config_export_reads_back_through_the_binary() {
     announce_binary();
     let output = serve_and_run(
-        response(1, &page(MODULE_CONFIG_EXPORT, 1)),
+        response(fb::Export::ModuleConfigExport, &hex(MODULE_CONFIG_EXPORT), 2),
         &["module-config", "get", "--name", "mc0"],
     )
     .await;
@@ -312,7 +325,7 @@ async fn test_the_reference_module_config_export_reads_back_through_the_binary()
 async fn test_the_reference_service_export_reads_back_through_the_binary() {
     announce_binary();
     let output = serve_and_run(
-        response(17, &page(SERVICE_EXPORT, 1)),
+        response(fb::Export::ServiceExport, &hex(SERVICE_EXPORT), 2),
         &["service", "get", "--name", "svc0"],
     )
     .await;
@@ -327,9 +340,12 @@ async fn test_the_reference_service_export_reads_back_through_the_binary() {
 #[tokio::test]
 async fn test_an_unknown_chunk_version_is_refused_before_any_output() {
     announce_binary();
-    // The body is unchanged; only the version moves. The client must refuse it
-    // rather than decode the bytes under the rules of another version.
-    let output = serve_and_run(response(1, &page(VS_EXPORT, 2)), &["vs", "get", "--name", "vs0"]).await;
+    // A valid body under an unsupported version must fail before decoding.
+    let output = serve_and_run(
+        response(fb::Export::VsExport, &hex(VS_EXPORT), 1),
+        &["vs", "get", "--name", "vs0"],
+    )
+    .await;
     assert_ne!(Some(0), output.status.code(), "the page was accepted");
     assert!(
         output.stdout.is_empty(),
@@ -347,7 +363,7 @@ async fn test_an_unknown_chunk_version_is_refused_before_any_output() {
 async fn test_an_unknown_administrative_state_is_not_rendered_as_disabled() {
     announce_binary();
     let output = serve_and_run(
-        response(1, &page(VS_EXPORT_UNKNOWN_ADMIN, 1)),
+        vs_response(&hex(VS_EXPORT_UNKNOWN_ADMIN)),
         &["vs", "get", "--name", "vs0"],
     )
     .await;
@@ -360,24 +376,25 @@ async fn test_an_unknown_administrative_state_is_not_rendered_as_disabled() {
     );
 }
 
-/// different weights, and a client that picked one of them would report a
-/// snapshot the export does not describe. The refusal comes before any output.
+#[tokio::test]
+async fn test_the_wrong_snapshot_kind_is_refused_before_any_output() {
+    let output = serve_and_run(
+        response(fb::Export::ServiceExport, &hex(MODULE_CONFIG_EXPORT), 2),
+        &["service", "get", "--name", "svc0"],
+    )
+    .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
 #[tokio::test]
 async fn test_two_real_states_of_one_identity_are_refused() {
     announce_binary();
+    let [first, second] = observations();
+    let duplicate = Observation { weight: 300, ..second.clone() };
+    let body = vs_export(&[first, second, duplicate]);
 
-    // The fixture already ends with its real_state elements, so one more field
-    // 3 keeps the body in ascending field order and therefore canonical.
-    // The repeat sits next to its twin: a duplicate is seen against the
-    // element before it, so an identical element placed elsewhere would be
-    // reported as unordered first.
-    let mut body = hex(VS_EXPORT);
-    body.extend(bytes_field(
-        3,
-        &real_state((&[198, 51, 100, 7], Some(8081)), &[0xB1, 0xB2, 0xB3], 300, Some(false)),
-    ));
-
-    let output = serve_and_run(response(1, &page_bytes(&body, 1)), &["vs", "get", "--name", "vs0"]).await;
+    let output = serve_and_run(vs_response(&body), &["vs", "get", "--name", "vs0"]).await;
     assert_ne!(Some(0), output.status.code(), "the ambiguous export was accepted");
     assert!(
         output.stdout.is_empty(),
@@ -400,7 +417,7 @@ async fn test_a_real_state_out_of_order_is_refused_before_any_output() {
         real_state((&[198, 51, 100, 7], Some(8081)), &[0xB1, 0xB2, 0xB3], 200, Some(false)),
         real_state((&[192, 0, 2, 20], Some(8080)), &[0xA1, 0xA2], 100, Some(true)),
     ]);
-    let output = serve_and_run(response(1, &page_bytes(&body, 1)), &["vs", "get", "--name", "vs0"]).await;
+    let output = serve_and_run(vs_response(&body), &["vs", "get", "--name", "vs0"]).await;
     assert_ne!(Some(0), output.status.code(), "an unordered export was accepted");
     assert!(
         output.stdout.is_empty(),
@@ -426,7 +443,7 @@ async fn test_the_incarnation_is_ordered_by_length_before_value() {
     let long = real_state((&[192, 0, 2, 20], Some(8080)), &[0x00, 0x01], 100, Some(true));
 
     let refused = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[long.clone(), short.clone()]), 1)),
+        vs_response(&vs_export(&[long.clone(), short.clone()])),
         &["vs", "get", "--name", "vs0"],
     )
     .await;
@@ -454,11 +471,7 @@ async fn test_the_incarnation_is_ordered_by_length_before_value() {
         "the refusal does not read as one exact sentence: {stderr}"
     );
 
-    let accepted = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[short, long]), 1)),
-        &["vs", "get", "--name", "vs0"],
-    )
-    .await;
+    let accepted = serve_and_run(vs_response(&vs_export(&[short, long])), &["vs", "get", "--name", "vs0"]).await;
     let stderr = String::from_utf8_lossy(&accepted.stderr);
     assert_eq!(Some(0), accepted.status.code(), "{stderr}");
     let stdout = String::from_utf8_lossy(&accepted.stdout);
@@ -501,7 +514,7 @@ async fn test_key_fields_are_compared_in_the_fixed_precedence() {
         ("port before incarnation", &port_low, &port_high),
     ] {
         let accepted = serve_and_run(
-            response(1, &page_bytes(&vs_export(&[first.clone(), second.clone()]), 1)),
+            vs_response(&vs_export(&[first.clone(), second.clone()])),
             &["vs", "get", "--name", "vs0"],
         )
         .await;
@@ -509,7 +522,7 @@ async fn test_key_fields_are_compared_in_the_fixed_precedence() {
         assert_eq!(Some(0), accepted.status.code(), "{label} was refused: {stderr}");
 
         let refused = serve_and_run(
-            response(1, &page_bytes(&vs_export(&[second.clone(), first.clone()]), 1)),
+            vs_response(&vs_export(&[second.clone(), first.clone()])),
             &["vs", "get", "--name", "vs0"],
         )
         .await;
@@ -532,7 +545,7 @@ async fn test_an_absent_port_is_ordered_before_a_present_one() {
     let absent = real_state((&[192, 0, 2, 20], None), &[0xA1, 0xA2], 100, Some(true));
 
     let refused = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[present.clone(), absent.clone()]), 1)),
+        vs_response(&vs_export(&[present.clone(), absent.clone()])),
         &["vs", "get", "--name", "vs0"],
     )
     .await;
@@ -552,7 +565,7 @@ async fn test_an_absent_port_is_ordered_before_a_present_one() {
     let second = real_state((&[192, 0, 2, 20], None), &[0x02], 100, Some(true));
     let first = real_state((&[192, 0, 2, 20], None), &[0x01], 100, Some(true));
     let refused = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[second, first]), 1)),
+        vs_response(&vs_export(&[second, first])),
         &["vs", "get", "--name", "vs0"],
     )
     .await;
@@ -572,7 +585,7 @@ async fn test_an_absent_port_is_ordered_before_a_present_one() {
     assert!(stderr.contains("incarnation=Ag=="), "{stderr}");
 
     let accepted = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[absent, present]), 1)),
+        vs_response(&vs_export(&[absent, present])),
         &["vs", "get", "--name", "vs0"],
     )
     .await;
@@ -608,7 +621,7 @@ async fn test_the_address_is_ordered_by_length_before_bytes() {
     );
 
     let refused = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[ipv6.clone(), ipv4.clone()]), 1)),
+        vs_response(&vs_export(&[ipv6.clone(), ipv4.clone()])),
         &["vs", "get", "--name", "vs0"],
     )
     .await;
@@ -625,11 +638,7 @@ async fn test_the_address_is_ordered_by_length_before_bytes() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("not in the fixed order"), "{stderr}");
 
-    let accepted = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[ipv4, ipv6]), 1)),
-        &["vs", "get", "--name", "vs0"],
-    )
-    .await;
+    let accepted = serve_and_run(vs_response(&vs_export(&[ipv4, ipv6])), &["vs", "get", "--name", "vs0"]).await;
     let stderr = String::from_utf8_lossy(&accepted.stderr);
     assert_eq!(Some(0), accepted.status.code(), "{stderr}");
     let stdout = String::from_utf8_lossy(&accepted.stdout);
@@ -650,7 +659,7 @@ async fn test_present_ports_are_ordered_by_value() {
     let high = real_state((&[192, 0, 2, 20], Some(8081)), &[0xA1], 100, Some(true));
 
     let refused = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[high.clone(), low.clone()]), 1)),
+        vs_response(&vs_export(&[high.clone(), low.clone()])),
         &["vs", "get", "--name", "vs0"],
     )
     .await;
@@ -663,11 +672,7 @@ async fn test_present_ports_are_ordered_by_value() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("not in the fixed order"), "{stderr}");
 
-    let accepted = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[low, high]), 1)),
-        &["vs", "get", "--name", "vs0"],
-    )
-    .await;
+    let accepted = serve_and_run(vs_response(&vs_export(&[low, high])), &["vs", "get", "--name", "vs0"]).await;
     let stderr = String::from_utf8_lossy(&accepted.stderr);
     assert_eq!(Some(0), accepted.status.code(), "{stderr}");
     let stdout = String::from_utf8_lossy(&accepted.stdout);
@@ -688,7 +693,7 @@ async fn test_a_present_port_zero_is_not_the_absent_port() {
     let zero = real_state((&[192, 0, 2, 20], Some(0)), &[0xA1], 100, Some(true));
 
     let refused = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[zero.clone(), absent.clone()]), 1)),
+        vs_response(&vs_export(&[zero.clone(), absent.clone()])),
         &["vs", "get", "--name", "vs0"],
     )
     .await;
@@ -706,7 +711,7 @@ async fn test_a_present_port_zero_is_not_the_absent_port() {
     assert!(stderr.contains("not in the fixed order"), "{stderr}");
 
     let accepted = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[absent, zero]), 1)),
+        vs_response(&vs_export(&[absent, zero])),
         &["vs", "get", "--name", "vs0"],
     )
     .await;
@@ -735,7 +740,7 @@ async fn test_equal_length_addresses_are_ordered_by_bytes() {
     let high = real_state((&[198, 51, 100, 7], Some(8080)), &[0xA1], 100, Some(true));
 
     let refused = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[high.clone(), low.clone()]), 1)),
+        vs_response(&vs_export(&[high.clone(), low.clone()])),
         &["vs", "get", "--name", "vs0"],
     )
     .await;
@@ -752,11 +757,7 @@ async fn test_equal_length_addresses_are_ordered_by_bytes() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("not in the fixed order"), "{stderr}");
 
-    let accepted = serve_and_run(
-        response(1, &page_bytes(&vs_export(&[low, high]), 1)),
-        &["vs", "get", "--name", "vs0"],
-    )
-    .await;
+    let accepted = serve_and_run(vs_response(&vs_export(&[low, high])), &["vs", "get", "--name", "vs0"]).await;
     let stderr = String::from_utf8_lossy(&accepted.stderr);
     assert_eq!(Some(0), accepted.status.code(), "{stderr}");
     let stdout = String::from_utf8_lossy(&accepted.stdout);

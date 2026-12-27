@@ -5,10 +5,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/typepb"
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -16,10 +16,10 @@ import (
 // every member its read returned and the name of the object, so what the
 // dataplane compiles is what the gateway was captured holding.
 func Test_WriteRequest_CopiesWhatTheReadHolds(t *testing.T) {
-	response := &l3bpb.ObjectRef{Incarnation: []byte{1, 2, 3}}
-	request, err := yanetsnap.WriteRequest(response, &l3bpb.ObjectRef{}, "name", "main")
+	response := &typepb.Type{Fields: []*typepb.Field{{Number: 1}, {Number: 2}}}
+	request, err := yanetsnap.WriteRequest(response, &typepb.Type{}, "name", "main")
 	require.NoError(t, err)
-	expected := &l3bpb.ObjectRef{Name: "main", Incarnation: response.Incarnation}
+	expected := &typepb.Type{Name: "main", Fields: response.Fields}
 	require.True(t, proto.Equal(expected, request))
 }
 
@@ -44,9 +44,9 @@ func Test_WriteRequest_RefusesAFieldOfAnotherShape(t *testing.T) {
 		{
 			name:     "enum of another type",
 			response: &filterpb.Fragment{},
-			request:  &l3bpb.PrepareCreateRequest{},
+			request:  &typepb.Field{},
 			wantError: "the read returns kind as enum common.filterpb.v1.FragmentKind " +
-				"and the write takes enum modules.l3b.controlplane.l3bpb.v2.Kind",
+				"and the write takes enum google.protobuf.Field.Kind",
 		},
 	}
 	for _, tc := range cases {

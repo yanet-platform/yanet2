@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers"
 	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
 )
 
@@ -158,4 +159,26 @@ func Test_VerifyResponse_Union(t *testing.T) {
 	messages.ResponseAddResultType(builder, messages.ProbeResultCounter)
 	messages.FinishResponseBuffer(builder, messages.ResponseEnd(builder))
 	require.False(t, messages.VerifyResponse(builder.FinishedBytes()))
+}
+
+// Test_VerifyStrict_UnknownSlots verifies that only strict contracts reject
+// an extra field in a nested table.
+func Test_VerifyStrict_UnknownSlots(t *testing.T) {
+	child := xflatbuffers.Table{{Slot: 4, Size: 4, Align: 4}}
+	root := xflatbuffers.Table{{Slot: 4, Table: &child}}
+	for _, extra := range []bool{false, true} {
+		builder := flatbuffers.NewBuilder(0)
+		builder.StartObject(2)
+		builder.PrependUint32Slot(0, 7, 0)
+		if extra {
+			builder.PrependUint32Slot(1, 8, 0)
+		}
+		offset := builder.EndObject()
+		builder.StartObject(1)
+		builder.PrependUOffsetTSlot(0, offset, 0)
+		builder.Finish(builder.EndObject())
+		buf := builder.FinishedBytes()
+		require.True(t, xflatbuffers.Verify(buf, root))
+		require.Equal(t, !extra, xflatbuffers.VerifyStrict(buf, root))
+	}
 }

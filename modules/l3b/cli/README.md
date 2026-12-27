@@ -1,6 +1,11 @@
 # Managing L3B v2
 
-Run both services on the same shared-memory version. Then create a Service group, a virtual service, and a module configuration.
+The v2 commands require an endpoint implementing the [FlatBuffers v2 service](../controlplane/l3bfb/v2/l3b_v2.fbs).
+The built-in module currently registers only v1. Use a matching v2 endpoint for these examples.
+Rebuild clients and servers from the same schema and restart interrupted reads from the first page.
+The client accepts only version 2 snapshot bodies and never falls back to the previous protocol.
+
+Create a Service group, a virtual service, and a module configuration.
 Before creating each object, request a permit for its kind and name. Save `planned_incarnation` and pass only `permit` to `--permit`.
 
 ```sh

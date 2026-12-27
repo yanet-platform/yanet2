@@ -27,13 +27,14 @@ PDUMP_FB := modules/pdump/controlplane/pdumpfb/v1
 ROUTEMPLS_FB := modules/route-mpls/controlplane/routemplsfb/v1
 ROUTE_FB := modules/route/controlplane/routefb/v1
 L3B_FB := modules/l3b/controlplane/l3bfb/v1
+L3B_V2_FB := modules/l3b/controlplane/l3bfb/v2
 ROUTE_OPERATOR_FB := operators/route/operatorfb/v1
 BIRD_ADAPTER_FB := operators/bird-adapter/adapterfb/v1
 FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
 	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
 	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \
 	$(NAT64_FB)/nat64 $(UNRDUP_FB)/unrdup $(FWSTATEMAP_FB)/fwstatemap $(FWSTATE_FB)/fwstate \
-	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls $(ROUTE_FB)/route $(L3B_FB)/l3b \
+	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls $(ROUTE_FB)/route $(L3B_FB)/l3b $(L3B_V2_FB)/l3b_v2 \
 	$(ROUTE_OPERATOR_FB)/neighbour $(ROUTE_OPERATOR_FB)/operator $(ROUTE_OPERATOR_FB)/route \
 	$(BIRD_ADAPTER_FB)/bird_import
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
@@ -185,7 +186,7 @@ $(ACL_FB)/verify.fb.go: $(FB_BUILD_DIR)/acl.bfbs $(FBGEN)
 	"$(FBGEN)" -package aclfb -out $@ $<
 
 $(addsuffix .fb.go,$(FB_SERVICES)): %.fb.go: $(call fb_inputs,%)
-	flatc --go --gen-onefile --gen-object-api --go-namespace $(notdir $(@D:/v1=)) \
+	flatc --go --gen-onefile --gen-object-api --go-namespace $(notdir $(abspath $(@D)/..)) \
 		--filename-suffix .fb \
 		--go-module-name github.com/yanet-platform/yanet2 -I . -o $(@D) $<
 
@@ -193,7 +194,7 @@ $(FB_SCHEMAS): $(FB_BUILD_DIR)/%.bfbs: $(call fb_inputs,%)
 	flatc -b --schema --bfbs-builtins -I . -o "$(@D)" $<
 
 $(addsuffix _rpc.fb.go,$(FB_SERVICES)): %_rpc.fb.go: $(FB_BUILD_DIR)/%.bfbs $(FBGEN)
-	"$(FBGEN)" -package $(notdir $(@D:/v1=)) -out $@ $<
+	"$(FBGEN)" -package $(notdir $(abspath $(@D)/..)) -out $@ $<
 
 $(METRICS_FB)/metric.fb.go: $(call fb_inputs,$(METRICS_FB)/metric)
 	flatc --go --gen-onefile --go-namespace metricsfb --filename-suffix .fb -o $(@D) $<

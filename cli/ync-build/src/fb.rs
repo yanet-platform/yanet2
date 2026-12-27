@@ -19,6 +19,7 @@ pub struct FlatBuffers {
     schema: PathBuf,
     runtime: &'static str,
     serialize: &'static [&'static str],
+    serialize_bytes: Option<&'static str>,
     extern_paths: BTreeMap<&'static str, &'static str>,
 }
 
@@ -32,6 +33,7 @@ pub fn flatbuffers(root: impl AsRef<Path>, schema: &str) -> FlatBuffers {
         schema: root.as_ref().join(schema),
         runtime: "::ync::rpc",
         serialize: &[],
+        serialize_bytes: None,
         extern_paths: BTreeMap::new(),
     }
 }
@@ -53,6 +55,14 @@ impl FlatBuffers {
     /// omitted when absent or empty.
     pub fn serialize(self, roots: &'static [&'static str]) -> Self {
         Self { serialize: roots, ..self }
+    }
+
+    /// Applies a client encoder to byte vectors in the selected JSON roots.
+    pub fn serialize_bytes(self, encoder: &'static str) -> Self {
+        Self {
+            serialize_bytes: Some(encoder),
+            ..self
+        }
     }
 
     /// Uses an existing Rust module for RPC roots in the given namespace.
@@ -125,7 +135,7 @@ impl FlatBuffers {
              mod generated {{ include!(\"{stem}_generated.rs\"); }}\n\
              pub use generated::*;\n"
         );
-        serializers(schema, self.serialize, &mut buf)?;
+        serializers(schema, self.serialize, self.serialize_bytes, &mut buf)?;
         let mut responses = BTreeSet::new();
         for service in schema.services().into_iter().flatten() {
             let name = service.name();
@@ -170,7 +180,12 @@ impl FlatBuffers {
 
 /// Keep schema names and declaration order even when Rust escapes a field
 /// name and reflection lists fields alphabetically.
-fn serializers(schema: Schema<'_>, roots: &[&str], buf: &mut String) -> Result<(), Box<dyn Error>> {
+fn serializers(
+    schema: Schema<'_>,
+    roots: &[&str],
+    encode_bytes: Option<&str>,
+    buf: &mut String,
+) -> Result<(), Box<dyn Error>> {
     let objects = schema.objects();
     let mut pending = Vec::new();
     for &name in roots {
@@ -240,7 +255,18 @@ fn serializers(schema: Schema<'_>, roots: &[&str], buf: &mut String) -> Result<(
                 BaseType::String | BaseType::Vector if !field.required() => ".unwrap_or_default()",
                 _ => "",
             };
-            writeln!(body, "state.serialize_field({name:?}, &self.{accessor}(){default})?;")?;
+            if let Some(encode) = encode_bytes
+                && ty.base_type() == BaseType::Vector
+                && ty.element() == BaseType::UByte
+                && ty.index() == -1
+            {
+                writeln!(
+                    body,
+                    "state.serialize_field({name:?}, &{encode}(self.{accessor}(){default}.bytes()))?;"
+                )?;
+            } else {
+                writeln!(body, "state.serialize_field({name:?}, &self.{accessor}(){default})?;")?;
+            }
         }
         writeln!(buf, "let {binding} = serializer.serialize_struct({name:?}, {count})?;")?;
         writeln!(buf, "{body}state.end() }} }}")?;
@@ -264,16 +290,50 @@ fn strict_verifiers(schema: Schema<'_>, path: &Path, runtime: &str) -> Result<()
         .flat_map(|table| table.fields().iter())
         .filter(|field| !field.deprecated() && field.type_().base_type() == BaseType::Union)
         .count();
+    // A strict table must be unambiguous in flatc's unqualified impl header.
+    let mut limits = BTreeMap::new();
+    for object in schema.objects().iter().filter(|object| !object.is_struct()) {
+        let name = object.name().rsplit('.').next().unwrap();
+        let limit = if object
+            .attributes()
+            .into_iter()
+            .flatten()
+            .any(|attr| attr.key() == "reject_unknown_fields")
+        {
+            object
+                .fields()
+                .iter()
+                .map(|field| field.offset() + 2)
+                .max()
+                .unwrap_or(4)
+        } else {
+            u16::MAX
+        };
+        if let Some(previous) = limits.insert(name, limit)
+            && previous != limit
+        {
+            return Err(format!("ambiguous FlatBuffers field limit for {name}").into());
+        }
+    }
     let source = fs::read_to_string(path)?;
     let mut output = String::with_capacity(source.len());
     let mut table_count = 0;
     let mut union_count = 0;
     let mut in_union = false;
+    let mut limit = None;
     for line in source.lines() {
         match line.trim() {
+            header if header.starts_with("impl ::flatbuffers::Verifiable for ") => {
+                let name = header["impl ::flatbuffers::Verifiable for ".len()..]
+                    .split('<')
+                    .next()
+                    .unwrap();
+                limit = limits.get(name).copied();
+            }
             "v.visit_table(pos)?" => {
+                let max_len = limit.take().ok_or("missing FlatBuffers table verifier name")?;
                 table_count += 1;
-                writeln!(output, "{runtime}::verify_table_header(v, pos)?;")?;
+                writeln!(output, "{runtime}::verify_table_header(v, pos, {max_len})?;")?;
             }
             start if start.starts_with(".visit_union::<") => in_union = true,
             "_ => Ok(())," if in_union => {
