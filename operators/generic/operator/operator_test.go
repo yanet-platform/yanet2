@@ -37,6 +37,7 @@ import (
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
@@ -223,6 +224,7 @@ type pollingGateway struct {
 	ynfb.UnimplementedFunctionServiceServer
 
 	forward      forwardServer
+	l3b          l3bServer
 	nat64        nat64Server
 	unrdup       unrdupServer
 	fwstate      fwstateServer
@@ -392,6 +394,21 @@ func (m *forwardServer) UpdateConfig(
 	return xgrpc.TakeFlatBuffer[forwardfb.UpdateConfigResponse](builder), nil
 }
 
+// l3bServer retains the module configuration as received over gRPC.
+type l3bServer struct {
+	l3bfb.UnimplementedL3bServiceServer
+	update atomic.Pointer[l3bfb.UpdateModuleConfigRequest]
+}
+
+func (m *l3bServer) UpdateModuleConfig(
+	ctx context.Context, request *l3bfb.UpdateModuleConfigRequest,
+) (*xgrpc.FlatBuffer[l3bfb.UpdateModuleConfigResponse], error) {
+	m.update.Store(request)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&l3bfb.UpdateModuleConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.UpdateModuleConfigResponse](builder), nil
+}
+
 // nat64Server records the decoded request with its ordered mappings.
 type nat64Server struct {
 	nat64fb.UnimplementedNAT64ServiceServer
@@ -510,6 +527,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	decapfb.RegisterDecapServiceServer(server, decapServer{Gateway: gateway})
 	dscpfb.RegisterDscpServiceServer(server, dscpServer{Gateway: gateway})
 	forwardfb.RegisterForwardServiceServer(server, &gateway.forward)
+	l3bfb.RegisterL3bServiceServer(server, &gateway.l3b)
 	nat64fb.RegisterNAT64ServiceServer(server, &gateway.nat64)
 	unrdupfb.RegisterUnrdupServiceServer(server, &gateway.unrdup)
 	fwstatefb.RegisterFWStateServiceServer(server, &gateway.fwstate)
@@ -911,6 +929,56 @@ rules:
 			require.Len(t, rule.Destinations6, 1)
 			require.Zero(t, rule.Destinations6[0].Mask.Hi)
 			require.Equal(t, forwardfb.ForwardModeIN, request.Rules[1].Action.Mode)
+		})
+	}
+}
+
+// Test_NewOperator_L3BNestedRules verifies that linked and external schemas
+// retain both network families and the service beside an unknown rule field.
+func Test_NewOperator_L3BNestedRules(t *testing.T) {
+	for _, source := range []string{"linked", "external"} {
+		t.Run(source, func(t *testing.T) {
+			path := writeModuleConfig(t, `
+config:
+  name: l3b0
+  destination_filter_rules:
+    - net4s: [192.0.2.9/24]
+      net6s: ["2001:db8::1/64"]
+      proto_ranges: [{from: 1536, to: 1791}]
+      future: true
+      service: frontend
+`)
+			gateway, endpoint := startPollingGateway(t, nil)
+			config := decodeConfig(t, moduleInstance("l3b", l3bfb.L3bService_UpdateModuleConfig_FullMethodName, path))
+			var options []operator.Option
+			if source == "external" {
+				schema := filepath.Join(t.TempDir(), "l3b.bfbs")
+				require.NoError(t, os.WriteFile(schema, []byte(l3bfb.L3bService_BinarySchema), 0o600))
+				config.Configs[0].Descriptors = schema
+			} else {
+				options = append(options, operator.WithFlatBuffers(l3bfb.L3bService_BinarySchema))
+			}
+			runnable, err := operator.NewOperator(pollConfig(config, endpoint), options...)
+			require.NoError(t, err)
+			runPollingOperator(t, runnable)
+			require.Eventually(t, func() bool {
+				return gateway.l3b.update.Load() != nil
+			}, 5*time.Second, 5*time.Millisecond)
+
+			request := gateway.l3b.update.Load()
+			require.NoError(t, request.Validate())
+			module := request.Config(nil).UnPack()
+			require.Equal(t, "l3b0", module.Name)
+			require.Len(t, module.DestinationFilterRules, 1)
+			rule := module.DestinationFilterRules[0]
+			require.Equal(t, "frontend", rule.Service)
+			require.Len(t, rule.Net4s, 1)
+			require.Equal(t, uint32(0xc0000200), rule.Net4s[0].Addr.Addr)
+			require.Len(t, rule.Net6s, 1)
+			require.Equal(t, uint64(0x20010db800000000), rule.Net6s[0].Addr.Hi)
+			require.Len(t, rule.ProtoRanges, 1)
+			require.Equal(t, uint32(1536), rule.ProtoRanges[0].From)
+			require.Equal(t, uint32(1791), rule.ProtoRanges[0].To)
 		})
 	}
 }

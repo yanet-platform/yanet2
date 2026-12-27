@@ -1,0 +1,154 @@
+include "common/commonfb/v1/ipnetwork.fbs";
+include "common/filterfb/v1/ranges.fbs";
+
+namespace modules.l3b.controlplane.l3bfb.v1;
+
+attribute "yaml_network_string";
+
+/// The tunnel destination has four or sixteen octets in network order.
+/// Its family must match the source network.
+table RealServer {
+  destination_address:[ubyte];
+  source_network:common.commonfb.v1.IPNetwork;
+}
+
+table SourceFilterRule {
+  net6s:[common.commonfb.v1.IPv6Network] (yaml_network_string);
+  net4s:[common.commonfb.v1.IPv4Network] (yaml_network_string);
+  port_ranges:[common.filterfb.v1.PortRange];
+}
+
+table DestinationFilterRule {
+  net6s:[common.commonfb.v1.IPv6Network] (yaml_network_string);
+  net4s:[common.commonfb.v1.IPv4Network] (yaml_network_string);
+  proto_ranges:[common.filterfb.v1.ProtoRange];
+  service:string;
+}
+
+/// Each omitted or zero timeout selects 60000 milliseconds.
+table SessionTimeouts {
+  tcp:uint;
+  tcp_syn:uint;
+  tcp_syn_ack:uint;
+  tcp_fin:uint;
+  udp:uint;
+  other:uint;
+}
+
+table VirtualService {
+  name:string;
+  source_filter_rules:[SourceFilterRule];
+  real_servers:[RealServer];
+  hash_mask:uint;
+  index_mask:uint;
+  /// Only creation sets the session table size. Zero selects the default.
+  session_index_size:uint;
+  /// Bit 0 selects one-packet scheduling by the per-worker packet counter.
+  scheduler_flags:uint;
+  /// Bit 0 clamps TCP MSS on SYN. Bit 1 selects pure L3 balancing.
+  flags:uint;
+  session_timeouts:SessionTimeouts;
+  /// The low two bits select inheritance (0), marking only a zero DSCP (1)
+  /// or unconditional marking (2). The upper six bits hold the DSCP value.
+  dscp_flags:uint;
+}
+
+/// Each rule names the virtual service to receive matching packets.
+table ModuleConfig {
+  name:string;
+  destination_filter_rules:[DestinationFilterRule];
+}
+
+table CreateServiceRequest { service:VirtualService; }
+
+table CreateServiceResponse {}
+
+table UpdateServiceRequest { service:VirtualService; }
+
+table UpdateServiceResponse {}
+
+table DeleteServiceRequest { name:string; }
+
+table DeleteServiceResponse { deleted:bool; }
+
+table ListServicesRequest {}
+
+table ListServicesResponse { services:[string]; }
+
+table UpdateModuleConfigRequest { config:ModuleConfig; }
+
+table UpdateModuleConfigResponse {}
+
+table ListModuleConfigsRequest {}
+
+table ListModuleConfigsResponse { configs:[string]; }
+
+table UpdateRealServerStateRequest {
+  service:string;
+  real_server_index:uint;
+  enabled:bool;
+}
+
+table UpdateRealServerStateResponse {}
+
+table UpdateRealServerWeightRequest {
+  service:string;
+  real_server_index:uint;
+  weight:uint;
+}
+
+table UpdateRealServerWeightResponse {}
+
+/// Both addresses use four or sixteen octets in network order.
+table SessionRecord {
+  source_address:[ubyte];
+  source_port:uint;
+  real_address:[ubyte];
+  /// Absolute record deadline in nanoseconds.
+  expires_at:ulong;
+}
+
+table ListSessionsRequest {
+  service:string;
+  /// Zero starts a new listing.
+  cursor:ulong;
+  /// Zero selects the server default.
+  limit:uint;
+}
+
+table ListSessionsResponse {
+  sessions:[SessionRecord];
+  /// Zero ends the listing.
+  next_cursor:ulong;
+  /// Dataplane time in nanoseconds, the reference for session deadlines.
+  now_ns:ulong;
+}
+
+table RealServerState {
+  destination_address:[ubyte];
+  source_network:common.commonfb.v1.IPNetwork (yaml_network_string);
+  weight:uint;
+  enabled:bool;
+}
+
+table GetServiceRequest { name:string; }
+
+table GetServiceResponse {
+  hash_mask:uint;
+  index_mask:uint;
+  /// Live states in service index order.
+  real_servers:[RealServerState];
+}
+
+rpc_service L3bService {
+  CreateService(CreateServiceRequest):CreateServiceResponse;
+  UpdateService(UpdateServiceRequest):UpdateServiceResponse;
+  DeleteService(DeleteServiceRequest):DeleteServiceResponse;
+  ListServices(ListServicesRequest):ListServicesResponse;
+  UpdateModuleConfig(UpdateModuleConfigRequest):UpdateModuleConfigResponse;
+  ListModuleConfigs(ListModuleConfigsRequest):ListModuleConfigsResponse;
+  UpdateRealServerState(UpdateRealServerStateRequest):UpdateRealServerStateResponse;
+  UpdateRealServerWeight(UpdateRealServerWeightRequest):UpdateRealServerWeightResponse;
+  ListSessions(ListSessionsRequest):ListSessionsResponse;
+  GetService(GetServiceRequest):GetServiceResponse;
+}

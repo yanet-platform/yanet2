@@ -1,6 +1,11 @@
 use std::fs;
 
-use super::{ModuleConfigCmd, ModuleConfigDocument, ServiceCmd, ServiceDocument, document, l3bpb};
+use flatbuffers::FlatBufferBuilder;
+use serde_json::json;
+use tonic::{Request, codegen::Bytes};
+use ync::rpc::{Encode, FlatRequest};
+
+use super::{ModuleConfigCmd, ModuleConfigDocument, ServiceCmd, ServiceDocument, document, fb, net};
 
 const SERVICE: &str = "real_servers: []\nsource_filter_rules: []\n";
 const MODULE: &str = "destination_filter_rules: []\n";
@@ -29,12 +34,12 @@ fn test_document_unknown_fields_warn_preserve_wire_and_reject_in_strict_mode() {
             fs::write(&file, &extended).unwrap();
             let (warnings, error) = if is_module {
                 let cmd = ModuleConfigCmd { name: "test".into(), file: Some(file) };
-                assert_eq!(module(&base).unwrap(), cmd.load(false).unwrap(), "{path}: {value}");
-                (document::parse::<ModuleConfigDocument>(&extended, false).unwrap().1, cmd.load(true).unwrap_err())
+                assert_eq!(module(&base).unwrap(), encoded(cmd.request(false).unwrap()), "{path}: {value}");
+                (document::parse::<ModuleConfigDocument>(&extended, false).unwrap().1, cmd.request(true).unwrap_err())
             } else {
                 let cmd = ServiceCmd { name: "test".into(), hash_mask: 0, index_mask: 0, file: Some(file) };
-                assert_eq!(service(&base).unwrap(), cmd.load(false).unwrap(), "{path}: {value}");
-                (document::parse::<ServiceDocument>(&extended, false).unwrap().1, cmd.load(true).unwrap_err())
+                assert_eq!(service(&base).unwrap(), encoded(cmd.create_request(false).unwrap()), "{path}: {value}");
+                (document::parse::<ServiceDocument>(&extended, false).unwrap().1, cmd.create_request(true).unwrap_err())
             };
             assert_eq!(vec![format!("ignoring unknown field {path}")], warnings);
             assert!(error.contains(path), "{error}");
@@ -134,12 +139,12 @@ fn test_document_unknown_numeric_field_in_second_server_preserves_wire() {
         index_mask: 0,
         file: Some(file),
     };
-    assert_eq!(service(base).unwrap(), cmd.load(false).unwrap());
+    assert_eq!(service(base).unwrap(), encoded(cmd.create_request(false).unwrap()));
     assert_eq!(
         vec!["ignoring unknown field real_servers[1].future"],
         document::parse::<ServiceDocument>(&extended, false).unwrap().1
     );
-    assert!(cmd.load(true).unwrap_err().contains("real_servers[1].future"));
+    assert!(cmd.create_request(true).unwrap_err().contains("real_servers[1].future"));
 }
 
 #[test]
@@ -201,8 +206,29 @@ fn test_document_warnings_escape_and_bound_paths_without_values() {
     assert!(document::parse::<ServiceDocument>(&extended, true).is_err());
 }
 
+/// Reads the bytes that the client sends to the service.
+fn encoded<T>(request: FlatRequest<T>) -> Bytes {
+    FlatRequest::encode_request(Request::new(request)).into_inner()
+}
+
+/// Reads a virtual service as the receiver of a create request.
+fn virtual_service(bytes: &[u8]) -> fb::VirtualService<'_> {
+    flatbuffers::root::<fb::CreateServiceRequest>(bytes)
+        .unwrap()
+        .service()
+        .unwrap()
+}
+
+/// Reads the configuration as the receiver of a module update.
+fn module_config(bytes: &[u8]) -> fb::ModuleConfig<'_> {
+    flatbuffers::root::<fb::UpdateModuleConfigRequest>(bytes)
+        .unwrap()
+        .config()
+        .unwrap()
+}
+
 /// Loads a service through the same file and conversion path as both commands.
-fn service(document: &str) -> Result<l3bpb::VirtualService, String> {
+fn service(document: &str) -> Result<Bytes, String> {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("document.yaml");
     fs::write(&path, document).unwrap();
@@ -212,8 +238,8 @@ fn service(document: &str) -> Result<l3bpb::VirtualService, String> {
         index_mask: 0,
         file: Some(path),
     };
-    let result = cmd.load(false);
-    let strict = cmd.load(true);
+    let result = cmd.create_request(false).map(encoded);
+    let strict = cmd.create_request(true).map(encoded);
     assert_eq!(result.is_ok(), strict.is_ok());
     if result.is_ok() {
         assert_eq!(result, strict);
@@ -222,7 +248,7 @@ fn service(document: &str) -> Result<l3bpb::VirtualService, String> {
 }
 
 /// Loads a module through the command's file and conversion path.
-fn module(document: &str) -> Result<l3bpb::ModuleConfig, String> {
+fn module(document: &str) -> Result<Bytes, String> {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("document.yaml");
     fs::write(&path, document).unwrap();
@@ -230,8 +256,8 @@ fn module(document: &str) -> Result<l3bpb::ModuleConfig, String> {
         name: "test".into(),
         file: Some(path),
     };
-    let result = cmd.load(false);
-    let strict = cmd.load(true);
+    let result = cmd.request(false).map(encoded);
+    let strict = cmd.request(true).map(encoded);
     assert_eq!(result.is_ok(), strict.is_ok());
     if result.is_ok() {
         assert_eq!(result, strict);
@@ -411,87 +437,102 @@ fn test_document_load_rejects_invalid_integer_forms_and_overflow() {
 }
 
 #[test]
-fn test_service_load_preserves_complete_protobuf_configuration_and_defaults() {
+fn test_service_load_preserves_complete_configuration_and_defaults() {
     let document = "real_servers:\n- destination_address: 192.0.2.1\n  source_network: 198.51.100.0/255.255.255.0\n- destination_address: '2001:db8::1'\n  source_network: '2001:db8::/64'\nsource_filter_rules:\n- net4s: [192.0.2.1]\n  net6s: ['2001:db8::/64']\n  port_ranges: [{from: 0, to: 65535}]\nsession_index_size: 4294967295\nscheduler_flags: 0\nflags: 4294967295\ndscp: {mode: onlydefault, value: 63}\nsession_timeouts: {tcp: 0, tcp_syn: 1, tcp_syn_ack: 4294967295, tcp_fin: 2, udp: 500, other: 4}\n";
+    let bytes = service(document).unwrap();
+    let config = virtual_service(&bytes);
+    assert_eq!(Some("test"), config.name());
+    assert_eq!(0, config.hash_mask());
+    assert_eq!(0, config.index_mask());
+    assert_eq!(u32::MAX, config.session_index_size());
+    assert_eq!(0, config.scheduler_flags());
+    assert_eq!(u32::MAX, config.flags());
+    assert_eq!(253, config.dscp_flags());
+    let timeouts = config.session_timeouts().unwrap();
     assert_eq!(
-        l3bpb::VirtualService {
-            name: "test".into(),
-            source_filter_rules: vec![l3bpb::SourceFilterRule {
-                net6s: vec!["2001:db8::/64".parse().unwrap()],
-                net4s: vec!["192.0.2.1".parse().unwrap()],
-                port_ranges: vec![filterpb::pb::PortRange { from: 0, to: 65535 }],
-            }],
-            real_servers: vec![
-                l3bpb::RealServer {
-                    destination_address: vec![192, 0, 2, 1],
-                    source_network: Some("198.51.100.0/24".parse().unwrap())
-                },
-                l3bpb::RealServer {
-                    destination_address: "2001:db8::1".parse::<core::net::Ipv6Addr>().unwrap().octets().to_vec(),
-                    source_network: Some("2001:db8::/64".parse().unwrap())
-                },
-            ],
-            hash_mask: 0,
-            index_mask: 0,
-            session_index_size: u32::MAX,
-            scheduler_flags: 0,
-            flags: u32::MAX,
-            session_timeouts: Some(l3bpb::SessionTimeouts {
-                tcp: 0,
-                tcp_syn: 1,
-                tcp_syn_ack: u32::MAX,
-                tcp_fin: 2,
-                udp: 500,
-                other: 4
-            }),
-            dscp_flags: 253,
-        },
-        service(document).unwrap()
+        [0, 1, u32::MAX, 2, 500, 4],
+        [
+            timeouts.tcp(),
+            timeouts.tcp_syn(),
+            timeouts.tcp_syn_ack(),
+            timeouts.tcp_fin(),
+            timeouts.udp(),
+            timeouts.other(),
+        ]
     );
+    let rules = config.source_filter_rules().unwrap();
+    assert_eq!(1, rules.len());
+    let rule = rules.get(0);
+    assert_eq!(0xc0000201, rule.net4s().unwrap().get(0).addr().addr());
+    assert_eq!(u32::MAX, rule.net4s().unwrap().get(0).mask().addr());
+    assert_eq!(0x20010db800000000, rule.net6s().unwrap().get(0).addr().hi());
+    assert_eq!(u64::MAX, rule.net6s().unwrap().get(0).mask().hi());
+    let range = rule.port_ranges().unwrap().get(0);
+    assert_eq!((0, 65535), (range.from(), range.to()));
+    let servers = config.real_servers().unwrap();
+    assert_eq!(2, servers.len());
+    let ipv4 = servers.get(0);
+    let ipv6 = servers.get(1);
+    assert_eq!(&[192, 0, 2, 1], ipv4.destination_address().unwrap().bytes());
+    assert_eq!("198.51.100.0/24", ipv4.source_network().unwrap().to_string());
+    assert_eq!(
+        &"2001:db8::1".parse::<core::net::Ipv6Addr>().unwrap().octets(),
+        ipv6.destination_address().unwrap().bytes()
+    );
+    assert_eq!("2001:db8::/64", ipv6.source_network().unwrap().to_string());
+
     for document in [
         SERVICE.to_owned(),
         format!("{SERVICE}dscp: null\nsession_timeouts: {{}}"),
         "{real_servers: [], source_filter_rules: []}".into(),
         format!("{SERVICE}flags: !!int 0\ndscp: !!null null"),
     ] {
+        let bytes = service(&document).unwrap();
+        let config = virtual_service(&bytes);
+        assert_eq!(Some("test"), config.name());
+        assert_eq!(0, config.dscp_flags());
+        assert!(config.source_filter_rules().unwrap().is_empty());
+        assert!(config.real_servers().unwrap().is_empty());
+        let timeouts = config.session_timeouts().unwrap();
         assert_eq!(
-            l3bpb::VirtualService {
-                name: "test".into(),
-                session_timeouts: Some(l3bpb::SessionTimeouts::default()),
-                ..Default::default()
-            },
-            service(&document).unwrap()
+            [0; 6],
+            [
+                timeouts.tcp(),
+                timeouts.tcp_syn(),
+                timeouts.tcp_syn_ack(),
+                timeouts.tcp_fin(),
+                timeouts.udp(),
+                timeouts.other(),
+            ]
         );
     }
     for value in [0, u8::MAX] {
+        let bytes = service(&format!("{SERVICE}dscp: {{mode: always, value: {value}}}")).unwrap();
         assert_eq!(
             2 | ((u32::from(value) << 2) & 0xfc),
-            service(&format!("{SERVICE}dscp: {{mode: always, value: {value}}}"))
-                .unwrap()
-                .dscp_flags
+            virtual_service(&bytes).dscp_flags()
         );
     }
     for value in [0, u32::MAX] {
         let document = format!(
             "{SERVICE}session_index_size: {value}\nscheduler_flags: {value}\nflags: {value}\nsession_timeouts: {{tcp: {value}, tcp_syn: {value}, tcp_syn_ack: {value}, tcp_fin: {value}, udp: {value}, other: {value}}}"
         );
+        let bytes = service(&document).unwrap();
+        let config = virtual_service(&bytes);
+        assert_eq!(value, config.session_index_size());
+        assert_eq!(value, config.scheduler_flags());
+        assert_eq!(value, config.flags());
+        let timeouts = config.session_timeouts().unwrap();
         assert_eq!(
-            l3bpb::VirtualService {
-                name: "test".into(),
-                session_index_size: value,
-                scheduler_flags: value,
-                flags: value,
-                session_timeouts: Some(l3bpb::SessionTimeouts {
-                    tcp: value,
-                    tcp_syn: value,
-                    tcp_syn_ack: value,
-                    tcp_fin: value,
-                    udp: value,
-                    other: value
-                }),
-                ..Default::default()
-            },
-            service(&document).unwrap()
+            [value; 6],
+            [
+                timeouts.tcp(),
+                timeouts.tcp_syn(),
+                timeouts.tcp_syn_ack(),
+                timeouts.tcp_fin(),
+                timeouts.udp(),
+                timeouts.other(),
+            ]
         );
     }
 }
@@ -499,7 +540,7 @@ fn test_service_load_preserves_complete_protobuf_configuration_and_defaults() {
 #[test]
 fn test_module_load_preserves_protocols_strings_and_native_networks() {
     for (protocol, number) in [
-        ("tcp", 6),
+        ("tcp", 6_u32),
         ("udp", 17),
         ("icmp", 1),
         ("icmp6", 58),
@@ -514,21 +555,19 @@ fn test_module_load_preserves_protocols_strings_and_native_networks() {
             ", subtype_from: null, subtype_to: null",
         ] {
             let document = DESTINATION.replace("proto: tcp", &format!("proto: {protocol}{subtypes}"));
-            assert_eq!(
-                l3bpb::ModuleConfig {
-                    name: "test".into(),
-                    destination_filter_rules: vec![l3bpb::DestinationFilterRule {
-                        net6s: vec![],
-                        net4s: vec![],
-                        proto_ranges: vec![filterpb::pb::ProtoRange {
-                            from: number << 8,
-                            to: (number << 8) | 255
-                        }],
-                        service: "backend".into(),
-                    }]
-                },
-                module(&document).unwrap()
-            );
+            let bytes = module(&document).unwrap();
+            let config = module_config(&bytes);
+            assert_eq!(Some("test"), config.name());
+            let rules = config.destination_filter_rules().unwrap();
+            assert_eq!(1, rules.len());
+            let rule = rules.get(0);
+            assert_eq!(Some("backend"), rule.service());
+            assert!(rule.net6s().unwrap().is_empty());
+            assert!(rule.net4s().unwrap().is_empty());
+            let ranges = rule.proto_ranges().unwrap();
+            assert_eq!(1, ranges.len());
+            assert_eq!(number << 8, ranges.get(0).from());
+            assert_eq!((number << 8) | 255, ranges.get(0).to());
         }
     }
     for (scalar, expected) in [
@@ -543,38 +582,30 @@ fn test_module_load_preserves_protocols_strings_and_native_networks() {
         ("!<tag:yaml.org,2002:str> 42", "42"),
         ("|\n    !tag *alias\n", "!tag *alias\n"),
     ] {
-        assert_eq!(
-            expected,
-            module(&DESTINATION.replace("backend", scalar))
-                .unwrap()
-                .destination_filter_rules[0]
-                .service
-        );
+        let bytes = module(&DESTINATION.replace("backend", scalar)).unwrap();
+        let rule = module_config(&bytes).destination_filter_rules().unwrap().get(0);
+        assert_eq!(Some(expected), rule.service());
     }
     let document = DESTINATION
         .replace("net4s: []", "net4s: [192.0.2.1/255.255.255.0]")
         .replace("net6s: []", "net6s: ['2001:db8::/64']");
-    let config = module(&document).unwrap();
-    let rule = &config.destination_filter_rules[0];
-    assert_eq!(
-        vec!["192.0.2.1/255.255.255.0".parse::<commonpb::pb::IPv4Network>().unwrap()],
-        rule.net4s
-    );
-    assert_eq!(
-        vec!["2001:db8::/64".parse::<commonpb::pb::IPv6Network>().unwrap()],
-        rule.net6s
-    );
+    let bytes = module(&document).unwrap();
+    let rule = module_config(&bytes).destination_filter_rules().unwrap().get(0);
+    let network4 = rule.net4s().unwrap().get(0);
+    assert_eq!(0xc0000200, network4.addr().addr());
+    assert_eq!(0xffffff00, network4.mask().addr());
+    let network6 = rule.net6s().unwrap().get(0);
+    assert_eq!(0x20010db800000000, network6.addr().hi());
+    assert_eq!(u64::MAX, network6.mask().hi());
+    assert_eq!(0, network6.mask().lo());
     for document in [
         format!("# !tag &anchor *alias\n{MODULE}"),
         "!!map {destination_filter_rules: !!seq []}".into(),
     ] {
-        assert_eq!(
-            l3bpb::ModuleConfig {
-                name: "test".into(),
-                destination_filter_rules: vec![]
-            },
-            module(&document).unwrap()
-        );
+        let bytes = module(&document).unwrap();
+        let config = module_config(&bytes);
+        assert_eq!(Some("test"), config.name());
+        assert!(config.destination_filter_rules().unwrap().is_empty());
     }
 }
 
@@ -586,20 +617,90 @@ fn test_command_load_preserves_flags_and_absent_document() {
         index_mask: 31,
         file: None,
     };
-    assert_eq!(
-        l3bpb::VirtualService {
-            name: "test".into(),
+    let bytes = encoded(cmd.create_request(false).unwrap());
+    let service = virtual_service(&bytes);
+    assert_eq!(Some("test"), service.name());
+    assert_eq!(17, service.hash_mask());
+    assert_eq!(31, service.index_mask());
+    assert!(service.real_servers().is_none());
+    assert!(service.source_filter_rules().is_none());
+    assert!(service.session_timeouts().is_none());
+
+    let bytes = encoded(cmd.update_request().unwrap());
+    let service = flatbuffers::root::<fb::UpdateServiceRequest>(&bytes)
+        .unwrap()
+        .service()
+        .unwrap();
+    assert_eq!(Some("test"), service.name());
+    assert_eq!(17, service.hash_mask());
+    assert_eq!(31, service.index_mask());
+
+    let cmd = ModuleConfigCmd { name: "test".into(), file: None };
+    let bytes = encoded(cmd.request(false).unwrap());
+    let config = module_config(&bytes);
+    assert_eq!(Some("test"), config.name());
+    assert!(config.destination_filter_rules().is_none());
+}
+
+#[test]
+fn test_show_service_json_preserves_network_strings_and_destination_octets() {
+    let mut builder = FlatBufferBuilder::new();
+    let network = net::IPv4Network::new(&net::IPv4Address::new(0xc0000200), &net::IPv4Address::new(0xffffff00));
+    let source_network = Some(net::IPNetwork::create(
+        &mut builder,
+        &net::IPNetworkArgs { v4: Some(&network), v6: None },
+    ));
+    let destination_address = Some(builder.create_vector(&[198_u8, 51, 100, 1]));
+    let server = fb::RealServerState::create(
+        &mut builder,
+        &fb::RealServerStateArgs {
+            destination_address,
+            source_network,
+            weight: 0,
+            enabled: false,
+        },
+    );
+    let real_servers = Some(builder.create_vector(&[server]));
+    let root = fb::GetServiceResponse::create(
+        &mut builder,
+        &fb::GetServiceResponseArgs {
             hash_mask: 17,
             index_mask: 31,
-            ..Default::default()
+            real_servers,
         },
-        cmd.load(false).unwrap()
     );
+    builder.finish_minimal(root);
+    let response = flatbuffers::root::<fb::GetServiceResponse>(builder.finished_data()).unwrap();
     assert_eq!(
-        l3bpb::ModuleConfig {
-            name: "test".into(),
-            ..Default::default()
+        json!({
+            "hash_mask": 17,
+            "index_mask": 31,
+            "real_servers": [{
+                "destination_address": [198, 51, 100, 1],
+                "source_network": "192.0.2.0/24",
+                "weight": 0,
+                "enabled": false
+            }]
+        }),
+        serde_json::to_value(response).unwrap()
+    );
+}
+
+#[test]
+fn test_empty_session_page_json_preserves_full_width_cursor_and_time() {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListSessionsResponse::create(
+        &mut builder,
+        &fb::ListSessionsResponseArgs {
+            sessions: None,
+            next_cursor: u64::MAX,
+            now_ns: u64::MAX - 1,
         },
-        ModuleConfigCmd { name: "test".into(), file: None }.load(false).unwrap()
+    );
+    builder.finish_minimal(root);
+    let response = flatbuffers::root::<fb::ListSessionsResponse>(builder.finished_data()).unwrap();
+    assert_eq!(
+        json!({"sessions": [], "next_cursor": u64::MAX, "now_ns": u64::MAX - 1}),
+        serde_json::to_value(response).unwrap()
     );
 }

@@ -20,10 +20,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
-	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -33,7 +32,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
@@ -100,37 +99,37 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	connection, err := grpc.NewClient("passthrough:///l3b", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })
-	client := l3bpb.NewL3BServiceClient(connection)
+	client := l3bfb.NewL3bServiceClient(connection)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	requests := []*l3bpb.VirtualService{}
+	requests := []*l3bfb.VirtualServiceT{}
 	for _, family := range []string{"4", "6"} {
 		request := serviceWithRealServer("svc" + family)
 		request.SessionIndexSize = 64
-		request.SourceFilterRules = []*l3bpb.SourceFilterRule{{
-			Net4S:      []*commonpb.IPv4Network{commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("10.0.0.0/24"))},
-			Net6S:      []*commonpb.IPv6Network{commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8::/64"))},
-			PortRanges: []*filterpb.PortRange{{From: 80, To: 80}},
+		request.SourceFilterRules = []*l3bfb.SourceFilterRuleT{{
+			Net4s:      []*commonfb.IPv4NetworkT{commonfb.NewIPv4Network(xnetip.MustParseNetwork4("10.0.0.0/24"))},
+			Net6s:      []*commonfb.IPv6NetworkT{commonfb.NewIPv6Network(xnetip.MustParseNetwork6("2001:db8::/64"))},
+			PortRanges: []*filterfb.PortRangeT{{From: 80, To: 80}},
 		}}
 		if family == "6" {
 			request.RealServers[0].DestinationAddress = net.ParseIP("2001:db8:2::1").To16()
-			request.RealServers[0].SourceNetwork = commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("2001:db8:3::/64"))
+			request.RealServers[0].SourceNetwork = commonfb.NewIPNetwork(xnetip.MustParseNetwork("2001:db8:3::/64"))
 		} else {
-			request.SessionTimeouts = &l3bpb.SessionTimeouts{Udp: 500}
+			request.SessionTimeouts = &l3bfb.SessionTimeoutsT{Udp: 500}
 		}
-		_, err := client.CreateService(ctx, &l3bpb.CreateServiceRequest{Service: request})
+		_, err := client.CreateService(ctx, l3bfb.NewCreateServiceRequest(request))
 		require.NoError(t, err)
-		_, err = client.UpdateRealServerState(ctx, &l3bpb.UpdateRealServerStateRequest{Service: request.Name, RealServerIndex: 0, Enabled: true})
+		_, err = client.UpdateRealServerState(ctx, l3bfb.NewUpdateRealServerStateRequest(request.Name, 0, true))
 		require.NoError(t, err)
 		requests = append(requests, request)
 	}
-	udp := []*filterpb.ProtoRange{{From: 17 << 8, To: 17<<8 | 255}}
-	rules := []*l3bpb.DestinationFilterRule{
+	udp := []*filterfb.ProtoRangeT{{From: 17 << 8, To: 17<<8 | 255}}
+	rules := []*l3bfb.DestinationFilterRuleT{
 		{Service: "svc6", ProtoRanges: udp},
-		{Service: "svc4", Net4S: []*commonpb.IPv4Network{commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("192.0.2.0/24"))}, ProtoRanges: udp},
-		{Service: "svc6", Net6S: []*commonpb.IPv6Network{commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8:ffff::/64"))}, ProtoRanges: udp},
+		{Service: "svc4", Net4s: []*commonfb.IPv4NetworkT{commonfb.NewIPv4Network(xnetip.MustParseNetwork4("192.0.2.0/24"))}, ProtoRanges: udp},
+		{Service: "svc6", Net6s: []*commonfb.IPv6NetworkT{commonfb.NewIPv6Network(xnetip.MustParseNetwork6("2001:db8:ffff::/64"))}, ProtoRanges: udp},
 	}
-	_, err = client.UpdateModuleConfig(ctx, &l3bpb.UpdateModuleConfigRequest{Config: &l3bpb.ModuleConfig{Name: "test", DestinationFilterRules: rules}})
+	_, err = client.UpdateModuleConfig(ctx, l3bfb.NewUpdateModuleConfigRequest(&l3bfb.ModuleConfigT{Name: "test", DestinationFilterRules: rules}))
 	require.NoError(t, err)
 	nativePipeline(t, dataplane)
 	// The helper's clock stands still: a deadline is a fixed lifetime ahead.
@@ -157,8 +156,9 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		require.Len(t, result.Output, 1)
 		packet := gopacket.NewPacket(result.Output[0], layers.LayerTypeEthernet, gopacket.Default)
 		require.Equal(t, net.IP(request.RealServers[0].DestinationAddress).String(), packet.NetworkLayer().NetworkFlow().Dst().String())
-		page, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 1})
+		pageResponse, err := client.ListSessions(ctx, l3bfb.NewListSessionsRequest(request.Name, 0, 1))
 		require.NoError(t, err)
+		page := pageResponse.UnPack()
 		require.Len(t, page.Sessions, 1)
 		require.EqualValues(t, 12345, page.Sessions[0].SourcePort)
 		require.Equal(t, request.RealServers[0].DestinationAddress, page.Sessions[0].RealAddress)
@@ -189,18 +189,19 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 			require.Equal(t, tc.moved, movedCounters(counts, moved), tc.name)
 			counts = moved
 		}
-		unchanged, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
+		unchangedResponse, err := client.ListSessions(ctx, l3bfb.NewListSessionsRequest(request.Name, 0, 10))
 		require.NoError(t, err)
+		unchanged := unchangedResponse.UnPack()
 		require.Equal(t, page.Sessions, unchanged.Sessions, "a refused flow leaves no session")
 
 		// A TCP flow of the admitted client is pinned like the UDP one.
-		tcpRule := &l3bpb.DestinationFilterRule{Service: request.Name, ProtoRanges: []*filterpb.ProtoRange{{From: 6 << 8, To: 6<<8 | 255}}}
+		tcpRule := &l3bfb.DestinationFilterRuleT{Service: request.Name, ProtoRanges: []*filterfb.ProtoRangeT{{From: 6 << 8, To: 6<<8 | 255}}}
 		if ipv6 {
-			tcpRule.Net6S = []*commonpb.IPv6Network{commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8:ffff::/64"))}
+			tcpRule.Net6s = []*commonfb.IPv6NetworkT{commonfb.NewIPv6Network(xnetip.MustParseNetwork6("2001:db8:ffff::/64"))}
 		} else {
-			tcpRule.Net4S = []*commonpb.IPv4Network{commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4("192.0.2.0/24"))}
+			tcpRule.Net4s = []*commonfb.IPv4NetworkT{commonfb.NewIPv4Network(xnetip.MustParseNetwork4("192.0.2.0/24"))}
 		}
-		_, err = client.UpdateModuleConfig(ctx, &l3bpb.UpdateModuleConfigRequest{Config: &l3bpb.ModuleConfig{Name: "test", DestinationFilterRules: append(slices.Clone(rules), tcpRule)}})
+		_, err = client.UpdateModuleConfig(ctx, l3bfb.NewUpdateModuleConfigRequest(&l3bfb.ModuleConfigT{Name: "test", DestinationFilterRules: append(slices.Clone(rules), tcpRule)}))
 		require.NoError(t, err)
 		syn := nativeFrame(t, ipv6, layers.IPProtocolTCP, source, destination, 54321, 80)
 		result, err = dataplane.Round(0, 0, syn)
@@ -212,7 +213,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		// resolves in that mapping, and both flows keep passing and
 		// counting through their pins once the ring no longer offers the
 		// real.
-		_, err = client.UpdateRealServerWeight(ctx, &l3bpb.UpdateRealServerWeightRequest{Service: request.Name, RealServerIndex: 0, Weight: 0})
+		_, err = client.UpdateRealServerWeight(ctx, l3bfb.NewUpdateRealServerWeightRequest(request.Name, 0, 0))
 		require.NoError(t, err)
 		sent := map[string][2]uint64{}
 		for _, name := range []string{"incoming", "real/0"} {
@@ -235,16 +236,19 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		}
 
 		// Page through both pins and check their deadlines against the clock.
-		first, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 1})
+		firstResponse, err := client.ListSessions(ctx, l3bfb.NewListSessionsRequest(request.Name, 0, 1))
 		require.NoError(t, err)
+		first := firstResponse.UnPack()
 		require.Len(t, first.Sessions, 1)
 		require.NotZero(t, first.NextCursor)
-		second, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Cursor: first.NextCursor, Limit: 1})
+		secondResponse, err := client.ListSessions(ctx, l3bfb.NewListSessionsRequest(request.Name, first.NextCursor, 1))
 		require.NoError(t, err)
+		second := secondResponse.UnPack()
 		require.Len(t, second.Sessions, 1)
 		// A full page ends with a cursor; an empty page ends the listing.
-		last, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Cursor: second.NextCursor, Limit: 1})
+		lastResponse, err := client.ListSessions(ctx, l3bfb.NewListSessionsRequest(request.Name, second.NextCursor, 1))
 		require.NoError(t, err)
+		last := lastResponse.UnPack()
 		require.Empty(t, last.Sessions)
 		require.Zero(t, last.NextCursor)
 		pinned := byPort(first.Sessions, second.Sessions)
@@ -254,12 +258,13 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 
 		// The replacement keeps the table: the pins, their counters and the
 		// pinned traffic survive it.
-		replacement := proto.Clone(request).(*l3bpb.VirtualService)
+		replacement := *request
 		replacement.HashMask = 7
-		_, err = client.UpdateService(ctx, &l3bpb.UpdateServiceRequest{Service: replacement})
+		_, err = client.UpdateService(ctx, l3bfb.NewUpdateServiceRequest(&replacement))
 		require.NoError(t, err)
-		kept, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
+		keptResponse, err := client.ListSessions(ctx, l3bfb.NewListSessionsRequest(request.Name, 0, 10))
 		require.NoError(t, err)
+		kept := keptResponse.UnPack()
 		require.Equal(t, pinned, byPort(kept.Sessions))
 		require.Equal(t, counts, nativeServiceCounts(t, instance, request.Name))
 		result, err = dataplane.Round(0, 0, admitted)
@@ -270,32 +275,35 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		if !ipv6 {
 			deadline := time.Unix(0, int64(pinned[0].ExpiresAt))
 			require.NoError(t, dataplane.SetTime(deadline.Add(-time.Nanosecond)))
-			beforeDeadline, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
+			beforeDeadlineResponse, err := client.ListSessions(ctx, l3bfb.NewListSessionsRequest(request.Name, 0, 10))
 			require.NoError(t, err)
+			beforeDeadline := beforeDeadlineResponse.UnPack()
 			require.Equal(t, pinned, byPort(beforeDeadline.Sessions))
 			require.NoError(t, dataplane.SetTime(deadline))
-			atDeadline, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
+			atDeadlineResponse, err := client.ListSessions(ctx, l3bfb.NewListSessionsRequest(request.Name, 0, 10))
 			require.NoError(t, err)
+			atDeadline := atDeadlineResponse.UnPack()
 			require.Equal(t, pinned[1:], atDeadline.Sessions)
 		}
 
 		// Past its deadline a session leaves the listing.
 		require.NoError(t, dataplane.SetTime(time.Unix(0, int64(first.NowNs)).Add(61*time.Second)))
-		expired, err := client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: request.Name, Limit: 10})
+		expiredResponse, err := client.ListSessions(ctx, l3bfb.NewListSessionsRequest(request.Name, 0, 10))
 		require.NoError(t, err)
+		expired := expiredResponse.UnPack()
 		require.Empty(t, expired.Sessions)
-		_, err = client.DeleteService(ctx, &l3bpb.DeleteServiceRequest{Name: request.Name})
+		_, err = client.DeleteService(ctx, l3bfb.NewDeleteServiceRequest(request.Name))
 		require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	}
 }
 
 // byPort returns the session records sorted by source port.
-func byPort(pages ...[]*l3bpb.SessionRecord) []*l3bpb.SessionRecord {
-	var records []*l3bpb.SessionRecord
+func byPort(pages ...[]*l3bfb.SessionRecordT) []*l3bfb.SessionRecordT {
+	var records []*l3bfb.SessionRecordT
 	for _, page := range pages {
 		records = append(records, page...)
 	}
-	slices.SortFunc(records, func(a, b *l3bpb.SessionRecord) int { return cmp.Compare(a.SourcePort, b.SourcePort) })
+	slices.SortFunc(records, func(a, b *l3bfb.SessionRecordT) int { return cmp.Compare(a.SourcePort, b.SourcePort) })
 	return records
 }
 

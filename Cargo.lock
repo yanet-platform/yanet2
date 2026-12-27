@@ -2901,8 +2901,10 @@ version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
+ "flatbuffers 26.12.11",
  "http-body",
  "log",
+ "netip",
  "prost",
  "serde",
  "serde_ignored",
@@ -2915,8 +2917,7 @@ dependencies = [
  "unsafe-libyaml",
  "yanet-cli",
  "yanet-cli-build",
- "yanet-commonpb",
- "yanet-filterpb",
+ "yanet-filter",
 ]
 
 [[package]]

@@ -15,15 +15,16 @@ import (
 	"github.com/yanet-platform/xnetip"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
@@ -435,14 +436,14 @@ func (m *stalledPublishService) Publish() error {
 func Test_Backend_RealSessions_DuringReplacement(t *testing.T) {
 	operations := &stalledPublishOps{SharedMemoryOps: newTestAgent(t).Operations()}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
-	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 	_, _, _, err := backend.ListSessions("vs0", 0, 1)
 	require.NoError(t, err)
 	operations.Entered = make(chan struct{})
 	operations.Release = make(chan struct{})
 	workers := newBackendWorkers(t, operations.Release)
 	mutation := workers.Run(func() error {
-		return backend.UpdateService(serviceWithRealServer("vs0"))
+		return backend.UpdateService(serviceView(serviceWithRealServer("vs0")))
 	})
 	waitForBackendSignal(t, operations.Entered)
 	read := workers.Run(func() error {
@@ -458,7 +459,7 @@ func Test_Backend_RealSessions_DuringReplacement(t *testing.T) {
 // index past the service's real servers is reported as InvalidArgument.
 func Test_Backend_UpdateRealServer_IndexOutOfRange(t *testing.T) {
 	backend := newTestBackend(t)
-	require.NoError(t, backend.CreateService(sampleService("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(sampleService("vs0"))))
 
 	err := backend.UpdateRealServerState("vs0", 0, false)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
@@ -472,13 +473,51 @@ func Test_Backend_UpdateRealServer_IndexOutOfRange(t *testing.T) {
 func Test_Backend_CreateService_FilterErrorNotNested(t *testing.T) {
 	backend := newTestBackend(t)
 	service := sampleService("vs0")
-	service.SourceFilterRules = []*l3bpb.SourceFilterRule{{
-		Net6S: []*commonpb.IPv6Network{commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6("2001:db8::/ffff:0:ffff::"))},
+	service.SourceFilterRules = []*l3bfb.SourceFilterRuleT{{
+		Net6s: []*commonfb.IPv6NetworkT{commonfb.NewIPv6Network(xnetip.MustParseNetwork6("2001:db8::/ffff:0:ffff::"))},
 	}}
 
-	err := backend.CreateService(service)
+	err := backend.CreateService(serviceView(service))
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.NotContains(t, status.Convert(err).Message(), "rpc error")
+}
+
+// Test_Backend_FilterRangeBounds verifies that both filter directions reject
+// reversed or oversized ranges before publishing a replacement.
+func Test_Backend_FilterRangeBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		from, to uint32
+		valid    bool
+	}{
+		{"entire range", 0, 65535, true},
+		{"last value", 65535, 65535, true},
+		{"reversed", 1, 0, false},
+		{"oversized end", 1, 65536, false},
+		{"oversized start and end", 65536, 65536, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := controlplane.NewBackendWithSharedMemory(&fakeSharedMemory{})
+			service := sampleService("svc")
+			require.NoError(t, backend.CreateService(serviceView(service)))
+			service.SourceFilterRules = []*l3bfb.SourceFilterRuleT{{
+				PortRanges: []*filterfb.PortRangeT{{From: tc.from, To: tc.to}},
+			}}
+			config := &l3bfb.ModuleConfigT{Name: "test", DestinationFilterRules: []*l3bfb.DestinationFilterRuleT{{
+				Service: "svc", ProtoRanges: []*filterfb.ProtoRangeT{{From: tc.from, To: tc.to}},
+			}}}
+			serviceErr := backend.UpdateService(serviceView(service))
+			configErr := backend.UpdateModuleConfig(moduleView(config))
+			if tc.valid {
+				require.NoError(t, serviceErr)
+				require.NoError(t, configErr)
+			} else {
+				require.Equal(t, codes.InvalidArgument, status.Code(serviceErr))
+				require.Equal(t, codes.InvalidArgument, status.Code(configErr))
+				require.Empty(t, backend.ListModuleConfigs())
+			}
+		})
+	}
 }
 
 // Test_Backend_MaskClassAtBothEntrypoints verifies that the source filter of
@@ -487,24 +526,24 @@ func Test_Backend_CreateService_FilterErrorNotNested(t *testing.T) {
 // rule, accept independently contiguous halves, and leave the arena, the
 // published generation and the published services as they were on a refusal.
 func Test_Backend_MaskClassAtBothEntrypoints(t *testing.T) {
-	nets4 := func(cidrs ...string) []*commonpb.IPv4Network {
-		networks := make([]*commonpb.IPv4Network, 0, len(cidrs))
+	nets4 := func(cidrs ...string) []*commonfb.IPv4NetworkT {
+		networks := make([]*commonfb.IPv4NetworkT, 0, len(cidrs))
 		for _, cidr := range cidrs {
-			networks = append(networks, commonpb.NewIPv4NetworkFrom4(xnetip.MustParseNetwork4(cidr)))
+			networks = append(networks, commonfb.NewIPv4Network(xnetip.MustParseNetwork4(cidr)))
 		}
 		return networks
 	}
-	nets6 := func(cidrs ...string) []*commonpb.IPv6Network {
-		networks := make([]*commonpb.IPv6Network, 0, len(cidrs))
+	nets6 := func(cidrs ...string) []*commonfb.IPv6NetworkT {
+		networks := make([]*commonfb.IPv6NetworkT, 0, len(cidrs))
 		for _, cidr := range cidrs {
-			networks = append(networks, commonpb.NewIPv6NetworkFrom6(xnetip.MustParseNetwork6(cidr)))
+			networks = append(networks, commonfb.NewIPv6Network(xnetip.MustParseNetwork6(cidr)))
 		}
 		return networks
 	}
 	for _, tc := range []struct {
 		name       string
-		net4s      []*commonpb.IPv4Network
-		net6s      []*commonpb.IPv6Network
+		net4s      []*commonfb.IPv4NetworkT
+		net6s      []*commonfb.IPv6NetworkT
 		secondRule bool
 		refused    bool
 	}{
@@ -525,24 +564,24 @@ func Test_Backend_MaskClassAtBothEntrypoints(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			backend, owner, harness := newTestBackendFixture(t)
-			require.NoError(t, backend.CreateService(serviceWithRealServer("svc")))
-			before, err := backend.GetService("svc")
+			require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("svc"))))
+			before, err := inspectService(backend, "svc")
 			require.NoError(t, err)
 			capacity, generation := owner.BlockAllocatorFreeSize(), harness.PublishedGeneration()
 
-			source := []*l3bpb.SourceFilterRule{{Net4S: tc.net4s, Net6S: tc.net6s}}
-			destination := []*l3bpb.DestinationFilterRule{{Service: "svc", Net4S: tc.net4s, Net6S: tc.net6s}}
+			source := []*l3bfb.SourceFilterRuleT{{Net4s: tc.net4s, Net6s: tc.net6s}}
+			destination := []*l3bfb.DestinationFilterRuleT{{Service: "svc", Net4s: tc.net4s, Net6s: tc.net6s}}
 			if tc.secondRule {
-				source = []*l3bpb.SourceFilterRule{{}, source[0]}
-				destination = []*l3bpb.DestinationFilterRule{{Service: "svc"}, destination[0]}
+				source = []*l3bfb.SourceFilterRuleT{{}, source[0]}
+				destination = []*l3bfb.DestinationFilterRuleT{{Service: "svc"}, destination[0]}
 			}
 			service := serviceWithRealServer("masked")
 			service.SourceFilterRules = source
-			config := &l3bpb.ModuleConfig{Name: "test", DestinationFilterRules: destination}
+			config := &l3bfb.ModuleConfigT{Name: "test", DestinationFilterRules: destination}
 
-			errService := backend.CreateService(service)
-			errModule := backend.UpdateModuleConfig(config)
-			after, err := backend.GetService("svc")
+			errService := backend.CreateService(serviceView(service))
+			errModule := backend.UpdateModuleConfig(moduleView(config))
+			after, err := inspectService(backend, "svc")
 			require.NoError(t, err)
 			require.Equal(t, before, after)
 			if tc.refused {
@@ -579,7 +618,7 @@ func Test_Backend_CreateService_SessionCapacity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			operations := &fakeSharedMemory{}
 			backend := controlplane.NewBackendWithSharedMemory(operations)
-			require.NoError(t, backend.CreateService(sampleService("existing")))
+			require.NoError(t, backend.CreateService(serviceView(sampleService("existing"))))
 			var calls []string
 			operations.Hook = func(operation string) error {
 				calls = append(calls, operation)
@@ -587,7 +626,7 @@ func Test_Backend_CreateService_SessionCapacity(t *testing.T) {
 			}
 			request := sampleService("candidate")
 			request.SessionIndexSize = tc.size
-			err := backend.CreateService(request)
+			err := backend.CreateService(serviceView(request))
 			if tc.valid {
 				require.NoError(t, err)
 				require.Len(t, operations.Tables, 2)
@@ -603,7 +642,7 @@ func Test_Backend_CreateService_SessionCapacity(t *testing.T) {
 
 			calls = nil
 			request.Name = "existing"
-			err = backend.CreateService(request)
+			err = backend.CreateService(serviceView(request))
 			if tc.valid {
 				require.Equal(t, codes.AlreadyExists, status.Code(err))
 			} else {
@@ -619,20 +658,20 @@ func Test_Backend_CreateService_SessionCapacity(t *testing.T) {
 func Test_Backend_CreateService_InvalidCapacitySkipsReclamation(t *testing.T) {
 	operations := &fakeSharedMemory{}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
-	require.NoError(t, backend.CreateService(sampleService("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(sampleService("vs0"))))
 	retired := operations.Services[0]
 	retired.Refusals.Store(1)
-	require.NoError(t, backend.UpdateService(sampleService("vs0")))
+	require.NoError(t, backend.UpdateService(serviceView(sampleService("vs0"))))
 	require.Zero(t, retired.Destructions.Load())
 	retired.Refusals.Store(0)
 	freeCalls := retired.FreeCalls.Load()
 	request := sampleService("vs1")
 	request.SessionIndexSize = math.MaxUint32
-	require.Equal(t, codes.InvalidArgument, status.Code(backend.CreateService(request)))
+	require.Equal(t, codes.InvalidArgument, status.Code(backend.CreateService(serviceView(request))))
 	require.Equal(t, freeCalls, retired.FreeCalls.Load())
 	require.Zero(t, retired.Destructions.Load())
 	request.SessionIndexSize = 16
-	require.NoError(t, backend.CreateService(request))
+	require.NoError(t, backend.CreateService(serviceView(request)))
 	require.EqualValues(t, 1, retired.Destructions.Load())
 }
 
@@ -643,10 +682,10 @@ func Test_Backend_UpdateService_PreservesSessionCapacity(t *testing.T) {
 	backend := controlplane.NewBackendWithSharedMemory(operations)
 	request := sampleService("vs0")
 	request.SessionIndexSize = 16
-	require.NoError(t, backend.CreateService(request))
+	require.NoError(t, backend.CreateService(serviceView(request)))
 	table := operations.Tables[0]
 	request.SessionIndexSize = math.MaxUint32
-	require.NoError(t, backend.UpdateService(request))
+	require.NoError(t, backend.UpdateService(serviceView(request)))
 	require.Len(t, operations.Tables, 1)
 	require.Same(t, table, operations.Tables[0])
 	require.Equal(t, uint32(16), table.SessionIndexSize)
@@ -669,8 +708,8 @@ func Test_Backend_CreateService_SmallCapacity(t *testing.T) {
 			backend := newTestBackend(t)
 			request := serviceWithRealServer("vs0")
 			request.SessionIndexSize = tc.size
-			require.NoError(t, backend.CreateService(request))
-			view, err := backend.GetService("vs0")
+			require.NoError(t, backend.CreateService(serviceView(request)))
+			view, err := inspectService(backend, "vs0")
 			require.NoError(t, err)
 			require.False(t, view.RealServers[0].Enabled)
 			require.Equal(t, tc.size, request.SessionIndexSize)
@@ -685,9 +724,9 @@ func Test_Backend_CreateService_InvalidCapacityPreservesNativeState(t *testing.T
 	backend, agent, harness := newTestBackendFixture(t)
 	request := serviceWithRealServer("existing")
 	request.SessionIndexSize = 16
-	require.NoError(t, backend.CreateService(request))
+	require.NoError(t, backend.CreateService(serviceView(request)))
 	t.Cleanup(func() { require.NoError(t, backend.DeleteService("existing")) })
-	before, err := backend.GetService("existing")
+	before, err := inspectService(backend, "existing")
 	require.NoError(t, err)
 	require.False(t, before.RealServers[0].Enabled)
 	capacity := agent.BlockAllocatorFreeSize()
@@ -698,9 +737,9 @@ func Test_Backend_CreateService_InvalidCapacityPreservesNativeState(t *testing.T
 		for _, size := range []uint32{1073741825, math.MaxUint32} {
 			request := sampleService(name)
 			request.SessionIndexSize = size
-			require.Equal(t, codes.InvalidArgument, status.Code(backend.CreateService(request)))
+			require.Equal(t, codes.InvalidArgument, status.Code(backend.CreateService(serviceView(request))))
 			require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
-			after, err := backend.GetService("existing")
+			after, err := inspectService(backend, "existing")
 			require.NoError(t, err)
 			require.Equal(t, before, after)
 			current, err := harness.PublishedExecutionContext(0)
@@ -712,11 +751,11 @@ func Test_Backend_CreateService_InvalidCapacityPreservesNativeState(t *testing.T
 }
 
 // serviceWithRealServer returns a descriptor with one IPv4 destination.
-func serviceWithRealServer(name string) *l3bpb.VirtualService {
+func serviceWithRealServer(name string) *l3bfb.VirtualServiceT {
 	service := sampleService(name)
-	service.RealServers = []*l3bpb.RealServer{{
+	service.RealServers = []*l3bfb.RealServerT{{
 		DestinationAddress: []byte{192, 0, 2, 1},
-		SourceNetwork:      commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("198.51.100.0/24")),
+		SourceNetwork:      commonfb.NewIPNetwork(xnetip.MustParseNetwork("198.51.100.0/24")),
 	}}
 	return service
 }
@@ -731,15 +770,15 @@ func Test_Backend_Reads_DuringStalledMutations(t *testing.T) {
 		mutate       func(controlplane.Backend) error
 	}{
 		{"create allocation", "create-table", 0xff, func(backend controlplane.Backend) error {
-			return backend.CreateService(sampleService("vs1"))
+			return backend.CreateService(serviceView(sampleService("vs1")))
 		}},
 		{"replacement publication", "publish-service", 0xff, func(backend controlplane.Backend) error {
 			replacement := serviceWithRealServer("vs0")
 			replacement.HashMask = 0x55
-			return backend.UpdateService(replacement)
+			return backend.UpdateService(serviceView(replacement))
 		}},
 		{"module publication", "publish-module", 0xff, func(backend controlplane.Backend) error {
-			return backend.UpdateModuleConfig(&l3bpb.ModuleConfig{Name: "cfg1"})
+			return backend.UpdateModuleConfig(moduleView(&l3bfb.ModuleConfigT{Name: "cfg1"}))
 		}},
 		{"deletion", "delete-service", 0xff, func(backend controlplane.Backend) error {
 			return backend.DeleteService("vs0")
@@ -753,16 +792,16 @@ func Test_Backend_Reads_DuringStalledMutations(t *testing.T) {
 		{"retired free", "free-service", 0x55, func(backend controlplane.Backend) error {
 			replacement := serviceWithRealServer("vs0")
 			replacement.HashMask = 0x55
-			return backend.UpdateService(replacement)
+			return backend.UpdateService(serviceView(replacement))
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			operations := &fakeSharedMemory{}
 			backend := controlplane.NewBackendWithSharedMemory(operations)
-			require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+			require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 			require.NoError(t, backend.UpdateRealServerState("vs0", 0, true))
-			require.NoError(t, backend.UpdateModuleConfig(&l3bpb.ModuleConfig{Name: "cfg0"}))
+			require.NoError(t, backend.UpdateModuleConfig(moduleView(&l3bfb.ModuleConfigT{Name: "cfg0"})))
 
 			entered := make(chan struct{})
 			release := make(chan struct{})
@@ -784,7 +823,7 @@ func Test_Backend_Reads_DuringStalledMutations(t *testing.T) {
 				if names := backend.ListModuleConfigs(); len(names) != 1 || names[0] != "cfg0" {
 					return errors.New("module list changed before publication")
 				}
-				response, err := backend.GetService("vs0")
+				response, err := inspectService(backend, "vs0")
 				if err != nil {
 					return err
 				}
@@ -798,7 +837,7 @@ func Test_Backend_Reads_DuringStalledMutations(t *testing.T) {
 			workers.Release(0)
 			require.NoError(t, waitForBackendResult(t, mutation))
 			if tc.operation == "set-state" || tc.operation == "update-ring" {
-				response, err := backend.GetService("vs0")
+				response, err := inspectService(backend, "vs0")
 				require.NoError(t, err)
 				require.Len(t, response.RealServers, 1)
 				expectedWeight := uint32(1)
@@ -827,26 +866,26 @@ func Test_Backend_UpdateModuleConfig_PreservesAcceptedHandles(t *testing.T) {
 			agent := newTestAgent(t)
 			operations := &recordingModuleOps{SharedMemoryOps: agent.Operations()}
 			backend := controlplane.NewBackendWithSharedMemory(operations)
-			require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
-			firstConfig := &l3bpb.ModuleConfig{
+			require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
+			firstConfig := &l3bfb.ModuleConfigT{
 				Name:                   "cfg0",
-				DestinationFilterRules: []*l3bpb.DestinationFilterRule{{Service: "vs0"}},
+				DestinationFilterRules: []*l3bfb.DestinationFilterRuleT{{Service: "vs0"}},
 			}
-			require.NoError(t, backend.UpdateModuleConfig(firstConfig))
+			require.NoError(t, backend.UpdateModuleConfig(moduleView(firstConfig)))
 			first := operations.Modules[0]
 			require.NotNil(t, first.Token)
 			require.ElementsMatch(t, []unsafe.Pointer{first.Token}, operations.Submissions[0])
-			secondConfig := &l3bpb.ModuleConfig{
+			secondConfig := &l3bfb.ModuleConfigT{
 				Name:                   "cfg1",
-				DestinationFilterRules: []*l3bpb.DestinationFilterRule{{Service: "vs0"}},
+				DestinationFilterRules: []*l3bfb.DestinationFilterRuleT{{Service: "vs0"}},
 			}
-			require.NoError(t, backend.UpdateModuleConfig(secondConfig))
+			require.NoError(t, backend.UpdateModuleConfig(moduleView(secondConfig)))
 			unrelated := operations.Modules[1]
 			require.NotNil(t, unrelated.Token)
 			require.ElementsMatch(t, []unsafe.Pointer{first.Token, unrelated.Token}, operations.Submissions[1])
 
 			operations.PublicationError = tc.publicationError
-			err := backend.UpdateModuleConfig(&l3bpb.ModuleConfig{Name: "cfg0"})
+			err := backend.UpdateModuleConfig(moduleView(&l3bfb.ModuleConfigT{Name: "cfg0"}))
 			if tc.publicationError == nil {
 				require.NoError(t, err)
 			} else {
@@ -879,7 +918,7 @@ func Test_Backend_UpdateModuleConfig_PreservesAcceptedHandles(t *testing.T) {
 			retired.AssertRetired(t)
 
 			operations.PublicationError = nil
-			require.NoError(t, backend.UpdateModuleConfig(&l3bpb.ModuleConfig{Name: "cfg1"}))
+			require.NoError(t, backend.UpdateModuleConfig(moduleView(&l3bfb.ModuleConfigT{Name: "cfg1"})))
 			require.Len(t, operations.Modules, 4)
 			require.Len(t, operations.Submissions, 4)
 			secondReplacement := operations.Modules[3]
@@ -912,16 +951,16 @@ func Test_Backend_UpdateModuleConfig_IdenticalReplayReplacesGeneration(t *testin
 	_, agent, harness := newTestBackendFixture(t)
 	operations := &recordingModuleOps{SharedMemoryOps: agent.Operations()}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
-	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 
-	config := func() *l3bpb.ModuleConfig {
-		return &l3bpb.ModuleConfig{
+	config := func() *l3bfb.ModuleConfigT {
+		return &l3bfb.ModuleConfigT{
 			Name:                   "cfg0",
-			DestinationFilterRules: []*l3bpb.DestinationFilterRule{{Service: "vs0"}},
+			DestinationFilterRules: []*l3bfb.DestinationFilterRuleT{{Service: "vs0"}},
 		}
 	}
 	generation := harness.PublishedGeneration()
-	require.NoError(t, backend.UpdateModuleConfig(config()))
+	require.NoError(t, backend.UpdateModuleConfig(moduleView(config())))
 	require.Greater(t, harness.PublishedGeneration(), generation)
 	generation = harness.PublishedGeneration()
 	first := operations.Modules[0]
@@ -934,7 +973,7 @@ func Test_Backend_UpdateModuleConfig_IdenticalReplayReplacesGeneration(t *testin
 	require.Empty(t, first.Updates[0][0].ProtoRanges)
 	require.Equal(t, "vs0", first.Updates[0][0].VirtualService)
 
-	require.NoError(t, backend.UpdateModuleConfig(config()))
+	require.NoError(t, backend.UpdateModuleConfig(moduleView(config())))
 	require.Greater(t, harness.PublishedGeneration(), generation)
 	require.Len(t, operations.Modules, 2)
 	require.Len(t, operations.Submissions, 2)
@@ -962,11 +1001,11 @@ func Test_Backend_UpdateModuleConfig_IdenticalReplayReplacesGeneration(t *testin
 func Test_Backend_RuntimeUpdates_AdvanceSnapshot(t *testing.T) {
 	backend := controlplane.NewBackendWithSharedMemory(&fakeSharedMemory{})
 	service := serviceWithRealServer("vs0")
-	service.RealServers = append(service.RealServers, &l3bpb.RealServer{
+	service.RealServers = append(service.RealServers, &l3bfb.RealServerT{
 		DestinationAddress: netip.MustParseAddr("2001:db8:1::2").AsSlice(),
-		SourceNetwork:      commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("2001:db8:2::/64")),
+		SourceNetwork:      commonfb.NewIPNetwork(xnetip.MustParseNetwork("2001:db8:2::/64")),
 	})
-	require.NoError(t, backend.CreateService(service))
+	require.NoError(t, backend.CreateService(serviceView(service)))
 	for _, tc := range []struct {
 		name    string
 		mutate  func() error
@@ -995,7 +1034,7 @@ func Test_Backend_RuntimeUpdates_AdvanceSnapshot(t *testing.T) {
 			if tc.mutate != nil {
 				require.NoError(t, tc.mutate())
 			}
-			response, err := backend.GetService("vs0")
+			response, err := inspectService(backend, "vs0")
 			require.NoError(t, err)
 			require.Len(t, response.RealServers, 2)
 			require.Equal(t, []byte{192, 0, 2, 1}, response.RealServers[0].DestinationAddress)
@@ -1053,33 +1092,35 @@ func Test_Backend_GetService_PreservesDescriptorsAcrossReplacement(t *testing.T)
 			service.HashMask = tc.hashMask
 			service.IndexMask = tc.indexMask
 			for _, descriptor := range tc.servers {
-				service.RealServers = append(service.RealServers, &l3bpb.RealServer{
+				service.RealServers = append(service.RealServers, &l3bfb.RealServerT{
 					DestinationAddress: netip.MustParseAddr(descriptor.Destination).AsSlice(),
-					SourceNetwork: commonpb.NewIPNetworkFrom(
+					SourceNetwork: commonfb.NewIPNetwork(
 						xnetip.MustParseNetwork(descriptor.SourceNetwork),
 					),
 				})
 			}
 			if idx == 0 {
-				require.NoError(t, backend.CreateService(service))
+				require.NoError(t, backend.CreateService(serviceView(service)))
 			} else {
-				require.NoError(t, backend.UpdateService(service))
+				require.NoError(t, backend.UpdateService(serviceView(service)))
 			}
-			response, err := backend.GetService("vs0")
+			snapshot, err := backend.GetService("vs0")
 			require.NoError(t, err)
-			require.Equal(t, tc.hashMask, response.HashMask)
-			require.Equal(t, tc.indexMask, response.IndexMask)
-			require.Len(t, response.RealServers, len(tc.servers))
+			response := fbtest.Receive(snapshot)
+			require.Equal(t, tc.hashMask, response.HashMask())
+			require.Equal(t, tc.indexMask, response.IndexMask())
+			require.Equal(t, len(tc.servers), response.RealServersLength())
 			for idx, descriptor := range tc.servers {
-				realServer := response.RealServers[idx]
-				require.Equal(t, netip.MustParseAddr(descriptor.Destination).AsSlice(), realServer.DestinationAddress)
-				require.NotNil(t, realServer.SourceNetwork)
-				sourceNetwork, err := realServer.SourceNetwork.ToNetwork()
+				var realServer l3bfb.RealServerState
+				require.True(t, response.RealServers(&realServer, idx))
+				require.Equal(t, netip.MustParseAddr(descriptor.Destination).AsSlice(), realServer.DestinationAddressBytes())
+				require.NotNil(t, realServer.SourceNetwork(nil))
+				sourceNetwork, err := realServer.SourceNetwork(nil).ToNetwork()
 				require.NoError(t, err)
 				require.Equal(t, netip.MustParseAddr(descriptor.SourceAddress).AsSlice(), sourceNetwork.Addr().AsSlice())
 				require.Equal(t, netip.MustParseAddr(descriptor.SourceMask).AsSlice(), sourceNetwork.Mask().AsSlice())
-				require.Equal(t, uint32(1), realServer.Weight)
-				require.False(t, realServer.Enabled)
+				require.Equal(t, uint32(1), realServer.Weight())
+				require.False(t, realServer.Enabled())
 			}
 		})
 	}
@@ -1108,11 +1149,11 @@ func Test_Backend_ListSessions_PropagatesLeasedPage(t *testing.T) {
 	backend := controlplane.NewBackendWithSharedMemory(operations)
 	service := serviceWithRealServer("vs0")
 	service.RealServers[0].DestinationAddress = []byte{192, 0, 2, 71}
-	service.RealServers = append(service.RealServers, &l3bpb.RealServer{
+	service.RealServers = append(service.RealServers, &l3bfb.RealServerT{
 		DestinationAddress: netip.MustParseAddr("2001:db8:1::99").AsSlice(),
-		SourceNetwork:      commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("2001:db8:2::/64")),
+		SourceNetwork:      commonfb.NewIPNetwork(xnetip.MustParseNetwork("2001:db8:2::/64")),
 	})
-	require.NoError(t, backend.CreateService(service))
+	require.NoError(t, backend.CreateService(serviceView(service)))
 	oldService := operations.Services[0]
 	oldService.Sessions = append([]objectshm.Session(nil), expectedSessions...)
 	oldService.NextCursor = expectedCursor
@@ -1136,7 +1177,7 @@ func Test_Backend_ListSessions_PropagatesLeasedPage(t *testing.T) {
 	})
 	waitForBackendSignal(t, entered)
 	replacement := workers.Run(func() error {
-		return backend.UpdateService(serviceWithRealServer("vs0"))
+		return backend.UpdateService(serviceView(serviceWithRealServer("vs0")))
 	})
 	require.NoError(t, waitForBackendResult(t, replacement))
 	require.Equal(t, int32(0), oldService.FreeCalls.Load())
@@ -1152,7 +1193,7 @@ func Test_Backend_ListSessions_PropagatesLeasedPage(t *testing.T) {
 func Test_Backend_SessionRead_RetainsBothHandles(t *testing.T) {
 	operations := &fakeSharedMemory{}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
-	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 	oldService, table := operations.Services[0], operations.Tables[0]
 	oldService.Refusals.Store(1)
 
@@ -1172,7 +1213,7 @@ func Test_Backend_SessionRead_RetainsBothHandles(t *testing.T) {
 	})
 	waitForBackendSignal(t, entered)
 	replacement := workers.Run(func() error {
-		return backend.UpdateService(serviceWithRealServer("vs0"))
+		return backend.UpdateService(serviceView(serviceWithRealServer("vs0")))
 	})
 	require.NoError(t, waitForBackendResult(t, replacement))
 	deletion := workers.Run(func() error { return backend.DeleteService("vs0") })
@@ -1187,11 +1228,11 @@ func Test_Backend_SessionRead_RetainsBothHandles(t *testing.T) {
 	require.NoError(t, waitForBackendResult(t, read))
 	require.Equal(t, int32(0), oldService.FreeCalls.Load())
 	require.Equal(t, int32(0), table.FreeCalls.Load())
-	firstRetry := workers.Run(func() error { return backend.CreateService(sampleService("vs1")) })
+	firstRetry := workers.Run(func() error { return backend.CreateService(serviceView(sampleService("vs1"))) })
 	require.NoError(t, waitForBackendResult(t, firstRetry))
 	require.Equal(t, int32(1), oldService.FreeCalls.Load())
 	require.Equal(t, int32(1), table.FreeCalls.Load())
-	secondRetry := workers.Run(func() error { return backend.CreateService(sampleService("vs2")) })
+	secondRetry := workers.Run(func() error { return backend.CreateService(serviceView(sampleService("vs2"))) })
 	require.NoError(t, waitForBackendResult(t, secondRetry))
 	require.Equal(t, int32(2), oldService.FreeCalls.Load())
 	require.Equal(t, int32(1), table.FreeCalls.Load())
@@ -1203,9 +1244,9 @@ func Test_Backend_SessionReadError_ReleasesBothHandles(t *testing.T) {
 	readError := errors.New("session reader failed")
 	operations := &fakeSharedMemory{}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
-	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 	oldService, table := operations.Services[0], operations.Tables[0]
-	require.NoError(t, backend.CreateService(sampleService("trigger1")))
+	require.NoError(t, backend.CreateService(serviceView(sampleService("trigger1"))))
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	workers := newBackendWorkers(t, release)
@@ -1223,7 +1264,7 @@ func Test_Backend_SessionReadError_ReleasesBothHandles(t *testing.T) {
 	})
 	waitForBackendSignal(t, entered)
 	mutation := workers.Run(func() error {
-		if err := backend.UpdateService(serviceWithRealServer("vs0")); err != nil {
+		if err := backend.UpdateService(serviceView(serviceWithRealServer("vs0"))); err != nil {
 			return err
 		}
 		return backend.DeleteService("vs0")
@@ -1247,7 +1288,7 @@ func Test_Backend_SessionReadError_ReleasesBothHandles(t *testing.T) {
 	require.Equal(t, int32(1), table.FreeCalls.Load())
 	require.Equal(t, int32(1), oldService.Destructions.Load())
 	require.Equal(t, int32(1), table.Destructions.Load())
-	secondRetry := workers.Run(func() error { return backend.CreateService(sampleService("trigger2")) })
+	secondRetry := workers.Run(func() error { return backend.CreateService(serviceView(sampleService("trigger2"))) })
 	require.NoError(t, waitForBackendResult(t, secondRetry))
 	require.Equal(t, int32(1), oldService.FreeCalls.Load())
 	require.Equal(t, int32(1), table.FreeCalls.Load())
@@ -1260,7 +1301,7 @@ func Test_Backend_SessionReadError_ReleasesBothHandles(t *testing.T) {
 func Test_Backend_OverlappingSessionReaders_RetainSharedTable(t *testing.T) {
 	operations := &fakeSharedMemory{}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
-	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 	oldService, table := operations.Services[0], operations.Tables[0]
 
 	oldEntered := make(chan struct{})
@@ -1287,7 +1328,7 @@ func Test_Backend_OverlappingSessionReaders_RetainSharedTable(t *testing.T) {
 	})
 	waitForBackendSignal(t, oldEntered)
 	replacement := workers.Run(func() error {
-		return backend.UpdateService(serviceWithRealServer("vs0"))
+		return backend.UpdateService(serviceView(serviceWithRealServer("vs0")))
 	})
 	require.NoError(t, waitForBackendResult(t, replacement))
 	newService := operations.Services[1]
@@ -1304,7 +1345,7 @@ func Test_Backend_OverlappingSessionReaders_RetainSharedTable(t *testing.T) {
 
 	workers.Release(0)
 	require.NoError(t, waitForBackendResult(t, oldRead))
-	firstRetry := workers.Run(func() error { return backend.CreateService(sampleService("trigger1")) })
+	firstRetry := workers.Run(func() error { return backend.CreateService(serviceView(sampleService("trigger1"))) })
 	require.NoError(t, waitForBackendResult(t, firstRetry))
 	require.Equal(t, int32(1), oldService.FreeCalls.Load())
 	require.Equal(t, int32(0), newService.FreeCalls.Load())
@@ -1313,11 +1354,11 @@ func Test_Backend_OverlappingSessionReaders_RetainSharedTable(t *testing.T) {
 	workers.Release(1)
 	require.NoError(t, waitForBackendResult(t, newRead))
 	require.Equal(t, int32(0), table.FreeCalls.Load())
-	secondRetry := workers.Run(func() error { return backend.CreateService(sampleService("trigger2")) })
+	secondRetry := workers.Run(func() error { return backend.CreateService(serviceView(sampleService("trigger2"))) })
 	require.NoError(t, waitForBackendResult(t, secondRetry))
 	require.Equal(t, int32(1), newService.FreeCalls.Load())
 	require.Equal(t, int32(1), table.FreeCalls.Load())
-	thirdRetry := workers.Run(func() error { return backend.CreateService(sampleService("trigger3")) })
+	thirdRetry := workers.Run(func() error { return backend.CreateService(serviceView(sampleService("trigger3"))) })
 	require.NoError(t, waitForBackendResult(t, thirdRetry))
 	require.Equal(t, int32(1), oldService.FreeCalls.Load())
 	require.Equal(t, int32(1), newService.FreeCalls.Load())
@@ -1331,7 +1372,7 @@ func Test_Backend_DeferredFree_RetriesAnyRefusal(t *testing.T) {
 	transient := errors.New("teardown unavailable")
 	operations := &fakeSharedMemory{}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
-	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 	service, table := operations.Services[0], operations.Tables[0]
 
 	var refusals atomic.Int32
@@ -1354,15 +1395,15 @@ func Test_Backend_DeferredFree_RetriesAnyRefusal(t *testing.T) {
 	require.Equal(t, int32(0), service.FreeCalls.Load())
 	require.Equal(t, int32(1), table.FreeCalls.Load())
 
-	require.NoError(t, backend.CreateService(sampleService("trigger1")))
+	require.NoError(t, backend.CreateService(serviceView(sampleService("trigger1"))))
 	require.Equal(t, int32(2), attempts.Load())
 	require.Equal(t, int32(0), service.FreeCalls.Load())
 
-	require.NoError(t, backend.CreateService(sampleService("trigger2")))
+	require.NoError(t, backend.CreateService(serviceView(sampleService("trigger2"))))
 	require.Equal(t, int32(1), service.FreeCalls.Load())
 	require.Equal(t, int32(1), service.Destructions.Load())
 
-	require.NoError(t, backend.CreateService(sampleService("trigger3")))
+	require.NoError(t, backend.CreateService(serviceView(sampleService("trigger3"))))
 	require.Equal(t, int32(3), attempts.Load())
 	require.Equal(t, int32(1), service.Destructions.Load())
 	require.Equal(t, int32(1), table.FreeCalls.Load())
@@ -1372,7 +1413,7 @@ func Test_Backend_DeferredFree_RetriesAnyRefusal(t *testing.T) {
 // service reports NotFound after the deletion returns.
 func Test_Backend_GetService_AfterDelete(t *testing.T) {
 	backend := controlplane.NewBackendWithSharedMemory(&fakeSharedMemory{})
-	require.NoError(t, backend.CreateService(sampleService("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(sampleService("vs0"))))
 	require.NoError(t, backend.DeleteService("vs0"))
 	_, err := backend.GetService("vs0")
 	require.Equal(t, codes.NotFound, status.Code(err))
@@ -1383,7 +1424,7 @@ func Test_Backend_GetService_AfterDelete(t *testing.T) {
 func Test_Backend_DeleteService_RetryPreservesReplacement(t *testing.T) {
 	backend, owner, dataplane := newTestBackendFixture(t)
 	request := serviceWithRealServer("svc")
-	require.NoError(t, backend.CreateService(request))
+	require.NoError(t, backend.CreateService(serviceView(request)))
 	options := []cpconfig.UpdateOption{cpconfig.WithDelivery(dataplane.Deliver)}
 	module, err := cpconfig.NewBlackhole(owner.Agent, "table-holder")
 	require.NoError(t, err)
@@ -1397,7 +1438,7 @@ func Test_Backend_DeleteService_RetryPreservesReplacement(t *testing.T) {
 	replacementOwner, err := agent.Attach(owner.Instance, "replacement", uint64(16*datasize.MB))
 	require.NoError(t, err)
 	replacement := controlplane.NewBackend(replacementOwner, options...)
-	require.NoError(t, replacement.CreateService(request))
+	require.NoError(t, replacement.CreateService(serviceView(request)))
 	generation := dataplane.PublishedGeneration()
 	err = backend.DeleteService("svc")
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
@@ -1413,8 +1454,8 @@ func Test_Backend_DeleteService_RetryPreservesReplacement(t *testing.T) {
 // retains the configured scheduler mask when using the normal agent adapter.
 func Test_Backend_GetService_ReturnsConfiguredIndexMask(t *testing.T) {
 	backend := newTestBackend(t)
-	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
-	response, err := backend.GetService("vs0")
+	require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
+	response, err := inspectService(backend, "vs0")
 	require.NoError(t, err)
 	require.Equal(t, uint32(0x0f), response.IndexMask)
 }
@@ -1430,7 +1471,7 @@ func Test_Backend_CreateService_PublishesRealIndexMask(t *testing.T) {
 	backend := controlplane.NewBackendWithSharedMemory(operations)
 	service := serviceWithRealServer("vs0")
 	service.IndexMask = 0x0f
-	require.NoError(t, backend.CreateService(service))
+	require.NoError(t, backend.CreateService(serviceView(service)))
 	require.NotNil(t, operations.Service)
 	info, err := operations.Service.Inspect()
 	require.NoError(t, err)
@@ -1450,7 +1491,7 @@ func Test_Backend_RealOps_RejectWrappedTable(t *testing.T) {
 func Test_Backend_SchedulerError_PublishesAppliedState(t *testing.T) {
 	operations := &fakeSharedMemory{}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
-	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 	require.NoError(t, backend.UpdateRealServerState("vs0", 0, true))
 	operations.Hook = func(operation string) error {
 		if operation == "update-ring" {
@@ -1460,13 +1501,13 @@ func Test_Backend_SchedulerError_PublishesAppliedState(t *testing.T) {
 	}
 	err := backend.UpdateRealServerState("vs0", 0, false)
 	require.Equal(t, codes.Internal, status.Code(err))
-	response, err := backend.GetService("vs0")
+	response, err := inspectService(backend, "vs0")
 	require.NoError(t, err)
 	require.False(t, response.RealServers[0].Enabled)
 
 	err = backend.UpdateRealServerWeight("vs0", 0, 7)
 	require.Equal(t, codes.Internal, status.Code(err))
-	response, err = backend.GetService("vs0")
+	response, err = inspectService(backend, "vs0")
 	require.NoError(t, err)
 	require.Equal(t, uint32(7), response.RealServers[0].Weight)
 }
@@ -1475,13 +1516,13 @@ func Test_Backend_SchedulerError_PublishesAppliedState(t *testing.T) {
 // cannot alter later inspection results through a returned response.
 func Test_Backend_GetService_ReturnsIndependentStorage(t *testing.T) {
 	backend := controlplane.NewBackendWithSharedMemory(&fakeSharedMemory{})
-	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
-	response, err := backend.GetService("vs0")
+	require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
+	response, err := inspectService(backend, "vs0")
 	require.NoError(t, err)
 	response.RealServers[0].DestinationAddress[0] = 0
 	response.RealServers[0].Weight = 99
 	response.RealServers[0].SourceNetwork = nil
-	response, err = backend.GetService("vs0")
+	response, err = inspectService(backend, "vs0")
 	require.NoError(t, err)
 	require.Equal(t, byte(192), response.RealServers[0].DestinationAddress[0])
 	require.Equal(t, uint32(1), response.RealServers[0].Weight)
@@ -1495,7 +1536,7 @@ func Test_Backend_Writers_SerializeAcrossPublicationAndFree(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			operations := &fakeSharedMemory{}
 			backend := controlplane.NewBackendWithSharedMemory(operations)
-			require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+			require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 			entered := make(chan struct{})
 			release := make(chan struct{})
 			workers := newBackendWorkers(t, release)
@@ -1514,13 +1555,13 @@ func Test_Backend_Writers_SerializeAcrossPublicationAndFree(t *testing.T) {
 				return nil
 			}
 			first := workers.Run(func() error {
-				return backend.UpdateService(serviceWithRealServer("vs0"))
+				return backend.UpdateService(serviceView(serviceWithRealServer("vs0")))
 			})
 			waitForBackendSignal(t, entered)
 			started := make(chan struct{})
 			second := workers.Run(func() error {
 				close(started)
-				return backend.CreateService(sampleService("vs1"))
+				return backend.CreateService(serviceView(sampleService("vs1")))
 			})
 			waitForBackendSignal(t, started)
 			select {
@@ -1557,8 +1598,8 @@ func Test_Backend_CreateService_ConcurrentSameName(t *testing.T) {
 			contender := serviceWithRealServer("vs0")
 			contender.SessionIndexSize = 16
 			contender.HashMask = tc.hashMask
-			require.NoError(t, (&l3bpb.CreateServiceRequest{Service: winner}).Validate())
-			require.NoError(t, (&l3bpb.CreateServiceRequest{Service: contender}).Validate())
+			require.NoError(t, (fbtest.Receive(l3bfb.NewCreateServiceRequest(winner))).Validate())
+			require.NoError(t, (fbtest.Receive(l3bfb.NewCreateServiceRequest(contender))).Validate())
 			entered := make(chan struct{})
 			release := make(chan struct{})
 			workers := newBackendWorkers(t, release)
@@ -1586,7 +1627,7 @@ func Test_Backend_CreateService_ConcurrentSameName(t *testing.T) {
 				return nil
 			}
 			var firstError, contenderError error
-			first := workers.Start(func() { firstError = backend.CreateService(winner) })
+			first := workers.Start(func() { firstError = backend.CreateService(serviceView(winner)) })
 			waitForBackendSignal(t, entered)
 			require.NotEmpty(t, operations.Services)
 			require.NotEmpty(t, operations.Tables)
@@ -1594,7 +1635,7 @@ func Test_Backend_CreateService_ConcurrentSameName(t *testing.T) {
 			started := make(chan struct{})
 			second := workers.Start(func() {
 				close(started)
-				contenderError = backend.CreateService(contender)
+				contenderError = backend.CreateService(serviceView(contender))
 			})
 			waitForBackendSignal(t, started)
 			contenderProgress := false
@@ -1609,7 +1650,7 @@ func Test_Backend_CreateService_ConcurrentSameName(t *testing.T) {
 			waitForBackendSignal(t, first)
 			waitForBackendSignal(t, second)
 			names := backend.ListServices()
-			snapshot, snapshotError := backend.GetService("vs0")
+			snapshot, snapshotError := inspectService(backend, "vs0")
 			beforeDelete := [4]int32{
 				firstService.FreeCalls.Load(), firstService.Destructions.Load(),
 				firstTable.FreeCalls.Load(), firstTable.Destructions.Load(),
@@ -1636,17 +1677,17 @@ func Test_Backend_CreateService_ConcurrentSameName(t *testing.T) {
 			})
 			t.Run("winner snapshot is preserved", func(t *testing.T) {
 				require.NoError(t, snapshotError)
-				expected := &l3bpb.GetServiceResponse{
+				expected := &l3bfb.GetServiceResponseT{
 					HashMask:  0xff,
 					IndexMask: 0x0f,
-					RealServers: []*l3bpb.RealServerState{{
+					RealServers: []*l3bfb.RealServerStateT{{
 						DestinationAddress: []byte{192, 0, 2, 1},
-						SourceNetwork:      commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("198.51.100.0/24")),
+						SourceNetwork:      commonfb.NewIPNetwork(xnetip.MustParseNetwork("198.51.100.0/24")),
 						Weight:             1,
 						Enabled:            false,
 					}},
 				}
-				require.True(t, proto.Equal(expected, snapshot), "got %v", snapshot)
+				require.Equal(t, expected, snapshot)
 			})
 			t.Run("winner handles remain owned before deletion", func(t *testing.T) {
 				require.Equal(t, [4]int32{}, beforeDelete)
@@ -1664,7 +1705,7 @@ func Test_Backend_CreateService_ConcurrentSameName(t *testing.T) {
 func Test_Backend_FailedPublication_KeepsPublishedView(t *testing.T) {
 	operations := &fakeSharedMemory{}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
-	require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+	require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 	operations.Hook = func(operation string) error {
 		if operation == "publish-service" || operation == "publish-module" {
 			return errFakeRing
@@ -1673,12 +1714,12 @@ func Test_Backend_FailedPublication_KeepsPublishedView(t *testing.T) {
 	}
 	replacement := serviceWithRealServer("vs0")
 	replacement.HashMask = 0x55
-	require.Error(t, backend.UpdateService(replacement))
-	require.Error(t, backend.CreateService(sampleService("vs1")))
-	require.Error(t, backend.UpdateModuleConfig(&l3bpb.ModuleConfig{Name: "cfg1"}))
+	require.Error(t, backend.UpdateService(serviceView(replacement)))
+	require.Error(t, backend.CreateService(serviceView(sampleService("vs1"))))
+	require.Error(t, backend.UpdateModuleConfig(moduleView(&l3bfb.ModuleConfigT{Name: "cfg1"})))
 	require.Equal(t, []string{"vs0"}, backend.ListServices())
 	require.Empty(t, backend.ListModuleConfigs())
-	response, err := backend.GetService("vs0")
+	response, err := inspectService(backend, "vs0")
 	require.NoError(t, err)
 	require.Equal(t, uint32(0xff), response.HashMask)
 	require.Equal(t, int32(1), operations.Services[1].FreeCalls.Load())
@@ -1689,7 +1730,7 @@ func Test_Backend_FailedPublication_KeepsPublishedView(t *testing.T) {
 // requireRealStates compares accepted state with C records and installed indexes.
 func requireRealStates(t *testing.T, backend controlplane.Backend, service *capturedService, enabled []bool, weights, ring []uint32) {
 	t.Helper()
-	response, err := backend.GetService("vs0")
+	response, err := inspectService(backend, "vs0")
 	require.NoError(t, err)
 	info, err := service.Inspect()
 	require.NoError(t, err)
@@ -1713,7 +1754,7 @@ func Test_Backend_RingExhaustionRecoversByReplacement(t *testing.T) {
 	operations := &capturingServiceOps{SharedMemoryOps: owner.Operations(), Agent: owner}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
 	request := serviceWithRealServer("vs0")
-	require.NoError(t, backend.CreateService(request))
+	require.NoError(t, backend.CreateService(serviceView(request)))
 	require.NoError(t, backend.UpdateRealServerState("vs0", 0, true))
 	previous := operations.Service
 	value := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(previous.Object())).VirtualService
@@ -1723,10 +1764,10 @@ func Test_Backend_RingExhaustionRecoversByReplacement(t *testing.T) {
 	require.Equal(t, ^uint32(0)-1, value.RealRing.Sequence)
 	require.Equal(t, codes.Internal, status.Code(backend.UpdateRealServerWeight("vs0", 0, 3)))
 	require.Equal(t, []uint32{0, 0}, unsafe.Slice(value.RealRing.ServerIndexes.Get(), value.RealRing.Count))
-	view, err := backend.GetService("vs0")
+	view, err := inspectService(backend, "vs0")
 	require.NoError(t, err)
 	require.EqualValues(t, 3, view.RealServers[0].Weight)
-	require.NoError(t, backend.UpdateService(request))
+	require.NoError(t, backend.UpdateService(serviceView(request)))
 	current := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(operations.Service.Object())).VirtualService
 	require.Same(t, table, current.SessionTable.Get())
 	require.Equal(t, []uint32{0, 0, 0}, unsafe.Slice(current.RealRing.ServerIndexes.Get(), current.RealRing.Count))
@@ -1741,17 +1782,17 @@ func Test_Backend_Replacement_RealIdentityContinuity(t *testing.T) {
 	operations := &capturingServiceOps{SharedMemoryOps: agent.Operations(), Agent: agent}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
 	first := serviceWithRealServer("vs0").RealServers[0]
-	second := &l3bpb.RealServer{
+	second := &l3bfb.RealServerT{
 		DestinationAddress: netip.MustParseAddr("2001:db8::1").AsSlice(),
-		SourceNetwork:      commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("2001:db8:2::/64")),
+		SourceNetwork:      commonfb.NewIPNetwork(xnetip.MustParseNetwork("2001:db8:2::/64")),
 	}
-	third := &l3bpb.RealServer{
+	third := &l3bfb.RealServerT{
 		DestinationAddress: netip.MustParseAddr("192.0.2.2").AsSlice(),
 		SourceNetwork:      first.SourceNetwork,
 	}
 	request := sampleService("vs0")
-	request.RealServers = []*l3bpb.RealServer{first, second}
-	require.NoError(t, backend.CreateService(request))
+	request.RealServers = []*l3bfb.RealServerT{first, second}
+	require.NoError(t, backend.CreateService(serviceView(request)))
 	require.Equal(t, []bool{false, false}, operations.ConstructedEnabled)
 	requireRealStates(t, backend, operations.Service, []bool{false, false}, []uint32{1, 1}, []uint32{})
 
@@ -1765,20 +1806,20 @@ func Test_Backend_Replacement_RealIdentityContinuity(t *testing.T) {
 
 	for _, tc := range []struct {
 		name          string
-		reals         []*l3bpb.RealServer
+		reals         []*l3bfb.RealServerT
 		enabled       []bool
 		weights, ring []uint32
 	}{
-		{"reorder retains enabled positive and zero weights", []*l3bpb.RealServer{second, first}, []bool{true, true}, []uint32{0, 3}, []uint32{1, 1, 1}},
-		{"new key cannot inherit enabled position", []*l3bpb.RealServer{third, second, first}, []bool{false, true, true}, []uint32{1, 0, 3}, []uint32{2, 2, 2}},
-		{"committed removal forgets the override", []*l3bpb.RealServer{third, second}, []bool{false, true}, []uint32{1, 0}, []uint32{}},
-		{"readded key starts disabled with default weight", []*l3bpb.RealServer{first, second, third}, []bool{false, true, false}, []uint32{1, 0, 1}, []uint32{}},
+		{"reorder retains enabled positive and zero weights", []*l3bfb.RealServerT{second, first}, []bool{true, true}, []uint32{0, 3}, []uint32{1, 1, 1}},
+		{"new key cannot inherit enabled position", []*l3bfb.RealServerT{third, second, first}, []bool{false, true, true}, []uint32{1, 0, 3}, []uint32{2, 2, 2}},
+		{"committed removal forgets the override", []*l3bfb.RealServerT{third, second}, []bool{false, true}, []uint32{1, 0}, []uint32{}},
+		{"readded key starts disabled with default weight", []*l3bfb.RealServerT{first, second, third}, []bool{false, true, false}, []uint32{1, 0, 1}, []uint32{}},
 		{"empty membership clears selection", nil, nil, nil, []uint32{}},
-		{"readdition after empty has no survivors", []*l3bpb.RealServer{first, second}, []bool{false, false}, []uint32{1, 1}, []uint32{}},
+		{"readdition after empty has no survivors", []*l3bfb.RealServerT{first, second}, []bool{false, false}, []uint32{1, 1}, []uint32{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request.RealServers = tc.reals
-			require.NoError(t, backend.UpdateService(request))
+			require.NoError(t, backend.UpdateService(serviceView(request)))
 			for _, enabled := range operations.ConstructedEnabled {
 				require.False(t, enabled)
 			}
@@ -1788,19 +1829,17 @@ func Test_Backend_Replacement_RealIdentityContinuity(t *testing.T) {
 	require.NoError(t, backend.UpdateRealServerState("vs0", 0, true))
 	require.NoError(t, backend.UpdateRealServerWeight("vs0", 0, 7))
 	require.NoError(t, backend.UpdateRealServerWeight("vs0", 1, 5))
-	first.SourceNetwork = commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("203.0.113.0/24"))
-	require.NoError(t, backend.UpdateService(request))
+	first.SourceNetwork = commonfb.NewIPNetwork(xnetip.MustParseNetwork("203.0.113.0/24"))
+	require.NoError(t, backend.UpdateService(serviceView(request)))
 	requireRealStates(t, backend, operations.Service, []bool{true, false}, []uint32{7, 5}, []uint32{0, 0, 0, 0, 0, 0, 0})
 	info, err := operations.Service.Inspect()
 	require.NoError(t, err)
 	require.Equal(t, xnetip.MustParseNetwork("203.0.113.0/24"), info.RealServers[0].SourceNet)
-	response, err := backend.GetService("vs0")
+	response, err := inspectService(backend, "vs0")
 	require.NoError(t, err)
-	source, err := response.RealServers[0].SourceNetwork.ToNetwork()
-	require.NoError(t, err)
-	require.Equal(t, info.RealServers[0].SourceNet, source)
+	require.Equal(t, commonfb.NewIPNetwork(info.RealServers[0].SourceNet), response.RealServers[0].SourceNetwork)
 	require.NoError(t, backend.DeleteService("vs0"))
-	require.NoError(t, backend.CreateService(request))
+	require.NoError(t, backend.CreateService(serviceView(request)))
 	requireRealStates(t, backend, operations.Service, []bool{false, false}, []uint32{1, 1}, []uint32{})
 }
 
@@ -1813,28 +1852,28 @@ func Test_Backend_Replacement_FailurePreservesRealState(t *testing.T) {
 			operations := &capturingServiceOps{SharedMemoryOps: agent.Operations(), Agent: agent}
 			backend := controlplane.NewBackendWithSharedMemory(operations)
 			request := serviceWithRealServer("vs0")
-			require.NoError(t, backend.CreateService(request))
+			require.NoError(t, backend.CreateService(serviceView(request)))
 			require.NoError(t, backend.UpdateRealServerState("vs0", 0, true))
 			require.NoError(t, backend.UpdateRealServerWeight("vs0", 0, 3))
 			previous := operations.Service
 			operations.Fail = failure
 			capacity := agent.BlockAllocatorFreeSize()
 			for range 3 {
-				require.ErrorIs(t, backend.UpdateService(request), errFakeRing)
+				require.ErrorIs(t, backend.UpdateService(serviceView(request)), errFakeRing)
 				require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
 				requireRealStates(t, backend, previous, []bool{true}, []uint32{3}, []uint32{0, 0, 0})
 			}
 
 			operations.Fail = "publish-service"
-			require.ErrorIs(t, backend.UpdateService(sampleService("vs0")), errFakeRing)
+			require.ErrorIs(t, backend.UpdateService(serviceView(sampleService("vs0"))), errFakeRing)
 			operations.Fail = ""
-			require.NoError(t, backend.UpdateService(request))
+			require.NoError(t, backend.UpdateService(serviceView(request)))
 			requireRealStates(t, backend, operations.Service, []bool{true}, []uint32{3}, []uint32{0, 0, 0})
-			require.NoError(t, backend.UpdateService(sampleService("vs0")))
+			require.NoError(t, backend.UpdateService(serviceView(sampleService("vs0"))))
 			operations.Fail = "publish-service"
-			require.ErrorIs(t, backend.UpdateService(request), errFakeRing)
+			require.ErrorIs(t, backend.UpdateService(serviceView(request)), errFakeRing)
 			operations.Fail = ""
-			require.NoError(t, backend.UpdateService(request))
+			require.NoError(t, backend.UpdateService(serviceView(request)))
 			requireRealStates(t, backend, operations.Service, []bool{false}, []uint32{1}, []uint32{})
 		})
 	}
@@ -1851,19 +1890,19 @@ func Test_Backend_RealKeys_RejectDuplicatesBeforeAllocation(t *testing.T) {
 			real := request.RealServers[0]
 			real.DestinationAddress = netip.MustParseAddr(address).AsSlice()
 			if netip.MustParseAddr(address).Is6() {
-				real.SourceNetwork = commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("2001:db8::/64"))
+				real.SourceNetwork = commonfb.NewIPNetwork(xnetip.MustParseNetwork("2001:db8::/64"))
 			}
 			request.RealServers = append(request.RealServers, real)
-			require.Equal(t, codes.InvalidArgument, status.Code(backend.CreateService(request)))
+			require.Equal(t, codes.InvalidArgument, status.Code(backend.CreateService(serviceView(request))))
 			require.Empty(t, operations.Tables)
 			require.Empty(t, operations.Services)
 			request.RealServers = request.RealServers[:1]
-			require.NoError(t, backend.CreateService(request))
+			require.NoError(t, backend.CreateService(serviceView(request)))
 			require.NoError(t, backend.UpdateRealServerWeight("vs0", 0, 7))
 			request.RealServers = append(request.RealServers, real)
-			require.Equal(t, codes.InvalidArgument, status.Code(backend.UpdateService(request)))
+			require.Equal(t, codes.InvalidArgument, status.Code(backend.UpdateService(serviceView(request))))
 			require.Len(t, operations.Services, 1)
-			response, err := backend.GetService("vs0")
+			response, err := inspectService(backend, "vs0")
 			require.NoError(t, err)
 			require.Equal(t, uint32(7), response.RealServers[0].Weight)
 		})
@@ -1871,15 +1910,34 @@ func Test_Backend_RealKeys_RejectDuplicatesBeforeAllocation(t *testing.T) {
 	operations := &fakeSharedMemory{}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
 	request := serviceWithRealServer("vs0")
-	require.NoError(t, backend.CreateService(request))
+	require.NoError(t, backend.CreateService(serviceView(request)))
 	require.NoError(t, backend.UpdateRealServerState("vs0", 0, true))
-	request.RealServers = append(request.RealServers, &l3bpb.RealServer{
+	request.RealServers = append(request.RealServers, &l3bfb.RealServerT{
 		DestinationAddress: netip.MustParseAddr("::ffff:192.0.2.1").AsSlice(),
-		SourceNetwork:      commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("2001:db8::/64")),
+		SourceNetwork:      commonfb.NewIPNetwork(xnetip.MustParseNetwork("2001:db8::/64")),
 	})
-	require.NoError(t, backend.UpdateService(request))
-	response, err := backend.GetService("vs0")
+	require.NoError(t, backend.UpdateService(serviceView(request)))
+	response, err := inspectService(backend, "vs0")
 	require.NoError(t, err)
 	require.True(t, response.RealServers[0].Enabled)
 	require.False(t, response.RealServers[1].Enabled)
+}
+
+// serviceView gives a backend fixture the same service as the RPC handler.
+func serviceView(service *l3bfb.VirtualServiceT) *l3bfb.VirtualService {
+	return fbtest.Receive(l3bfb.NewCreateServiceRequest(service)).Service(nil)
+}
+
+// moduleView gives a backend fixture the same filter rules as the RPC handler.
+func moduleView(config *l3bfb.ModuleConfigT) *l3bfb.ModuleConfig {
+	return fbtest.Receive(l3bfb.NewUpdateModuleConfigRequest(config)).Config(nil)
+}
+
+// inspectService decodes a private copy of the published snapshot.
+func inspectService(backend controlplane.Backend, name string) (*l3bfb.GetServiceResponseT, error) {
+	snapshot, err := backend.GetService(name)
+	if err != nil {
+		return nil, err
+	}
+	return fbtest.Receive(snapshot).UnPack(), nil
 }

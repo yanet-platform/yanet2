@@ -8,50 +8,52 @@ import (
 	"net/netip"
 	"testing"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	controlplane "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
 type mockBackend struct {
-	services           map[string]*l3bpb.VirtualService
-	moduleConfigs      map[string]*l3bpb.ModuleConfig
+	services           map[string]*l3bfb.VirtualService
+	moduleConfigs      map[string]*l3bfb.ModuleConfig
 	sessions           []objectshm.Session
-	getServiceResponse *l3bpb.GetServiceResponse
+	getServiceResponse *l3bfb.GetServiceResponseT
 	createErr          error
 	createCallCount    int
 }
 
 func newMockBackend() *mockBackend {
 	return &mockBackend{
-		services:      map[string]*l3bpb.VirtualService{},
-		moduleConfigs: map[string]*l3bpb.ModuleConfig{},
+		services:      map[string]*l3bfb.VirtualService{},
+		moduleConfigs: map[string]*l3bfb.ModuleConfig{},
 	}
 }
 
-func (m *mockBackend) CreateService(service *l3bpb.VirtualService) error {
+func (m *mockBackend) CreateService(service *l3bfb.VirtualService) error {
 	m.createCallCount++
 	if m.createErr != nil {
 		return m.createErr
 	}
-	m.services[service.GetName()] = service
+	m.services[string(service.Name())] = service
 	return nil
 }
 
-func (m *mockBackend) UpdateService(service *l3bpb.VirtualService) error {
-	if _, ok := m.services[service.GetName()]; !ok {
+func (m *mockBackend) UpdateService(service *l3bfb.VirtualService) error {
+	if _, ok := m.services[string(service.Name())]; !ok {
 		return errNotFound
 	}
-	m.services[service.GetName()] = service
+	m.services[string(service.Name())] = service
 	return nil
 }
 
@@ -71,13 +73,15 @@ func (m *mockBackend) ListServices() []string {
 	return names
 }
 
-func (m *mockBackend) UpdateModuleConfig(config *l3bpb.ModuleConfig) error {
-	for _, rule := range config.GetDestinationFilterRules() {
-		if _, ok := m.services[rule.GetService()]; !ok {
+func (m *mockBackend) UpdateModuleConfig(config *l3bfb.ModuleConfig) error {
+	var rule l3bfb.DestinationFilterRule
+	for idx := range config.DestinationFilterRulesLength() {
+		config.DestinationFilterRules(&rule, idx)
+		if _, ok := m.services[string(rule.Service())]; !ok {
 			return errNotFound
 		}
 	}
-	m.moduleConfigs[config.GetName()] = config
+	m.moduleConfigs[string(config.Name())] = config
 	return nil
 }
 
@@ -110,11 +114,13 @@ func (m *mockBackend) ListSessions(
 	return m.sessions, 0, 0, nil
 }
 
-func (m *mockBackend) GetService(service string) (*l3bpb.GetServiceResponse, error) {
+func (m *mockBackend) GetService(service string) (*xgrpc.FlatBuffer[l3bfb.GetServiceResponse], error) {
 	if _, ok := m.services[service]; !ok {
 		return nil, errNotFound
 	}
-	return m.getServiceResponse, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish(m.getServiceResponse.Pack(builder))
+	return xgrpc.TakeFlatBuffer[l3bfb.GetServiceResponse](builder), nil
 }
 
 func (m *mockBackend) UpdateRealServerWeight(service string, realServerIndex uint32, weight uint32) error {
@@ -132,8 +138,8 @@ func newTestService(t *testing.T) (*controlplane.L3BService, *mockBackend) {
 	return controlplane.NewL3BService(backend), backend
 }
 
-func sampleService(name string) *l3bpb.VirtualService {
-	return &l3bpb.VirtualService{
+func sampleService(name string) *l3bfb.VirtualServiceT {
+	return &l3bfb.VirtualServiceT{
 		Name:      name,
 		HashMask:  0xff,
 		IndexMask: 0x0f,
@@ -143,14 +149,12 @@ func sampleService(name string) *l3bpb.VirtualService {
 func Test_L3BService_CreateAndListService(t *testing.T) {
 	svc, backend := newTestService(t)
 
-	_, err := svc.CreateService(t.Context(), &l3bpb.CreateServiceRequest{
-		Service: sampleService("vs0"),
-	})
+	_, err := svc.CreateService(t.Context(), fbtest.Receive(l3bfb.NewCreateServiceRequest(sampleService("vs0"))))
 	require.NoError(t, err)
 
-	resp, err := svc.ListServices(t.Context(), &l3bpb.ListServicesRequest{})
+	resp, err := svc.ListServices(t.Context(), fbtest.Receive(l3bfb.NewListServicesRequest()))
 	require.NoError(t, err)
-	require.Equal(t, []string{"vs0"}, resp.Services)
+	require.Equal(t, []string{"vs0"}, fbtest.Receive(resp).UnPack().Services)
 	require.Len(t, backend.services, 1)
 }
 
@@ -159,17 +163,18 @@ func Test_L3BService_CreateAndListService(t *testing.T) {
 func Test_L3BService_CreateService_CapacityValidation(t *testing.T) {
 	operations := &fakeSharedMemory{}
 	backend := controlplane.NewBackendWithSharedMemory(operations)
-	require.NoError(t, backend.CreateService(sampleService("existing")))
+	require.NoError(t, backend.CreateService(serviceView(sampleService("existing"))))
 	service := controlplane.NewL3BService(backend)
 	for _, name := range []string{"absent", "existing"} {
-		request := &l3bpb.CreateServiceRequest{Service: sampleService(name)}
-		request.Service.SessionIndexSize = math.MaxUint32
+		descriptor := sampleService(name)
+		descriptor.SessionIndexSize = math.MaxUint32
+		request := fbtest.Receive(l3bfb.NewCreateServiceRequest(descriptor))
 		called := false
 		_, err := xgrpc.ValidateUnaryInterceptor()(
 			t.Context(), request, &grpc.UnaryServerInfo{},
 			func(ctx context.Context, message any) (any, error) {
 				called = true
-				return service.CreateService(ctx, message.(*l3bpb.CreateServiceRequest))
+				return service.CreateService(ctx, message.(*l3bfb.CreateServiceRequest))
 			},
 		)
 		require.Equal(t, codes.InvalidArgument, status.Code(err))
@@ -190,14 +195,14 @@ func Test_L3BService_CreateService_DuplicateName(t *testing.T) {
 
 	response, err := service.CreateService(
 		t.Context(),
-		&l3bpb.CreateServiceRequest{Service: sampleService("vs0")},
+		fbtest.Receive(l3bfb.NewCreateServiceRequest(sampleService("vs0"))),
 	)
 	require.NoError(t, err)
 	require.NotNil(t, response)
 
 	response, err = service.CreateService(
 		t.Context(),
-		&l3bpb.CreateServiceRequest{Service: sampleService("vs0")},
+		fbtest.Receive(l3bfb.NewCreateServiceRequest(sampleService("vs0"))),
 	)
 	require.Equal(t, codes.AlreadyExists, status.Code(err))
 	require.Nil(t, response)
@@ -206,9 +211,7 @@ func Test_L3BService_CreateService_DuplicateName(t *testing.T) {
 func Test_L3BService_UpdateServiceMissing(t *testing.T) {
 	svc, _ := newTestService(t)
 
-	_, err := svc.UpdateService(t.Context(), &l3bpb.UpdateServiceRequest{
-		Service: sampleService("absent"),
-	})
+	_, err := svc.UpdateService(t.Context(), fbtest.Receive(l3bfb.NewUpdateServiceRequest(sampleService("absent"))))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -216,15 +219,15 @@ func Test_L3BService_DeleteService(t *testing.T) {
 	svc, _ := newTestService(t)
 	ctx := t.Context()
 
-	_, err := svc.CreateService(ctx, &l3bpb.CreateServiceRequest{Service: sampleService("vs0")})
+	_, err := svc.CreateService(ctx, fbtest.Receive(l3bfb.NewCreateServiceRequest(sampleService("vs0"))))
 	require.NoError(t, err)
 
-	_, err = svc.DeleteService(ctx, &l3bpb.DeleteServiceRequest{Name: "vs0"})
+	_, err = svc.DeleteService(ctx, fbtest.Receive(l3bfb.NewDeleteServiceRequest("vs0")))
 	require.NoError(t, err)
 
-	resp, err := svc.ListServices(ctx, &l3bpb.ListServicesRequest{})
+	resp, err := svc.ListServices(ctx, fbtest.Receive(l3bfb.NewListServicesRequest()))
 	require.NoError(t, err)
-	require.Empty(t, resp.Services)
+	require.Empty(t, fbtest.Receive(resp).UnPack().Services)
 }
 
 // Test_L3BService_DeleteService_LinkedModules verifies that every accepted link
@@ -234,19 +237,17 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 	service := controlplane.NewL3BService(backend)
 	descriptor := serviceWithRealServer("vs0")
 	descriptor.SessionIndexSize = 16
-	_, err := service.CreateService(t.Context(), &l3bpb.CreateServiceRequest{Service: descriptor})
+	_, err := service.CreateService(t.Context(), fbtest.Receive(l3bfb.NewCreateServiceRequest(descriptor)))
 	require.NoError(t, err)
 	for _, name := range []string{"cfg0", "cfg1"} {
-		_, err := service.UpdateModuleConfig(t.Context(), &l3bpb.UpdateModuleConfigRequest{
-			Config: &l3bpb.ModuleConfig{
-				Name:                   name,
-				DestinationFilterRules: []*l3bpb.DestinationFilterRule{{Service: "vs0"}},
-			},
-		})
+		_, err := service.UpdateModuleConfig(t.Context(), fbtest.Receive(l3bfb.NewUpdateModuleConfigRequest(&l3bfb.ModuleConfigT{
+			Name:                   name,
+			DestinationFilterRules: []*l3bfb.DestinationFilterRuleT{{Service: "vs0"}},
+		})))
 		require.NoError(t, err)
 	}
 	for _, name := range []string{"cfg0", "cfg1"} {
-		before, err := backend.GetService("vs0")
+		before, err := inspectService(backend, "vs0")
 		require.NoError(t, err)
 		require.False(t, before.RealServers[0].Enabled)
 		modules := agent.ModuleConfigs(t)
@@ -254,10 +255,10 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 		require.NoError(t, err)
 		require.NotZero(t, generation)
 		capacity := agent.BlockAllocatorFreeSize()
-		response, err := service.DeleteService(t.Context(), &l3bpb.DeleteServiceRequest{Name: "vs0"})
+		response, err := service.DeleteService(t.Context(), fbtest.Receive(l3bfb.NewDeleteServiceRequest("vs0")))
 		require.Equal(t, codes.FailedPrecondition, status.Code(err))
 		require.Nil(t, response)
-		after, err := backend.GetService("vs0")
+		after, err := inspectService(backend, "vs0")
 		require.NoError(t, err)
 		require.Equal(t, before, after)
 		require.Equal(t, []string{"vs0"}, backend.ListServices())
@@ -267,15 +268,13 @@ func Test_L3BService_DeleteService_LinkedModules(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, generation, current)
 		require.Equal(t, capacity, agent.BlockAllocatorFreeSize())
-		_, err = service.UpdateModuleConfig(t.Context(), &l3bpb.UpdateModuleConfigRequest{
-			Config: &l3bpb.ModuleConfig{Name: name},
-		})
+		_, err = service.UpdateModuleConfig(t.Context(), fbtest.Receive(l3bfb.NewUpdateModuleConfigRequest(&l3bfb.ModuleConfigT{Name: name})))
 		require.NoError(t, err)
 	}
 	modules := agent.ModuleConfigs(t)
-	response, err := service.DeleteService(t.Context(), &l3bpb.DeleteServiceRequest{Name: "vs0"})
+	response, err := service.DeleteService(t.Context(), fbtest.Receive(l3bfb.NewDeleteServiceRequest("vs0")))
 	require.NoError(t, err)
-	require.True(t, response.Deleted)
+	require.True(t, fbtest.Receive(response).Deleted())
 	_, err = backend.GetService("vs0")
 	require.Equal(t, codes.NotFound, status.Code(err))
 	require.Empty(t, backend.ListServices())
@@ -302,7 +301,7 @@ func Test_L3BService_DeleteService_Errors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			operations := &fakeSharedMemory{}
 			backend := controlplane.NewBackendWithSharedMemory(operations)
-			require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+			require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 			service := controlplane.NewL3BService(backend)
 			operations.Hook = func(operation string) error {
 				if operation == "delete-service" {
@@ -310,7 +309,7 @@ func Test_L3BService_DeleteService_Errors(t *testing.T) {
 				}
 				return nil
 			}
-			response, err := service.DeleteService(t.Context(), &l3bpb.DeleteServiceRequest{Name: "vs0"})
+			response, err := service.DeleteService(t.Context(), fbtest.Receive(l3bfb.NewDeleteServiceRequest("vs0")))
 			require.Equal(t, tc.code, status.Code(err))
 			require.Nil(t, response)
 		})
@@ -331,7 +330,7 @@ func Test_L3BService_DeleteService_MissingName(t *testing.T) {
 		}
 		return nil
 	}
-	response, err := service.DeleteService(t.Context(), &l3bpb.DeleteServiceRequest{Name: "absent"})
+	response, err := service.DeleteService(t.Context(), fbtest.Receive(l3bfb.NewDeleteServiceRequest("absent")))
 	require.Equal(t, codes.NotFound, status.Code(err))
 	require.Nil(t, response)
 	require.Zero(t, deletions)
@@ -351,9 +350,9 @@ func Test_L3BService_DeleteService_FailurePreservesOwnership(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			operations := &fakeSharedMemory{}
 			backend := controlplane.NewBackendWithSharedMemory(operations)
-			require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+			require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 			service := controlplane.NewL3BService(backend)
-			before, err := backend.GetService("vs0")
+			before, err := inspectService(backend, "vs0")
 			require.NoError(t, err)
 			operations.Hook = func(operation string) error {
 				if operation == "delete-service" {
@@ -361,9 +360,9 @@ func Test_L3BService_DeleteService_FailurePreservesOwnership(t *testing.T) {
 				}
 				return nil
 			}
-			_, err = service.DeleteService(t.Context(), &l3bpb.DeleteServiceRequest{Name: "vs0"})
+			_, err = service.DeleteService(t.Context(), fbtest.Receive(l3bfb.NewDeleteServiceRequest("vs0")))
 			require.Error(t, err)
-			after, err := backend.GetService("vs0")
+			after, err := inspectService(backend, "vs0")
 			require.NoError(t, err)
 			require.Equal(t, before, after)
 			require.Equal(t, []string{"vs0"}, backend.ListServices())
@@ -387,7 +386,7 @@ func Test_L3BService_DeleteService_RetryAfterFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			operations := &fakeSharedMemory{}
 			backend := controlplane.NewBackendWithSharedMemory(operations)
-			require.NoError(t, backend.CreateService(serviceWithRealServer("vs0")))
+			require.NoError(t, backend.CreateService(serviceView(serviceWithRealServer("vs0"))))
 			service := controlplane.NewL3BService(backend)
 			deletions := 0
 			operations.Hook = func(operation string) error {
@@ -397,13 +396,13 @@ func Test_L3BService_DeleteService_RetryAfterFailure(t *testing.T) {
 				}
 				return nil
 			}
-			_, err := service.DeleteService(t.Context(), &l3bpb.DeleteServiceRequest{Name: "vs0"})
+			_, err := service.DeleteService(t.Context(), fbtest.Receive(l3bfb.NewDeleteServiceRequest("vs0")))
 			require.Error(t, err)
 			require.Equal(t, 1, deletions)
 			operations.Hook = nil
-			response, err := service.DeleteService(t.Context(), &l3bpb.DeleteServiceRequest{Name: "vs0"})
+			response, err := service.DeleteService(t.Context(), fbtest.Receive(l3bfb.NewDeleteServiceRequest("vs0")))
 			require.NoError(t, err)
-			require.True(t, response.Deleted)
+			require.True(t, fbtest.Receive(response).Deleted())
 		})
 	}
 }
@@ -411,14 +410,12 @@ func Test_L3BService_DeleteService_RetryAfterFailure(t *testing.T) {
 func Test_L3BService_UpdateModuleConfigUnknownService(t *testing.T) {
 	svc, _ := newTestService(t)
 
-	_, err := svc.UpdateModuleConfig(t.Context(), &l3bpb.UpdateModuleConfigRequest{
-		Config: &l3bpb.ModuleConfig{
-			Name: "l3b0",
-			DestinationFilterRules: []*l3bpb.DestinationFilterRule{{
-				Service: "absent",
-			}},
-		},
-	})
+	_, err := svc.UpdateModuleConfig(t.Context(), fbtest.Receive(l3bfb.NewUpdateModuleConfigRequest(&l3bfb.ModuleConfigT{
+		Name: "l3b0",
+		DestinationFilterRules: []*l3bfb.DestinationFilterRuleT{{
+			Service: "absent",
+		}},
+	})))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -426,22 +423,20 @@ func Test_L3BService_UpdateAndListModuleConfig(t *testing.T) {
 	svc, _ := newTestService(t)
 	ctx := t.Context()
 
-	_, err := svc.CreateService(ctx, &l3bpb.CreateServiceRequest{Service: sampleService("vs0")})
+	_, err := svc.CreateService(ctx, fbtest.Receive(l3bfb.NewCreateServiceRequest(sampleService("vs0"))))
 	require.NoError(t, err)
 
-	_, err = svc.UpdateModuleConfig(ctx, &l3bpb.UpdateModuleConfigRequest{
-		Config: &l3bpb.ModuleConfig{
-			Name: "l3b0",
-			DestinationFilterRules: []*l3bpb.DestinationFilterRule{{
-				Service: "vs0",
-			}},
-		},
-	})
+	_, err = svc.UpdateModuleConfig(ctx, fbtest.Receive(l3bfb.NewUpdateModuleConfigRequest(&l3bfb.ModuleConfigT{
+		Name: "l3b0",
+		DestinationFilterRules: []*l3bfb.DestinationFilterRuleT{{
+			Service: "vs0",
+		}},
+	})))
 	require.NoError(t, err)
 
-	resp, err := svc.ListModuleConfigs(ctx, &l3bpb.ListModuleConfigsRequest{})
+	resp, err := svc.ListModuleConfigs(ctx, fbtest.Receive(l3bfb.NewListModuleConfigsRequest()))
 	require.NoError(t, err)
-	require.Equal(t, []string{"l3b0"}, resp.Configs)
+	require.Equal(t, []string{"l3b0"}, fbtest.Receive(resp).UnPack().Configs)
 }
 
 func Test_RingFromWeights_WeightedRoundRobin(t *testing.T) {
@@ -473,7 +468,7 @@ func Test_RingFromWeights_AllZeroIsEmpty(t *testing.T) {
 func Test_L3BService_ListSessions(t *testing.T) {
 	svc, backend := newTestService(t)
 
-	_, err := svc.CreateService(t.Context(), &l3bpb.CreateServiceRequest{Service: sampleService("vs0")})
+	_, err := svc.CreateService(t.Context(), fbtest.Receive(l3bfb.NewCreateServiceRequest(sampleService("vs0"))))
 	require.NoError(t, err)
 
 	backend.sessions = []objectshm.Session{{
@@ -483,8 +478,9 @@ func Test_L3BService_ListSessions(t *testing.T) {
 		ExpiresAt:     42,
 	}}
 
-	resp, err := svc.ListSessions(t.Context(), &l3bpb.ListSessionsRequest{Service: "vs0"})
+	response, err := svc.ListSessions(t.Context(), fbtest.Receive(l3bfb.NewListSessionsRequest("vs0", 0, 0)))
 	require.NoError(t, err)
+	resp := fbtest.Receive(response).UnPack()
 	require.Len(t, resp.Sessions, 1)
 	require.EqualValues(t, 12345, resp.Sessions[0].SourcePort)
 	expectedSource := netip.MustParseAddr("10.0.0.1").As4()
@@ -494,29 +490,30 @@ func Test_L3BService_ListSessions(t *testing.T) {
 	require.EqualValues(t, 42, resp.Sessions[0].ExpiresAt)
 	require.Zero(t, resp.NextCursor)
 
-	_, err = svc.ListSessions(t.Context(), &l3bpb.ListSessionsRequest{Service: "absent"})
+	_, err = svc.ListSessions(t.Context(), fbtest.Receive(l3bfb.NewListSessionsRequest("absent", 0, 0)))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
 func Test_L3BService_GetService(t *testing.T) {
 	svc, backend := newTestService(t)
 
-	_, err := svc.CreateService(t.Context(), &l3bpb.CreateServiceRequest{Service: sampleService("vs0")})
+	_, err := svc.CreateService(t.Context(), fbtest.Receive(l3bfb.NewCreateServiceRequest(sampleService("vs0"))))
 	require.NoError(t, err)
 
-	backend.getServiceResponse = &l3bpb.GetServiceResponse{
+	backend.getServiceResponse = &l3bfb.GetServiceResponseT{
 		HashMask:  7,
 		IndexMask: 3,
-		RealServers: []*l3bpb.RealServerState{{
+		RealServers: []*l3bfb.RealServerStateT{{
 			DestinationAddress: []byte{172, 16, 0, 10},
-			SourceNetwork:      commonpb.NewIPNetworkFrom(xnetip.MustParseNetwork("192.0.2.0/24")),
+			SourceNetwork:      commonfb.NewIPNetwork(xnetip.MustParseNetwork("192.0.2.0/24")),
 			Weight:             500,
 			Enabled:            true,
 		}},
 	}
 
-	resp, err := svc.GetService(t.Context(), &l3bpb.GetServiceRequest{Name: "vs0"})
+	response, err := svc.GetService(t.Context(), fbtest.Receive(l3bfb.NewGetServiceRequest("vs0")))
 	require.NoError(t, err)
+	resp := fbtest.Receive(response).UnPack()
 	require.EqualValues(t, 7, resp.HashMask)
 	require.Len(t, resp.RealServers, 1)
 	require.Equal(t, []byte{172, 16, 0, 10}, resp.RealServers[0].DestinationAddress)
@@ -524,6 +521,6 @@ func Test_L3BService_GetService(t *testing.T) {
 	require.True(t, resp.RealServers[0].Enabled)
 	require.NotNil(t, resp.RealServers[0].SourceNetwork)
 
-	_, err = svc.GetService(t.Context(), &l3bpb.GetServiceRequest{Name: "absent"})
+	_, err = svc.GetService(t.Context(), fbtest.Receive(l3bfb.NewGetServiceRequest("absent")))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }

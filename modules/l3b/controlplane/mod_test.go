@@ -25,7 +25,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
 )
 
 // Test_NewL3BModule_MissingMemoryFile verifies that attachment failure reports
@@ -61,7 +61,7 @@ func Test_L3BModule_NontrafficAdmission(t *testing.T) {
 		}
 	})
 
-	serviceName := l3bpb.L3BService_ServiceDesc.ServiceName
+	serviceName := l3bfb.L3bService_ServiceDesc.ServiceName
 	require.Equal(t, "l3b", module.Name())
 	require.Equal(t, []string{serviceName}, module.ServicesNames())
 	server := grpc.NewServer()
@@ -134,16 +134,20 @@ func Test_L3BModule_NontrafficAdmission(t *testing.T) {
 	require.Equal(t, 1, logs.FilterMessage("registered service in registry").
 		FilterField(zap.String("service", serviceName)).Len())
 
-	client := l3bpb.NewL3BServiceClient(connection)
-	services, err := client.ListServices(ctx, &l3bpb.ListServicesRequest{})
+	client := l3bfb.NewL3bServiceClient(connection)
+	_, err = client.CreateService(ctx, l3bfb.NewCreateServiceRequest(nil))
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	_, err = client.UpdateModuleConfig(ctx, l3bfb.NewUpdateModuleConfigRequest(nil))
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	services, err := client.ListServices(ctx, l3bfb.NewListServicesRequest())
 	require.NoError(t, err)
-	require.Empty(t, services.GetServices())
-	configs, err := client.ListModuleConfigs(ctx, &l3bpb.ListModuleConfigsRequest{})
+	require.Zero(t, services.ServicesLength())
+	configs, err := client.ListModuleConfigs(ctx, l3bfb.NewListModuleConfigsRequest())
 	require.NoError(t, err)
-	require.Empty(t, configs.GetConfigs())
-	_, err = client.GetService(ctx, &l3bpb.GetServiceRequest{Name: "missing"})
+	require.Zero(t, configs.ConfigsLength())
+	_, err = client.GetService(ctx, l3bfb.NewGetServiceRequest("missing"))
 	require.Equal(t, codes.NotFound, status.Code(err))
-	_, err = client.ListSessions(ctx, &l3bpb.ListSessionsRequest{Service: "missing", Limit: 1})
+	_, err = client.ListSessions(ctx, l3bfb.NewListSessionsRequest("missing", 0, 1))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 

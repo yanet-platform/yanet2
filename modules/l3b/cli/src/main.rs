@@ -1,14 +1,14 @@
-use core::net::IpAddr;
+use core::{
+    fmt::{self, Display, Formatter},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Parser};
-use l3bpb::{
-    CreateServiceRequest, DeleteServiceRequest, GetServiceRequest, ListModuleConfigsRequest, ListServicesRequest,
-    ListSessionsRequest, ModuleConfig, UpdateModuleConfigRequest, UpdateRealServerStateRequest,
-    UpdateRealServerWeightRequest, UpdateServiceRequest, VirtualService, l3b_service_client::L3bServiceClient,
-    l3b_service_server::SERVICE_NAME,
-};
-use serde::Deserialize;
+use flatbuffers::{FlatBufferBuilder, WIPOffset};
+use netip::{IpNetwork, Ipv4Network, Ipv6Network};
+use rules::Network;
+use serde::{Deserialize, Serialize, Serializer};
 use tabled::Tabled;
 use tonic::codec::CompressionEncoding;
 use ync::{
@@ -16,6 +16,18 @@ use ync::{
     display,
     errors::Error,
     output::{self, CommonFormat},
+    rpc::FlatRequest,
+};
+
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/l3b_client.rs"));
+}
+
+use self::wire::{
+    common::{commonfb::v_1 as net, filterfb::v_1 as filter},
+    l3b_service_client::L3bServiceClient,
+    l3b_service_server::SERVICE_NAME,
+    modules::l_3b::controlplane::l_3bfb::v_1 as fb,
 };
 
 mod document;
@@ -25,7 +37,7 @@ mod v2;
 mod v2_test;
 
 #[cfg(test)]
-use {http_body as _, serde_json as _, tempfile as _, tokio as _};
+use {http_body as _, tempfile as _, tokio as _};
 
 #[allow(clippy::std_instead_of_core, non_snake_case)]
 pub mod l3bpb_v2 {
@@ -40,13 +52,6 @@ fn deserialize_required_string<'de, D: serde::Deserializer<'de>>(deserializer: D
 
 #[cfg(test)]
 mod test;
-
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod l3bpb {
-    use serde::Serialize;
-
-    tonic::include_proto!("modules.l3b.controlplane.l3bpb.v1");
-}
 
 /// L3b module.
 #[derive(Debug, Clone, Parser)]
@@ -277,16 +282,16 @@ struct RealServerDoc {
     /// Tunnel destination address of the real server.
     destination_address: IpAddr,
     /// Source network the outer source address is derived from.
-    source_network: commonpb::pb::IpNetwork,
+    source_network: Network<IpNetwork>,
 }
 
 /// One source-side match rule.
 #[derive(Debug, Deserialize)]
 struct SourceFilterRuleDoc {
     /// IPv6 source networks the rule accepts.
-    net6s: Vec<commonpb::pb::IPv6Network>,
+    net6s: Vec<Network<Ipv6Network>>,
     /// IPv4 source networks the rule accepts.
-    net4s: Vec<commonpb::pb::IPv4Network>,
+    net4s: Vec<Network<Ipv4Network>>,
     /// Destination port ranges the rule accepts.
     port_ranges: Vec<RangeDoc>,
 }
@@ -321,24 +326,13 @@ impl DSCPMarkingDoc {
     }
 }
 
-impl ModuleConfigDocument {
-    /// Converts the document into the wire rules, rejecting protocols the
-    /// dataplane never classifies.
-    fn try_rules(&self) -> Result<Vec<l3bpb::DestinationFilterRule>, String> {
-        self.destination_filter_rules
-            .iter()
-            .map(l3bpb::DestinationFilterRule::try_from)
-            .collect()
-    }
-}
-
 /// One destination-side classification rule.
 #[derive(Debug, Deserialize)]
 struct DestinationRuleDoc {
     /// IPv6 destination networks the rule matches.
-    net6s: Vec<commonpb::pb::IPv6Network>,
+    net6s: Vec<Network<Ipv6Network>>,
     /// IPv4 destination networks the rule matches.
-    net4s: Vec<commonpb::pb::IPv4Network>,
+    net4s: Vec<Network<Ipv4Network>>,
     /// Transport protocol ranges the rule matches.
     proto_ranges: Vec<ProtoRangeDoc>,
     /// Name of the virtual service matched traffic is routed to.
@@ -386,15 +380,6 @@ enum NamedProtocol {
     Icmp6,
 }
 
-impl From<&RangeDoc> for filterpb::pb::PortRange {
-    fn from(range: &RangeDoc) -> Self {
-        Self {
-            from: u32::from(range.from),
-            to: u32::from(range.to),
-        }
-    }
-}
-
 /// Protocols the dataplane submits to the destination classifier; a document
 /// naming anything else installs a rule that can never match. TCP and UDP
 /// match on their flag byte, ICMP and ICMPv6 on their type byte; the echo
@@ -403,7 +388,7 @@ const fn classified_protocol(proto: u8) -> bool {
     matches!(proto, 1 | 6 | 17 | 58)
 }
 
-impl TryFrom<&ProtoRangeDoc> for filterpb::pb::ProtoRange {
+impl TryFrom<&ProtoRangeDoc> for filter::ProtoRange {
     type Error = String;
 
     fn try_from(range: &ProtoRangeDoc) -> Result<Self, String> {
@@ -421,46 +406,128 @@ impl TryFrom<&ProtoRangeDoc> for filterpb::pb::ProtoRange {
         }
         let subtype_from = u32::from(range.subtype_from.unwrap_or(0));
         let subtype_to = u32::from(range.subtype_to.unwrap_or(u8::MAX));
-        Ok(Self {
-            from: (u32::from(proto) << 8) | subtype_from,
-            to: (u32::from(proto) << 8) | subtype_to,
-        })
+        Ok(Self::new(
+            (u32::from(proto) << 8) | subtype_from,
+            (u32::from(proto) << 8) | subtype_to,
+        ))
     }
 }
 
-impl From<&RealServerDoc> for l3bpb::RealServer {
-    fn from(server: &RealServerDoc) -> Self {
-        Self {
-            destination_address: commonpb::ip_octets(server.destination_address),
-            source_network: Some(server.source_network),
+impl From<Network<Ipv4Network>> for net::IPv4Network {
+    fn from(Network(network): Network<Ipv4Network>) -> Self {
+        Self::new(
+            &net::IPv4Address::new(network.addr().to_bits()),
+            &net::IPv4Address::new(network.mask().to_bits()),
+        )
+    }
+}
+
+impl From<Ipv6Addr> for net::IPv6Address {
+    fn from(value: Ipv6Addr) -> Self {
+        let bits = value.to_bits();
+        Self::new((bits >> 64) as u64, bits as u64)
+    }
+}
+
+impl From<&net::IPv6Address> for Ipv6Addr {
+    fn from(value: &net::IPv6Address) -> Self {
+        Self::from_bits(u128::from(value.hi()) << 64 | u128::from(value.lo()))
+    }
+}
+
+impl From<Network<Ipv6Network>> for net::IPv6Network {
+    fn from(Network(network): Network<Ipv6Network>) -> Self {
+        Self::new(&network.addr().into(), &network.mask().into())
+    }
+}
+
+impl Display for net::IPNetwork<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), fmt::Error> {
+        match (self.v4(), self.v6()) {
+            (Some(network), None) => Ipv4Network::new(
+                Ipv4Addr::from_bits(network.addr().addr()),
+                Ipv4Addr::from_bits(network.mask().addr()),
+            )
+            .fmt(formatter),
+            (None, Some(network)) => Ipv6Network::new(network.addr().into(), network.mask().into()).fmt(formatter),
+            _ => formatter.write_str("invalid"),
         }
     }
 }
 
-impl From<&SourceFilterRuleDoc> for l3bpb::SourceFilterRule {
-    fn from(rule: &SourceFilterRuleDoc) -> Self {
-        Self {
-            net6s: rule.net6s.clone(),
-            net4s: rule.net4s.clone(),
-            port_ranges: rule.port_ranges.iter().map(Into::into).collect(),
-        }
+impl Serialize for net::IPNetwork<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
-impl TryFrom<&DestinationRuleDoc> for l3bpb::DestinationFilterRule {
-    type Error = String;
+impl RealServerDoc {
+    fn pack<'a>(&self, builder: &mut FlatBufferBuilder<'a>) -> WIPOffset<fb::RealServer<'a>> {
+        let destination_address = match self.destination_address {
+            IpAddr::V4(address) => builder.create_vector(&address.octets()),
+            IpAddr::V6(address) => builder.create_vector(&address.octets()),
+        };
+        let Network(source) = self.source_network;
+        let source_network = match source {
+            IpNetwork::V4(network) => net::IPNetwork::create(
+                builder,
+                &net::IPNetworkArgs {
+                    v4: Some(&Network(network).into()),
+                    v6: None,
+                },
+            ),
+            IpNetwork::V6(network) => net::IPNetwork::create(
+                builder,
+                &net::IPNetworkArgs {
+                    v4: None,
+                    v6: Some(&Network(network).into()),
+                },
+            ),
+        };
+        fb::RealServer::create(
+            builder,
+            &fb::RealServerArgs {
+                destination_address: Some(destination_address),
+                source_network: Some(source_network),
+            },
+        )
+    }
+}
 
-    fn try_from(rule: &DestinationRuleDoc) -> Result<Self, String> {
-        let mut proto_ranges = Vec::with_capacity(rule.proto_ranges.len());
-        for range in &rule.proto_ranges {
-            proto_ranges.push(filterpb::pb::ProtoRange::try_from(range)?);
-        }
-        Ok(Self {
-            net6s: rule.net6s.clone(),
-            net4s: rule.net4s.clone(),
-            proto_ranges,
-            service: rule.service.clone(),
-        })
+impl SourceFilterRuleDoc {
+    fn pack<'a>(&self, builder: &mut FlatBufferBuilder<'a>) -> WIPOffset<fb::SourceFilterRule<'a>> {
+        let args = fb::SourceFilterRuleArgs {
+            net6s: Some(builder.create_vector_from_iter(self.net6s.iter().copied().map(net::IPv6Network::from))),
+            net4s: Some(builder.create_vector_from_iter(self.net4s.iter().copied().map(net::IPv4Network::from))),
+            port_ranges: Some(
+                builder.create_vector_from_iter(
+                    self.port_ranges
+                        .iter()
+                        .map(|range| filter::PortRange::new(u32::from(range.from), u32::from(range.to))),
+                ),
+            ),
+        };
+        fb::SourceFilterRule::create(builder, &args)
+    }
+}
+
+impl DestinationRuleDoc {
+    fn pack<'a>(
+        &self,
+        builder: &mut FlatBufferBuilder<'a>,
+    ) -> Result<WIPOffset<fb::DestinationFilterRule<'a>>, String> {
+        let ranges = self
+            .proto_ranges
+            .iter()
+            .map(filter::ProtoRange::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let args = fb::DestinationFilterRuleArgs {
+            net6s: Some(builder.create_vector_from_iter(self.net6s.iter().copied().map(net::IPv6Network::from))),
+            net4s: Some(builder.create_vector_from_iter(self.net4s.iter().copied().map(net::IPv4Network::from))),
+            proto_ranges: Some(builder.create_vector(&ranges)),
+            service: Some(builder.create_string(&self.service)),
+        };
+        Ok(fb::DestinationFilterRule::create(builder, &args))
     }
 }
 
@@ -476,55 +543,100 @@ fn load_document<T: for<'de> Deserialize<'de>>(path: &Path, strict: bool) -> Res
 }
 
 impl ServiceCmd {
-    /// Builds the wire configuration from command flags and an optional
-    /// document.
-    pub fn load(&self, strict: bool) -> Result<VirtualService, String> {
-        let mut service = VirtualService {
-            name: self.name.clone(),
+    fn pack<'a>(
+        &self,
+        builder: &mut FlatBufferBuilder<'a>,
+        strict: bool,
+    ) -> Result<WIPOffset<fb::VirtualService<'a>>, String> {
+        let mut args = fb::VirtualServiceArgs {
+            name: Some(builder.create_string(&self.name)),
             hash_mask: self.hash_mask,
             index_mask: self.index_mask,
             ..Default::default()
         };
-
         if let Some(path) = &self.file {
             let document: ServiceDocument = load_document(path, strict)?;
-            service.real_servers = document.real_servers.iter().map(Into::into).collect();
-            service.source_filter_rules = document.source_filter_rules.iter().map(Into::into).collect();
-            service.session_index_size = document.session_index_size;
-            service.scheduler_flags = document.scheduler_flags;
-            service.flags = document.flags;
-            if let Some(marking) = &document.dscp {
-                service.dscp_flags = marking.dscp_flags();
-            }
-            service.session_timeouts = Some(l3bpb::SessionTimeouts {
-                tcp: document.session_timeouts.tcp,
-                tcp_syn: document.session_timeouts.tcp_syn,
-                tcp_syn_ack: document.session_timeouts.tcp_syn_ack,
-                tcp_fin: document.session_timeouts.tcp_fin,
-                udp: document.session_timeouts.udp,
-                other: document.session_timeouts.other,
-            });
+            let rules: Vec<_> = document
+                .source_filter_rules
+                .iter()
+                .map(|rule| rule.pack(builder))
+                .collect();
+            let servers: Vec<_> = document
+                .real_servers
+                .iter()
+                .map(|server| server.pack(builder))
+                .collect();
+            args.source_filter_rules = Some(builder.create_vector(&rules));
+            args.real_servers = Some(builder.create_vector(&servers));
+            args.session_index_size = document.session_index_size;
+            args.scheduler_flags = document.scheduler_flags;
+            args.flags = document.flags;
+            args.dscp_flags = document.dscp.as_ref().map_or(0, DSCPMarkingDoc::dscp_flags);
+            let timeouts = document.session_timeouts;
+            args.session_timeouts = Some(fb::SessionTimeouts::create(
+                builder,
+                &fb::SessionTimeoutsArgs {
+                    tcp: timeouts.tcp,
+                    tcp_syn: timeouts.tcp_syn,
+                    tcp_syn_ack: timeouts.tcp_syn_ack,
+                    tcp_fin: timeouts.tcp_fin,
+                    udp: timeouts.udp,
+                    other: timeouts.other,
+                },
+            ));
         }
+        Ok(fb::VirtualService::create(builder, &args))
+    }
 
-        Ok(service)
+    fn create_request(&self, strict: bool) -> Result<FlatRequest<fb::CreateServiceRequest<'static>>, String> {
+        let mut builder = FlatBufferBuilder::new();
+        let service = Some(self.pack(&mut builder, strict)?);
+        let root = fb::CreateServiceRequest::create(&mut builder, &fb::CreateServiceRequestArgs { service });
+        Ok(FlatRequest::finish(builder, root))
+    }
+
+    fn update_request(&self) -> Result<FlatRequest<fb::UpdateServiceRequest<'static>>, String> {
+        let mut builder = FlatBufferBuilder::new();
+        let service = Some(self.pack(&mut builder, false)?);
+        let root = fb::UpdateServiceRequest::create(&mut builder, &fb::UpdateServiceRequestArgs { service });
+        Ok(FlatRequest::finish(builder, root))
     }
 }
 
 impl ModuleConfigCmd {
-    /// Builds destination rules without issuing a mutation.
-    pub fn load(&self, strict: bool) -> Result<ModuleConfig, String> {
-        let mut config = ModuleConfig {
-            name: self.name.clone(),
-            ..Default::default()
-        };
-        if let Some(path) = &self.file {
+    fn request(&self, strict: bool) -> Result<FlatRequest<fb::UpdateModuleConfigRequest<'static>>, String> {
+        let mut builder = FlatBufferBuilder::new();
+        let name = Some(builder.create_string(&self.name));
+        let destination_filter_rules = if let Some(path) = &self.file {
             let document: ModuleConfigDocument = load_document(path, strict)?;
-            config.destination_filter_rules = document
-                .try_rules()
+            let rules = document
+                .destination_filter_rules
+                .iter()
+                .map(|rule| rule.pack(&mut builder))
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| format!("invalid document {}: destination_filter_rules: {err}", path.display()))?;
-        }
-        Ok(config)
+            Some(builder.create_vector(&rules))
+        } else {
+            None
+        };
+        let config = Some(fb::ModuleConfig::create(
+            &mut builder,
+            &fb::ModuleConfigArgs { name, destination_filter_rules },
+        ));
+        let root = fb::UpdateModuleConfigRequest::create(&mut builder, &fb::UpdateModuleConfigRequestArgs { config });
+        Ok(FlatRequest::finish(builder, root))
     }
+}
+
+fn display_address(octets: Option<flatbuffers::Vector<'_, u8>>) -> String {
+    let octets = octets.unwrap_or_default().bytes();
+    if let Ok(octets) = <[u8; 4]>::try_from(octets) {
+        return Ipv4Addr::from(octets).to_string();
+    }
+    if let Ok(octets) = <[u8; 16]>::try_from(octets) {
+        return Ipv6Addr::from(octets).to_string();
+    }
+    "?".to_owned()
 }
 
 /// One rendered session row: the client flow and its pinned backend.
@@ -540,15 +652,14 @@ struct SessionRow {
 
 impl SessionRow {
     /// Render a record against the response's dataplane time.
-    fn of(record: &l3bpb::SessionRecord, now_ns: u64) -> Self {
-        let source = match commonpb::ip_from_octets(&record.source_address) {
-            Ok(address) => format!("[{address}]:{}", record.source_port),
-            Err(_) => format!("[?]:{}", record.source_port),
-        };
-        let real = commonpb::ip_from_octets(&record.real_address)
-            .map_or_else(|_| "?".to_string(), |address| address.to_string());
-
-        let remaining = record.expires_at.saturating_sub(now_ns);
+    fn of(record: fb::SessionRecord<'_>, now_ns: u64) -> Self {
+        let source = format!(
+            "[{}]:{}",
+            display_address(record.source_address()),
+            record.source_port()
+        );
+        let real = display_address(record.real_address());
+        let remaining = record.expires_at().saturating_sub(now_ns);
         let expires_in = if remaining == 0 {
             "now".to_string()
         } else {
@@ -572,20 +683,15 @@ struct RealServerRow {
     state: String,
 }
 
-impl From<&l3bpb::RealServerState> for RealServerRow {
-    fn from(real: &l3bpb::RealServerState) -> Self {
-        let destination = commonpb::ip_from_octets(&real.destination_address)
-            .map_or_else(|_| "?".to_string(), |address| address.to_string());
-        let source_net = real
-            .source_network
-            .as_ref()
-            .map_or_else(|| "-".to_string(), ToString::to_string);
-
+impl From<fb::RealServerState<'_>> for RealServerRow {
+    fn from(real: fb::RealServerState<'_>) -> Self {
         Self {
-            destination,
-            source_net,
-            weight: real.weight.to_string(),
-            state: if real.enabled { "enabled" } else { "disabled" }.to_string(),
+            destination: display_address(real.destination_address()),
+            source_net: real
+                .source_network()
+                .map_or_else(|| "-".to_owned(), |network| network.to_string()),
+            weight: real.weight().to_string(),
+            state: if real.enabled() { "enabled" } else { "disabled" }.to_owned(),
         }
     }
 }
@@ -607,7 +713,7 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
                 index_mask: 0,
                 file: Some(validation.path.clone()),
             }
-            .load(true)
+            .create_request(true)
             .map_err(|err| Error::invalid_argument(action, "local", err))?;
             output::success(action, format_args!("Service document is valid."));
             return Ok(());
@@ -617,7 +723,7 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
                 name: String::new(),
                 file: Some(validation.path.clone()),
             }
-            .load(true)
+            .request(true)
             .map_err(|err| Error::invalid_argument(action, "local", err))?;
             output::success(action, format_args!("Module document is valid."));
             return Ok(());
@@ -658,116 +764,113 @@ impl L3BService {
         Ok(Self { service })
     }
 
-    fn invalid(&self, verb: &'static str, message: String) -> Error {
-        self.service.invalid(verb, message)
-    }
-
     pub async fn create_service(&mut self, cmd: ServiceCmd) -> Result<(), Error> {
-        let service = cmd.load(false).map_err(|err| self.invalid("create-service", err))?;
-        let request = CreateServiceRequest { service: Some(service) };
-        log::trace!("create service request: {request:?}");
+        let request = cmd
+            .create_request(false)
+            .map_err(|err| self.service.invalid("create-service", err))?;
         self.service
-            .client()
-            .create_service(request)
-            .await
-            .map_err(self.service.status("create-service"))?;
+            .unary("create-service", request, async |client, request| {
+                client.create_service(request).await
+            })
+            .await?;
         output::success("create-service", format_args!("Created service {}.", cmd.name));
         Ok(())
     }
 
     pub async fn update_service(&mut self, cmd: ServiceCmd) -> Result<(), Error> {
-        let service = cmd.load(false).map_err(|err| self.invalid("update-service", err))?;
-        let request = UpdateServiceRequest { service: Some(service) };
-        log::trace!("update service request: {request:?}");
+        let request = cmd
+            .update_request()
+            .map_err(|err| self.service.invalid("update-service", err))?;
         self.service
-            .client()
-            .update_service(request)
-            .await
-            .map_err(self.service.status("update-service"))?;
+            .unary("update-service", request, async |client, request| {
+                client.update_service(request).await
+            })
+            .await?;
         output::success("update-service", format_args!("Updated service {}.", cmd.name));
         Ok(())
     }
 
     pub async fn delete_service(&mut self, cmd: NameCmd) -> Result<(), Error> {
-        let request = DeleteServiceRequest { name: cmd.name.clone() };
-        log::trace!("delete service request: {request:?}");
+        let mut builder = FlatBufferBuilder::new();
+        let name = Some(builder.create_string(&cmd.name));
+        let root = fb::DeleteServiceRequest::create(&mut builder, &fb::DeleteServiceRequestArgs { name });
         self.service
-            .client()
-            .delete_service(request)
-            .await
-            .map_err(self.service.status("delete-service"))?;
+            .unary(
+                "delete-service",
+                FlatRequest::finish(builder, root),
+                async |client, request| client.delete_service(request).await,
+            )
+            .await?;
         output::success("delete-service", format_args!("Deleted service {}.", cmd.name));
         Ok(())
     }
 
     pub async fn list_services(&mut self) -> Result<(), Error> {
-        let request = ListServicesRequest {};
-        log::trace!("list services request: {request:?}");
+        let mut builder = FlatBufferBuilder::new();
+        let root = fb::ListServicesRequest::create(&mut builder, &fb::ListServicesRequestArgs {});
         let response = self
             .service
-            .client()
-            .list_services(ListServicesRequest {})
-            .await
-            .map_err(self.service.status("list-services"))?
-            .into_inner();
-        log::debug!("list services response: {response:?}");
-
+            .unary(
+                "list-services",
+                FlatRequest::finish(builder, root),
+                async |client, request| client.list_services(request).await,
+            )
+            .await?;
+        let services = response.root().services().unwrap_or_default();
         output::data(
-            || &response.services,
+            || services,
             || {
-                if response.services.is_empty() {
+                if services.is_empty() {
                     output::empty(format_args!("no services"));
                     return;
                 }
-                for name in &response.services {
+                for name in services.iter() {
                     println!("{name}");
                 }
             },
         );
-
         Ok(())
     }
 
     pub async fn show_service(&mut self, cmd: NameCmd) -> Result<(), Error> {
-        let request = GetServiceRequest { name: cmd.name.clone() };
-        log::trace!("get service request: {request:?}");
+        let mut builder = FlatBufferBuilder::new();
+        let name = Some(builder.create_string(&cmd.name));
+        let root = fb::GetServiceRequest::create(&mut builder, &fb::GetServiceRequestArgs { name });
         let response = self
             .service
-            .client()
-            .get_service(request)
-            .await
-            .map_err(self.service.status("show-service"))?
-            .into_inner();
-        log::debug!("get service response: {response:?}");
-
+            .unary(
+                "show-service",
+                FlatRequest::finish(builder, root),
+                async |client, request| client.get_service(request).await,
+            )
+            .await?;
+        let response = response.root();
         output::data(
-            || &response,
+            || response,
             || {
-                println!("{} 0x{:08x}", output::dim("hash mask:"), response.hash_mask);
-                println!("{} 0x{:08x}", output::dim("index mask:"), response.index_mask);
-                if response.real_servers.is_empty() {
+                println!("{} 0x{:08x}", output::dim("hash mask:"), response.hash_mask());
+                println!("{} 0x{:08x}", output::dim("index mask:"), response.index_mask());
+                let servers = response.real_servers().unwrap_or_default();
+                if servers.is_empty() {
                     output::empty(format_args!("no real servers for {}", cmd.name));
                     return;
                 }
-                let rows: Vec<RealServerRow> = response.real_servers.iter().map(RealServerRow::from).collect();
+                let rows: Vec<_> = servers.iter().map(RealServerRow::from).collect();
                 display::print_table_from_entries(rows);
             },
         );
-
         Ok(())
     }
 
     pub async fn update_module_config(&mut self, cmd: ModuleConfigCmd) -> Result<(), Error> {
-        let config = cmd
-            .load(false)
-            .map_err(|err| self.invalid("update-module-config", err))?;
-        let request = UpdateModuleConfigRequest { config: Some(config) };
-        log::trace!("update module config request: {request:?}");
+        let request = cmd
+            .request(false)
+            .map_err(|err| self.service.invalid("update-module-config", err))?;
         self.service
-            .client()
-            .update_module_config(request)
-            .await
-            .map_err(self.service.status("update-module-config"))?;
+            .unary("update-module-config", request, async |client, request| {
+                client.update_module_config(request).await
+            })
+            .await?;
         output::success(
             "update-module-config",
             format_args!("Updated module config {}.", cmd.name),
@@ -776,45 +879,47 @@ impl L3BService {
     }
 
     pub async fn list_module_configs(&mut self) -> Result<(), Error> {
-        let request = ListModuleConfigsRequest {};
-        log::trace!("list module configs request: {request:?}");
+        let mut builder = FlatBufferBuilder::new();
+        let root = fb::ListModuleConfigsRequest::create(&mut builder, &fb::ListModuleConfigsRequestArgs {});
         let response = self
             .service
-            .client()
-            .list_module_configs(ListModuleConfigsRequest {})
-            .await
-            .map_err(self.service.status("list-module-configs"))?
-            .into_inner();
-        log::debug!("list module configs response: {response:?}");
-
+            .unary(
+                "list-module-configs",
+                FlatRequest::finish(builder, root),
+                async |client, request| client.list_module_configs(request).await,
+            )
+            .await?;
+        let configs = response.root().configs().unwrap_or_default();
         output::data(
-            || &response.configs,
+            || configs,
             || {
-                if response.configs.is_empty() {
+                if configs.is_empty() {
                     output::empty(format_args!("no module configs"));
                     return;
                 }
-                for name in &response.configs {
+                for name in configs.iter() {
                     println!("{name}");
                 }
             },
         );
-
         Ok(())
     }
 
     pub async fn update_real_server_state(&mut self, cmd: RealServerCmd) -> Result<(), Error> {
-        let request = UpdateRealServerStateRequest {
-            service: cmd.service.clone(),
+        let mut builder = FlatBufferBuilder::new();
+        let args = fb::UpdateRealServerStateRequestArgs {
+            service: Some(builder.create_string(&cmd.service)),
             real_server_index: cmd.real_server_index,
             enabled: cmd.enabled,
         };
-        log::trace!("update real server state request: {request:?}");
+        let root = fb::UpdateRealServerStateRequest::create(&mut builder, &args);
         self.service
-            .client()
-            .update_real_server_state(request)
-            .await
-            .map_err(self.service.status("update-real-server-state"))?;
+            .unary(
+                "update-real-server-state",
+                FlatRequest::finish(builder, root),
+                async |client, request| client.update_real_server_state(request).await,
+            )
+            .await?;
         output::success(
             "update-real-server-state",
             format_args!(
@@ -826,58 +931,61 @@ impl L3BService {
     }
 
     pub async fn list_sessions(&mut self, cmd: SessionsCmd) -> Result<(), Error> {
-        let request = ListSessionsRequest {
-            service: cmd.service.clone(),
+        let mut builder = FlatBufferBuilder::new();
+        let args = fb::ListSessionsRequestArgs {
+            service: Some(builder.create_string(&cmd.service)),
             cursor: cmd.cursor.unwrap_or(0),
             limit: cmd.limit,
         };
-        log::trace!("list sessions request: {request:?}");
+        let root = fb::ListSessionsRequest::create(&mut builder, &args);
         let response = self
             .service
-            .client()
-            .list_sessions(request)
-            .await
-            .map_err(self.service.status("list-sessions"))?
-            .into_inner();
-        log::debug!("list sessions response: {response:?}");
-
+            .unary(
+                "list-sessions",
+                FlatRequest::finish(builder, root),
+                async |client, request| client.list_sessions(request).await,
+            )
+            .await?;
+        let response = response.root();
         output::data(
-            || &response,
+            || response,
             || {
-                if response.sessions.is_empty() {
+                let sessions = response.sessions().unwrap_or_default();
+                if sessions.is_empty() {
                     output::empty(format_args!("no sessions for {}", cmd.service));
                     return;
                 }
-                let rows: Vec<SessionRow> = response
-                    .sessions
+                let rows: Vec<_> = sessions
                     .iter()
-                    .map(|record| SessionRow::of(record, response.now_ns))
+                    .map(|record| SessionRow::of(record, response.now_ns()))
                     .collect();
                 display::print_table_from_entries(rows);
-                if response.next_cursor != 0 {
+                if response.next_cursor() != 0 {
                     output::empty(format_args!(
                         "more sessions available: rerun with --cursor {}",
-                        response.next_cursor
+                        response.next_cursor()
                     ));
                 }
             },
         );
-
         Ok(())
     }
 
     pub async fn update_real_server_weight(&mut self, cmd: WeightCmd) -> Result<(), Error> {
-        let request = UpdateRealServerWeightRequest {
-            service: cmd.service.clone(),
+        let mut builder = FlatBufferBuilder::new();
+        let args = fb::UpdateRealServerWeightRequestArgs {
+            service: Some(builder.create_string(&cmd.service)),
             real_server_index: cmd.real_server_index,
             weight: cmd.weight,
         };
-        log::trace!("update real server weight request: {request:?}");
+        let root = fb::UpdateRealServerWeightRequest::create(&mut builder, &args);
         self.service
-            .client()
-            .update_real_server_weight(request)
-            .await
-            .map_err(self.service.status("update-real-server-weight"))?;
+            .unary(
+                "update-real-server-weight",
+                FlatRequest::finish(builder, root),
+                async |client, request| client.update_real_server_weight(request).await,
+            )
+            .await?;
         output::success(
             "update-real-server-weight",
             format_args!(

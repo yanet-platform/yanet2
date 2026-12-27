@@ -18,7 +18,7 @@ import (
 	dscpfb "github.com/yanet-platform/yanet2/modules/dscp/controlplane/dscpfb/v1"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
+	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
@@ -146,7 +146,7 @@ var moduleKinds = Modules{
 	// The load balancer returns neither its module configs nor the filters
 	// of its services; what it does return is too little to replay.
 	"l3b": {
-		Service: l3bpb.L3BService_ServiceDesc.ServiceName,
+		Service: l3bfb.L3bService_ServiceDesc.ServiceName,
 		Order:   orderLast,
 	},
 }

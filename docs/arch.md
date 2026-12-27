@@ -479,6 +479,22 @@ refreshes the session. Check imported routes with
 `yanet-cli-operator-route mpls count --name <name>`. For rollback, restore
 the previous binaries and access policies together and restart the imports.
 
+## Upgrading L3B v1 clients
+
+Upgrade the control plane, gateway, CLI, generic operator and external
+clients together. Replace `modules.l3b.controlplane.l3bpb.v1.L3bService` with
+`modules.l3b.controlplane.l3bfb.v1.L3bService` in clients and access policies.
+[All ten methods](../modules/l3b/controlplane/l3bfb/v1/l3b.fbs) use
+`application/grpc+flatbuffers` over gRPC and `application/flatbuffers` over
+HTTP. The module still registers only v1. The generic operator includes the
+v1 schema. For external descriptors, use `l3b.bfbs` and update the method
+path in the operator configuration.
+
+Keep the original service and module YAML documents for replay. Service
+inspection omits the source filters, and listing modules returns names
+only. Apply the service documents before their referring module configs.
+For rollback, restore the previous binaries and access policies together.
+
 ## Rebuilding Go clients
 
 When rebuilding an existing checkout, remove the obsolete Go bindings
@@ -512,6 +528,7 @@ rm -f objects/fwstate/controlplane/fwstatemappb/v1/fwstatemap.pb.go objects/fwst
 rm -f modules/pdump/controlplane/pdumppb/v1/pdump.pb.go modules/pdump/controlplane/pdumppb/v1/pdump_grpc.pb.go
 rm -f modules/route-mpls/controlplane/routemplspb/v1/routempls.pb.go modules/route-mpls/controlplane/routemplspb/v1/routempls_grpc.pb.go
 rm -f modules/route/controlplane/routepb/v1/route.pb.go modules/route/controlplane/routepb/v1/route_grpc.pb.go
+rm -f modules/l3b/controlplane/l3bpb/v1/l3b.pb.go modules/l3b/controlplane/l3bpb/v1/l3b_grpc.pb.go
 rm -f objects/ring/controlplane/ringpb/v1/ring.pb.go objects/ring/controlplane/ringpb/v1/ring_grpc.pb.go
 rm -f operators/pipeline/operatorpb/v1/operator.pb.go operators/pipeline/operatorpb/v1/operator_grpc.pb.go
 rm -f operators/route/operatorpb/v1/neighbour.pb.go operators/route/operatorpb/v1/neighbour_grpc.pb.go

@@ -1,0 +1,10 @@
+include "ipv4network.fbs";
+include "ipv6network.fbs";
+
+namespace common.commonfb.v1;
+
+/// Exactly one family must be present. Either family permits arbitrary masks.
+table IPNetwork {
+  v4:IPv4Network;
+  v6:IPv6Network;
+}
