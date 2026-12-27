@@ -498,20 +498,6 @@ func (m *importHolder) RunAttempt(attempt *importAttempt) error {
 	return attempt.Run(m.newExport(attempt))
 }
 
-// maxUpdateBytes is the threshold for splitting batches between routes.
-const maxUpdateBytes = 2 << 20
-
-// feedEnvelopeSize bounds the root offset, two-field table and vtable,
-// vector and string lengths, terminator and alignment padding.
-func feedEnvelopeSize(name string, updates int) int {
-	const (
-		word    = flatbuffers.SizeUOffsetT
-		root    = word + 3*word + 4*flatbuffers.SizeVOffsetT
-		padding = 2*(word-1) + flatbuffers.SizeUint64 - 1
-	)
-	return root + (updates+2)*word + len(name) + 1 + padding
-}
-
 func feedSignal(name string, heartbeat bool) *xgrpc.FlatBuffer[operatorfb.FeedRIBRequest] {
 	builder := flatbuffers.NewBuilder(0)
 	builder.Finish((&operatorfb.FeedRIBRequestT{Name: name, Heartbeat: heartbeat}).Pack(builder))
@@ -532,29 +518,12 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 		stop := attempt.CancelWith(ctx)
 		defer stop()
 
-		builder := flatbuffers.NewBuilder(0)
-		var changes []flatbuffers.UOffsetT
-		sendBatch := func() error {
-			if len(changes) == 0 {
-				return nil
-			}
-			name := builder.CreateString(m.Name)
-			updates := builder.CreateVectorOfTables(changes)
-			operatorfb.FeedRIBRequestStart(builder)
-			operatorfb.FeedRIBRequestAddName(builder, name)
-			operatorfb.FeedRIBRequestAddUpdates(builder, updates)
-			builder.Finish(operatorfb.FeedRIBRequestEnd(builder))
-			if err := attempt.Send(xgrpc.TakeFlatBuffer[operatorfb.FeedRIBRequest](builder)); err != nil {
-				return fmt.Errorf("send %d BIRD route updates failed: %w", len(changes), err)
-			}
-			changes = changes[:0]
-			return nil
-		}
-
 		m.Log.Debug("processing BIRD routes",
 			zap.Int("count", len(routes)),
 		)
 
+		// Compact this dump in place only when the reader supplied a bad route.
+		valid := 0
 		for idx := range routes {
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
@@ -574,21 +543,24 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 				continue
 			}
 
-			// Account for the pending offset vector and envelope before
-			// adding a route. A single oversized route stays indivisible.
-			size := int(builder.Offset()) + feedEnvelopeSize(m.Name, len(changes)+1) + routes[idx].UpdateSizeBound()
-			if len(changes) > 0 && size > maxUpdateBytes {
-				if err := sendBatch(); err != nil {
-					return err
-				}
+			if valid != idx {
+				routes[valid] = routes[idx]
 			}
-			change, err := routes[idx].PutUpdate(builder)
-			if err != nil {
-				return fmt.Errorf("encode route update: %w", err)
-			}
-			changes = append(changes, change)
+			valid++
 		}
-		return sendBatch()
+
+		routes = routes[:valid]
+		for len(routes) > 0 {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			batch, count := rib.NewFeedBatch(m.Name, routes)
+			if err := attempt.Send(batch); err != nil {
+				return fmt.Errorf("send %d BIRD route updates failed: %w", count, err)
+			}
+			routes = routes[count:]
+		}
+		return nil
 	}
 
 	// An update carrying only the import name commits all preceding routes.

@@ -97,5 +97,21 @@ func (m *FeedRIBRequest) Validate() error {
 	if m == nil {
 		return errors.New("name is required")
 	}
-	return validateRouteName(m.Name())
+	if err := validateRouteName(m.Name()); err != nil {
+		return err
+	}
+	var communities, labels uint64
+	var update Update
+	for idx := range m.UpdatesLength() {
+		m.Updates(&update, idx)
+		communities += uint64(update.LargeCommunityCount())
+		labels += uint64(update.MplsLabelCount())
+	}
+	if communities != uint64(m.LargeCommunitiesLength()) {
+		return fmt.Errorf("large_communities: expected %d entries, got %d", communities, m.LargeCommunitiesLength())
+	}
+	if labels != uint64(m.MplsLabelStackLength()) {
+		return fmt.Errorf("mpls_label_stack: expected %d entries, got %d", labels, m.MplsLabelStackLength())
+	}
+	return nil
 }

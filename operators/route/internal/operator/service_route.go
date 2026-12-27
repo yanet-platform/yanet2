@@ -476,10 +476,7 @@ func (m *RouteService) FeedRIB(stream feedStream) error {
 		clear(l3Routes)
 		clear(mplsRoutes)
 		l3Routes, mplsRoutes = l3Routes[:0], mplsRoutes[:0]
-		var change operatorfb.Update
-		for idx := range batch.UpdatesLength() {
-			batch.Updates(&change, idx)
-			route, err := change.ToRIBRoute()
+		for route, err := range batch.RIBRoutes() {
 			if err != nil {
 				// An unconvertible route never reaches Update's fence, so a
 				// superseded stream is closed here and its cleanup scheduled.

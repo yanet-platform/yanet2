@@ -1,6 +1,7 @@
 package operatorfb_test
 
 import (
+	"math"
 	"testing"
 
 	flatbuffers "github.com/google/flatbuffers/go"
@@ -228,11 +229,58 @@ func Test_FeedRIBRequest_Validate(t *testing.T) {
 	for _, request := range []*operatorfb.FeedRIBRequestT{
 		{},
 		{Heartbeat: true},
-		{Updates: []*operatorfb.UpdateT{{Route: &operatorfb.RouteT{}}}},
+		{Updates: []*operatorfb.UpdateT{countedUpdate(0, 0)}},
 	} {
 		require.EqualError(t, receiveRequest[operatorfb.FeedRIBRequest](request).Validate(), "name is required")
 		request.Name = "route0"
 		require.NoError(t, receiveRequest[operatorfb.FeedRIBRequest](request).Validate())
+	}
+}
+
+// countedUpdate leaves address families unset to isolate batch validation.
+func countedUpdate(communities, labels uint32) *operatorfb.UpdateT {
+	return &operatorfb.UpdateT{
+		Prefix:              &commonfb.IPv6AddressT{},
+		NextHop:             &commonfb.IPv6AddressT{},
+		Peer:                &commonfb.IPv6AddressT{},
+		LargeCommunityCount: communities,
+		MplsLabelCount:      labels,
+	}
+}
+
+// Test_FeedRIBRequest_AttributeCounts verifies that both sums must match
+// their vectors exactly, even when a sum overflows 32 bits.
+func Test_FeedRIBRequest_AttributeCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		updates []*operatorfb.UpdateT
+		field   string
+	}{
+		{name: "one entry in each vector", updates: []*operatorfb.UpdateT{countedUpdate(1, 0), countedUpdate(0, 1)}},
+		{name: "missing community", updates: []*operatorfb.UpdateT{countedUpdate(2, 1)}, field: "large_communities"},
+		{name: "extra community", updates: []*operatorfb.UpdateT{countedUpdate(0, 1)}, field: "large_communities"},
+		{name: "missing label", updates: []*operatorfb.UpdateT{countedUpdate(1, 2)}, field: "mpls_label_stack"},
+		{name: "extra label", updates: []*operatorfb.UpdateT{countedUpdate(1, 0)}, field: "mpls_label_stack"},
+		{
+			name:    "counts wrap to the vector length",
+			updates: []*operatorfb.UpdateT{countedUpdate(math.MaxUint32, 0), countedUpdate(2, 1)},
+			field:   "large_communities",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batch := receiveRequest[operatorfb.FeedRIBRequest](&operatorfb.FeedRIBRequestT{
+				Name:             "route0",
+				Updates:          tc.updates,
+				LargeCommunities: []*operatorfb.LargeCommunityT{{}},
+				MplsLabelStack:   []uint32{100},
+			})
+			err := batch.Validate()
+			if tc.field == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.field)
+			}
+		})
 	}
 }
 

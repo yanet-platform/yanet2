@@ -472,8 +472,15 @@ Replace `operators.route.operatorpb.v1.RouteService` with
 `application/grpc+flatbuffers` over gRPC. The eight unary methods also
 accept `application/flatbuffers` over HTTP.
 
-Restart each BIRD import to open a new `FeedRIB` stream. Keep updates in
-order. An empty update batch flushes pending routes. A heartbeat only
+Rebuild all `FeedRIB` senders with the same schema as the route operator
+and restart each import. The stream uses a vector of inline updates.
+Encode IPv4 in the mapped range and specify the family of each address
+independently. Concatenate large communities and MPLS label stacks in
+update order, with the outermost label first in each stack. Each update
+gives its two counts. If either total differs from its vector length, the
+operator rejects the whole batch before updating either RIB.
+
+An empty update batch flushes pending routes. A heartbeat only
 refreshes the session. Check imported routes with
 `yanet-cli-operator-route show --name <name>` and VPN route counts with
 `yanet-cli-operator-route mpls count --name <name>`. For rollback, restore
