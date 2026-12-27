@@ -8,15 +8,15 @@ import (
 )
 
 func Test_ParseFullMethod(t *testing.T) {
-	service, method, err := ParseFullMethod("/routepb.Route/InsertRoute")
+	service, method, err := ParseFullMethod("/operators.route.operatorfb.v1.RouteService/InsertRoute")
 
 	require.NoError(t, err)
-	assert.Equal(t, "routepb.Route", service)
+	assert.Equal(t, "operators.route.operatorfb.v1.RouteService", service)
 	assert.Equal(t, "InsertRoute", method)
 }
 
 func Test_ParseFullMethodNoLeadingSlash(t *testing.T) {
-	service, method, err := ParseFullMethod("routepb.Route/InsertRoute")
+	service, method, err := ParseFullMethod("operators.route.operatorfb.v1.RouteService/InsertRoute")
 
 	require.Error(t, err)
 	assert.Equal(t, "", service)
@@ -24,7 +24,7 @@ func Test_ParseFullMethodNoLeadingSlash(t *testing.T) {
 }
 
 func Test_ParseFullMethodNoMethod(t *testing.T) {
-	service, method, err := ParseFullMethod("/routepb.Route")
+	service, method, err := ParseFullMethod("/operators.route.operatorfb.v1.RouteService")
 
 	require.Error(t, err)
 	assert.Equal(t, "", service)

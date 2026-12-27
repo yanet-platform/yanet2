@@ -114,7 +114,7 @@ if sdk_rust_fixtures.enabled()
     build_always_stale: true,
     build_by_default: false,
   )
-  go_proto_targets += rust_sdk_fixture_layout
+  go_codegen_targets += rust_sdk_fixture_layout
 
   alias_target('sdk-rust-fixtures', rust_sdk_fixture_layout)
 endif

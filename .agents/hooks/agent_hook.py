@@ -317,7 +317,7 @@ def crate_edition(path, root):
 
 def formatter(path, root):
     """Returns the formatter command for a file, or None when the local tool differs from the one CI pins."""
-    if path.endswith(".go") and not path.endswith(".pb.go"):
+    if path.endswith(".go") and not path.endswith(".fb.go"):
         return ["gofmt", "-w", path]
     if path.endswith((".c", ".h")):
         wanted = read_first(os.path.join(root, ".github/actions/clang-format/Dockerfile"), r"^ARG VERSION=(\d+)")

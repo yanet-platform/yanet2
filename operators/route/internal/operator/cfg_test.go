@@ -10,7 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/operators/route/internal/operator"
 )
@@ -68,7 +68,7 @@ func Test_Config_LoadRejectsInvalidStaticNeighbourDevice(t *testing.T) {
 		},
 		{
 			name:    "device at buffer length",
-			device:  strings.Repeat("a", commonpb.MaxDeviceNameLen),
+			device:  strings.Repeat("a", commonfb.MaxDeviceNameLen),
 			message: "failed to parse config file: static.neighbours[0]: device must be shorter than 80 bytes",
 		},
 	} {

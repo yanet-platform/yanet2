@@ -1,19 +1,13 @@
 package aclfb
 
 import (
-	"errors"
-	"unicode/utf8"
-
 	"go.uber.org/zap/zapcore"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 )
 
 func validateName(name []byte) error {
-	if !utf8.Valid(name) {
-		return errors.New("name must be valid UTF-8")
-	}
-	return commonpb.ValidateModuleName("name", string(name))
+	return commonfb.ValidateTargetName("name", name, commonfb.MaxModuleNameLen)
 }
 
 func (m *ShowConfigRequest) Validate() error {

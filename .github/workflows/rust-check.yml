@@ -13,7 +13,6 @@ on:
     paths:
       - "**.rs"
       # Crate build scripts compile the shared schemas.
-      - "**.proto"
       - "**.fbs"
       - ".github/actions/flatc/**"
       - "common/commonfb/flatc-version"
@@ -22,7 +21,6 @@ on:
       - ".cargo/config.toml"
       - ".github/workflows/rust-check.yml"
       - ".github/actions/rust-toolchain/**"
-      - ".github/actions/protoc/**"
       # The Rust module SDK is a workspace of its own that neither meson nor
       # the CLI builds; its own workflows check it.
       #
@@ -34,7 +32,6 @@ on:
     paths:
       - "**.rs"
       # Crate build scripts compile the shared schemas.
-      - "**.proto"
       - "**.fbs"
       - ".github/actions/flatc/**"
       - "common/commonfb/flatc-version"
@@ -43,7 +40,6 @@ on:
       - ".cargo/config.toml"
       - ".github/workflows/rust-check.yml"
       - ".github/actions/rust-toolchain/**"
-      - ".github/actions/protoc/**"
       # The Rust module SDK is a workspace of its own that neither meson nor
       # the CLI builds; its own workflows check it.
       #
@@ -91,8 +87,6 @@ jobs:
         with:
           shared-key: rust-test
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: ./.github/actions/protoc
-        timeout-minutes: 5
       - uses: ./.github/actions/flatc
       # --locked: a manifest change passes only with its regenerated Cargo.lock.
       - run: cargo test --workspace --locked
@@ -116,8 +110,6 @@ jobs:
         with:
           shared-key: rust-check
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: ./.github/actions/protoc
-        timeout-minutes: 5
       - uses: ./.github/actions/flatc
       # With CARGO_BUILD_WARNINGS=deny a crate that only warns still builds, so
       # --keep-going checks its dependents too and the run lists every warning

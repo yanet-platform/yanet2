@@ -1,9 +1,9 @@
 # The Go views of the C structures the native control plane keeps in shared
 # memory, for the architecture built.
 #
-# shmgen generates them into the source tree, as the protobuf packages are,
-# from the debug information of a translation unit of the headers that
-# define them. The build directories of one checkout share the generated
+# shmgen generates them into the source tree from the debug information
+# of a translation unit of the headers that define them.
+# The build directories of one checkout share the generated
 # files, so only build/ in the top-level source tree writes them; other build
 # directories and architectures write none.
 #
@@ -252,5 +252,5 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     build_always_stale: true,
     build_by_default: true,
   )
-  go_proto_targets += native_layout_gen
+  go_codegen_targets += native_layout_gen
 endif

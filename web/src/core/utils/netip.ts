@@ -689,9 +689,7 @@ export interface IPRangeWire {
     end?: string;
 }
 
-// Validate an IP string before sending it as commonpb.IPAddress, which the
-// gateway marshals as a bare IP string. Returns undefined for empty input
-// or unparseable addresses.
+// Keep the original spelling of a valid IP address in editable fields.
 export const stringToIPAddress = (s: string): string | undefined => {
     if (!s) return undefined;
     const parsed = parseIPAddress(s);
@@ -851,14 +849,13 @@ export const isBiContiguousMask = (maskBytes: number[]): boolean =>
     maskBytes.length === 16 && isContiguousMask(maskBytes.slice(0, 8)) && isContiguousMask(maskBytes.slice(8));
 
 /**
- * Partition CIDR strings into family-typed network string lists, the wire
- * form of the commonpb typed network messages.
+ * Partition CIDR strings into IPv4 and IPv6 network lists.
  *
  * Prefix-length entries are canonicalized to `addr/len`, and a bare host
  * address gains the full-width prefix for its family. An IP-shaped mask is
- * accepted when it fits the typed message's mask class — contiguous for
- * IPv4 (canonicalized to `addr/len`), per-half contiguous for IPv6 (kept
- * in the address/mask form the wire accepts). Anything else is dropped.
+ * accepted when it is contiguous for IPv4 (canonicalized to `addr/len`)
+ * or per-half contiguous for IPv6 (kept in address/mask form).
+ * Anything else is dropped.
  */
 export const partitionCidrsToTyped = (cidrs: string[]): { v4: string[]; v6: string[] } => {
     const v4: string[] = [];

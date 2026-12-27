@@ -694,22 +694,34 @@ fn trace(action: &str, side: &str, message: &dyn Debug) {
 
 #[cfg(test)]
 mod test {
-    use core::{assert_matches, net::SocketAddr, time::Duration};
+    use core::{assert_matches, convert::Infallible, net::SocketAddr, time::Duration};
     use std::{
         net::{TcpListener, TcpStream},
         path::PathBuf,
     };
 
+    use flatbuffers::FlatBufferBuilder;
+    use http::{HeaderMap, HeaderValue, header::CONTENT_TYPE};
+    use http_body_util::{BodyExt, Full};
     use socket2::{Domain, Socket, Type};
     use tokio::task::JoinHandle;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::{
         Code, Response, Status,
+        body::Body,
+        codegen::Bytes,
         metadata::MetadataMap,
         transport::{Certificate, Identity, Server, ServerTlsConfig},
     };
-    use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+    use tower::service_fn;
 
+    mod wire {
+        include!(concat!(env!("OUT_DIR"), "/auth_client.rs"));
+    }
+
+    use self::wire::{
+        auth_service_client::AuthServiceClient, auth_service_server::SERVICE_NAME, controlplane::ynfb::v_1 as fb,
+    };
     use super::{
         ConnectionArgs, ConnectionError, Service, TlsArgs, connect, establish, ipv6_server_name, parse_timeout,
     };
@@ -729,13 +741,14 @@ mod test {
         auth::{AuthArgs, AuthMethod},
         config,
         errors::{Error, ErrorKind},
+        rpc::FlatRequest,
     };
 
     const TLS_CA: &[u8] = include_bytes!("../tests/fixtures/tls/ca.pem");
     const TLS_SERVER_CERT: &[u8] = include_bytes!("../tests/fixtures/tls/server-cert.pem");
     const TLS_SERVER_KEY: &[u8] = include_bytes!("../tests/fixtures/tls/server-key.pem");
 
-    /// A TLS health server that stops with its owning test.
+    /// A TLS server that stops with its owning test.
     struct TestTlsServer {
         endpoint: String,
         task: JoinHandle<()>,
@@ -747,12 +760,40 @@ mod test {
         }
     }
 
-    /// Returns a bound health endpoint whose task is owned by the guard.
+    /// Answer the generated client's unary call over the test TLS transport.
+    async fn introspect(request: http::Request<Body>) -> Result<http::Response<Body>, Infallible> {
+        const FLATBUFFERS: &str = "application/grpc+flatbuffers";
+        assert_eq!(
+            "/controlplane.ynfb.v1.AuthService/IntrospectToken",
+            request.uri().path()
+        );
+        assert_eq!(FLATBUFFERS, request.headers()[CONTENT_TYPE]);
+        let frame = request.into_body().collect().await.unwrap().to_bytes();
+        let request = flatbuffers::root::<fb::IntrospectTokenRequest>(&frame[5..]).unwrap();
+        assert_eq!(None, request.token());
+
+        let mut builder = FlatBufferBuilder::new();
+        let root = fb::IntrospectTokenResponse::create(&mut builder, &Default::default());
+        builder.finish_minimal(root);
+        let payload = builder.finished_data();
+        let mut frame = vec![0];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        let body = Full::new(Bytes::from(frame)).with_trailers(async move { Some(Ok(trailers)) });
+        Ok(http::Response::builder()
+            .header(CONTENT_TYPE, FLATBUFFERS)
+            .body(Body::new(body))
+            .unwrap())
+    }
+
+    /// Returns a bound TLS endpoint whose task is owned by the guard.
     async fn start_tls_server(require_client_identity: bool) -> TestTlsServer {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let incoming = TcpListenerStream::new(listener);
-        let (.., health) = tonic_health::server::health_reporter();
         let identity = Identity::from_pem(TLS_SERVER_CERT, TLS_SERVER_KEY);
         let mut tls = ServerTlsConfig::new().identity(identity);
 
@@ -764,8 +805,7 @@ mod test {
             Server::builder()
                 .tls_config(tls)
                 .unwrap()
-                .add_service(health)
-                .serve_with_incoming(incoming)
+                .serve_with_incoming(service_fn(introspect), incoming)
                 .await
                 .unwrap();
         });
@@ -797,17 +837,18 @@ mod test {
     }
 
     /// A successful probe proves the transport reached an authenticated RPC.
-    async fn check_tls_health(args: &ConnectionArgs) -> Result<(), Error> {
+    async fn check_tls_rpc(args: &ConnectionArgs) -> Result<(), Error> {
         let endpoint = args.endpoint.clone().unwrap_or_default();
         let channel = connect(args)
             .await
             .map_err(|err| Error::from_connection(err, "check", &endpoint))?;
-        let mut client = HealthClient::new(channel);
-
+        let mut client = AuthServiceClient::new(channel);
+        let mut builder = FlatBufferBuilder::new();
+        let root = fb::IntrospectTokenRequest::create(&mut builder, &Default::default());
         client
-            .check(HealthCheckRequest::default())
+            .introspect_token(FlatRequest::finish(builder, root))
             .await
-            .map_err(|status| Error::from_status(status, "check", &endpoint, "grpc.health.v1.Health"))?;
+            .map_err(|status| Error::from_status(status, "check", &endpoint, SERVICE_NAME))?;
 
         Ok(())
     }
@@ -961,7 +1002,7 @@ mod test {
             },
         );
 
-        check_tls_health(&args).await.unwrap();
+        check_tls_rpc(&args).await.unwrap();
     }
 
     #[tokio::test]
@@ -969,7 +1010,7 @@ mod test {
         let server = start_tls_server(false).await;
         let args = tls_connection_args(server.endpoint.clone(), TlsArgs::default());
 
-        let err = check_tls_health(&args).await.unwrap_err();
+        let err = check_tls_rpc(&args).await.unwrap_err();
 
         assert!(err.message().to_lowercase().contains("certificate"), "{err:?}");
     }
@@ -985,7 +1026,7 @@ mod test {
             },
         );
 
-        check_tls_health(&args).await.unwrap();
+        check_tls_rpc(&args).await.unwrap();
     }
 
     #[test]

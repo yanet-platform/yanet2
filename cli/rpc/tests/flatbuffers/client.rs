@@ -17,9 +17,8 @@ use tonic::{
     },
     transport::Endpoint,
 };
-use tonic_health::pb::{HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient};
 use tower::{ServiceExt, service_fn, util::BoxCloneSyncService};
-use ync_rpc::{Channel, Client, FlatRequest, FlatResponse, Method};
+use ync_rpc::{Channel, Client, FlatRequest, FlatResponse};
 
 include!(concat!(env!("OUT_DIR"), "/messages_client.rs"));
 
@@ -27,7 +26,6 @@ use messages::v_1 as fb;
 use probe_client::ProbeClient;
 
 const FLATBUFFERS: &str = "application/grpc+flatbuffers";
-const PROTO: Method = Method::new("test.Empty", "Check", "/test.Empty/Check");
 
 /// Builds a request with the node required by the Go handler.
 fn request(name: &str) -> FlatRequest<fb::Request<'static>> {
@@ -50,19 +48,17 @@ fn request(name: &str) -> FlatRequest<fb::Request<'static>> {
     FlatRequest::finish(builder, request)
 }
 
-/// Verifies that FlatBuffers calls preserve metadata, statuses and message
-/// boundaries without changing the protobuf calls on the same connection.
+/// Verifies that one connection preserves metadata, statuses and message
+/// boundaries.
 #[tokio::test]
 #[ignore = "make test-flatbuffers starts the grpc-go server"]
-async fn test_grpc_go_mixed_calls() {
+async fn test_grpc_go_calls() {
     let endpoint = Endpoint::from_shared(env::var("YANET_PROBE_ENDPOINT").unwrap()).unwrap();
     timeout(Duration::from_secs(15), async {
         let transport = endpoint.connect().await.unwrap();
         let channel = Channel::new(BoxCloneSyncService::new(transport.map_err(Into::into)));
-        let mut health = HealthClient::new(channel.clone());
         let mut probe = ProbeClient::new(channel);
 
-        check_health(&mut health).await;
         for encoding in [None, Some(CompressionEncoding::Gzip), Some(CompressionEncoding::Zstd)] {
             let mut client = probe.clone();
             if let Some(encoding) = encoding {
@@ -79,21 +75,15 @@ async fn test_grpc_go_mixed_calls() {
             assert_eq!(encoding.map(|value| value.to_string()).as_deref(), actual);
             assert_eq!(4, reply.into_inner().root().total().unwrap().value());
             check_streams(&mut client).await;
-            check_health(&mut health).await;
         }
 
         let error = probe.lookup(request("")).await.unwrap_err();
         assert_eq!(Code::NotFound, error.code());
-        check_health(&mut health).await;
+        let reply = probe.lookup(request("edge")).await.unwrap();
+        assert_eq!(4, reply.into_inner().root().total().unwrap().value());
     })
     .await
     .expect("grpc-go calls timed out");
-}
-
-/// Protobuf must remain usable between FlatBuffers calls.
-async fn check_health(client: &mut HealthClient<Channel>) {
-    let reply = client.check(HealthCheckRequest::default()).await.unwrap();
-    assert_eq!(ServingStatus::Serving, reply.into_inner().status());
 }
 
 /// Distinct node lengths make a lost or reordered stream element visible.
@@ -163,25 +153,19 @@ fn channel(
         async move {
             let (parts, body) = request.into_parts();
             let body = body.collect().await.unwrap().to_bytes();
-            let (subtype, frames) = if parts.uri.path() == "/test.Empty/Check" {
-                assert_eq!("application/grpc", parts.headers[CONTENT_TYPE]);
-                ("application/grpc", body)
-            } else {
-                assert_eq!(path, parts.uri.path());
-                assert_eq!(FLATBUFFERS, parts.headers[CONTENT_TYPE]);
-                let mut data = body.as_ref();
-                for _ in 0..requests {
-                    let (header, rest) = data.split_at(5);
-                    assert_eq!(0, header[0]);
-                    let size = u32::from_be_bytes(header[1..].try_into().unwrap());
-                    let (message, rest) = rest.split_at(size as usize);
-                    let request = flatbuffers::root::<fb::Request>(message).unwrap();
-                    assert_eq!("edge", request.root().name());
-                    data = rest;
-                }
-                assert!(data.is_empty());
-                (subtype, frames)
-            };
+            assert_eq!(path, parts.uri.path());
+            assert_eq!(FLATBUFFERS, parts.headers[CONTENT_TYPE]);
+            let mut data = body.as_ref();
+            for _ in 0..requests {
+                let (header, rest) = data.split_at(5);
+                assert_eq!(0, header[0]);
+                let size = u32::from_be_bytes(header[1..].try_into().unwrap());
+                let (message, rest) = rest.split_at(size as usize);
+                let request = flatbuffers::root::<fb::Request>(message).unwrap();
+                assert_eq!("edge", request.root().name());
+                data = rest;
+            }
+            assert!(data.is_empty());
 
             let mut trailers = HeaderMap::new();
             trailers.insert("grpc-status", HeaderValue::from_static("0"));
@@ -196,28 +180,23 @@ fn channel(
 }
 
 #[tokio::test]
-async fn test_lookup_selects_flatbuffers_for_one_call() {
+async fn test_lookup_sends_flatbuffers() {
     let channel = channel(
         "/messages.v1.Probe/Lookup",
         1,
         FLATBUFFERS,
         [response(42, fb::ProbeResult::Total)],
     );
-    let reply = ProbeClient::new(channel.clone())
+    let reply = ProbeClient::new(channel)
         .lookup(request("edge"))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(42, reply.root().result_as_total().unwrap().value());
-
-    Client::new(channel)
-        .unary::<_, ()>(Request::new(()), &PROTO)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
-async fn test_discovered_methods_select_their_own_codec() {
+async fn test_discovered_lookup_sends_flatbuffers() {
     let path = "/custom.v1.Probe/Lookup";
     let mut client = Client::new(channel(
         path,
@@ -231,11 +210,6 @@ async fn test_discovered_methods_select_their_own_codec() {
         .unwrap()
         .into_inner();
     assert_eq!(u64::MAX, reply.root().result_as_total().unwrap().value());
-
-    client
-        .unary_at::<_, ()>(Request::new(()), "/test.Empty/Check".parse().unwrap())
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -258,7 +232,7 @@ async fn test_discovered_watch_verifies_each_message() {
 }
 
 #[tokio::test]
-async fn test_lookup_rejects_protobuf_response() {
+async fn test_lookup_rejects_missing_content_subtype() {
     let channel = channel(
         "/messages.v1.Probe/Lookup",
         1,

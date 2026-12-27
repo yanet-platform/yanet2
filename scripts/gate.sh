@@ -126,19 +126,15 @@ gate_c() {
 }
 
 gate_go() {
-	local files pkgs proto
+	local files pkgs
 	if [ ! -f subprojects/dpdk/meson.build ] || [ ! -f build/build.ninja ]; then
 		fail go "Go packages need the views and the dataplane helper a configured build/ generates; run 'git submodule update --init && meson setup build'"
 		return 1
 	fi
-	proto=$(git ls-files '*.proto' | head -n 1)
-	if matching '\.proto$' >/dev/null || [ ! -f "${proto%.proto}.pb.go" ]; then
-		step proto-go make --no-print-directory proto-go || return 1
-	fi
 	step flatbuffers-go make --no-print-directory flatbuffers-go || return 1
 	step native-layout make --no-print-directory native-layout || return 1
 	step native-nocgo make --no-print-directory native-nocgo || return 1
-	files=$(present '\.go$' | grep -v '\.pb\.go$')
+	files=$(present '\.go$')
 	if [ -n "$files" ]; then
 		# shellcheck disable=SC2086
 		step gofmt gofmt_clean $files || return 1
@@ -149,7 +145,7 @@ gate_go() {
 	# Packages that hold changed Go files or link changed C; C or build
 	# changes outside a module and module requirement changes reach every
 	# package. The QEMU suite is left to make test-functional.
-	if [ "$bindings" = 1 ] || matching '(^go\.(mod|sum)$|\.proto$)' >/dev/null || matching '(\.[ch]$|(^|/)meson\.build$|^subprojects/)' | grep -qv '^modules/'; then
+	if [ "$bindings" = 1 ] || matching '^go\.(mod|sum)$' >/dev/null || matching '(\.[ch]$|(^|/)meson\.build$|^subprojects/)' | grep -qv '^modules/'; then
 		pkgs=./...
 		[ "$list" = 1 ] || pkgs=$(go list ./... | grep -v '/tests/functional/main$')
 	else
@@ -365,16 +361,15 @@ matching '^common/commonfb/flatbuffers\.mk$' >/dev/null && bindings=1
 c=0
 matching '(\.[ch]$|(^|/)meson\.build$|^meson_options\.txt$|^ubsan-ignorelist\.txt$|^subprojects/|^scripts/check_link_deps\.py$)' >/dev/null && c=1
 [ "$c" = 1 ] && gate_c
-if [ "$c" = 1 ] || [ "$bindings" = 1 ] || matching '(\.go$|^go\.(mod|sum)$|\.proto$)' >/dev/null; then gate_go; fi
+if [ "$c" = 1 ] || [ "$bindings" = 1 ] || matching '(\.go$|^go\.(mod|sum)$)' >/dev/null; then gate_go; fi
 # The SDK workspace is not a member of the root one; as in CI, only its own
 # layer checks it.
-if [ "$flatbuffers" = 1 ] || matching '(\.rs$|(^|/)Cargo\.(toml|lock)$|^\.rustfmt\.toml$|^\.cargo/|\.proto$|^\.github/actions/rust-toolchain/)' | grep -qv '^bindings/rust/'; then gate_rust; fi
+if [ "$flatbuffers" = 1 ] || matching '(\.rs$|(^|/)Cargo\.(toml|lock)$|^\.rustfmt\.toml$|^\.cargo/|^\.github/actions/rust-toolchain/)' | grep -qv '^bindings/rust/'; then gate_rust; fi
 # The SDK layer runs on the paths rust-sdk.yml lists: the C headers, packet
 # sources and build configuration that feed its bindings and shim, and the
 # workflow itself.
 matching '(^bindings/rust/|^\.rustfmt\.toml$|^\.cargo/config\.toml$|^(common|lib)/.*\.h$|^lib/dataplane/packet/.*\.c$|^subprojects/dpdk$|(^|/)meson\.build$|^meson_options\.txt$|^\.github/workflows/rust-sdk\.yml$|^\.github/actions/rust-toolchain/)' >/dev/null && gate_sdk
 if [ "$bindings" = 1 ] || matching '(^|/)web/|^package(-lock)?\.json$|^tools/fbgen/|^common/go/xflatbuffers/reflection/' >/dev/null; then gate_web; fi
-matching '\.proto$' >/dev/null && step proto-lint make --no-print-directory proto-lint
 [ -n "$(git rev-list "$base"..HEAD)" ] && step commitlint lint/commit/commitlint.sh --range "$base..HEAD"
 
 [ "$list" = 1 ] && exit 0

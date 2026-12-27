@@ -60,7 +60,7 @@ option(
   'dataplane_only',
   type: 'boolean',
   value: false,
-  description: 'Skip the control plane (Go, protobuf, Rust, the module and device control-plane libraries and the control-plane C tests) and every C test outside lib/ and dataplane/.',
+  description: 'Skip the control plane (Go, FlatBuffers, Rust, the module and device control-plane libraries and the control-plane C tests) and every C test outside lib/ and dataplane/.',
 )
 
 option(

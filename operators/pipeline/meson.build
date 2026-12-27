@@ -17,7 +17,7 @@ if yanet_go_binaries
       env: yanet_go_nocgo_env,
       build_by_default: true,
       build_always_stale: true,
-      depends: go_proto_targets,
+      depends: go_codegen_targets,
       install: true,
       install_dir: get_option('bindir'),
   )

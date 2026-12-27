@@ -26,7 +26,6 @@ on:
       - "lib/**.c"
       - "lib/**.h"
       - "tests/native/**"
-      - "common/commonpb/**"
       - "common/commonfb/**"
       - "common/go/**"
       - "controlplane/configstore/**"

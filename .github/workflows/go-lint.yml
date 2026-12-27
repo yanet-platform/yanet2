@@ -5,33 +5,27 @@ on:
     branches: [main]
     paths:
       - '**/*.go'
-      - '**/*.proto'
       - '**/*.fbs'
-      - '.github/actions/flatc/**'
       - 'common/commonfb/flatc-version'
       - 'common/commonfb/flatbuffers.mk'
       - 'lint/style/**'
       - '.golangci.yml'
       - 'ci/go-version'
       - '.github/workflows/go-lint.yml'
-      - '.github/actions/apt-packages/**'
-      - '.github/actions/apt-failover/**'
-      - '.github/actions/protoc-plugins/**'
+      - '.github/actions/go-modcache/**'
+      - '.github/actions/go-buildcache/**'
   pull_request:
     paths:
       - '**/*.go'
-      - '**/*.proto'
       - '**/*.fbs'
-      - '.github/actions/flatc/**'
       - 'common/commonfb/flatc-version'
       - 'common/commonfb/flatbuffers.mk'
       - 'lint/style/**'
       - '.golangci.yml'
       - 'ci/go-version'
       - '.github/workflows/go-lint.yml'
-      - '.github/actions/apt-packages/**'
-      - '.github/actions/apt-failover/**'
-      - '.github/actions/protoc-plugins/**'
+      - '.github/actions/go-modcache/**'
+      - '.github/actions/go-buildcache/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -64,6 +58,11 @@ jobs:
     name: golangci-lint modernize
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    container: ghcr.io/yanet-platform/yanet2-ci@sha256:76666050878acd610e80b3f1357288db0968372277448532badbc973c24b2f0c
+    defaults:
+      run:
+        shell: bash -e {0}
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,26 +70,19 @@ jobs:
           fetch-depth: 0
           submodules: true
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: ./.github/actions/go-modcache
+      - uses: ./.github/actions/go-buildcache
+        if: ${{ !env.ACT }}
         with:
-          go-version-file: ci/go-version
+          profile: release
 
-      - uses: ./.github/actions/apt-packages
-        timeout-minutes: 10
-        with:
-          packages: meson clang cmake python3-pyelftools libnuma-dev libpcap-dev git protobuf-compiler
-
-      - name: Install Go Protobuf Plugins
-        uses: ./.github/actions/protoc-plugins
-
-      - uses: ./.github/actions/flatc
       - name: Generate Go sources from API schemas
-        run: make proto-go flatbuffers-go
+        run: make flatbuffers-go
 
       # External clients import the generated API packages, so they must
       # build without a C toolchain.
       - name: Build API packages without cgo
-        run: CGO_ENABLED=0 go build $(git ls-files '*.proto' '*.fbs' | xargs -n1 dirname | sort -u | sed 's|^|./|')
+        run: CGO_ENABLED=0 go build $(git ls-files '*.fbs' | xargs -n1 dirname | sort -u | sed 's|^|./|')
 
       # The native layouts are generated from headers that reach DPDK, so
       # they need a configured (not built) tree.

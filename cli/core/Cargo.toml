@@ -17,7 +17,6 @@ colored.workspace = true
 tabled.workspace = true
 terminal_size = "0.4"
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
-prost-types.workspace = true
 tonic = { workspace = true, features = ["tls-aws-lc", "tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 flatbuffers = { workspace = true, features = ["serialize"] }
@@ -45,5 +44,5 @@ ync-build.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "test-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-tonic-health.workspace = true
+http-body-util.workspace = true
 socket2 = "0.6"

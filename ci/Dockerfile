@@ -19,8 +19,6 @@ ARG RUSTUP_SHA256_AMD64=5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e54101
 ARG RUSTUP_SHA256_ARM64=a9c168dbea81a84671c6b7a5c1795cb0eb699020110d107ddfca427bd797e697
 ARG RUST_VERSION=1.100.0
 ARG LLVM_VERSION=23
-ARG PROTOC_GEN_GO_VERSION=v1.36.11
-ARG PROTOC_GEN_GO_GRPC_VERSION=v1.6.1
 
 # A newer Go requested by a module fails the build instead of being fetched,
 # so the jobs run only the Go this image carries.
@@ -32,9 +30,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # Recommended packages stay out, so everything the builds use is listed.
 #
-# The protobuf headers carry the well-known types the protos import, and
-# without zstd workflow caches fall back to gzip and no longer match the
-# entries that jobs on the hosted runner save.
+# Without zstd, workflow caches fall back to gzip and no longer match
+# the entries that jobs on the hosted runner save.
 RUN set -x \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -49,12 +46,10 @@ RUN set -x \
         jq \
         libnuma-dev \
         libpcap-dev \
-        libprotobuf-dev \
         libyaml-dev \
         meson \
         ninja-build \
         pkg-config \
-        protobuf-compiler \
         python3-pyelftools \
         xz-utils \
         zstd \
@@ -122,13 +117,5 @@ RUN set -eux; \
     chmod +x /tmp/rustup-init; \
     /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"; \
     rm /tmp/rustup-init
-
-# The protobuf code generators the build runs, at the versions the jobs on
-# the hosted runner install.
-RUN set -eux; \
-    export GOBIN=/usr/local/bin GOPATH=/tmp/gopath GOCACHE=/tmp/gocache; \
-    go install "google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOC_GEN_GO_VERSION}"; \
-    go install "google.golang.org/grpc/cmd/protoc-gen-go-grpc@${PROTOC_GEN_GO_GRPC_VERSION}"; \
-    rm -rf /tmp/gopath /tmp/gocache
 
 COPY --from=flatc --chmod=755 /tmp/flatc /usr/local/bin/flatc

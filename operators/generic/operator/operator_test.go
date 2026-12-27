@@ -200,7 +200,7 @@ func Test_NewOperator_RejectsInvalidSchemaPath(t *testing.T) {
 		name, file, wantErr string
 	}{
 		{"missing file", "missing.bfbs", "failed to read schema"},
-		{"unsupported extension", "module.protoset", "must have a .bfbs extension"},
+		{"unsupported extension", "module.txt", "must have a .bfbs extension"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := decodeConfig(t, dscpInstance(writeModuleConfig(t, initialMark)))

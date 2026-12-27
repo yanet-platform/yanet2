@@ -15,7 +15,6 @@ use core::{
 
 use bytes::{Buf, BufMut, Bytes};
 use http::{Extensions, header::CONTENT_TYPE, uri::PathAndQuery};
-use prost::{DecodeError, Message};
 use tonic::{
     GrpcMethod, Request, Response, Status,
     body::Body,
@@ -57,12 +56,8 @@ impl Service<http::Request<Body>> for Channel {
         let Self(service) = self;
 
         // Tonic sets application/grpc after converting the request metadata.
-        if request.extensions_mut().remove::<fb::FlatBuffers>().is_some() {
-            request.headers_mut().insert(CONTENT_TYPE, fb::CONTENT_TYPE);
-            return fb::check_response(service.call(request));
-        }
-
-        service.call(request)
+        request.headers_mut().insert(CONTENT_TYPE, fb::CONTENT_TYPE);
+        fb::check_response(service.call(request))
     }
 }
 
@@ -145,7 +140,7 @@ impl Client {
         async move { decode_response(call.await?) }
     }
 
-    /// Calls a unary method discovered at runtime using the request's codec.
+    /// Calls a unary method discovered at runtime.
     pub fn unary_at<Req, Resp>(
         &mut self,
         request: Request<Req>,
@@ -256,15 +251,9 @@ fn next(messages: &mut tonic::Streaming<Bytes>) -> BoxFuture<'_, Result<Option<B
     Box::pin(messages.message())
 }
 
-/// Encodes a request and selects its gRPC content subtype.
+/// Encodes a FlatBuffers request while preserving its metadata.
 pub trait Encode: Sized {
     fn encode_request(request: Request<Self>) -> Request<Bytes>;
-}
-
-impl<M: Message> Encode for M {
-    fn encode_request(request: Request<Self>) -> Request<Bytes> {
-        request.map(|message| message.encode_to_vec().into())
-    }
 }
 
 /// Decodes one response, including each message of a stream.
@@ -272,22 +261,10 @@ pub trait Decode: Sized {
     fn decode_message(message: Bytes) -> Result<Self, Status>;
 }
 
-impl<M: Message + Default> Decode for M {
-    fn decode_message(message: Bytes) -> Result<Self, Status> {
-        Self::decode(message).map_err(decode_error)
-    }
-}
-
 fn decode_response<T: Decode>(response: Response<Bytes>) -> Result<Response<T>, Status> {
     let (metadata, message, extensions) = response.into_parts();
 
     Ok(Response::from_parts(metadata, T::decode_message(message)?, extensions))
-}
-
-/// A malformed message is an internal error, as tonic's prost codec reports
-/// it.
-fn decode_error(err: DecodeError) -> Status {
-    Status::internal(err.to_string())
 }
 
 /// Passes encoded messages through unchanged.

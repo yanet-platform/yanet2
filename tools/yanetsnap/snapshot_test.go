@@ -52,7 +52,7 @@ func Test_Load_RejectsInvalidInstance(t *testing.T) {
 	}{
 		{"truncated device", image[:len(image)-4]},
 		{"missing instance", snaptest.Inspect(&ynfb.InspectResponseT{})},
-		{"protobuf document", []byte(`{"instance_info":{}}`)},
+		{"JSON document", []byte(`{"instance_info":{}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(snapshot.Dir, "instance.fb"), tc.data, 0o600))
@@ -75,7 +75,7 @@ func Test_Load_RejectsInvalidWorkers(t *testing.T) {
 		data []byte
 	}{
 		{"truncated assignments", image[:len(image)/2]},
-		{"protobuf document", []byte(`{"workers":[]}`)},
+		{"JSON document", []byte(`{"workers":[]}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
@@ -106,7 +106,7 @@ func Test_Load_RejectsInvalidFunction(t *testing.T) {
 		message string
 	}{
 		{"truncated response", image[:len(image)/2], "invalid function FlatBuffer"},
-		{"protobuf document", []byte(`{"function":{"id":{"name":"edge"}}}`), "invalid function FlatBuffer"},
+		{"JSON document", []byte(`{"function":{"id":{"name":"edge"}}}`), "invalid function FlatBuffer"},
 		{"missing function", ynfb.NewFunctionUpdate(nil).Table().Bytes, "function is required"},
 		{"different name", renamed.Table().Bytes, `expected "edge"`},
 	} {
@@ -137,7 +137,7 @@ func Test_Load_RejectsInvalidPipeline(t *testing.T) {
 		data []byte
 	}{
 		{"truncated functions", image[:len(image)/2]},
-		{"protobuf document", []byte(`{"pipeline":{"id":{"name":"main"}}}`)},
+		{"JSON document", []byte(`{"pipeline":{"id":{"name":"main"}}}`)},
 		{"wrong pipeline", snaptest.Pipeline("other")},
 		{"empty function name", snaptest.Pipeline("main", "")},
 	} {
@@ -178,7 +178,7 @@ func Test_Load_RejectsInvalidRing(t *testing.T) {
 		data []byte
 	}{
 		{"truncated response", data[:len(data)/2]},
-		{"protobuf document", []byte(`{"ring":{"name":"capture"}}`)},
+		{"JSON document", []byte(`{"ring":{"name":"capture"}}`)},
 		{"different name", snaptest.Ring("other", 1024, 8).Table().Bytes},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -256,7 +256,7 @@ func Test_Load_RejectsInvalidMapStats(t *testing.T) {
 		data []byte
 	}{
 		{"truncated statistics", data[:len(data)/2]},
-		{"protobuf document", []byte(`{"stats":{"index_size":1024}}`)},
+		{"JSON document", []byte(`{"stats":{"index_size":1024}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.data, 0o600))

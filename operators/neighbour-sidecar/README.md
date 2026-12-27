@@ -75,8 +75,7 @@ reports state or reason changes, not timestamp-only refreshes. On shutdown the
 scope becomes `STATE_NOT_READY` with reason `SHUTTING_DOWN`; a late acknowledgement
 cannot make it ready again.
 
-This API uses the YANET readiness protocol, not `grpc.health.v1.Health`. There is
-no HTTP probe server.
+Use the YANET readiness API over gRPC. There is no HTTP probe server.
 
 ## Build and image
 

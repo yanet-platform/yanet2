@@ -9,7 +9,8 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/types/known/wrapperspb"
+
+	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
 
 // Test_AccessLogInterceptor_Request verifies that request fields appear in
@@ -31,8 +32,8 @@ func Test_AccessLogInterceptor_Request(t *testing.T) {
 			want: map[string]any{"rules_count": 42},
 		},
 		{
-			name:    "protobuf request without a log representation",
-			request: wrapperspb.String("private"),
+			name:    "request without a log representation",
+			request: &ynfb.IntrospectTokenRequestT{Token: "private"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

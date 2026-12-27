@@ -2,7 +2,6 @@ package operator
 
 import (
 	"context"
-	"errors"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -15,10 +14,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/yanet-platform/yanet2/common/go/readiness"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	pipelinefb "github.com/yanet-platform/yanet2/operators/pipeline/operatorfb/v1"
 )
@@ -80,24 +78,6 @@ func TestGRPCServer_Run_ShutsDownWithOpenStream(t *testing.T) {
 	}
 }
 
-// validateProbeRequest decodes through an embedded well-known proto type, so
-// this package's probe service needs no generated message of its own.
-type validateProbeRequest struct {
-	*wrapperspb.StringValue
-}
-
-func (m *validateProbeRequest) Validate() error {
-	if m.GetValue() == "" {
-		return errors.New("value is required")
-	}
-	return nil
-}
-
-type validateProbeServer interface {
-	Unary(ctx context.Context, req *validateProbeRequest) (*emptypb.Empty, error)
-	Stream(req *validateProbeRequest, stream grpc.ServerStreamingServer[emptypb.Empty]) error
-}
-
 // recordingValidateProbeServer records whether its handlers ran, so a
 // wiring test can assert an invalid probe request never reaches them.
 type recordingValidateProbeServer struct {
@@ -105,59 +85,20 @@ type recordingValidateProbeServer struct {
 	streamCalled atomic.Bool
 }
 
-func (m *recordingValidateProbeServer) Unary(ctx context.Context, req *validateProbeRequest) (*emptypb.Empty, error) {
+func (m *recordingValidateProbeServer) Ready(
+	ctx context.Context,
+	request *readinessfb.ReadyRequest,
+) (*xgrpc.FlatBuffer[readinessfb.ReadyResponse], error) {
 	m.unaryCalled.Store(true)
-	return &emptypb.Empty{}, nil
+	return (&readinessfb.ReadyResponseT{}).Encode()
 }
 
-func (m *recordingValidateProbeServer) Stream(req *validateProbeRequest, stream grpc.ServerStreamingServer[emptypb.Empty]) error {
+func (m *recordingValidateProbeServer) Watch(
+	request *readinessfb.ReadyRequest,
+	stream grpc.ServerStreamingServer[xgrpc.FlatBuffer[readinessfb.ReadyResponse]],
+) error {
 	m.streamCalled.Store(true)
-	return stream.Send(&emptypb.Empty{})
-}
-
-const validateProbeServiceName = "yanet.test.ValidateProbe"
-
-// validateProbeServiceDesc is a hand-written grpc.ServiceDesc mirroring the
-// shape protoc-gen-go-grpc emits.
-//
-// It lets this package drive a real unary and a real server-streaming RPC
-// without a compiled proto package of its own.
-var validateProbeServiceDesc = grpc.ServiceDesc{
-	ServiceName: validateProbeServiceName,
-	HandlerType: (*validateProbeServer)(nil),
-	Methods: []grpc.MethodDesc{
-		{
-			MethodName: "Unary",
-			Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-				req := &validateProbeRequest{StringValue: &wrapperspb.StringValue{}}
-				if err := dec(req); err != nil {
-					return nil, err
-				}
-				if interceptor == nil {
-					return srv.(validateProbeServer).Unary(ctx, req)
-				}
-				info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/" + validateProbeServiceName + "/Unary"}
-				handler := func(ctx context.Context, req any) (any, error) {
-					return srv.(validateProbeServer).Unary(ctx, req.(*validateProbeRequest))
-				}
-				return interceptor(ctx, req, info, handler)
-			},
-		},
-	},
-	Streams: []grpc.StreamDesc{
-		{
-			StreamName:    "Stream",
-			ServerStreams: true,
-			Handler: func(srv any, stream grpc.ServerStream) error {
-				req := &validateProbeRequest{StringValue: &wrapperspb.StringValue{}}
-				if err := stream.RecvMsg(req); err != nil {
-					return err
-				}
-				return srv.(validateProbeServer).Stream(req, &grpc.GenericServerStream[validateProbeRequest, emptypb.Empty]{ServerStream: stream})
-			},
-		},
-	},
-	Metadata: "validate_probe_test",
+	return nil
 }
 
 // startValidateProbeServer serves the probe on the operator's real gRPC server
@@ -167,8 +108,8 @@ func startValidateProbeServer(t *testing.T) (probe *recordingValidateProbeServer
 
 	probe = &recordingValidateProbeServer{}
 	registrar := func(server *grpc.Server) string {
-		server.RegisterService(&validateProbeServiceDesc, probe)
-		return validateProbeServiceName
+		pipelinefb.RegisterReadinessServiceServer(server, probe)
+		return pipelinefb.ReadinessService_ServiceDesc.ServiceName
 	}
 
 	server, _ := NewGRPCServer(GRPCServerConfig{}, []ServiceRegistrar{registrar}, WithGRPCLog(zap.NewNop()))
@@ -198,12 +139,12 @@ func Test_NewGRPCServer_RejectsInvalidProbeUnary(t *testing.T) {
 
 	probe, conn := startValidateProbeServer(t)
 
-	invokeErr := conn.Invoke(t.Context(), "/"+validateProbeServiceName+"/Unary", &wrapperspb.StringValue{}, &emptypb.Empty{})
+	_, invokeErr := pipelinefb.NewReadinessServiceClient(conn).Ready(t.Context(), readinessfb.NewRequest("\xff"))
 
 	statusErr, ok := status.FromError(invokeErr)
 	require.True(t, ok)
 	require.Equal(t, codes.InvalidArgument, statusErr.Code())
-	require.Equal(t, "value is required", statusErr.Message())
+	require.Equal(t, "scope 0 must be valid UTF-8", statusErr.Message())
 	require.False(t, probe.unaryCalled.Load(), "handler must not run for an invalid probe request")
 }
 
@@ -214,15 +155,13 @@ func Test_NewGRPCServer_RejectsInvalidProbeStream(t *testing.T) {
 
 	probe, conn := startValidateProbeServer(t)
 
-	stream, err := conn.NewStream(t.Context(), &grpc.StreamDesc{StreamName: "Stream", ServerStreams: true}, "/"+validateProbeServiceName+"/Stream")
+	stream, err := pipelinefb.NewReadinessServiceClient(conn).Watch(t.Context(), readinessfb.NewRequest("\xff"))
 	require.NoError(t, err)
-	require.NoError(t, stream.SendMsg(&wrapperspb.StringValue{}))
-	require.NoError(t, stream.CloseSend())
 
-	recvErr := stream.RecvMsg(&emptypb.Empty{})
+	_, recvErr := stream.Recv()
 	statusErr, ok := status.FromError(recvErr)
 	require.True(t, ok)
 	require.Equal(t, codes.InvalidArgument, statusErr.Code())
-	require.Equal(t, "value is required", statusErr.Message())
+	require.Equal(t, "scope 0 must be valid UTF-8", statusErr.Message())
 	require.False(t, probe.streamCalled.Load(), "handler must not run for an invalid probe request")
 }

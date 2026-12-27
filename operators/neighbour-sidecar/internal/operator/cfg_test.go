@@ -9,7 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/operators/neighbour-sidecar/internal/operator"
 )
@@ -17,7 +17,7 @@ import (
 // Test_Config_LoadRejectsOverlongLinkMapDevice verifies that an explicit
 // mapped device at the native byte limit fails configuration loading.
 func Test_Config_LoadRejectsOverlongLinkMapDevice(t *testing.T) {
-	device := strings.Repeat("a", commonpb.MaxDeviceNameLen)
+	device := strings.Repeat("a", commonfb.MaxDeviceNameLen)
 	data := fmt.Sprintf(`gateways:
   - name: numa0
     endpoint: "[::1]:8080"

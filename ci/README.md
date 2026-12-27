@@ -1,6 +1,6 @@
 # CI image
 
-`ci/Dockerfile` defines the toolchain image for native CI jobs. It includes the system packages, Go, Rust, the protobuf generators and the FlatBuffers compiler. The `Build and push CI image` workflow builds it natively on amd64 and arm64 runners, probes it, and on `main` publishes one multi-architecture reference to `ghcr.io/yanet-platform/yanet2-ci`.
+`ci/Dockerfile` defines the toolchain image for native CI jobs. It includes the system packages, Go, Rust and the FlatBuffers compiler. The `Build and push CI image` workflow builds it natively on amd64 and arm64 runners, probes it, and on `main` publishes one multi-architecture reference to `ghcr.io/yanet-platform/yanet2-ci`.
 
 ## Why jobs pin a digest
 
@@ -53,6 +53,6 @@ On `main`, the image workflow caches just `.cache/flatc/flatc` under `flatc-<run
 
 `LLVM_VERSION` in `ci/Dockerfile` names the one LLVM the image carries, from the LLVM archive at apt.llvm.org, which `ci/llvm-snapshot.gpg.key` verifies (fingerprint `6084 F3CF 814B 57C1 CF12 EFD5 15CF 4D18 AF4F 7421`). The archive builds snapshots of the release branch, so every image build takes its newest one; the digest pin keeps a job on one build. The unversioned `clang`, `clang++` and `llvm-symbolizer` point at it, but bindgen in `rust-sdk.yml` and `rust-miri.yml` names its versioned paths, as does `bindings/rust/README.md`, so the pull request that pins an LLVM bump updates them too.
 
-Rust and the protobuf generators must match what the jobs on the hosted runner install (the Rust toolchain steps, `.github/actions/protoc-plugins`) for as long as both kinds of jobs exist.
+Keep the Rust version in the image aligned with `.github/actions/rust-toolchain` on hosted runners.
 
 The jobs in the image do not run under act: act runs JavaScript actions inside the job container, and the image carries no Node.js.

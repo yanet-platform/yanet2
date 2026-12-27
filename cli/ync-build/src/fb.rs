@@ -161,10 +161,9 @@ impl FlatBuffers {
                     response: format!("{runtime}::FlatResponse<{response}<'static>>"),
                     client_streaming,
                     server_streaming,
-                    docs: &[],
                 });
             }
-            generator.write(name, &rust_name, &[], methods, &mut buf)?;
+            generator.write(name, &rust_name, methods, &mut buf)?;
         }
         for table in responses {
             writeln!(

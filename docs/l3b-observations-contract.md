@@ -2,7 +2,7 @@
 
 Status: **not approved, not implemented, NOT RUN**. This public candidate
 records the service-side requirements of [#2775](https://github.com/yanet-platform/yanet2/issues/2775).
-It does not select a protobuf, an ABI, production principals, deployment
+It does not select a wire schema, an ABI, production principals, deployment
 deadlines, or an external checker implementation. The representation contract
 in [#2718](https://github.com/yanet-platform/yanet2/issues/2718), the publisher
 in [#2725](https://github.com/yanet-platform/yanet2/issues/2725), publisher

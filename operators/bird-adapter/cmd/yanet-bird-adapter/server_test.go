@@ -14,8 +14,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
@@ -227,14 +227,17 @@ func Test_NewGRPCServer_ReplaceStartupImport(t *testing.T) {
 	require.Equal(t, adapterfb.ConnectionStateREADY, initial.ConnectionState)
 	require.NotZero(t, initial.CreatedAt)
 
-	err = connection.Invoke(ctx, adapterfb.AdapterService_SetupConfig_FullMethodName, &emptypb.Empty{}, &emptypb.Empty{})
+	replacement := &adapterfb.ImportConfigT{Sockets: []string{"first.sock", "second.sock"}}
+	request := adapterfb.NewSetupConfigRequest(startup.Name, replacement)
+	err = connection.Invoke(ctx, adapterfb.AdapterService_SetupConfig_FullMethodName, request, new(adapterfb.SetupConfigResponse),
+		grpc.ForceCodecV2(encoding.GetCodecV2(xgrpc.FlatBuffersName)), grpc.CallContentSubtype("unsupported"),
+	)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	_, err = client.SetupConfig(ctx, adapterfb.NewSetupConfigRequest(startup.Name, &adapterfb.ImportConfigT{}))
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.Equal(t, initial, listSession())
 
-	replacement := &adapterfb.ImportConfigT{Sockets: []string{"first.sock", "second.sock"}}
-	_, err = client.SetupConfig(ctx, adapterfb.NewSetupConfigRequest(startup.Name, replacement))
+	_, err = client.SetupConfig(ctx, request)
 	require.NoError(t, err)
 	current := listSession()
 	require.Equal(t, startup.Name, current.Name)

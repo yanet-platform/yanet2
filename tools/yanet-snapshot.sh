@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs yanet-snapshot, building it first.
 #
-# Generate the Go bindings once with `make proto-go flatbuffers-go` before
+# Generate the Go bindings once with `make flatbuffers-go` before
 # building the tool. No dataplane build is needed.
 set -euo pipefail
 

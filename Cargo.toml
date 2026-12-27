@@ -18,9 +18,7 @@ exclude = ["bindings/rust"]
 # its own `[workspace]` table and is built through its own manifest path.
 members = [
     "common/rust/commonfb",
-    "common/rust/commonpb",
     "common/rust/filter",
-    "common/rust/filterpb",
     "cli/ync-build",
     "cli/rpc",
     "cli/rpc/tests/flatbuffers",
@@ -69,7 +67,7 @@ rust-version = "1.100"
 publish = false
 
 # The workspace crates, every external crate two or more members use, and the
-# tonic and prost crates released together with those.
+# related tonic crates.
 #
 # An entry carries only the features all its users share; a member adds its
 # own on top. Any other dependency stays in the manifest of the member that
@@ -88,12 +86,10 @@ clap_complete = { version = "4.5", features = ["unstable-dynamic"] }
 colored = "3"
 flatbuffers = "=26.12.11"
 http = "1"
+http-body-util = "0.1"
 humantime = "2"
 log = "0.4"
 netip = "0.5.0"
-prost = "0.14"
-prost-build = "0.14"
-prost-types = "0.14"
 serde = "1"
 serde_json = "1"
 serde_yaml = "0.9"
@@ -101,8 +97,6 @@ tabled = { version = "0.22", default-features = false, features = ["ansi"] }
 tempfile = "3"
 tokio = "1"
 tonic = { version = "0.14", features = ["gzip", "zstd"] }
-tonic-health = "0.14"
-tonic-prost-build = { version = "0.14", default-features = false, features = ["transport"] }
 tower = { version = "0.5", features = ["util"] }
 
 [workspace.lints.rust]
@@ -163,6 +157,4 @@ yanet-cli-route = { opt-level = "s", codegen-units = 1 }
 yanet-cli-route-mpls = { opt-level = "s", codegen-units = 1 }
 yanet-cli-rpc = { opt-level = "s" }
 yanet-cli-unrdup = { opt-level = "s", codegen-units = 1 }
-yanet-commonpb = { opt-level = "s" }
 yanet-filter = { opt-level = "s" }
-yanet-filterpb = { opt-level = "s" }

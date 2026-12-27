@@ -33,7 +33,7 @@ The caller names: the brief and acceptance criteria · the candidate root (workt
 - **Lost obligations**: a guarantee, error path, counter, log line, registration or packaging entry the old code had and the new one drops; a caller left on the old contract (grep the class).
 - **Predicate defects**: absent vs empty vs unknown; `""` matching everything; boundary off by one; snapshot standing in for live state; a cap loop with no rule for the capped exit.
 - **Unsafe assumptions**: FFI pointer lifetime and pinning; shm publish/consume ordering; lock held across the backend call and cache update; a `defer` or error handled by nobody.
-- **Missing integration**: three-place registrations (CLI, page, module), generated code (`*.pb.go`), meson/Cargo/npm manifests, docs that now lie.
+- **Missing integration**: three-place registrations (CLI, page, module), generated code (`*.fb.go`), meson/Cargo/npm manifests, docs that now lie.
 - **Tests that cannot fail**: derived oracles, unset modes, assertions on the setup rather than the behaviour; a benchmark not exercising the claimed path.
 - **Non-code changes**: execute instructions and configs mentally against the cases they name and the default they leave unnamed; a rule's restatements elsewhere go stale.
 - **CLI surface**: a diff under `cli/`, `modules|devices|objects|operators/*/cli/` or `common/rust` is checked against an existing CLI crate of the same kind — binary shape, typed arguments, verb and flag dictionary, output, errors and test policy.

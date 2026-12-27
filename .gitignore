@@ -58,7 +58,6 @@ dkms.conf
 #
 # Binaries for programs and plugins
 *.exe~
-protolint
 
 # Test binary, built with `go test -c`
 *.test
@@ -93,7 +92,6 @@ build-*/
 web/dist/
 
 # generated files
-*.pb.go
 *.fb.go
 *.bfbs
 /web/src/core/api/flatbuffers/

@@ -52,8 +52,7 @@ YANET employs a multi-language approach to leverage the strengths of different p
 - **Rust** - CLI tools.
 - **DPDK** - Kernel-bypass networking for high-performance packet processing.
 - **gRPC** - Communication framework for inter-component messaging.
-- **FlatBuffers** - [Gateway registry](docs/arch.md#upgrading-the-gateway-registry), [authentication](docs/arch.md#upgrading-authentication-clients), [logging](docs/arch.md#upgrading-logging-clients), [functions](docs/arch.md#upgrading-function-clients), [pipelines](docs/arch.md#upgrading-pipeline-clients), [ACL](modules/acl/README.md#upgrading-the-acl-service), [metrics](docs/metrics.md) and [readiness](controlplane/gateway/readiness.md).
-- **Protocol Buffers** - The remaining services. Protobuf API compatibility policy: see [docs/proto-compatibility.md](docs/proto-compatibility.md).
+- **FlatBuffers** - [API compatibility rules](docs/flatbuffers-compatibility.md) and [client migration](docs/arch.md#rebuilding-go-clients) for all YANET services.
 - **Meson** - Build system for core components.
 
 ## 🔧 Building & Requirements
@@ -68,7 +67,6 @@ YANET employs a multi-language approach to leverage the strengths of different p
 
 - Go 1.27.1+.
 - Rust 1.100+.
-- Protobuf compiler 3.0+.
 - [FlatBuffers compiler (`flatc`) 26.12.11](https://github.com/google/flatbuffers/releases/tag/v26.12.11) for Go, Rust and web builds.
 - Meson 1.3+ (on Ubuntu 22.04, `pip install meson==1.3.2`).
 - Ninja build system.
@@ -125,8 +123,8 @@ without configuring Meson. The test service in
 Run `CGO_ENABLED=0 go test ./common/go/xflatbuffers ./common/go/xgrpc` to check it.
 
 Run `make test-flatbuffers` to exercise the generated Rust client against
-grpc-go on loopback. The test alternates FlatBuffers and protobuf calls on
-one channel and covers all four RPC shapes with and without compression.
+grpc-go on loopback. The test covers all four RPC shapes on one channel
+with gzip, zstd and no compression. It also checks metadata and status codes.
 
 Generate the RPC root tables and bindings in the same Go package. Keep
 `rpc_service` in the schema and pass `--bfbs-builtins` to `flatc` so the
@@ -144,9 +142,10 @@ Each receiver owns a verified copy of the message.
 Treat the generated accessors and the slices they return as read-only.
 Each generated call selects `application/grpc+flatbuffers` independently.
 
-Custom Meson modules must append their existing protobuf targets to
-`go_proto_targets` when declaring them. `build_by_default: true` alone does not
-add a generator to the Go test preparation closure.
+Register service schemas in [flatbuffers.mk](common/commonfb/flatbuffers.mk).
+If a custom Meson module generates additional Go code, append its targets to
+`go_codegen_targets` before declaring any Go binaries. This also makes
+`make go-test-prepare` run those generators.
 
 ### Testing
 

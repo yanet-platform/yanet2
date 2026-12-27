@@ -54,8 +54,6 @@ receiver:common/go/metrics/metric.go:Labels.Clone:1  # legacy: rename the receiv
 receiver:common/go/metrics/metric.go:Labels.Equals:1  # legacy: rename the receiver to m
 receiver:common/go/metrics/metric.go:MetricID.Clone:1  # legacy: rename the receiver to m
 receiver:common/go/metrics/metric.go:MetricID.Equals:1  # legacy: rename the receiver to m
-receiver:lint/protobuf/cmd/protolint/main.go:excludeList.Set:1  # legacy: rename the receiver to m
-receiver:lint/protobuf/cmd/protolint/main.go:excludeList.String:1  # legacy: rename the receiver to m
 receiver:operators/bird-adapter/cmd/yanet-bird-adapter/client.go:logLevelFlag.Type:1  # legacy: rename the receiver to m
 testctx:controlplane/internal/auth/interceptor_test.go:TestStreamServerInterceptor:Background:1  # legacy: migrate to t.Context()
 testctx:controlplane/internal/auth/interceptor_test.go:TestUnaryServerInterceptor:Background:1  # legacy: migrate to t.Context()
@@ -78,8 +76,6 @@ testctx:controlplane/internal/auth/sshkey/authenticator_test.go:TestAuthenticate
 testctx:controlplane/internal/auth/sshkey/authenticator_test.go:TestAuthenticate_RSA:Background:1  # legacy: migrate to t.Context()
 testctx:controlplane/internal/auth/sshkey/authenticator_test.go:TestAuthenticate_UnknownUser:Background:1  # legacy: migrate to t.Context()
 testctx:controlplane/internal/auth/sshkey/authenticator_test.go:TestAuthenticate_WrongSignature:Background:1  # legacy: migrate to t.Context()
-testpkg:common/commonpb/v1/ipaddr_test.go:commonpb:1  # legacy: migrate to the external test package
-testpkg:common/commonpb/v1/iprange_test.go:commonpb:1  # legacy: migrate to the external test package
 testpkg:common/go/bitset/bitset_test.go:bitset:1  # legacy: migrate to the external test package
 testpkg:common/go/grpcmetrics/grpcmetrics_test.go:grpcmetrics:1  # legacy: migrate to the external test package
 testpkg:common/go/maptrie/map_trie_test.go:maptrie:1  # legacy: migrate to the external test package
@@ -88,7 +84,6 @@ testpkg:common/go/operator/server_test.go:operator:1  # legacy: migrate to the e
 testpkg:common/go/xcfg/load_test.go:xcfg:1  # legacy: migrate to the external test package
 testpkg:common/go/xcfg/nonempty_test.go:xcfg:1  # legacy: migrate to the external test package
 testpkg:common/go/xcfg/nonzero_test.go:xcfg:1  # legacy: migrate to the external test package
-testpkg:common/go/xgrpc/graceful_test.go:xgrpc:1  # legacy: migrate to the external test package
 testpkg:controlplane/internal/xgrpc/interceptor_test.go:xgrpc:1  # legacy: migrate to the external test package
 testpkg:controlplane/internal/xgrpc/method_test.go:xgrpc:1  # legacy: migrate to the external test package
 testpkg:devices/plain/controlplane/service_test.go:plain:1  # legacy: migrate to the external test package

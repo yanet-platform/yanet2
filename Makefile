@@ -123,9 +123,6 @@ CLI_RELEASE_BINARIES := $(addprefix $(RELEASE_DIR)/,$(CLI_BINARIES))
 	install \
 	clean \
 	go-cache-clean \
-	proto-lint \
-	proto-breaking \
-	proto-go \
 	check-flatc \
 	flatbuffers-go \
 	flatbuffers-ts \
@@ -160,41 +157,11 @@ CLI_RELEASE_BINARIES := $(addprefix $(RELEASE_DIR)/,$(CLI_BINARIES))
 
 all: build cli
 
-proto-lint:
-	@if command -v buf >/dev/null 2>&1; then \
-		buf lint; \
-	else \
-		echo "WARN: 'buf' not found, skipping buf lint (install: https://buf.build/docs/installation)"; \
-	fi
-	go test ./lint/protobuf/cmd/protolint/
-	go run ./lint/protobuf/cmd/protolint/ --exclude subprojects
-
-proto-breaking:
-	@if command -v buf >/dev/null 2>&1; then \
-		buf breaking --against ".git#branch=main"; \
-	else \
-		echo "WARN: 'buf' not found, skipping buf breaking (install: https://buf.build/docs/installation)"; \
-	fi
-
-proto-go:
-	@command -v protoc >/dev/null 2>&1 || { echo "ERROR: protoc not found (install protobuf-compiler)"; exit 1; }
-	@command -v protoc-gen-go >/dev/null 2>&1 || { echo "ERROR: protoc-gen-go not found (go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11)"; exit 1; }
-	@command -v protoc-gen-go-grpc >/dev/null 2>&1 || { echo "ERROR: protoc-gen-go-grpc not found (go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1)"; exit 1; }
-	@set -e; protos=$$(find . \
-		\( -path './subprojects' -o -path './build*' -o -type d -name '.?*' \) -prune \
-		-o -name '*.proto' -print \
-		| sort); \
-		test -n "$$protos"; \
-		protoc --experimental_allow_proto3_optional -I . \
-			--go_out=paths=source_relative:. \
-			--go-grpc_out=paths=source_relative:. \
-			$$protos
-
 lint-go:
 	go test ./lint/style/cmd/stylelint/
 	go run ./lint/style/cmd/stylelint/
 	@if command -v golangci-lint >/dev/null 2>&1; then \
-		$(MAKE) proto-go flatbuffers-go native-layout && \
+		$(MAKE) flatbuffers-go native-layout && \
 		golangci-lint run ./...; \
 	else \
 		echo "WARN: 'golangci-lint' not found, skipping modernize lint (install: https://golangci-lint.run/welcome/install/)"; \
@@ -287,11 +254,11 @@ native-layout:
 # The packages the native control plane is built from: its own, the
 # module configuration and device builders on top of it and the module and
 # device control planes that run on nothing else, the rule attributes they
-# take and their conversion from the API, the base native modules attach
-# through and the config store their services publish through.
+# take, the base native modules attach through and the config store their
+# services publish through.
 NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... ./controlplane/cpobject/... \
-	./common/go/filter/... ./common/go/filterpbconv/... \
+	./common/go/filter/... \
 	./modules/blackhole/controlplane/... \
 	./modules/decap/controlplane/... \
 	./modules/dscp/controlplane/... \

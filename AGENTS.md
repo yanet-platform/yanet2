@@ -4,9 +4,9 @@ Keep under 8 KB: code, build/environment facts and repository review rules. Proc
 
 ## Project
 
-YANET is a high-performance software router on DPDK: C + DPDK dataplane (`dataplane/`, `modules/*/dataplane/`), Go control plane (`controlplane/`, `modules/*/controlplane/`, `operators/`), Rust CLIs (`cli/`, `modules/*/cli/`), TypeScript/React web UI (`web/` shell + co-located `modules|operators|devices/<name>/web/`).
+YANET is a DPDK router with a C dataplane (`dataplane/`, `modules/*/dataplane/`), Go control plane (`controlplane/`, `modules/*/controlplane/`, `operators/`), Rust CLIs (`cli/`, `modules/*/cli/`), and TypeScript/React UI (`web/` shell + co-located `modules|operators|devices/<name>/web/`).
 
-Data flow: CLI (Rust) → gRPC → gateway (Go) → gRPC → module control plane (Go) → shared memory → dataplane (C). The dataplane keeps the last valid config if upper layers fail; updates apply atomically.
+The CLI calls the gateway and the gateway calls modules via gRPC with FlatBuffers. Shared-memory updates apply atomically. Workers keep the last valid config on failure.
 
 ## Build & test
 
@@ -18,8 +18,8 @@ make setup-debug | make setup-asan                 # debug / ASan+UBSan builds
 make test | make test-asan | make test-tsan        # Go + meson tests
 make test-functional                               # QEMU VM suite
 meson test -C build <name>; make build && go test -count=1 ./modules/route/...
-make proto-lint | make lint-go | make lint/clang-syntax | make lint-commit
-make proto-go | make native-layout                 # *.pb.go | Go shm views; both before go lint
+make lint-go | make lint/clang-syntax | make lint-commit
+make flatbuffers-go | make native-layout           # *.fb.go | Go shm views
 make gate                                          # CI checks for the layers changed since origin/main; prints failures only
 make hooks                                         # install git hooks (once per clone)
 make fuzz [MODULE=<name>]
@@ -30,13 +30,13 @@ make fuzz [MODULE=<name>]
 ## Layout
 
 - `dataplane/` — DPDK binary (`main.c`, `config.c`, `dpdk.c`, `worker.c`, `drivers/`).
-- `controlplane/` — `gateway/`, built-in services (`builtin/`), native shm readers and builders (`native/`), published-config store (`configstore/`), root protos (`ynpb/`), `yncp/`, entrypoint `cmd/yncp-director`.
+- `controlplane/` — `gateway/`, `builtin/`, `native/` (shm), `configstore/`, `ynfb/` (schemas), `yncp/`, `cmd/yncp-director`.
 - `modules/` — packet-processing modules; `devices/` — device adapters (`plain`, `vlan`, `trafgen`, `vxlan`), same layout.
-- `operators/` — Go daemons above the gateway: `pipeline`, `route` (`cmd/` + `internal/` + `operatorpb/` + `cli/`), `generic`, `bird-adapter`, `neighbour-sidecar`, `neighbours` (web only here).
+- `operators/` — `pipeline`, `route` (`cmd/`, `internal/`, `operatorfb/`, `cli/`), `generic`, `bird-adapter`, `neighbour-sidecar`, `neighbours` (web only here).
 - `lib/` — C support libs (`controlplane`, `dataplane`, `dataplane_ut`, `classify`, `fwstate`, …); `api/` — public C API headers; `bindings/rust/` — Rust module SDK (own workspace).
-- `common/` — shared code: `go/` (`xcfg`, `xcmd`, `xerror`, `xgrpc`, `logging`, …), `rust/`, `commonpb/`, `filterpb/`, C headers (`lpm.h`, `hash.h`, `memory*.h`).
+- `common/` — `go/`, `rust/`, `commonfb/`, `filterfb/`, C headers (`lpm.h`, `hash.h`, `memory*.h`).
 - `cli/` — Rust CLI workspace: `core/` (crate `yanet-cli`, aliased `ync`), `modules/{inspect,pipeline,function,counters,common}`.
-- `lint/` — repo linters (`style`, `commit`, `protobuf`); `docs/`, `deploy/`, `debian/`, `subprojects/dpdk/`.
+- `lint/` — repo linters (`style`, `commit`); `docs/`, `deploy/`, `debian/`, `subprojects/dpdk/`.
 
 - `lab/` — local QEMU lab library; `cmd/yanet-lab/` — developer-only lab CLI (not packaged); `tests/functional/framework/` — QEMU harness shared by functional tests and the lab (imports `testing`).
 - `tools/` — developer tools, not packaged: configuration snapshot and hardware-free replay (`tools/README.md`).
@@ -45,7 +45,7 @@ make fuzz [MODULE=<name>]
 
 ```
 modules/<name>/
-  controlplane/  <name>pb/ protos, <name>shm/ (native cgo-free builder), mod.go (BuiltInModule, New(opts)), backend.go (publish path), service.go (+_test), cfg.go
+  controlplane/  <name>fb/ schemas, <name>shm/ builder, mod.go, backend.go, service.go (+_test), cfg.go
   dataplane/     config.h (shm config struct), dataplane.c/h (entry; hot paths are static inline in headers)
   cli/           Rust crate (build.rs runs ync-build)
   tests/         functional/ (nativetest packet tests, fuzz_test.go)
@@ -71,7 +71,7 @@ Language rules: `.agents/conventions/{go,rust,c,ts}.md` — read the one for you
 
 ## Worktrees
 
-Default to worktrees in `.claude/worktrees/` (Claude) or `.agent-state/worktrees/` (Codex), from confirmed `origin/main`. Explicit user requests permit a task branch in the current checkout instead. Confirm root/branch; preserve existing changes. Otherwise keep primary on `main`, writing only ignored absolute paths there. Never edit tracked files on `main`. Go/build gates need their own configured `build/` and initialized submodules; only cargo/npm gates may link primary `build/` and `*.pb.go`.
+Default to worktrees in `.claude/worktrees/` (Claude) or `.agent-state/worktrees/` (Codex), from confirmed `origin/main`. Explicit user requests permit a task branch in the current checkout instead. Confirm root/branch; preserve existing changes. Otherwise keep primary on `main`, writing only ignored absolute paths there. Never edit tracked files on `main`. Go/build gates need their own configured `build/` and initialized submodules; only cargo/npm gates may link primary `build/`.
 
 ## Commits & PRs
 
@@ -91,4 +91,4 @@ Default to worktrees in `.claude/worktrees/` (Claude) or `.agent-state/worktrees
 
 ## Dependencies
 
-DPDK v23+ (submodule) · Go 1.27.1+ · Rust 1.100+ (rustfmt nightly-2026-10-22) · Meson 1.3+ · CMake 3.5+ · Protobuf 3.0+ (protoc-gen-go ≥ 1.36.5, protoc-gen-go-grpc ≥ 1.5.1).
+DPDK v23+ (submodule) · Go 1.27.1+ · Rust 1.100+ (rustfmt nightly-2026-10-22) · Meson 1.3+ · CMake 3.5+ · flatc 26.12.11.

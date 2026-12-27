@@ -270,7 +270,7 @@ pub fn resolve_alias(alias: &str, services: &[String]) -> Resolution {
 pub fn derive_alias(fqn: &str) -> String {
     let mut package = fqn.rsplit('.').skip(1).filter(|part| !is_version_segment(part));
     let alias = match package.next() {
-        Some(part) if part.ends_with("pb") || part.ends_with("fb") => package.next(),
+        Some(part) if part.ends_with("fb") => package.next(),
         part => part,
     };
     alias.unwrap_or(fqn).to_owned()
@@ -531,7 +531,7 @@ mod test {
     }
 
     #[test]
-    fn derive_alias_preserves_instance_names_ending_in_codec_suffixes() {
+    fn test_derive_alias_preserves_instance_names_ending_in_fb() {
         assert_eq!(
             "probefb",
             derive_alias("operators.probefb.operatorfb.v1.ReadinessService")
@@ -539,10 +539,6 @@ mod test {
         assert_eq!(
             "probefb",
             derive_alias("operators.probefb.operatorfb.v1.MetricsService")
-        );
-        assert_eq!(
-            "probepb",
-            derive_alias("operators.probepb.operatorfb.v1.MetricsService")
         );
     }
 
@@ -554,7 +550,7 @@ mod test {
     #[test]
     fn derive_alias_falls_back_to_the_full_name_when_nothing_remains() {
         assert_eq!("ReadinessService", derive_alias("ReadinessService"));
-        assert_eq!("v1.pb.ReadinessService", derive_alias("v1.pb.ReadinessService"));
+        assert_eq!("v1.fb.ReadinessService", derive_alias("v1.fb.ReadinessService"));
     }
 
     #[test]

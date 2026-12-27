@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 )
 
@@ -23,8 +23,8 @@ func Test_Selectors_Validate(t *testing.T) {
 		{"empty", "", false},
 		{"NUL", "a\x00b", false},
 		{"invalid UTF-8", "\xff", false},
-		{"longest valid name", strings.Repeat("a", commonpb.MaxModuleNameLen-1), true},
-		{"no room for terminator", strings.Repeat("a", commonpb.MaxModuleNameLen), false},
+		{"longest valid name", strings.Repeat("a", commonfb.MaxModuleNameLen-1), true},
+		{"no room for terminator", strings.Repeat("a", commonfb.MaxModuleNameLen), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			builder := flatbuffers.NewBuilder(0)

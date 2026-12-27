@@ -20,9 +20,9 @@ gateway, so no gateway identity belongs on them:
 
 ## Upgrading metrics clients
 
-Upgrade the gateway, modules, operators, CLI and collectors together. The
-protobuf metrics services have been removed. Change the service names in
-scrape targets and access policies, including any method-specific rules.
+Upgrade the gateway, modules, operators, CLI and collectors together.
+Change the service names in scrape targets and access policies, including
+any method-specific rules.
 
 | Scope | New service |
 | --- | --- |

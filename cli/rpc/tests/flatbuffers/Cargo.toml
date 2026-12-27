@@ -18,9 +18,8 @@ ync-build.workspace = true
 [dev-dependencies]
 flatbuffers.workspace = true
 http.workspace = true
-http-body-util = "0.1"
+http-body-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tonic.workspace = true
-tonic-health.workspace = true
 tower.workspace = true
 ync-rpc.workspace = true

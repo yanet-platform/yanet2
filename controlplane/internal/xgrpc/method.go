@@ -5,11 +5,7 @@ import (
 	"strings"
 )
 
-// ParseFullMethod parses a full method name into its service, and method
-// components.
-//
-// For example, the full method name `/routepb.RouteService/InsertRoute` will
-// be parsed into `routepb.RouteService` and `InsertRoute`.
+// ParseFullMethod splits a full method name into its service and method.
 func ParseFullMethod(fullMethod string) (string, string, error) {
 	if !strings.HasPrefix(fullMethod, "/") {
 		return "", "", fmt.Errorf("method name must be in format `/package.service/method`")

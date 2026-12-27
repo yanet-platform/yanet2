@@ -116,8 +116,8 @@ type fileContext struct {
 	GRPCAlias string
 	// HasGRPC reports whether the file imports grpc.
 	HasGRPC bool
-	// PBAliases is the set of local import identifiers ending in "pb".
-	PBAliases map[string]bool
+	// MessageAliases identifies imports of RPC message packages.
+	MessageAliases map[string]bool
 }
 
 func main() {
@@ -189,13 +189,8 @@ func scan(root string, excludes gosrc.ExcludeList) ([]violation, error) {
 	return violations, nil
 }
 
-// parseGoFile parses one Go source file, returning a nil *ast.File for a
-// file every check skips: a ".pb.go" file, or one carrying the standard
-// "Code generated ... DO NOT EDIT." marker.
+// parseGoFile skips files marked as generated.
 func parseGoFile(path string, content []byte) (*ast.File, *token.FileSet, error) {
-	if strings.HasSuffix(path, ".pb.go") {
-		return nil, nil, nil
-	}
 	if gosrc.IsGenerated(content) {
 		return nil, nil, nil
 	}
@@ -239,17 +234,17 @@ func lintParsedFile(path string, file *ast.File, fset *token.FileSet, zapEligibl
 	grpcAlias, hasGRPC := resolveImportAlias(file, grpcImportPath)
 
 	fileCtx := &fileContext{
-		Path:         path,
-		Fset:         fset,
-		IsTest:       strings.HasSuffix(path, "_test.go"),
-		ZapAlias:     zapAlias,
-		HasZap:       hasZap,
-		ZapEligible:  zapEligible,
-		ContextAlias: contextAlias,
-		HasContext:   hasContext,
-		GRPCAlias:    grpcAlias,
-		HasGRPC:      hasGRPC,
-		PBAliases:    pbImportAliases(file),
+		Path:           path,
+		Fset:           fset,
+		IsTest:         strings.HasSuffix(path, "_test.go"),
+		ZapAlias:       zapAlias,
+		HasZap:         hasZap,
+		ZapEligible:    zapEligible,
+		ContextAlias:   contextAlias,
+		HasContext:     hasContext,
+		GRPCAlias:      grpcAlias,
+		HasGRPC:        hasGRPC,
+		MessageAliases: messageImportAliases(file),
 	}
 
 	var violations []violation
@@ -430,12 +425,8 @@ var versionSegmentRe = regexp.MustCompile(`^v[0-9]+$`)
 // importLocalName returns the local package name Go infers for an unaliased
 // import of path.
 //
-// It is ordinarily the last slash-separated segment, but this repository's
-// generated protobuf packages live under a semantic-import-versioning
-// segment (e.g. "modules/route/controlplane/routepb/v1"), whose actual
-// package name — set by the generated go_package option — is the segment
-// before "v1", not "v1" itself. When the last segment matches that pattern,
-// this function falls back to the segment before it instead.
+// A versioned schema package takes its name from the directory above
+// the version, as in modules/route/controlplane/routefb/v1.
 func importLocalName(path string) string {
 	segments := strings.Split(path, "/")
 	last := segments[len(segments)-1]
@@ -468,10 +459,8 @@ func resolveImportAlias(file *ast.File, importPath string) (string, bool) {
 	return "", false
 }
 
-// pbImportAliases returns the set of file's local import identifiers whose
-// name ends in "pb", the naming convention this repository's generated
-// protobuf packages follow.
-func pbImportAliases(file *ast.File) map[string]bool {
+// messageImportAliases recognizes FlatBuffers messages by their local package names.
+func messageImportAliases(file *ast.File) map[string]bool {
 	aliases := map[string]bool{}
 	for _, imp := range file.Imports {
 		path, err := strconv.Unquote(imp.Path.Value)
@@ -489,7 +478,7 @@ func pbImportAliases(file *ast.File) map[string]bool {
 			local = importLocalName(path)
 		}
 
-		if strings.HasSuffix(local, "pb") {
+		if strings.HasSuffix(local, "fb") {
 			aliases[local] = true
 		}
 	}
