@@ -3,7 +3,6 @@ package l3b
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"strings"
 	"unsafe"
 
@@ -111,33 +110,8 @@ func (m *ModulePublisher) ApplyServicePolicy(ctx context.Context, r *pb.ApplySer
 }
 
 type policyRevision struct {
-	Key      [32]byte
 	Digest   [32]byte
 	Ref      *pb.PolicyRefT
 	Revision string
 	Kind     pb.PolicyKind
-}
-
-func (m *ModulePublisher) checkRevision(ctx context.Context, p *pb.PolicyBindingT) (policyRevision, error) {
-	var revision policyRevision
-	key := pb.Pack(&pb.PolicyBindingT{PolicyRef: p.PolicyRef, Revision: p.Revision})
-	digest, err := p.Digest()
-	if err != nil {
-		return revision, publicationError(err)
-	}
-	revision = policyRevision{Key: sha256.Sum256(key), Digest: digest, Revision: p.Revision, Kind: pb.PolicyKindRules}
-	if p.Protective() {
-		revision.Kind = pb.PolicyKindProtective
-	} else if pb.Value(p.DenyAll) {
-		revision.Kind = pb.PolicyKindDenyAll
-	}
-	for _, retained := range m.policies {
-		if err := ctx.Err(); err != nil {
-			return revision, status.FromContextError(err).Err()
-		}
-		if retained.Key == revision.Key && retained.Digest != revision.Digest {
-			return revision, status.Error(codes.InvalidArgument, "immutable policy revision conflict")
-		}
-	}
-	return revision, nil
 }

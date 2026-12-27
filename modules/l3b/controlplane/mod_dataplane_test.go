@@ -623,16 +623,14 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	require.Equal(t, "blocked", counter.Values[0].Metric)
 	require.EqualValues(t, len(families), pb.Value(counter.Values[0].Packets))
 	require.Positive(t, pb.Value(counter.Values[0].Bytes))
-	good = serviceState()
 	rule.SrcPortRanges, rule.DstPortRanges = allPorts, ports
-	_, err = pb.Call(ctx, client.ApplyServicePolicy, policyRequest)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
-	require.True(t, pb.Equal(good, serviceState()))
-	probe(80, false)
-	t.Log("immutable revision conflict: InvalidArgument; previous deny still enforced")
-	policyRequest.Policy.Revision = "3"
 	replaced, err := pb.Call(ctx, client.ApplyServicePolicy, policyRequest)
 	require.NoError(t, err)
+	require.NotEqual(t, deny.PolicyToken, replaced.PolicyToken)
+	good = serviceState()
+	_, err = pb.Call(ctx, client.ApplyServicePolicy, policyRequest)
+	require.Equal(t, codes.Aborted, status.Code(err))
+	require.True(t, pb.Equal(good, serviceState()))
 	for idx, family := range families {
 		result, err := dataplane.Round(0, 0, nativeFrame(t, idx != 0, layers.IPProtocolUDP, family.client, family.vip, 12345, 80))
 		require.NoError(t, err)
