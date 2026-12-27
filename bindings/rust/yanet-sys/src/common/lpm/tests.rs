@@ -8,7 +8,7 @@ use core::{
 
 use crate::{
     bindings,
-    prefix::{Page, view as table},
+    prefix::{Page, lookup_batch, view as table},
 };
 
 /// The leaf slot of a value, shifted past the flag as the Go builder
@@ -66,6 +66,34 @@ fn test_lookup_walks_pages() {
     assert_eq!(
         [Some(5), Some(9), None, None],
         KEYS.each_ref().map(|key| lpm.lookup(key))
+    );
+}
+
+/// verifies that one missing page does not end other searches in the group.
+#[test]
+fn test_lookup_batch_keeps_independent_misses() {
+    let mut pages = three_pages();
+    pages[0][11] = child(3);
+    let invalid = bindings::LPM_VALUE_INVALID;
+    let lpm = table(&pages);
+    assert_eq!([5, 9, invalid, invalid], lookup_batch(&lpm, KEYS.each_ref(), [true; 4]));
+
+    let active = [false, true, false, true];
+    assert_eq!([0, 9, 0, invalid], lookup_batch(&lpm, KEYS.each_ref(), active));
+    assert_eq!(
+        [0, invalid, 0, invalid],
+        lookup_batch(&table(&[]), KEYS.each_ref(), active)
+    );
+}
+
+#[test]
+fn test_lookup_batch_stops_at_last_byte_even_on_a_child() {
+    let mut pages = three_pages();
+    pages[2][3] = child(3);
+    let keys = [[10, 0, 0], [10, 1, 3], [10, 1, 4], [11, 0, 0]];
+    assert_eq!(
+        [5, 3, 9, bindings::LPM_VALUE_INVALID],
+        lookup_batch(&table(&pages), keys.each_ref(), [true; 4])
     );
 }
 
