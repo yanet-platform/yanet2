@@ -6,28 +6,26 @@ on:
     paths:
       - '**/*.go'
       - '**/*.fbs'
-      - '.github/actions/flatc/**'
       - 'common/commonfb/flatc-version'
       - 'common/commonfb/flatbuffers.mk'
       - 'lint/style/**'
       - '.golangci.yml'
       - 'ci/go-version'
       - '.github/workflows/go-lint.yml'
-      - '.github/actions/apt-packages/**'
-      - '.github/actions/apt-failover/**'
+      - '.github/actions/go-modcache/**'
+      - '.github/actions/go-buildcache/**'
   pull_request:
     paths:
       - '**/*.go'
       - '**/*.fbs'
-      - '.github/actions/flatc/**'
       - 'common/commonfb/flatc-version'
       - 'common/commonfb/flatbuffers.mk'
       - 'lint/style/**'
       - '.golangci.yml'
       - 'ci/go-version'
       - '.github/workflows/go-lint.yml'
-      - '.github/actions/apt-packages/**'
-      - '.github/actions/apt-failover/**'
+      - '.github/actions/go-modcache/**'
+      - '.github/actions/go-buildcache/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -58,8 +56,13 @@ jobs:
 
   modernize:
     name: golangci-lint modernize
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    container: ghcr.io/yanet-platform/yanet2-ci@sha256:76666050878acd610e80b3f1357288db0968372277448532badbc973c24b2f0c
+    defaults:
+      run:
+        shell: bash -e {0}
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,16 +70,12 @@ jobs:
           fetch-depth: 0
           submodules: true
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: ./.github/actions/go-modcache
+      - uses: ./.github/actions/go-buildcache
+        if: ${{ !env.ACT }}
         with:
-          go-version-file: ci/go-version
+          profile: release
 
-      - uses: ./.github/actions/apt-packages
-        timeout-minutes: 10
-        with:
-          packages: meson clang cmake python3-pyelftools libnuma-dev libpcap-dev git
-
-      - uses: ./.github/actions/flatc
       - name: Generate Go sources from API schemas
         run: make flatbuffers-go
 
