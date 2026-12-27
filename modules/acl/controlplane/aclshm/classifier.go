@@ -7,17 +7,18 @@ import "fmt"
 type Classifier string
 
 const (
-	ClassifierRFC Classifier = "rfc"
-	ClassifierDAG Classifier = "dag"
+	ClassifierRFC       Classifier = "rfc"
+	ClassifierDAG       Classifier = "dag"
+	ClassifierFieldmark Classifier = "fieldmark"
 )
 
 // Validate rejects an unknown classifier before allocating the module.
 func (m Classifier) Validate() error {
 	switch m {
-	case "", ClassifierRFC, ClassifierDAG:
+	case "", ClassifierRFC, ClassifierDAG, ClassifierFieldmark:
 		return nil
 	default:
-		return fmt.Errorf("unknown ACL classifier %q, expected rfc or dag", m)
+		return fmt.Errorf("unknown ACL classifier %q, expected rfc, dag or fieldmark", m)
 	}
 }
 

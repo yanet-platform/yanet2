@@ -41,12 +41,12 @@ const (
 // Graph pairs the class counts with the levels compiled for those counts.
 //
 // The root combines device, protocol and source port. A destination port
-// selects a directory of destination address pages. For each address,
-// the low byte selects a slot within a page. Every offset is in words
-// from the start of the next level.
+// selects a directory of address pages or a packed mark. The destination
+// then selects a source row.
 type Graph struct {
-	Classes Classes
-	Levels  [levels][]uint32
+	Classes   Classes
+	Levels    [levels][]uint32
+	fieldmark bool
 }
 
 func isAddress(axis int) bool {

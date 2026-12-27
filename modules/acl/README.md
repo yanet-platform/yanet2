@@ -66,7 +66,8 @@ and `GetRulesCounters` serve the per-rule counters.
 
 The control plane setting `modules.acl.classifier` selects one classifier
 for all ACLs of the service and both IP families. It defaults to `rfc`.
-To build a decision graph, set it to `dag`.
+Set it to `dag` for a paged decision graph or `fieldmark` for a graph
+with packed destination transitions.
 
 ```yaml
 modules:
@@ -75,7 +76,7 @@ modules:
     classifier: dag
 ```
 
-Both classifiers return the first matching rule. `rfc` materializes the
+All classifiers return the first matching rule. `rfc` materializes the
 intermediate joins. `dag` compiles the answers into a graph for each IP
 family. The dataplane binds the packet handler when it publishes the
 configuration.
@@ -92,9 +93,19 @@ once per row. It combines that answer with each class-specific answer
 by taking the earlier rule for every remaining combination of fields.
 Identical pages are stored once.
 
-Address classes use 32-bit indices. Each address lookup selects a page
+Address classes use 32-bit indices. Each paged address lookup selects a page
 with the upper bits and a slot with the low byte. Device, protocol and
 port fields support up to 65,536 classes each.
+
+`fieldmark` groups destination classes. Within a group, two port rows
+receive the same rank exactly when they select the same source row for
+every destination in the group. A destination tag selects a field of a
+128-bit port mark. Adding that field's rank to the tag's column offset
+selects the source row. A constant group needs no bits. Combining groups
+can always reduce the number of fields to one, at the cost of more cells.
+
+The graph header now identifies the format. Restart the control plane
+and dataplane together with a fresh shared memory zone when upgrading.
 
 Each family has a 4 GiB build budget for graph words, cache entries,
 group indices, class set complements, candidate lists and workspace

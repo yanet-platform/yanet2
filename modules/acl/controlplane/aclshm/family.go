@@ -3,6 +3,7 @@
 package aclshm
 
 import (
+	"fmt"
 	"net/netip"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
@@ -30,12 +31,18 @@ type addressRemap struct {
 
 // Build selects how the family's address and transport classes are combined.
 func (m *family) Build(classifier Classifier, graph *layout.AclGraphConfig, tables rfcTables) (addressRemap, error) {
-	if classifier != ClassifierDAG {
+	if classifier == "" || classifier == ClassifierRFC {
 		return m.buildRFC(&tables)
 	}
 	compiled, err := m.buildDAG()
 	if err != nil {
 		return addressRemap{}, err
+	}
+	if classifier == ClassifierFieldmark {
+		compiled, err = compiled.Fieldmark()
+		if err != nil {
+			return addressRemap{}, fmt.Errorf("%s fieldmark: %w: %w", m.Prefix, ErrInvalidRule, err)
+		}
 	}
 	return addressRemap{}, compiled.Commit(graph, m.Entity, m.Prefix+":graph")
 }

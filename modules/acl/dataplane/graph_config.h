@@ -48,7 +48,7 @@ acl_graph_check(const struct shm_vmap_desc *slice) {
 		}
 	}
 	const uint32_t *lengths = header->lengths;
-	const uint64_t widths[ACL_GRAPH_LEVELS] = {
+	uint64_t widths[ACL_GRAPH_LEVELS] = {
 		[ACL_GRAPH_ROOT] = (uint64_t)classes[ACL_GRAPH_AXIS_DEVICE] *
 				   classes[ACL_GRAPH_AXIS_PROTOCOL] *
 				   classes[ACL_GRAPH_AXIS_SRC_PORT],
@@ -60,6 +60,17 @@ acl_graph_check(const struct shm_vmap_desc *slice) {
 			acl_graph_page_count(classes[ACL_GRAPH_AXIS_SRC]),
 		[ACL_GRAPH_SRC_LOW] = ACL_GRAPH_PAGE_SIZE,
 	};
+	if (header->format == ACL_GRAPH_FIELDMARK) {
+		widths[ACL_GRAPH_DST_PORT] *= 4;
+		if (lengths[ACL_GRAPH_DST_HIGH] !=
+		    2ULL * classes[ACL_GRAPH_AXIS_DST]) {
+			return -EINVAL;
+		}
+		widths[ACL_GRAPH_DST_HIGH] = 2;
+		widths[ACL_GRAPH_DST_LOW] = 1;
+	} else if (header->format != ACL_GRAPH_PAGED) {
+		return -EINVAL;
+	}
 	if (lengths[ACL_GRAPH_ROOT] != widths[ACL_GRAPH_ROOT]) {
 		return -EINVAL;
 	}

@@ -1,13 +1,14 @@
 #pragma once
 
+#include <string.h>
+
 /*
  * An ACL graph maps a packet's field classes to its first matching rule.
  *
  * The device selects a root at publication. The protocol and source port
- * select a row of destination ports. For each address, destination first,
- * the upper bits select a page and the low byte selects a slot within it.
- * A slot holds a word offset into the next level or a final rule index.
- * Parents may share the same page.
+ * select a row of destination ports. Each port holds a page directory
+ * offset or a mark. The destination selects a source row through that
+ * directory or by extracting a rank from the mark.
  */
 
 #include "filter_lookup.h"
@@ -29,14 +30,35 @@ acl_graph_protocol(const struct packet *packet, uint8_t path) {
 					    : protocol;
 }
 
+// The tag selects one field of a 128-bit port mark and the start of
+// the associated column. A zero-width field selects its only cell.
+//
+// The graph is word-aligned, so either 64-bit load can be unaligned.
+static inline uint32_t
+acl_fieldmark_lookup(
+	const uint32_t *const *level, uint32_t port, uint32_t destination
+) {
+	uint64_t tag;
+	memcpy(&tag, level[ACL_GRAPH_DST_HIGH] + 2ULL * destination, sizeof(tag)
+	);
+	uint32_t shift = tag & 127;
+	uint32_t width = (tag >> 7) & 63;
+	const uint32_t *mark = level[ACL_GRAPH_DST_PORT] + 4ULL * port;
+	uint64_t word;
+	memcpy(&word, mark + 2 * (shift / 64), sizeof(word));
+	uint64_t rank = (word >> (shift % 64)) & ((UINT64_C(1) << width) - 1);
+	return level[ACL_GRAPH_DST_LOW][(tag >> 13) + rank];
+}
+
 // Walk one level for the whole batch before following dependent offsets.
-static inline void
+static inline __attribute__((always_inline)) void
 acl_classify_graph(
 	const struct acl_graph *graph,
 	const struct classify_attr_line *protocol,
 	const struct acl_classifier_ports *ports,
 	struct acl_family_batch *batch,
-	uint32_t *rules
+	uint32_t *rules,
+	bool fieldmark
 ) {
 	const uint32_t *const *level = graph->level;
 	const uint32_t *src = batch->left;
@@ -62,17 +84,27 @@ acl_classify_graph(
 		uint32_t root = selector * graph->source_ports + src_port;
 		offset[idx] = level[ACL_GRAPH_ROOT][root];
 	}
-	for (uint32_t idx = 0; idx < count; ++idx) {
-		offset[idx] =
-			level[ACL_GRAPH_DST_PORT][offset[idx] + dst_port[idx]];
-	}
-	for (uint32_t idx = 0; idx < count; ++idx) {
-		uint32_t page = dst[idx] / ACL_GRAPH_PAGE_SIZE;
-		offset[idx] = level[ACL_GRAPH_DST_HIGH][offset[idx] + page];
-	}
-	for (uint32_t idx = 0; idx < count; ++idx) {
-		uint32_t slot = dst[idx] % ACL_GRAPH_PAGE_SIZE;
-		offset[idx] = level[ACL_GRAPH_DST_LOW][offset[idx] + slot];
+	if (fieldmark) {
+		for (uint32_t idx = 0; idx < count; ++idx) {
+			offset[idx] = acl_fieldmark_lookup(
+				level, offset[idx] + dst_port[idx], dst[idx]
+			);
+		}
+	} else {
+		for (uint32_t idx = 0; idx < count; ++idx) {
+			offset[idx] = level[ACL_GRAPH_DST_PORT]
+					   [offset[idx] + dst_port[idx]];
+		}
+		for (uint32_t idx = 0; idx < count; ++idx) {
+			uint32_t page = dst[idx] / ACL_GRAPH_PAGE_SIZE;
+			offset[idx] =
+				level[ACL_GRAPH_DST_HIGH][offset[idx] + page];
+		}
+		for (uint32_t idx = 0; idx < count; ++idx) {
+			uint32_t slot = dst[idx] % ACL_GRAPH_PAGE_SIZE;
+			offset[idx] =
+				level[ACL_GRAPH_DST_LOW][offset[idx] + slot];
+		}
 	}
 	for (uint32_t idx = 0; idx < count; ++idx) {
 		uint32_t page = src[idx] / ACL_GRAPH_PAGE_SIZE;

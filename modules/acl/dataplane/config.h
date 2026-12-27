@@ -83,8 +83,8 @@ enum acl_graph_axis {
 	ACL_GRAPH_AXES,
 };
 
-// Levels follow lookup order. Every nonterminal word is an offset
-// into the next level. Each address selects a page and then a slot.
+// Fieldmark replaces the destination port and address levels with
+// marks, destination tags and columns of source row offsets.
 enum acl_graph_level {
 	ACL_GRAPH_ROOT,
 	ACL_GRAPH_DST_PORT,
@@ -95,9 +95,15 @@ enum acl_graph_level {
 	ACL_GRAPH_LEVELS,
 };
 
+enum acl_graph_format {
+	ACL_GRAPH_PAGED,
+	ACL_GRAPH_FIELDMARK,
+};
+
 // Each family stores the class counts and level lengths before the
 // graph. Lengths and offsets count 32-bit words.
 struct acl_graph_header {
+	uint32_t format;
 	uint32_t classes[ACL_GRAPH_AXES];
 	uint32_t lengths[ACL_GRAPH_LEVELS];
 	uint32_t words[];

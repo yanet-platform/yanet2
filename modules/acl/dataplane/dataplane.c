@@ -85,6 +85,12 @@ acl_family_state(const struct acl_prepared *prepared, uint8_t family) {
 	}
 }
 
+enum acl_lookup_mode {
+	ACL_LOOKUP_RFC,
+	ACL_LOOKUP_DAG,
+	ACL_LOOKUP_FIELDMARK,
+};
+
 // Each handler specializes the batch loop at compile time. The context
 // selects the handler once, before it reaches any worker.
 static inline __attribute__((always_inline)) void
@@ -92,7 +98,7 @@ acl_handle(
 	struct dp_worker *dp_worker,
 	struct module_ectx *module_ectx,
 	struct packet_front *packet_front,
-	bool graph
+	enum acl_lookup_mode mode
 ) {
 	struct acl_module_config *acl_config = container_of(
 		module_ectx->abs_cp_module, struct acl_module_config, cp_module
@@ -169,14 +175,15 @@ acl_handle(
 
 		// Each family looks up the addresses once per batch. The table
 		// paths share the resulting core classes across protocols.
-		if (ip4.count != 0 && graph) {
+		if (ip4.count != 0 && mode != ACL_LOOKUP_RFC) {
 			acl_lookup_addresses4(prepared, &ip4);
 			acl_classify_graph(
 				&prepared->graph4,
 				&acl_config->classifier_core4.ipproto_attr,
 				&acl_config->classifier_ports4,
 				&ip4,
-				rules
+				rules,
+				mode == ACL_LOOKUP_FIELDMARK
 			);
 		} else if (ip4.count != 0) {
 			acl_classify_core4(
@@ -214,14 +221,15 @@ acl_handle(
 			);
 		}
 
-		if (ip6.count != 0 && graph) {
+		if (ip6.count != 0 && mode != ACL_LOOKUP_RFC) {
 			acl_lookup_addresses6(prepared, &ip6);
 			acl_classify_graph(
 				&prepared->graph6,
 				&acl_config->classifier_core6.ipproto_attr,
 				&acl_config->classifier_ports6,
 				&ip6,
-				rules
+				rules,
+				mode == ACL_LOOKUP_FIELDMARK
 			);
 		} else if (ip6.count != 0) {
 			acl_classify_core6(
@@ -416,7 +424,7 @@ acl_handle_packets(
 	struct module_ectx *module_ectx,
 	struct packet_front *packet_front
 ) {
-	acl_handle(dp_worker, module_ectx, packet_front, false);
+	acl_handle(dp_worker, module_ectx, packet_front, ACL_LOOKUP_RFC);
 }
 
 static void
@@ -425,7 +433,16 @@ acl_handle_graph(
 	struct module_ectx *module_ectx,
 	struct packet_front *packet_front
 ) {
-	acl_handle(dp_worker, module_ectx, packet_front, true);
+	acl_handle(dp_worker, module_ectx, packet_front, ACL_LOOKUP_DAG);
+}
+
+static void
+acl_handle_fieldmark(
+	struct dp_worker *dp_worker,
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front
+) {
+	acl_handle(dp_worker, module_ectx, packet_front, ACL_LOOKUP_FIELDMARK);
 }
 
 // Bind the packet handler and prepare its counters, state links and lookups.
@@ -544,7 +561,11 @@ acl_module_commit_ectx(
 			&acl_config->graph6.words,
 			acl_lookup_device(&core6->dev_attr, device_id)
 		);
-		module_ectx->handler = acl_handle_graph;
+		const struct acl_graph_header *header =
+			acl_config->graph4.words.abs_view;
+		module_ectx->handler = header->format == ACL_GRAPH_FIELDMARK
+					       ? acl_handle_fieldmark
+					       : acl_handle_graph;
 		return 0;
 	}
 
@@ -687,6 +708,13 @@ acl_module_check(const struct acl_module_config *config) {
 		rc = acl_graph_check(&config->graph6.words);
 		if (rc != 0) {
 			return rc;
+		}
+		const struct acl_graph_header *header4 =
+			config->graph4.words.abs_view;
+		const struct acl_graph_header *header6 =
+			config->graph6.words.abs_view;
+		if (header4->format != header6->format) {
+			return -EINVAL;
 		}
 	}
 	int rc = classify_net4_check(&core4->net4_src_attr);

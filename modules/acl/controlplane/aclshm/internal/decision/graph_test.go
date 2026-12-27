@@ -105,6 +105,8 @@ func Test_Classes_FirstMatch(t *testing.T) {
 	graph, err := classes.Compile(rules)
 	require.NoError(t, err)
 	require.Equal(t, classes, graph.Classes)
+	packed, err := graph.Fieldmark()
+	require.NoError(t, err)
 	for device := range classes[decision.Device] {
 		for protocol := range classes[decision.Protocol] {
 			for sourcePort := range classes[decision.SourcePort] {
@@ -113,6 +115,7 @@ func Test_Classes_FirstMatch(t *testing.T) {
 						for _, source := range []uint32{0, 1, 255, 256, 257, 511, 512} {
 							key := decision.Classes{device, protocol, sourcePort, destinationPort, destination, source}
 							require.Equal(t, firstMatch(rules, key), lookup(graph, key), "classes %v", key)
+							require.Equal(t, firstMatch(rules, key), fieldmarkLookup(packed, key), "classes %v", key)
 						}
 					}
 				}

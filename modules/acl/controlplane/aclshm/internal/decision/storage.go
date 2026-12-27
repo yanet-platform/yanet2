@@ -24,6 +24,9 @@ func (m *Graph) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, n
 
 	const headerWords = unsafe.Sizeof(layout.AclGraphHeader{}) / unsafe.Sizeof(uint32(0))
 	header := layout.AclGraphHeader{Classes: m.Classes}
+	if m.fieldmark {
+		header.Format = uint32(layout.AclGraphFieldmark)
+	}
 	count := uint64(headerWords)
 	for level, words := range m.Levels {
 		header.Lengths[level] = uint32(len(words))

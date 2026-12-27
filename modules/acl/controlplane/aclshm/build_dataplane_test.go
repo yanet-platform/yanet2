@@ -195,7 +195,7 @@ func (m *aclDataplane) ruleCount(t *testing.T, name string) uint64 {
 // The input entry drops every packet the configuration passes, so the
 // counter of the rule that matched tells the rules apart.
 func Test_NewConfig_DataplaneMatchesRules(t *testing.T) {
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierFieldmark} {
 		t.Run(string(classifier), func(t *testing.T) {
 			checkClassifier(t, classifier)
 		})
@@ -275,8 +275,18 @@ func Test_NewConfig_WideGraphAddresses(t *testing.T) {
 		}
 	}
 	rules := append(sourceRules, destinationRules...)
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierDAG, aclshm.ClassifierFieldmark} {
+		t.Run(string(classifier), func(t *testing.T) {
+			checkWideGraph(t, rules, classifier)
+		})
+	}
+}
+
+// checkWideGraph sends packets for classes on opposite sides of the 16-bit boundary.
+func checkWideGraph(t *testing.T, rules []aclshm.ACLRule, classifier aclshm.Classifier) {
+	t.Helper()
 	dataplane := newACLDataplane(t)
-	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(classifier))
 	require.NoError(t, err)
 	core := &configOf(module).ClassifierCore6
 	source := wideAddress(t, &core.Net6SrcAttr)
@@ -329,11 +339,11 @@ func Test_UpdateModules_SwitchesClassifiers(t *testing.T) {
 	web := tcpFrame(t, ipv4("10.1.1.1", "192.0.2.10", layers.IPProtocolTCP), 40000, 80, false)
 	dns := udpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, 40000)
 	var previous *layout.CpModule
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierRFC} {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierFieldmark, aclshm.ClassifierRFC} {
 		module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(classifier))
 		require.NoError(t, err)
 		config := configOf(module)
-		graph := classifier == aclshm.ClassifierDAG
+		graph := classifier != aclshm.ClassifierRFC
 		require.Equal(t, graph, config.Graph4.Words.ElemLen != 0)
 		require.Equal(t, graph, config.Graph6.Words.ElemLen != 0)
 		require.Equal(t, !graph, config.ClassifierCore4.NetsJoint.Values.ElemLen != 0)
@@ -364,41 +374,50 @@ func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{published}, dataplane.deliver()))
 	dataplane.publishTopology(t)
 
-	rejected, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
-	require.NoError(t, err)
-	slice := &configOf(rejected).Graph6.Words
-	extent := slice.Extents.Get()
-	require.NotNil(t, extent)
-	require.GreaterOrEqual(t, uintptr(extent.Bytes), unsafe.Sizeof(layout.AclGraphHeader{}))
-	header := (*layout.AclGraphHeader)(unsafe.Pointer(extent.Block.Get()))
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierDAG, aclshm.ClassifierFieldmark} {
+		t.Run(string(classifier), func(t *testing.T) {
+			rejected, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "", aclshm.WithClassifier(classifier))
+			require.NoError(t, err)
+			slice := &configOf(rejected).Graph6.Words
+			extent := slice.Extents.Get()
+			require.NotNil(t, extent)
+			require.GreaterOrEqual(t, uintptr(extent.Bytes), unsafe.Sizeof(layout.AclGraphHeader{}))
+			header := (*layout.AclGraphHeader)(unsafe.Pointer(extent.Block.Get()))
 
-	for _, tc := range []struct {
-		name   string
-		damage func()
-	}{
-		{name: "truncated slice", damage: func() { slice.ElemLen-- }},
-		{name: "missing IPv6 graph", damage: func() { slice.ElemLen = 0 }},
-		{name: "empty source address axis", damage: func() { header.Classes[layout.AclGraphAxisSrc] = 0 }},
-		{name: "too many port classes", damage: func() {
-			header.Classes[layout.AclGraphAxisDstPort] = uint32(layout.AclGraphMaxDirectClasses) + 1
-		}},
-		{name: "partial address page", damage: func() {
-			header.Lengths[layout.AclGraphDstLow]--
-			header.Lengths[layout.AclGraphSrcLow]++
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			length, original := slice.ElemLen, *header
-			t.Cleanup(func() { slice.ElemLen, *header = length, original })
-			tc.damage()
-			err := cpconfig.UpdateModules(instance, []*layout.CpModule{rejected}, dataplane.deliver())
-			var refusal *cpconfig.PrepareError
-			require.ErrorAs(t, err, &refusal)
-			require.Equal(t, syscall.EINVAL, refusal.Errno)
-			require.Zero(t, slice.AbsView)
+			for _, tc := range []struct {
+				name   string
+				damage func()
+			}{
+				{name: "truncated slice", damage: func() { slice.ElemLen-- }},
+				{name: "missing IPv6 graph", damage: func() { slice.ElemLen = 0 }},
+				{name: "unknown graph format", damage: func() { header.Format = ^uint32(0) }},
+				{name: "empty source address axis", damage: func() { header.Classes[layout.AclGraphAxisSrc] = 0 }},
+				{name: "too many port classes", damage: func() {
+					header.Classes[layout.AclGraphAxisDstPort] = uint32(layout.AclGraphMaxDirectClasses) + 1
+				}},
+				{name: "inconsistent destination levels", damage: func() {
+					header.Lengths[layout.AclGraphDstHigh]++
+					header.Lengths[layout.AclGraphDstLow]--
+				}},
+				{name: "partial address page", damage: func() {
+					header.Lengths[layout.AclGraphDstLow]--
+					header.Lengths[layout.AclGraphSrcLow]++
+				}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					length, original := slice.ElemLen, *header
+					t.Cleanup(func() { slice.ElemLen, *header = length, original })
+					tc.damage()
+					err := cpconfig.UpdateModules(instance, []*layout.CpModule{rejected}, dataplane.deliver())
+					var refusal *cpconfig.PrepareError
+					require.ErrorAs(t, err, &refusal)
+					require.Equal(t, syscall.EINVAL, refusal.Errno)
+					require.Zero(t, slice.AbsView)
+				})
+			}
+			require.NoError(t, aclshm.FreeConfig(rejected))
 		})
 	}
-	require.NoError(t, aclshm.FreeConfig(rejected))
 
 	before := dataplane.ruleCount(t, "dns6")
 	frame := udpFrame(t, ipv6("2001:db8:1::1", "2001:db8:2::1", layers.IPProtocolUDP), 53, 40000)
@@ -410,7 +429,7 @@ func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
 // Test_UpdateModules_EmptyClassifiers verifies that a policy without
 // rules counts every packet in both families as a miss.
 func Test_UpdateModules_EmptyClassifiers(t *testing.T) {
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierFieldmark} {
 		t.Run(string(classifier), func(t *testing.T) {
 			dataplane := newACLDataplane(t)
 			module, err := aclshm.NewConfig(dataplane.owner, "acl0", nil, "", "", aclshm.WithClassifier(classifier))
@@ -602,6 +621,7 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	}{
 		{aclshm.ClassifierRFC, 32},
 		{aclshm.ClassifierDAG, 10},
+		{aclshm.ClassifierFieldmark, 10},
 	} {
 		t.Run(string(tc.classifier), func(t *testing.T) {
 			dataplane := newACLDataplane(t)
@@ -777,7 +797,7 @@ func Test_NewConfig_FlagRanges(t *testing.T) {
 // Test_NewConfig_ExplicitLayers verifies that empty sets cannot win a
 // first match across L2, L3 and L4 rules.
 func Test_NewConfig_ExplicitLayers(t *testing.T) {
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierFieldmark} {
 		t.Run(string(classifier), func(t *testing.T) {
 			checkExplicitLayers(t, classifier)
 		})
@@ -846,7 +866,7 @@ func checkExplicitLayers(t *testing.T, classifier aclshm.Classifier) {
 // Test_NewConfig_PrunesShadowedFamilies verifies that an earlier plain
 // rule removes port distinctions only where both address halves match.
 func Test_NewConfig_PrunesShadowedFamilies(t *testing.T) {
-	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG, aclshm.ClassifierFieldmark} {
 		t.Run(string(classifier), func(t *testing.T) {
 			checkShadowedFamilies(t, classifier)
 		})
