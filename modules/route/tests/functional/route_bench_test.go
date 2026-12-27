@@ -14,7 +14,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 )
 
 // routeForwardShape names a single FIB shape swept under each counter mode.
@@ -92,10 +91,7 @@ func runRouteForwardBench(b *testing.B, shape routeForwardShape, mode routeForwa
 	service := route.NewRouteService(backend, mode.serviceOptions()...)
 
 	entries := buildRouteForwardFIB(shape)
-	_, err := service.UpdateFIB(b.Context(), &routepb.UpdateFIBRequest{
-		ModuleName: "bench",
-		Entries:    toFIBEntries(b, entries),
-	})
+	_, err := service.UpdateFIB(b.Context(), fibRequest(b, "bench", entries, nil))
 	require.NoError(b, err)
 
 	// Route config must exist before the pipeline resolves chain references.

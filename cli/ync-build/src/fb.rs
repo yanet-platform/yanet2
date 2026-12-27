@@ -46,9 +46,11 @@ impl FlatBuffers {
     /// structs. Use fully qualified schema names.
     ///
     /// The client crate supplies serde, the FlatBuffers serialize feature and
-    /// any enum mappings. Networks and addresses marked for YAML string
-    /// input need a client-provided string serializer. Absent strings and
-    /// vectors serialize as empty values and absent tables as null.
+    /// any enum mappings. Networks, IP addresses and MAC addresses marked
+    /// for YAML string input need a client-provided string serializer.
+    /// Absent tables serialize as null. Absent vectors and strings default
+    /// to empty values. Optional strings marked `json_omit_empty` are
+    /// omitted when absent or empty.
     pub fn serialize(self, roots: &'static [&'static str]) -> Self {
         Self { serialize: roots, ..self }
     }
@@ -195,31 +197,53 @@ fn serializers(schema: Schema<'_>, roots: &[&str], buf: &mut String) -> Result<(
             r#"impl ::serde::Serialize for {path}{lifetime} {{
                 fn serialize<S>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error>
                 where S: ::serde::Serializer {{
-                    use ::serde::ser::SerializeStruct as _;
-                    let {binding} = serializer.serialize_struct({name:?}, {})?;"#,
-            fields.len(),
+                    use ::serde::ser::SerializeStruct as _;"#,
         )?;
+        let mut count = fields.len().to_string();
+        let mut body = String::new();
         for field in fields {
             let name = field.name();
             let accessor = if name == "type" { "type_" } else { name };
             let ty = field.type_();
             if (ty.base_type() == BaseType::Obj || ty.element() == BaseType::Obj)
-                && !field
+                && !field.attributes().into_iter().flatten().any(|attr| {
+                    matches!(
+                        attr.key(),
+                        "yaml_network_string" | "yaml_address_string" | "yaml_mac_string"
+                    )
+                })
+            {
+                pending.push(objects.get(ty.index() as usize));
+            }
+            if ty.base_type() == BaseType::String
+                && !field.required()
+                && field
                     .attributes()
                     .into_iter()
                     .flatten()
-                    .any(|attr| matches!(attr.key(), "yaml_network_string" | "yaml_address_string"))
+                    .any(|attr| attr.key() == "json_omit_empty")
             {
-                pending.push(objects.get(ty.index() as usize));
+                let optional = format!("optional_{}", field.id());
+                writeln!(
+                    buf,
+                    "let {optional} = self.{accessor}().filter(|value| !value.is_empty());"
+                )?;
+                write!(count, " - usize::from({optional}.is_none())")?;
+                writeln!(
+                    body,
+                    "if let Some(value) = {optional} {{ state.serialize_field({name:?}, value)?; }}"
+                )?;
+                continue;
             }
             let default = match ty.base_type() {
                 BaseType::Union => return Err(format!("cannot serialize FlatBuffers union {path}.{name}").into()),
                 BaseType::String | BaseType::Vector if !field.required() => ".unwrap_or_default()",
                 _ => "",
             };
-            writeln!(buf, "state.serialize_field({name:?}, &self.{accessor}(){default})?;")?;
+            writeln!(body, "state.serialize_field({name:?}, &self.{accessor}(){default})?;")?;
         }
-        writeln!(buf, "state.end() }} }}")?;
+        writeln!(buf, "let {binding} = serializer.serialize_struct({name:?}, {count})?;")?;
+        writeln!(buf, "{body}state.end() }} }}")?;
     }
     Ok(())
 }

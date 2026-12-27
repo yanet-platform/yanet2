@@ -2,24 +2,24 @@ package route
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/grpcmetrics"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/configstore"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
 
@@ -112,7 +112,7 @@ func (m *configEntry) Free() error {
 // RouteService is the gRPC service implementation backing the slim
 // route-module shim.
 type RouteService struct {
-	routepb.UnimplementedRouteServiceServer
+	routefb.UnimplementedRouteServiceServer
 
 	backend Backend
 
@@ -179,12 +179,12 @@ func (m *RouteService) retention() func(metrics.MetricID) bool {
 
 func labeler(fullMethod string, req any) metrics.Labels {
 	switch r := req.(type) {
-	case *routepb.DeleteConfigRequest:
-		return metrics.Labels{"config": r.GetName()}
-	case *routepb.ShowFIBRequest:
-		return metrics.Labels{"config": r.GetName()}
-	case *routepb.UpdateFIBRequest:
-		return metrics.Labels{"config": r.GetModuleName()}
+	case *routefb.DeleteConfigRequest:
+		return metrics.Labels{"config": string(r.Name())}
+	case *routefb.ShowFIBRequest:
+		return metrics.Labels{"config": string(r.Name())}
+	case *routefb.UpdateFIBRequest:
+		return metrics.Labels{"config": string(r.ModuleName())}
 	default:
 		return nil
 	}
@@ -194,20 +194,15 @@ func labeler(fullMethod string, req any) metrics.Labels {
 // currently known to the service.
 func (m *RouteService) ListConfigs(
 	ctx context.Context,
-	req *routepb.ListConfigsRequest,
-) (*routepb.ListConfigsResponse, error) {
-	return &routepb.ListConfigsResponse{
-		Configs: m.configs.Names(),
-	}, nil
+	req *routefb.ListConfigsRequest,
+) (*xgrpc.FlatBuffer[routefb.ListConfigsResponse], error) {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routefb.ListConfigsResponseT{Configs: m.configs.Names()}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routefb.ListConfigsResponse](builder), nil
 }
 
-func wireNexthop(nexthop routeshm.FIBNexthop) *routepb.FIBNexthop {
-	return &routepb.FIBNexthop{
-		DstMac:  commonpb.NewMACAddressEUI48([6]byte(nexthop.DstMAC)),
-		SrcMac:  commonpb.NewMACAddressEUI48([6]byte(nexthop.SrcMAC)),
-		Device:  nexthop.Device,
-		Counter: nexthop.Counter,
-	}
+func hardwareRoute(nexthop routeshm.FIBNexthop) HardwareRoute {
+	return HardwareRoute{SourceMAC: [6]byte(nexthop.SrcMAC), DestinationMAC: [6]byte(nexthop.DstMAC), Device: nexthop.Device}
 }
 
 // ShowFIB returns the FIB entries and directly connected hosts currently
@@ -217,9 +212,9 @@ func wireNexthop(nexthop routeshm.FIBNexthop) *routepb.FIBNexthop {
 // of this service, so it neither waits for an update nor delays one.
 func (m *RouteService) ShowFIB(
 	ctx context.Context,
-	req *routepb.ShowFIBRequest,
-) (*routepb.ShowFIBResponse, error) {
-	name := req.GetName()
+	req *routefb.ShowFIBRequest,
+) (*xgrpc.FlatBuffer[routefb.ShowFIBResponse], error) {
+	name := string(req.Name())
 	fib, err := m.backend.DumpFIB(name)
 	if errors.Is(err, cpconfig.ErrNotFound) {
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
@@ -228,55 +223,34 @@ func (m *RouteService) ShowFIB(
 		return nil, status.Errorf(codes.Internal, "failed to dump FIB: %v", err)
 	}
 
-	response := &routepb.ShowFIBResponse{
-		Entries: make([]*routepb.FIBEntry, 0, len(fib.Entries)),
-	}
-	for _, e := range fib.Entries {
-		if req.GetIpv4Only() && e.AddressFamily != routeshm.AddressFamilyIPv4 {
+	ipv4Only, ipv6Only := req.Ipv4Only(), req.Ipv6Only()
+	builder := routefb.NewFIBBuilder(len(fib.Entries), len(fib.Hosts))
+	for _, entry := range fib.Entries {
+		if ipv4Only && entry.AddressFamily != routeshm.AddressFamilyIPv4 || ipv6Only && entry.AddressFamily != routeshm.AddressFamilyIPv6 {
 			continue
 		}
-		if req.GetIpv6Only() && e.AddressFamily != routeshm.AddressFamilyIPv6 {
-			continue
+		for _, nexthop := range entry.Nexthops {
+			builder.AddNexthop(hardwareRoute(nexthop), nexthop.Counter)
 		}
-
-		nexthops := make([]*routepb.FIBNexthop, len(e.Nexthops))
-		for idx, nh := range e.Nexthops {
-			nexthops[idx] = wireNexthop(nh)
-		}
-
-		ipRange, err := commonpb.NewIPRange(e.PrefixFrom, e.PrefixTo)
-		if err != nil {
+		if err := builder.AddEntry(entry.PrefixFrom, entry.PrefixTo); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to build IP range from FIB entry: %v", err)
 		}
-
-		response.Entries = append(response.Entries, &routepb.FIBEntry{
-			Range:    ipRange,
-			Nexthops: nexthops,
-		})
 	}
 	for _, host := range fib.Hosts {
-		if req.GetIpv4Only() && !host.Address.Is4() {
+		if ipv4Only && !host.Address.Is4() || ipv6Only && host.Address.Is4() {
 			continue
 		}
-		if req.GetIpv6Only() && host.Address.Is4() {
-			continue
-		}
-		nexthop := wireNexthop(host.Nexthop)
-		nexthop.Counter = ""
-		response.Hosts = append(response.Hosts, &routepb.FIBHost{
-			Address: commonpb.NewIPAddressFromAddr(host.Address),
-			Nexthop: nexthop,
-		})
+		builder.AddHost(host.Address, hardwareRoute(host.Nexthop))
 	}
-	return response, nil
+	return builder.FinishShow(name), nil
 }
 
 // DeleteConfig deletes a route module configuration.
 func (m *RouteService) DeleteConfig(
 	ctx context.Context,
-	req *routepb.DeleteConfigRequest,
-) (*routepb.DeleteConfigResponse, error) {
-	name := req.GetName()
+	req *routefb.DeleteConfigRequest,
+) (*xgrpc.FlatBuffer[routefb.DeleteConfigResponse], error) {
+	name := string(req.Name())
 
 	err := m.configs.DeleteOr(name,
 		func(*configEntry) error {
@@ -297,7 +271,9 @@ func (m *RouteService) DeleteConfig(
 		return nil, crud.DeleteError(name, err)
 	}
 
-	return &routepb.DeleteConfigResponse{}, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routefb.DeleteConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routefb.DeleteConfigResponse](builder), nil
 }
 
 // deleteFromDataplane removes the module config and then the FIB object
@@ -317,98 +293,15 @@ func (m *RouteService) deleteFromDataplane(name string) (bool, error) {
 	return moduleErr == nil || fibErr == nil, nil
 }
 
-// nexthopCounterPrefix keeps a nexthop counter name from colliding with a
-// route_* name or a generic per-module one ("rx", "tx", "drop", ...).
-const nexthopCounterPrefix = "nexthop_"
-
-func materializeNexthopCounter(device string, dstMAC [6]byte) string {
-	return nexthopCounterPrefix + device + "_" + hex.EncodeToString(dstMAC[:])
-}
-
-// resolveNexthopCounters validates and materializes nexthop counter names
-// across entries.
-//
-// A generated name is never truncated on overflow: the trailing MAC is what
-// makes two nexthops distinct, so truncating would merge their counters.
-//
-// The conflict check spans the whole request: the FIB build keys a
-// nexthop's route by hardware identity alone, so only the first entry for
-// an identity sets its counter, and a per-entry check could miss the clash.
-func (m *RouteService) resolveNexthopCounters(entries []*routepb.FIBEntry) error {
-	identityCounters := map[HardwareRoute]string{}
-
-	for _, entry := range entries {
-		for _, nh := range entry.GetNexthops() {
-			counter := nh.GetCounter()
-
-			if m.disableNexthopCounters {
-				if counter != "" {
-					return status.Errorf(
-						codes.InvalidArgument,
-						"nexthop for device %q (dst_mac=%x) carries a counter name but nexthop counters are disabled (disable_nexthop_counters)",
-						nh.GetDevice(),
-						nh.GetDstMac().GetAddr(),
-					)
-				}
-				continue
-			}
-
-			if counter == "" {
-				counter = materializeNexthopCounter(nh.GetDevice(), nh.GetDstMac().EUI48())
-				nh.Counter = counter
-			}
-
-			hardwareRoute := newHardwareRoute(nh)
-			if prior, ok := identityCounters[hardwareRoute]; ok && prior != counter {
-				return status.Errorf(
-					codes.InvalidArgument,
-					"nexthop %s (device %q) carries conflicting counter names %q and %q",
-					hardwareRoute,
-					hardwareRoute.Device,
-					prior,
-					counter,
-				)
-			}
-			identityCounters[hardwareRoute] = counter
-		}
-	}
-
-	return nil
-}
-
 // UpdateFIB applies a freshly-built FIB to the dataplane atomically.
 func (m *RouteService) UpdateFIB(
 	ctx context.Context,
-	req *routepb.UpdateFIBRequest,
-) (*routepb.UpdateFIBResponse, error) {
-	name := req.GetModuleName()
-	entries := req.GetEntries()
-	hosts := req.GetHosts()
-	for idx, host := range hosts {
-		if err := host.Validate(); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "hosts[%d]: %v", idx, err)
-		}
-	}
-	for _, entry := range entries {
-		start, end, err := entry.GetRange().ToRange()
-		if err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "failed to parse range: %v", err)
-		}
-		if start.Compare(end) > 0 {
-			return nil, status.Errorf(codes.InvalidArgument, "invalid range: start %s is after end %s", start, end)
-		}
-		// A nexthop leaves through a device its module links by name.
-		for _, nexthop := range entry.GetNexthops() {
-			if nexthop.GetDevice() == "" {
-				return nil, status.Errorf(codes.InvalidArgument, "a nexthop of range [%s, %s] names no device", start, end)
-			}
-		}
-	}
-
-	// Materialize generated counter names before the backend call so the
-	// backend and the request use the same identity-to-counter mapping.
-	if err := m.resolveNexthopCounters(entries); err != nil {
-		return nil, err
+	req *routefb.UpdateFIBRequest,
+) (*xgrpc.FlatBuffer[routefb.UpdateFIBResponse], error) {
+	name := string(req.ModuleName())
+	var table preparedFIB
+	if err := table.Prepare(req, m.disableNexthopCounters); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	// A publish that fails halfway still advances the entry to what went
@@ -421,7 +314,7 @@ func (m *RouteService) UpdateFIB(
 			return nil, fmt.Errorf("failed to read the published config %q: %w", name, err)
 		}
 		modulePublished := err == nil
-		devices, grown := extendDeviceTable(published.Devices, req)
+		devices, grown := extendDeviceTable(published.Devices, table.Devices)
 
 		// The module moves along from the current entry unless the
 		// table needs a device it lacks, then a fresh one takes over.
@@ -431,14 +324,14 @@ func (m *RouteService) UpdateFIB(
 		}
 		moduleNew := !modulePublished || grown
 		if moduleNew {
-			module, table, err := m.backend.NewModule(name, devices)
+			module, moduleDevices, err := m.backend.NewModule(name, devices)
 			if err != nil {
 				return nil, fmt.Errorf("failed to build module config for %q: %w", name, err)
 			}
 			entry.Module = module
-			devices = table
+			devices = moduleDevices
 		}
-		fib, err := m.backend.NewFIB(name, devices, entries, hosts)
+		fib, err := m.backend.NewFIB(name, devices, table.Entries, table.Hosts)
 		if err != nil {
 			if moduleNew {
 				m.discard(entry.Module)
@@ -542,7 +435,9 @@ func (m *RouteService) UpdateFIB(
 		return nil, crud.PublishError(name, err, routeshm.ErrInvalidTable, ErrTooManyNexthops)
 	}
 
-	return &routepb.UpdateFIBResponse{}, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routefb.UpdateFIBResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routefb.UpdateFIBResponse](builder), nil
 }
 
 // discard frees a handle that never got published. Such a handle is
@@ -559,11 +454,7 @@ func measureTable(fib routeshm.FIB) routeshm.TableFacts {
 	seen := map[HardwareRoute]struct{}{}
 	names := map[string]struct{}{}
 	record := func(nh routeshm.FIBNexthop) {
-		seen[HardwareRoute{
-			SourceMAC:      [6]byte(nh.SrcMAC),
-			DestinationMAC: [6]byte(nh.DstMAC),
-			Device:         nh.Device,
-		}] = struct{}{}
+		seen[hardwareRoute(nh)] = struct{}{}
 		if nh.Counter != "" {
 			names[nh.Counter] = struct{}{}
 		}
@@ -594,27 +485,16 @@ func measureTable(fib routeshm.FIB) routeshm.TableFacts {
 // extendDeviceTable appends the devices the entries and then the hosts
 // name that the table lacks, in order of first appearance, and reports
 // whether it grew.
-func extendDeviceTable(table []string, request *routepb.UpdateFIBRequest) ([]string, bool) {
+func extendDeviceTable(table, requested []string) ([]string, bool) {
 	known := make(map[string]struct{}, len(table))
 	for _, device := range table {
 		known[device] = struct{}{}
 	}
-
 	devices := table
-	add := func(device string) {
-		if _, ok := known[device]; ok {
-			return
+	for _, device := range requested {
+		if _, ok := known[device]; !ok {
+			devices = append(devices, device)
 		}
-		known[device] = struct{}{}
-		devices = append(devices, device)
-	}
-	for _, entry := range request.GetEntries() {
-		for _, nh := range entry.GetNexthops() {
-			add(nh.GetDevice())
-		}
-	}
-	for _, host := range request.GetHosts() {
-		add(host.GetNexthop().GetDevice())
 	}
 	return devices, len(devices) != len(table)
 }

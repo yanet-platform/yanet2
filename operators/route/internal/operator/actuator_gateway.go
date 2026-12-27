@@ -14,11 +14,10 @@ import (
 
 	"github.com/yanet-platform/xnetip"
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 )
@@ -28,7 +27,7 @@ import (
 type GatewayActuator struct {
 	name             string
 	conn             *grpc.ClientConn
-	routes           routepb.RouteServiceClient
+	routes           *routefb.RouteServiceClient
 	function         *ynfb.UpdateFunctionRequest
 	functionActuator *operator.FunctionActuator
 	devices          neigh.DeviceScope
@@ -100,7 +99,7 @@ func NewGatewayActuator(
 	return &GatewayActuator{
 		name:             cfg.Name,
 		conn:             conn,
-		routes:           routepb.NewRouteServiceClient(conn),
+		routes:           routefb.NewRouteServiceClient(conn),
 		function:         ynfb.NewFunctionUpdate(function),
 		functionActuator: operator.NewFunctionActuator(ynfb.NewFunctionServiceClient(conn), actuatorOptions...),
 		devices:          neigh.NewDeviceScope(opts.Devices),
@@ -137,7 +136,7 @@ func (m *GatewayActuator) Apply(ctx context.Context, snapshot RouteSnapshot) err
 	}
 
 	// All tables on this gateway share the same device scope and neighbours.
-	var hosts []*routepb.FIBHost
+	var hosts []neigh.NeighbourEntry
 	var hostsV4, hostsV6 int
 	if m.connectedHosts {
 		hosts, hostsV4, hostsV6 = buildHosts(snapshot.Neighbours, m.devices)
@@ -232,23 +231,24 @@ func (m *GatewayActuator) applyFunction(ctx context.Context) error {
 }
 
 // pushFIB applies fib to the gateway via the UpdateFIB unary RPC.
-func (m *GatewayActuator) pushFIB(ctx context.Context, fib FIB, hosts []*routepb.FIBHost) error {
-	entries := make([]*routepb.FIBEntry, len(fib.Entries))
-	for idx, entry := range fib.Entries {
-		e, err := fibEntryToProto(entry)
-		if err != nil {
+func (m *GatewayActuator) pushFIB(ctx context.Context, fib FIB, hosts []neigh.NeighbourEntry) error {
+	builder := routefb.NewFIBBuilder(len(fib.Entries), len(hosts))
+	for _, entry := range fib.Entries {
+		network, ok := xnetip.NetworkFromPrefix(entry.Prefix)
+		if !ok {
+			return fmt.Errorf("invalid prefix %q", entry.Prefix)
+		}
+		for _, nexthop := range entry.Nexthops {
+			builder.AddNexthop(nexthop, "")
+		}
+		if err := builder.AddEntry(entry.Prefix.Addr(), network.LastAddr()); err != nil {
 			return fmt.Errorf("failed to convert FIB entry for prefix %q: %w", entry.Prefix, err)
 		}
-		entries[idx] = e
 	}
-
-	req := &routepb.UpdateFIBRequest{
-		ModuleName: fib.Name,
-		Entries:    entries,
-		Hosts:      hosts,
+	for _, host := range hosts {
+		builder.AddHost(host.NextHop, host.HardwareRoute)
 	}
-
-	if _, err := m.routes.UpdateFIB(ctx, req); err != nil {
+	if _, err := m.routes.UpdateFIB(ctx, builder.FinishUpdate(fib.Name)); err != nil {
 		return fmt.Errorf("failed to call UpdateFIB: %w", err)
 	}
 
@@ -257,8 +257,8 @@ func (m *GatewayActuator) pushFIB(ctx context.Context, fib FIB, hosts []*routepb
 }
 
 // buildHosts prepares a single list for all FIB updates in a gateway snapshot.
-func buildHosts(neighbours neigh.NexthopCacheView, devices neigh.DeviceScope) (hosts []*routepb.FIBHost, ipv4, ipv6 int) {
-	hosts = make([]*routepb.FIBHost, 0, neighbours.Len())
+func buildHosts(neighbours neigh.NexthopCacheView, devices neigh.DeviceScope) (hosts []neigh.NeighbourEntry, ipv4, ipv6 int) {
+	hosts = make([]neigh.NeighbourEntry, 0, neighbours.Len())
 	for entry := range neighbours.Entries() {
 		address := entry.NextHop.Unmap()
 		// Prefer the native IPv4 entry used by ordinary route resolution.
@@ -271,10 +271,8 @@ func buildHosts(neighbours neigh.NexthopCacheView, devices neigh.DeviceScope) (h
 			!entry.State.UsableForHost() || !forwardableHostAddress(address) {
 			continue
 		}
-		hosts = append(hosts, &routepb.FIBHost{
-			Address: commonpb.NewIPAddressFromAddr(address),
-			Nexthop: nexthopToProto(entry.HardwareRoute),
-		})
+		entry.NextHop = address
+		hosts = append(hosts, entry)
 		if address.Is4() {
 			ipv4++
 		} else {
@@ -282,35 +280,4 @@ func buildHosts(neighbours neigh.NexthopCacheView, devices neigh.DeviceScope) (h
 		}
 	}
 	return hosts, ipv4, ipv6
-}
-
-func nexthopToProto(nexthop neigh.HardwareRoute) *routepb.FIBNexthop {
-	return &routepb.FIBNexthop{
-		SrcMac: commonpb.NewMACAddressEUI48(nexthop.SourceMAC),
-		DstMac: commonpb.NewMACAddressEUI48(nexthop.DestinationMAC),
-		Device: nexthop.Device,
-	}
-}
-
-// fibEntryToProto converts an internal FIBEntry to the wire range format.
-func fibEntryToProto(entry FIBEntry) (*routepb.FIBEntry, error) {
-	network, ok := xnetip.NetworkFromPrefix(entry.Prefix)
-	if !ok {
-		return nil, fmt.Errorf("invalid prefix %q", entry.Prefix)
-	}
-
-	nexthops := make([]*routepb.FIBNexthop, len(entry.Nexthops))
-	for idx, nh := range entry.Nexthops {
-		nexthops[idx] = nexthopToProto(nh)
-	}
-
-	ipRange, err := commonpb.NewIPRange(entry.Prefix.Addr(), network.LastAddr())
-	if err != nil {
-		return nil, err
-	}
-
-	return &routepb.FIBEntry{
-		Range:    ipRange,
-		Nexthops: nexthops,
-	}, nil
 }

@@ -15,7 +15,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	"github.com/yanet-platform/yanet2/common/go/rcucache"
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	op "github.com/yanet-platform/yanet2/operators/route/internal/operator"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
@@ -81,24 +81,28 @@ func resolvedPath(prefix, address, device string) map[string][]neigh.HardwareRou
 // on entry ordering, including when assertions are collected during polling.
 func requireFIB(
 	collector require.TestingT,
-	request *routepb.UpdateFIBRequest,
+	request *routefb.UpdateFIBRequest,
 	module string,
 	expected map[string][]neigh.HardwareRoute,
 ) {
 	require.NotNil(collector, request)
-	require.Equal(collector, module, request.GetModuleName())
-	require.Len(collector, request.GetEntries(), len(expected))
+	require.Equal(collector, module, string(request.ModuleName()))
+	require.Equal(collector, len(expected), request.EntriesLength())
 	actual := map[string][]neigh.HardwareRoute{}
-	for _, entry := range request.GetEntries() {
-		start, end, err := entry.GetRange().ToRange()
+	var entry routefb.FIBEntry
+	for idx := range request.EntriesLength() {
+		request.Entries(&entry, idx)
+		start, end, err := entry.Range(nil).ToRange()
 		require.NoError(collector, err)
 		key := start.String() + "-" + end.String()
 		require.NotContains(collector, actual, key, "duplicate forwarding range")
 		actual[key] = []neigh.HardwareRoute{}
-		for _, nexthop := range entry.GetNexthops() {
+		var nexthop routefb.FIBNexthop
+		for member := range entry.NexthopsLength() {
+			entry.Nexthops(&nexthop, member)
 			actual[key] = append(actual[key], neigh.HardwareRoute{
-				SourceMAC:      nexthop.GetSrcMac().EUI48(),
-				DestinationMAC: nexthop.GetDstMac().EUI48(), Device: nexthop.GetDevice(),
+				SourceMAC:      nexthop.SrcMac(nil).EUI48(),
+				DestinationMAC: nexthop.DstMac(nil).EUI48(), Device: string(nexthop.Device()),
 			})
 		}
 	}
@@ -610,14 +614,14 @@ func Test_GatewayActuator_StaticAndRPCFailures(t *testing.T) {
 	require.ErrorContains(t, err, "function rejected")
 	writes, functionUpdates := gateway.receivedWrites()
 	require.Len(t, writes, 2)
-	modules := []string{writes[0].GetModuleName(), writes[1].GetModuleName()}
+	modules := []string{string(writes[0].ModuleName()), string(writes[1].ModuleName())}
 	require.ElementsMatch(t, []string{"route0", "other"}, modules)
 	expected := map[string]map[string][]neigh.HardwareRoute{
 		"route0": resolvedPath("10.20.0.0/24", "192.0.2.2", "eth0"),
 		"other":  resolvedPath("10.30.0.0/24", "192.0.2.3", "eth1"),
 	}
 	for _, request := range writes {
-		requireFIB(t, request, request.GetModuleName(), expected[request.GetModuleName()])
+		requireFIB(t, request, string(request.ModuleName()), expected[string(request.ModuleName())])
 	}
 	require.Equal(t, 1, functionUpdates)
 }
@@ -755,17 +759,19 @@ func Test_GatewayActuator_ConnectedHosts(t *testing.T) {
 			for idx, request := range writes {
 				requireFIB(t, request, modules[idx%len(modules)], resolvedPath("10.10.0.0/24", "192.0.2.1", "eth0"))
 				var addresses []string
-				for _, host := range request.GetHosts() {
-					address, err := host.GetAddress().ToAddr()
+				var host routefb.FIBHost
+				for hostIndex := range request.HostsLength() {
+					request.Hosts(&host, hostIndex)
+					address, err := host.Address(nil).ToAddr()
 					require.NoError(t, err)
 					addresses = append(addresses, address.String())
-					hop := host.GetNexthop()
+					hop := host.Nexthop(nil)
 					require.Equal(t, testHardwareRoute(address.String(), "eth0"), neigh.HardwareRoute{
-						SourceMAC:      hop.GetSrcMac().EUI48(),
-						DestinationMAC: hop.GetDstMac().EUI48(),
-						Device:         hop.GetDevice(),
+						SourceMAC:      hop.SrcMac(nil).EUI48(),
+						DestinationMAC: hop.DstMac(nil).EUI48(),
+						Device:         string(hop.Device()),
 					})
-					require.Empty(t, hop.GetCounter())
+					require.Empty(t, hop.Counter())
 				}
 				require.ElementsMatch(t, tc.want[idx/len(modules)], addresses, "push %d", idx+1)
 			}

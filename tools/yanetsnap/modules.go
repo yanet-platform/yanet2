@@ -23,7 +23,7 @@ import (
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
-	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 )
 
@@ -53,6 +53,8 @@ type Modules map[string]Module
 type Module struct {
 	// Service is the fully-qualified name of the control plane service.
 	Service string
+	// Method overrides the default ShowConfig read for a binary module.
+	Method string
 	// Order places the type at replay.
 	Order int
 	// FlatBuffers handles binary snapshots. The remaining fields describe
@@ -66,6 +68,14 @@ type Module struct {
 	Write    func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error
 	// NameField is the field of the write request that carries the config name.
 	NameField string
+}
+
+// ReadMethod returns the RPC used to capture a binary module config.
+func (m Module) ReadMethod() string {
+	if m.Method != "" {
+		return m.Method
+	}
+	return "ShowConfig"
 }
 
 // moduleKinds maps the module type of the dataplane registry to its kind.
@@ -127,23 +137,11 @@ var moduleKinds = Modules{
 		Order:       orderRouteMPLS,
 		FlatBuffers: routeMPLSModule{},
 	},
-	// The route module keeps a forwarding table rather than a config: the
-	// read lists its entries and the write replaces the whole table. The
-	// order of the entries is part of the table, as a later entry wins an
-	// overlapping earlier one.
 	"route": {
-		Service:   routepb.RouteService_ServiceDesc.ServiceName,
-		Order:     orderRoute,
-		NameField: "module_name",
-		NewRead:   func() proto.Message { return &routepb.ShowFIBResponse{} },
-		Read: func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error) {
-			return routepb.NewRouteServiceClient(connection).ShowFIB(ctx, &routepb.ShowFIBRequest{Name: name})
-		},
-		NewWrite: func() proto.Message { return &routepb.UpdateFIBRequest{} },
-		Write: func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error {
-			_, err := routepb.NewRouteServiceClient(connection).UpdateFIB(ctx, request.(*routepb.UpdateFIBRequest))
-			return err
-		},
+		Service:     routefb.RouteService_ServiceDesc.ServiceName,
+		Method:      "ShowFIB",
+		Order:       orderRoute,
+		FlatBuffers: routeModule{},
 	},
 	// The load balancer returns neither its module configs nor the filters
 	// of its services; what it does return is too little to replay.

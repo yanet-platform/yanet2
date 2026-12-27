@@ -452,10 +452,9 @@ func Test_BuildHosts_FiltersNeighbours(t *testing.T) {
 	require.Equal(t, 1, ipv6)
 	var addresses []string
 	for _, host := range hosts {
-		address, err := host.GetAddress().ToAddr()
-		require.NoError(t, err)
+		address := host.NextHop
 		if address.String() == "10.0.0.9" {
-			require.Equal(t, mustParseMAC(t, "0a:00:00:00:10:09"), host.GetNexthop().GetDstMac().EUI48())
+			require.Equal(t, mustParseMAC(t, "0a:00:00:00:10:09"), host.HardwareRoute.DestinationMAC)
 		}
 		addresses = append(addresses, address.String())
 	}

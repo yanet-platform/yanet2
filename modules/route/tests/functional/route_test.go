@@ -1,9 +1,9 @@
 package route_test
 
 import (
-	"bytes"
 	"encoding/hex"
 	"errors"
+	"iter"
 	"net"
 	"net/netip"
 	"slices"
@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/gopacket/gopacket"
@@ -18,13 +19,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/testing/protocmp"
 
 	"github.com/yanet-platform/xnetip"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/bitset"
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xerror"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	nativeagent "github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
@@ -32,7 +32,8 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
-	"github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
+	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
+	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
 )
 
 const (
@@ -135,48 +136,73 @@ func wirePipeline(
 	})
 }
 
-func (m FIBNexthop) proto() *routepb.FIBNexthop {
-	return &routepb.FIBNexthop{
-		DstMac:  commonpb.NewMACAddressEUI48([6]byte(m.DstMAC)),
-		SrcMac:  commonpb.NewMACAddressEUI48([6]byte(m.SrcMAC)),
-		Device:  m.Device,
-		Counter: m.Counter,
-	}
+func (m FIBNexthop) hardwareRoute() route.HardwareRoute {
+	return route.HardwareRoute{SourceMAC: [6]byte(m.SrcMAC), DestinationMAC: [6]byte(m.DstMAC), Device: m.Device}
 }
 
-// toFIBEntries converts test-domain FIB entries to their wire form.
-func toFIBEntries(tb testing.TB, entries []FIBEntry) []*routepb.FIBEntry {
+func (m FIBNexthop) native() routeshm.Nexthop {
+	return routeshm.Nexthop{SrcMAC: [6]byte(m.SrcMAC), DstMAC: [6]byte(m.DstMAC), Device: m.Device, Counter: m.Counter}
+}
+
+// tableEntries expands the prefixes for direct backend tests.
+func tableEntries(tb testing.TB, entries []FIBEntry) iter.Seq[routeshm.Entry] {
 	tb.Helper()
-
-	pbEntries := make([]*routepb.FIBEntry, 0, len(entries))
-	for _, e := range entries {
-		network, ok := xnetip.NetworkFromPrefix(e.Prefix)
-		require.True(tb, ok)
-
-		nexthops := make([]*routepb.FIBNexthop, 0, len(e.Nexthops))
-		for _, nh := range e.Nexthops {
-			nexthops = append(nexthops, nh.proto())
+	return func(yield func(routeshm.Entry) bool) {
+		for _, entry := range entries {
+			network, ok := xnetip.NetworkFromPrefix(entry.Prefix)
+			require.True(tb, ok)
+			row := routeshm.Entry{Start: entry.Prefix.Addr(), End: network.LastAddr()}
+			for _, hop := range entry.Nexthops {
+				row.Nexthops = append(row.Nexthops, hop.native())
+			}
+			if !yield(row) {
+				return
+			}
 		}
-		ipRange, err := commonpb.NewIPRange(e.Prefix.Addr(), network.LastAddr())
-		require.NoError(tb, err)
-		pbEntries = append(pbEntries, &routepb.FIBEntry{
-			Range:    ipRange,
-			Nexthops: nexthops,
-		})
 	}
-	return pbEntries
 }
 
-// toFIBHosts converts test-domain hosts to their wire form.
-func toFIBHosts(hosts []FIBHost) []*routepb.FIBHost {
-	pbHosts := make([]*routepb.FIBHost, 0, len(hosts))
-	for _, host := range hosts {
-		pbHosts = append(pbHosts, &routepb.FIBHost{
-			Address: commonpb.NewIPAddressFromAddr(host.Address),
-			Nexthop: host.Nexthop.proto(),
-		})
+// tableHosts supplies uncounted hosts to the native builder.
+func tableHosts(hosts []FIBHost) iter.Seq[routeshm.Host] {
+	return func(yield func(routeshm.Host) bool) {
+		for _, host := range hosts {
+			if !yield(routeshm.Host{Address: host.Address, Nexthop: host.Nexthop.native()}) {
+				return
+			}
+		}
 	}
-	return pbHosts
+}
+
+// fibRequest encodes the whole replacement at the service boundary.
+func fibRequest(tb testing.TB, name string, entries []FIBEntry, hosts []FIBHost) *routefb.UpdateFIBRequest {
+	tb.Helper()
+	builder := routefb.NewFIBBuilder(len(entries), len(hosts))
+	for _, entry := range entries {
+		network, ok := xnetip.NetworkFromPrefix(entry.Prefix)
+		require.True(tb, ok)
+		for _, hop := range entry.Nexthops {
+			builder.AddNexthop(hop.hardwareRoute(), hop.Counter)
+		}
+		require.NoError(tb, builder.AddEntry(entry.Prefix.Addr(), network.LastAddr()))
+	}
+	for _, host := range hosts {
+		builder.AddHost(host.Address, host.Nexthop.hardwareRoute())
+	}
+	return fbtest.Receive(builder.FinishUpdate(name))
+}
+
+// deleteRequest targets a single published route module.
+func deleteRequest(name string) *routefb.DeleteConfigRequest {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routefb.DeleteConfigRequestT{Name: name}).Pack(builder))
+	return routefb.GetRootAsDeleteConfigRequest(builder.FinishedBytes(), 0)
+}
+
+// showRequest selects ranges and direct hosts of the requested families.
+func showRequest(request routefb.ShowFIBRequestT) *routefb.ShowFIBRequest {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish(request.Pack(builder))
+	return routefb.GetRootAsShowFIBRequest(builder.FinishedBytes(), 0)
 }
 
 // applyFIB publishes the initial table on a fresh harness without generating
@@ -200,7 +226,7 @@ func applyFIB(tb testing.TB, backend route.Backend, name string, entries []FIBEn
 	module, table, err := backend.NewModule(name, devices)
 	require.NoError(tb, err)
 	tb.Cleanup(func() { freeTolerant(tb, module.Free) })
-	fib, err := backend.NewFIB(name, table, toFIBEntries(tb, entries), toFIBHosts(hosts))
+	fib, err := backend.NewFIB(name, table, tableEntries(tb, entries), tableHosts(hosts))
 	require.NoError(tb, err)
 	tb.Cleanup(func() { freeTolerant(tb, fib.Free) })
 	require.NoError(tb, fib.Publish())
@@ -1174,7 +1200,7 @@ func Test_UpdateFIB_MoreThan1024DistinctNexthops(t *testing.T) {
 	}
 
 	for range 30 {
-		_, err := backend.NewFIB("cfg", []string{"port0"}, toFIBEntries(t, entries), nil)
+		_, err := backend.NewFIB("cfg", []string{"port0"}, tableEntries(t, entries), nil)
 		require.ErrorIs(t, err, route.ErrTooManyNexthops)
 	}
 
@@ -1255,14 +1281,11 @@ func TestUpdateFIB_ShadowedNexthopCounterExcludedFromMetrics(t *testing.T) {
 	h, agent, backend := setupRouteHarness(t, "port0")
 	service := route.NewRouteService(backend)
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
-		ModuleName: "test",
-		Entries: toFIBEntries(t, []FIBEntry{
-			{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{shadowedHop}},
-			// Applied later, so it wins the whole range above plus more.
-			{Prefix: netip.MustParsePrefix("10.0.0.0/23"), Nexthops: []FIBNexthop{survivingHop}},
-		}),
-	})
+	_, err := service.UpdateFIB(t.Context(), fibRequest(t, "test", []FIBEntry{
+		{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{shadowedHop}},
+		// Applied later, so it wins the whole range above plus more.
+		{Prefix: netip.MustParsePrefix("10.0.0.0/23"), Nexthops: []FIBNexthop{survivingHop}},
+	}, nil))
 	require.NoError(t, err)
 
 	wirePipeline(t, h, agent, "port0", "test")
@@ -1362,10 +1385,7 @@ func applyRouteForwardArm(
 ) {
 	t.Helper()
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
-		ModuleName: "arms",
-		Entries:    toFIBEntries(t, fib),
-	})
+	_, err := service.UpdateFIB(t.Context(), fibRequest(t, "arms", fib, nil))
 	require.NoError(t, err)
 
 	wirePipeline(t, harness, agent, "port0", "arms")
@@ -1570,10 +1590,7 @@ func Test_RouteService_UpdateFIB_ReportsRefusalStatuses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, agent, backend := setupRouteHarness(t, "port0")
 			service := route.NewRouteService(backend)
-			_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
-				ModuleName: "test",
-				Entries:    toFIBEntries(t, []FIBEntry{{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{routeNextHop}}}),
-			})
+			_, err := service.UpdateFIB(t.Context(), fibRequest(t, "test", []FIBEntry{{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{routeNextHop}}}, nil))
 			require.NoError(t, err)
 			wirePipeline(t, h, agent, "port0", "test")
 			free := agent.FreeSize()
@@ -1582,11 +1599,7 @@ func Test_RouteService_UpdateFIB_ReportsRefusalStatuses(t *testing.T) {
 			if tc.exhaust {
 				restore = nativetest.LeaveOnly(t, &agent.Agent.BlockAllocator)
 			}
-			_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
-				ModuleName: "test",
-				Entries:    toFIBEntries(t, tc.entries),
-				Hosts:      toFIBHosts(tc.hosts),
-			})
+			_, err = service.UpdateFIB(t.Context(), fibRequest(t, "test", tc.entries, tc.hosts))
 			restore()
 
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
@@ -1602,14 +1615,11 @@ func Test_RouteService_UpdateFIB_ReportsRefusalStatuses(t *testing.T) {
 func Test_RouteService_DeleteConfig_RefusedWhileChained(t *testing.T) {
 	h, agent, backend := setupRouteHarness(t, "port0")
 	service := route.NewRouteService(backend)
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
-		ModuleName: "test",
-		Entries:    toFIBEntries(t, []FIBEntry{{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{routeNextHop}}}),
-	})
+	_, err := service.UpdateFIB(t.Context(), fibRequest(t, "test", []FIBEntry{{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{routeNextHop}}}, nil))
 	require.NoError(t, err)
 	wirePipeline(t, h, agent, "port0", "test")
-	remove := &routepb.DeleteConfigRequest{Name: "test"}
-	show := &routepb.ShowFIBRequest{Name: "test"}
+	remove := deleteRequest("test")
+	show := fbtest.Receive(routefb.NewShowFIBRequest("test"))
 
 	_, err = service.DeleteConfig(t.Context(), remove)
 
@@ -1637,28 +1647,30 @@ func Test_RouteService_ShowFIB_ReadsMaximalRanges(t *testing.T) {
 	hopB := FIBNexthop{DstMAC: xerror.Unwrap(net.ParseMAC("de:ad:be:ef:00:0b")), SrcMAC: routeNextHop.SrcMAC, Device: "port0"}
 	_, _, backend := setupRouteHarness(t, "port0")
 	service := route.NewRouteService(backend)
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
-		ModuleName: "test",
-		Entries: toFIBEntries(t, []FIBEntry{
-			{Prefix: netip.MustParsePrefix("2001:db8::/64"), Nexthops: []FIBNexthop{hopB}},
-			{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{hopA}},
-			{Prefix: netip.MustParsePrefix("10.0.1.0/24"), Nexthops: []FIBNexthop{hopA}},
-			{Prefix: netip.MustParsePrefix("10.1.0.0/16"), Nexthops: []FIBNexthop{hopA}},
-			{Prefix: netip.MustParsePrefix("10.1.5.0/24"), Nexthops: []FIBNexthop{hopB}},
-		}),
-	})
+	_, err := service.UpdateFIB(t.Context(), fibRequest(t, "test", []FIBEntry{
+		{Prefix: netip.MustParsePrefix("2001:db8::/64"), Nexthops: []FIBNexthop{hopB}},
+		{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{hopA}},
+		{Prefix: netip.MustParsePrefix("10.0.1.0/24"), Nexthops: []FIBNexthop{hopA}},
+		{Prefix: netip.MustParsePrefix("10.1.0.0/16"), Nexthops: []FIBNexthop{hopA}},
+		{Prefix: netip.MustParsePrefix("10.1.5.0/24"), Nexthops: []FIBNexthop{hopB}},
+	}, nil))
 	require.NoError(t, err)
 
-	response, err := service.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "test"})
+	response, err := service.ShowFIB(t.Context(), fbtest.Receive(routefb.NewShowFIBRequest("test")))
 
 	require.NoError(t, err)
 	var ranges []string
-	for _, entry := range response.GetEntries() {
-		start, end, err := entry.GetRange().ToRange()
+	view := fbtest.Receive(response)
+	var entry routefb.FIBEntry
+	for idx := range view.EntriesLength() {
+		view.Entries(&entry, idx)
+		start, end, err := entry.Range(nil).ToRange()
 		require.NoError(t, err)
 		var hops []string
-		for _, nexthop := range entry.GetNexthops() {
-			mac := nexthop.GetDstMac().EUI48()
+		var nexthop routefb.FIBNexthop
+		for member := range entry.NexthopsLength() {
+			entry.Nexthops(&nexthop, member)
+			mac := nexthop.DstMac(nil).EUI48()
 			hops = append(hops, net.HardwareAddr(mac[:]).String())
 		}
 		ranges = append(ranges, start.String()+"-"+end.String()+" "+strings.Join(hops, ","))
@@ -1712,7 +1724,7 @@ func Test_RouteService_UpdateFIB_RestartRepublishesOverEarlierAgent(t *testing.T
 	hopC := FIBNexthop{DstMAC: xerror.Unwrap(net.ParseMAC("de:ad:be:ef:00:0c")), SrcMAC: routeNextHop.SrcMAC, Device: "port1"}
 	prefix := netip.MustParsePrefix("10.0.0.0/24")
 	update := func(service *route.RouteService, name string, entries ...FIBEntry) error {
-		_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{ModuleName: name, Entries: toFIBEntries(t, entries)})
+		_, err := service.UpdateFIB(t.Context(), fibRequest(t, name, entries, nil))
 		return err
 	}
 	h, agent, _ := setupRouteHarness(t, "port0")
@@ -1738,15 +1750,15 @@ func Test_RouteService_UpdateFIB_RestartRepublishesOverEarlierAgent(t *testing.T
 	require.NoError(t, update(earlier, "other", FIBEntry{Prefix: prefix, Nexthops: []FIBNexthop{hopA}}))
 	wirePipeline(t, h, agent, "port0", "test")
 	earlierModule := publishedModule()
-	shown, err := earlier.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "test"})
+	shown, err := earlier.ShowFIB(t.Context(), fbtest.Receive(routefb.NewShowFIBRequest("test")))
 	require.NoError(t, err)
 
 	restarted, owner := attachRouteService(t, h, instance, "route")
 	require.Equal(t, 1, superseded(), "the restart supersedes the earlier agent")
 
-	restartedShown, err := restarted.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "test"})
+	restartedShown, err := restarted.ShowFIB(t.Context(), fbtest.Receive(routefb.NewShowFIBRequest("test")))
 	require.NoError(t, err)
-	require.Empty(t, cmp.Diff(shown, restartedShown, protocmp.Transform()), "the restarted service shows the earlier table")
+	require.Equal(t, fbtest.Receive(shown).UnPack(), fbtest.Receive(restartedShown).UnPack(), "the restarted service shows the earlier table")
 	err = update(earlier, "test", FIBEntry{Prefix: prefix, Nexthops: []FIBNexthop{hopB}})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "the superseded service publishes nothing: %v", err)
 	requireForwardedVia(t, h, "10.0.0.5", hopA.DstMAC)
@@ -1764,9 +1776,9 @@ func Test_RouteService_UpdateFIB_RestartRepublishesOverEarlierAgent(t *testing.T
 	require.Same(t, owner.Agent, grown.Entity.Agent.Get(), "the restarted agent owns the grown module")
 	requireForwardedVia(t, h, "10.0.0.5", hopB.DstMAC)
 
-	_, err = restarted.DeleteConfig(t.Context(), &routepb.DeleteConfigRequest{Name: "other"})
+	_, err = restarted.DeleteConfig(t.Context(), deleteRequest("other"))
 	require.NoError(t, err, "delete a config only the earlier process published")
-	_, err = restarted.ShowFIB(t.Context(), &routepb.ShowFIBRequest{Name: "other"})
+	_, err = restarted.ShowFIB(t.Context(), fbtest.Receive(routefb.NewShowFIBRequest("other")))
 	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
 
 	require.Zero(t, superseded(), "the earlier agent is reclaimed")
@@ -1877,9 +1889,7 @@ func Test_Route_Host_Forwarding(t *testing.T) {
 					}
 					h, agent, backend := setupRouteHarness(t, "port0", "port1")
 					service := route.NewRouteService(backend, route.WithNexthopCountersDisabled())
-					_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
-						ModuleName: "test", Entries: toFIBEntries(t, entries), Hosts: toFIBHosts([]FIBHost{host}),
-					})
+					_, err := service.UpdateFIB(t.Context(), fibRequest(t, "test", entries, []FIBHost{host}))
 					require.NoError(t, err)
 					wireTwoPorts(t, h, agent)
 					packet := family.build(t, tc.destination.String(), tc.ttl)
@@ -1949,55 +1959,61 @@ func Test_RouteService_ShowFIB_ReturnsHosts(t *testing.T) {
 	_, _, backend := setupRouteHarness(t, "port0")
 	service := route.NewRouteService(backend, route.WithNexthopCountersDisabled())
 
-	_, err := service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
-		ModuleName: "test",
-		Hosts:      toFIBHosts([]FIBHost{{Address: netip.MustParseAddr("192.168.1.1"), Nexthop: hostHop}}),
-	})
+	_, err := service.UpdateFIB(t.Context(), fibRequest(t, "test", nil, []FIBHost{{Address: netip.MustParseAddr("192.168.1.1"), Nexthop: hostHop}}))
 	require.NoError(t, err)
 	hostV6 := routeNextHop
 	hostV6.Device = "port1"
-	_, err = service.UpdateFIB(t.Context(), &routepb.UpdateFIBRequest{
-		ModuleName: "test",
-		Entries: toFIBEntries(t, []FIBEntry{
-			{Prefix: netip.MustParsePrefix("192.168.1.0/24"), Nexthops: []FIBNexthop{routeNextHop}},
-		}),
-		Hosts: toFIBHosts([]FIBHost{
-			{Address: netip.MustParseAddr("2001:db8::1"), Nexthop: hostV6},
-			{Address: netip.MustParseAddr("192.168.1.1"), Nexthop: routeNextHop},
-		}),
-	})
+	_, err = service.UpdateFIB(t.Context(), fibRequest(t, "test", []FIBEntry{
+		{Prefix: netip.MustParsePrefix("192.168.1.0/24"), Nexthops: []FIBNexthop{routeNextHop}},
+	}, []FIBHost{
+		{Address: netip.MustParseAddr("2001:db8::1"), Nexthop: hostV6},
+		{Address: netip.MustParseAddr("192.168.1.1"), Nexthop: routeNextHop},
+	}))
 	require.NoError(t, err)
 
-	wantV4 := toFIBHosts([]FIBHost{{Address: netip.MustParseAddr("192.168.1.1"), Nexthop: routeNextHop}})
-	wantV6 := toFIBHosts([]FIBHost{{Address: netip.MustParseAddr("2001:db8::1"), Nexthop: hostV6}})
+	wantV4 := []FIBHost{{Address: netip.MustParseAddr("192.168.1.1"), Nexthop: routeNextHop}}
+	wantV6 := []FIBHost{{Address: netip.MustParseAddr("2001:db8::1"), Nexthop: hostV6}}
 
 	cases := []struct {
 		name    string
-		request *routepb.ShowFIBRequest
-		want    []*routepb.FIBHost
+		request routefb.ShowFIBRequestT
+		want    []FIBHost
 	}{
-		{name: "both families", request: &routepb.ShowFIBRequest{Name: "test"}, want: append(wantV4, wantV6...)},
-		{name: "IPv4 only", request: &routepb.ShowFIBRequest{Name: "test", Ipv4Only: true}, want: wantV4},
-		{name: "IPv6 only", request: &routepb.ShowFIBRequest{Name: "test", Ipv6Only: true}, want: wantV6},
+		{name: "both families", request: routefb.ShowFIBRequestT{Name: "test"}, want: append(wantV4, wantV6...)},
+		{name: "IPv4 only", request: routefb.ShowFIBRequestT{Name: "test", Ipv4Only: true}, want: wantV4},
+		{name: "IPv6 only", request: routefb.ShowFIBRequestT{Name: "test", Ipv6Only: true}, want: wantV6},
 	}
-	byAddress := cmpopts.SortSlices(func(a, b *routepb.FIBHost) int {
-		return bytes.Compare(a.GetAddress().GetAddr(), b.GetAddress().GetAddr())
-	})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			response, err := service.ShowFIB(t.Context(), tc.request)
+			response, err := service.ShowFIB(t.Context(), showRequest(tc.request))
 			require.NoError(t, err)
-			require.Empty(t, cmp.Diff(tc.want, response.GetHosts(), byAddress, protocmp.Transform()))
-			if tc.request.GetIpv6Only() {
-				require.Empty(t, response.GetEntries())
+			view := fbtest.Receive(response)
+			var hosts []FIBHost
+			var host routefb.FIBHost
+			for idx := range view.HostsLength() {
+				view.Hosts(&host, idx)
+				address, err := host.Address(nil).ToAddr()
+				require.NoError(t, err)
+				hop := host.Nexthop(nil)
+				source, destination := hop.SrcMac(nil).EUI48(), hop.DstMac(nil).EUI48()
+				hosts = append(hosts, FIBHost{Address: address, Nexthop: FIBNexthop{
+					SrcMAC: net.HardwareAddr(source[:]), DstMAC: net.HardwareAddr(destination[:]),
+					Device: string(hop.Device()), Counter: string(hop.Counter()),
+				}})
+			}
+			require.ElementsMatch(t, tc.want, hosts)
+			if tc.request.Ipv6Only {
+				require.Zero(t, view.EntriesLength())
 				return
 			}
-			require.Len(t, response.GetEntries(), 2)
+			require.Equal(t, 2, view.EntriesLength())
 			for idx, bounds := range [][2]string{
 				{"192.168.1.0", "192.168.1.0"},
 				{"192.168.1.2", "192.168.1.255"},
 			} {
-				from, to, err := response.GetEntries()[idx].GetRange().ToRange()
+				var entry routefb.FIBEntry
+				require.True(t, view.Entries(&entry, idx))
+				from, to, err := entry.Range(nil).ToRange()
 				require.NoError(t, err)
 				require.Equal(t, netip.MustParseAddr(bounds[0]), from)
 				require.Equal(t, netip.MustParseAddr(bounds[1]), to)

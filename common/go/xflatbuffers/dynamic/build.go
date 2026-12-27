@@ -43,6 +43,7 @@ type element struct {
 	PutNetwork    func(*flatbuffers.Builder, string) error
 	AddressString bool
 	PrefixString  bool
+	MACString     bool
 }
 
 func (m *encoder) element(field *reflection.Field) (element, error) {
@@ -75,6 +76,11 @@ func (m *encoder) element(field *reflection.Field) (element, error) {
 		} else if object.IsStruct() {
 			result.Size, result.Align = int(object.Bytesize()), int(object.Minalign())
 			switch string(object.Name()) {
+			case "common.commonfb.v1.MACAddress":
+				result.MACString = field.AttributesByKey(&attribute, "yaml_mac_string")
+				if result.MACString && (result.Size != flatbuffers.SizeUint64 || result.Align != flatbuffers.SizeUint64) {
+					return element{}, fmt.Errorf("incompatible MAC address layout")
+				}
 			case "common.commonfb.v1.IPv4Address":
 				result.AddressString = field.AttributesByKey(&attribute, "yaml_address_string")
 				if result.AddressString && (result.Size != 4 || result.Align != 4) {
@@ -358,6 +364,18 @@ func (m *encoder) write(data []byte, item element, value any) error {
 	if item.Object == nil {
 		return writeScalar(data, item, value)
 	}
+	if item.MACString {
+		text, ok := value.(string)
+		if !ok || len(text) != len("00:00:00:00:00:00") {
+			return fmt.Errorf("expected an EUI-48 address string")
+		}
+		address, err := xnetip.ParseMacAddr(text)
+		if err != nil {
+			return err
+		}
+		flatbuffers.WriteUint64(data, address.Uint64())
+		return nil
+	}
 	if item.AddressString {
 		return writeAddress(data, value)
 	}
@@ -381,7 +399,7 @@ func (m *encoder) write(data []byte, item element, value any) error {
 		if value == nil {
 			// A missing inline address cannot be represented separately from
 			// the valid all-zero address once written.
-			if child.AddressString {
+			if child.AddressString || child.MACString {
 				return fmt.Errorf("%s is required", field.Name())
 			}
 			continue

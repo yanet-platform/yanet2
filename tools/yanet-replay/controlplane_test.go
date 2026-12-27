@@ -50,7 +50,6 @@ import (
 	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane"
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
-	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	fwstatemap "github.com/yanet-platform/yanet2/objects/fwstate/controlplane"
@@ -242,8 +241,8 @@ var moduleBuilders = map[string]moduleBuilder{
 		}
 		service := route.NewRouteService(route.NewBackend(owner, cpconfig.WithDelivery(deliver)), serviceOptions...)
 		return newModuleService("route",
-			registration{routepb.RouteService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				routepb.RegisterRouteServiceServer(server, service)
+			registration{routefb.RouteService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				routefb.RegisterRouteServiceServer(server, service)
 			}},
 			registration{routefb.MetricsService_ServiceDesc.ServiceName, func(server *grpc.Server) {
 				routefb.RegisterMetricsServiceServer(server, route.NewMetricsService(service))
