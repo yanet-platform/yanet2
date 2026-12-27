@@ -38,7 +38,6 @@ import (
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	l3bfb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v1"
-	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
@@ -57,11 +56,16 @@ func decodeConfig(t *testing.T, raw string) *operator.Config {
 	return cfg
 }
 
-// weightInstance spells a one-gateway L3B instance pushing one module
-// config, with a one-chain function referencing it.
-func weightInstance(path string) string {
-	return moduleInstance("l3b", weightMethod, path)
+// dscpInstance links one DSCP configuration to a one-chain function.
+func dscpInstance(path string) string {
+	return moduleInstance("dscp", dscpfb.DscpService_UpdateConfig_FullMethodName, path)
 }
+
+// Equal-length updates let polling observe changes with identical file metadata.
+const (
+	initialMark = "config: {dscp_config: {flag: 2, mark: 1}}\n"
+	updatedMark = "config: {dscp_config: {flag: 2, mark: 2}}\n"
+)
 
 // moduleInstance binds a single module to a one-chain function.
 func moduleInstance(module, method, path string) string {
@@ -89,23 +93,24 @@ functions:
 // Test_NewOperator_BindsNameFromEntry verifies that a payload file without
 // a name constructs, the entry's name bound into the request.
 func Test_NewOperator_BindsNameFromEntry(t *testing.T) {
-	path := writeModuleConfig(t, "targets: [{weight: 1}]\n")
-	cfg := decodeConfig(t, weightInstance(path))
-
-	runnable, err := operator.NewOperator(cfg)
+	path := writeModuleConfig(t, initialMark)
+	cfg := decodeConfig(t, dscpInstance(path))
+	gateway, endpoint := startPollingGateway(t, nil)
+	runnable, err := operator.NewOperator(pollConfig(cfg, endpoint), operator.WithFlatBuffers(dscpfb.DscpService_BinarySchema))
 	require.NoError(t, err)
-	require.NoError(t, runnable.Close())
+	runPollingOperator(t, runnable)
+	require.Equal(t, "dscp0", string(waitForDSCPUpdates(t, gateway, 1)[0].Name()))
 }
 
 // Test_NewOperator_RejectsMismatchedFileName verifies that a file naming
 // another config than its entry is refused, not rebound.
 func Test_NewOperator_RejectsMismatchedFileName(t *testing.T) {
-	path := writeModuleConfig(t, "name: l3b1\ntargets: [{weight: 1}]\n")
-	cfg := decodeConfig(t, weightInstance(path))
+	path := writeModuleConfig(t, "name: dscp1\n"+initialMark)
+	cfg := decodeConfig(t, dscpInstance(path))
 
-	_, err := operator.NewOperator(cfg)
+	_, err := operator.NewOperator(cfg, operator.WithFlatBuffers(dscpfb.DscpService_BinarySchema))
 
-	require.ErrorContains(t, err, `names config "l3b1", but the entry is named "l3b0"`)
+	require.ErrorContains(t, err, `names config "dscp1", but the entry is named "dscp0"`)
 }
 
 // Test_NewOperator_ReadsModuleNameField verifies that a request naming
@@ -120,6 +125,9 @@ func Test_NewOperator_ReadsModuleNameField(t *testing.T) {
 // Test_NewOperator_ReadsConfigNameField verifies that an explicit config name
 // must match the entry's name for construction to succeed.
 func Test_NewOperator_ReadsConfigNameField(t *testing.T) {
+	module := unlinkedModule()
+	module.MessageType[0].Field[0].Name = new("config_name")
+	descriptors := writeDescriptorSet(t, module)
 	cases := []struct {
 		name       string
 		configName string
@@ -127,29 +135,18 @@ func Test_NewOperator_ReadsConfigNameField(t *testing.T) {
 	}{
 		{
 			name:       "mismatched config name is rejected",
-			configName: "fixture1",
-			wantErr:    `names config "fixture1", but the entry is named "fixture0"`,
+			configName: "tunnel1",
+			wantErr:    `names config "tunnel1", but the entry is named "tunnel0"`,
 		},
 		{
 			name:       "matching config name is accepted",
-			configName: "fixture0",
+			configName: "tunnel0",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			path := writeModuleConfig(t, "config_name: "+tc.configName+"\n")
-			raw := fmt.Sprintf(`
-name: fixture
-gateways:
-  - name: gw0
-    endpoint: "[::1]:0"
-configs:
-  - name: fixture0
-    method: %s
-    file: %s
-`, configNameMethod, path,
-			)
-			cfg := decodeConfig(t, raw)
+			cfg := decodeConfig(t, unlinkedInstance(path, descriptors))
 
 			runnable, err := operator.NewOperator(cfg)
 			if runnable != nil {
@@ -196,13 +193,14 @@ func Test_NewOperator_ConstructsForUnlinkedModule(t *testing.T) {
 // without the entry's service is refused with the service named, although
 // this binary links it.
 func Test_NewOperator_RejectsSetWithoutMethod(t *testing.T) {
-	cfg := decodeConfig(t, weightInstance(writeModuleConfig(t, "targets: [{weight: 1}]\n")))
+	cfg := decodeConfig(t, moduleInstance("client", linkedUpdateMethod, writeModuleConfig(t, "{}")))
 	cfg.Configs[0].Descriptors = writeDescriptorSet(t, unlinkedModule())
 
 	_, err := operator.NewOperator(cfg)
 
 	require.ErrorContains(t, err,
-		`configs[0]: service "modules.l3b.controlplane.l3bpb.v2.L3bService" is not in the descriptor set`)
+		`configs[0]: service "grpc.testing.XdsUpdateClientConfigureService" is not in the descriptor set`,
+	)
 }
 
 // Test_NewOperator_RejectsUnreadableDescriptorSet verifies that a missing
@@ -262,12 +260,11 @@ func (m *pollingGateway) Update(ctx context.Context, req *ynfb.UpdateFunctionReq
 	return ynfb.NewUpdateFunctionResponse(), nil
 }
 
-// Record keeps an immutable request even when the gateway refuses the apply.
-func (m *pollingGateway) Record(request proto.Message) error {
+// Record keeps an immutable request received through the descriptor set.
+func (m *pollingGateway) Record(request proto.Message) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.requests = append(m.requests, proto.Clone(request))
-	return m.failure
 }
 
 // Requests returns the immutable history of attempted module updates.
@@ -277,7 +274,7 @@ func (m *pollingGateway) Requests() []proto.Message {
 	return slices.Clone(m.requests)
 }
 
-// SetFailure changes whether subsequent module updates fail.
+// SetFailure changes whether subsequent DSCP updates fail.
 func (m *pollingGateway) SetFailure(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -361,16 +358,20 @@ type dscpServer struct {
 func (m dscpServer) UpdateConfig(
 	ctx context.Context, request *dscpfb.UpdateConfigRequest,
 ) (*xgrpc.FlatBuffer[dscpfb.UpdateConfigResponse], error) {
-	m.Gateway.RecordDSCP(request)
+	if err := m.Gateway.RecordDSCP(request); err != nil {
+		return nil, err
+	}
 	builder := flatbuffers.NewBuilder(32)
 	builder.Finish((&dscpfb.UpdateConfigResponseT{}).Pack(builder))
 	return xgrpc.TakeFlatBuffer[dscpfb.UpdateConfigResponse](builder), nil
 }
 
-func (m *pollingGateway) RecordDSCP(request *dscpfb.UpdateConfigRequest) {
+// RecordDSCP keeps every attempted update, including refused ones.
+func (m *pollingGateway) RecordDSCP(request *dscpfb.UpdateConfigRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.dscpUpdates = append(m.dscpUpdates, request)
+	return m.failure
 }
 
 func (m *pollingGateway) DSCPUpdates() []*dscpfb.UpdateConfigRequest {
@@ -517,9 +518,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 		if err := stream.RecvMsg(request); err != nil {
 			return err
 		}
-		if err := gateway.Record(request); err != nil {
-			return err
-		}
+		gateway.Record(request)
 		return stream.SendMsg(&emptypb.Empty{})
 	}))
 	ynfb.RegisterGatewayServer(server, gateway)
@@ -582,84 +581,91 @@ func waitForRequests(t *testing.T, gateway *pollingGateway, count int) []proto.M
 	return gateway.Requests()
 }
 
-// Test_NewOperator_PollsAtomicReplacement verifies that changing file contents
-// with the same size and timestamp wakes reconciliation for both schema sources.
-func Test_NewOperator_PollsAtomicReplacement(t *testing.T) {
-	for _, described := range []bool{false, true} {
-		name := "linked module"
-		if described {
-			name = "module loaded from descriptors"
-		}
-		t.Run(name, func(t *testing.T) {
-			path := writeModuleConfig(t, "targets: [{weight: 1}]\n")
-			cfg := decodeConfig(t, weightInstance(path))
-			replacement := "targets: [{weight: 2}]\n"
-			var files *protoregistry.Files
-			if described {
-				require.NoError(t, os.WriteFile(path, []byte("hop_limit: 64\n"), 0o644))
-				cfg = decodeConfig(t, unlinkedInstance(path, writeDescriptorSet(t, unlinkedModule())))
-				var err error
-				files, err = commonoperator.LoadDescriptorSet(cfg.Configs[0].Descriptors)
-				require.NoError(t, err)
-				replacement = "hop_limit: 63\n"
-			}
-			gateway, endpoint := startPollingGateway(t, files)
-			runnable, err := operator.NewOperator(pollConfig(cfg, endpoint))
-			require.NoError(t, err)
-			runPollingOperator(t, runnable)
-			initial := waitForRequests(t, gateway, 1)[0]
-			if described {
-				require.NoError(t, os.Remove(cfg.Configs[0].Descriptors))
-			}
+// waitForDSCPUpdates includes failed calls when counting attempts.
+func waitForDSCPUpdates(t *testing.T, gateway *pollingGateway, count int) []*dscpfb.UpdateConfigRequest {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(gateway.DSCPUpdates()) >= count }, 5*time.Second, 5*time.Millisecond)
+	return gateway.DSCPUpdates()
+}
 
-			replaceConfig(t, path, replacement)
-			requests := waitForRequests(t, gateway, 2)
-			want, err := operator.LoadRequest(cfg.Configs[0].Method.Unwrap(), path, files)
-			require.NoError(t, err)
-			message := want.ProtoReflect()
-			message.Set(message.Descriptor().Fields().ByName("name"), protoreflect.ValueOfString(cfg.Configs[0].Name.Unwrap()))
-			require.False(t, proto.Equal(initial, want))
-			require.True(t, proto.Equal(want, requests[1]), "got %v", requests[1])
-		})
-	}
+// Test_NewOperator_PollsAtomicReplacement verifies that changing a DSCP mark
+// wakes reconciliation even when the file size and timestamp stay the same.
+func Test_NewOperator_PollsAtomicReplacement(t *testing.T) {
+	path := writeModuleConfig(t, initialMark)
+	gateway, endpoint := startPollingGateway(t, nil)
+	cfg := pollConfig(decodeConfig(t, dscpInstance(path)), endpoint)
+	runnable, err := operator.NewOperator(cfg, operator.WithFlatBuffers(dscpfb.DscpService_BinarySchema))
+	require.NoError(t, err)
+	runPollingOperator(t, runnable)
+	initial := waitForDSCPUpdates(t, gateway, 1)[0]
+	require.Equal(t, uint32(1), initial.Config(nil).DscpConfig(nil).Mark())
+
+	replaceConfig(t, path, updatedMark)
+	updated := waitForDSCPUpdates(t, gateway, 2)[1]
+	require.Equal(t, "dscp0", string(updated.Name()))
+	require.Equal(t, uint32(2), updated.Config(nil).DscpConfig(nil).Mark())
+}
+
+// Test_NewOperator_PollsWithLoadedDescriptors verifies that the startup
+// descriptor set still decodes replacements after its file disappears.
+func Test_NewOperator_PollsWithLoadedDescriptors(t *testing.T) {
+	path := writeModuleConfig(t, "hop_limit: 64\n")
+	descriptors := writeDescriptorSet(t, unlinkedModule())
+	files, err := commonoperator.LoadDescriptorSet(descriptors)
+	require.NoError(t, err)
+	gateway, endpoint := startPollingGateway(t, files)
+	cfg := pollConfig(decodeConfig(t, unlinkedInstance(path, descriptors)), endpoint)
+	runnable, err := operator.NewOperator(cfg)
+	require.NoError(t, err)
+	runPollingOperator(t, runnable)
+	initial := waitForRequests(t, gateway, 1)[0]
+	require.NoError(t, os.Remove(descriptors))
+
+	replaceConfig(t, path, "# Formatting only.\nhop_limit: 64\n")
+	require.Never(t, func() bool { return len(gateway.Requests()) > 1 }, 5*cfg.PollInterval, 5*time.Millisecond)
+
+	replaceConfig(t, path, "hop_limit: 63\n")
+	requests := waitForRequests(t, gateway, 2)
+	want, err := operator.LoadRequest(unlinkedUpdateMethod, path, files)
+	require.NoError(t, err)
+	message := want.ProtoReflect()
+	message.Set(message.Descriptor().Fields().ByName("name"), protoreflect.ValueOfString("tunnel0"))
+	require.False(t, proto.Equal(initial, want))
+	require.True(t, proto.Equal(want, requests[1]), "got %v", requests[1])
 }
 
 // Test_NewOperator_PollingSkipsEquivalentFiles verifies that unchanged bytes
 // and formatting-only changes do not trigger extra gateway applies.
 func Test_NewOperator_PollingSkipsEquivalentFiles(t *testing.T) {
-	path := writeModuleConfig(t, "targets: [{weight: 1}]\n")
+	path := writeModuleConfig(t, initialMark)
 	gateway, endpoint := startPollingGateway(t, nil)
-	cfg := pollConfig(decodeConfig(t, weightInstance(path)), endpoint)
-	runnable, err := operator.NewOperator(cfg)
+	cfg := pollConfig(decodeConfig(t, dscpInstance(path)), endpoint)
+	runnable, err := operator.NewOperator(cfg, operator.WithFlatBuffers(dscpfb.DscpService_BinarySchema))
 	require.NoError(t, err)
 	runPollingOperator(t, runnable)
-	waitForRequests(t, gateway, 1)
+	waitForDSCPUpdates(t, gateway, 1)
 
-	for _, data := range []string{
-		"targets: [{weight: 1}]\n",
-		"# Formatting only.\ntargets: [{weight: 1}]\n",
-	} {
+	for _, data := range []string{initialMark, "# Formatting only.\n" + initialMark} {
 		replaceConfig(t, path, data)
-		require.Never(t, func() bool { return len(gateway.Requests()) > 1 }, 5*cfg.PollInterval, 5*time.Millisecond)
+		require.Never(t, func() bool { return len(gateway.DSCPUpdates()) > 1 }, 5*cfg.PollInterval, 5*time.Millisecond)
 	}
 }
 
 // Test_NewOperator_PollingDisabled verifies that the default keeps applying
 // the startup request after the file changes.
 func Test_NewOperator_PollingDisabled(t *testing.T) {
-	path := writeModuleConfig(t, "targets: [{weight: 1}]\n")
+	path := writeModuleConfig(t, initialMark)
 	gateway, endpoint := startPollingGateway(t, nil)
-	cfg := decodeConfig(t, weightInstance(path))
+	cfg := decodeConfig(t, dscpInstance(path))
 	cfg.Gateways[0].Endpoint = xcfg.MustNonEmptyString(endpoint)
 	cfg.Reconcile.Interval = xcfg.MustNonZero(20 * time.Millisecond)
-	runnable, err := operator.NewOperator(cfg)
+	runnable, err := operator.NewOperator(cfg, operator.WithFlatBuffers(dscpfb.DscpService_BinarySchema))
 	require.NoError(t, err)
-	replaceConfig(t, path, "targets: [{weight: 2}]\n")
+	replaceConfig(t, path, updatedMark)
 	runPollingOperator(t, runnable)
 
-	for _, request := range waitForRequests(t, gateway, 4) {
-		update := request.(*l3bpb.UpdateRealServerWeightRequest)
-		require.Equal(t, uint32(1), update.GetTargets()[0].GetWeight())
+	for _, request := range waitForDSCPUpdates(t, gateway, 4) {
+		require.Equal(t, uint32(1), request.Config(nil).DscpConfig(nil).Mark())
 	}
 }
 
@@ -670,25 +676,27 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 		name string
 		data string
 	}{
-		{name: "malformed YAML", data: "targets: ["},
-		{name: "invalid weight", data: "targets: [{weight: invalid}]"},
+		{name: "malformed YAML", data: "config: ["},
+		{name: "invalid DSCP mark", data: "config: {dscp_config: {mark: invalid}}"},
 		{name: "different config name", data: "name: another\n"},
 		{name: "file absent"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			first := writeModuleConfig(t, "targets: [{weight: 1}]\n")
-			second := writeModuleConfig(t, "targets: [{weight: 1}]\n")
+			first := writeModuleConfig(t, initialMark)
+			second := writeModuleConfig(t, initialMark)
 			gateway, endpoint := startPollingGateway(t, nil)
-			cfg := pollConfig(decodeConfig(t, weightInstance(first)), endpoint)
+			cfg := pollConfig(decodeConfig(t, dscpInstance(first)), endpoint)
 			cfg.Reconcile.Interval = xcfg.MustNonZero(20 * time.Millisecond)
 			cfg.Configs = append(cfg.Configs, operator.ModuleConfig{
-				Name: xcfg.MustNonEmptyString("l3b1"), Method: cfg.Configs[0].Method, File: xcfg.MustNonEmptyString(second),
+				Name: xcfg.MustNonEmptyString("dscp1"), Method: cfg.Configs[0].Method, File: xcfg.MustNonEmptyString(second),
 			})
 			core, observed := observer.New(zap.WarnLevel)
-			runnable, err := operator.NewOperator(cfg, operator.WithLog(zap.New(core)))
+			runnable, err := operator.NewOperator(
+				cfg, operator.WithLog(zap.New(core)), operator.WithFlatBuffers(dscpfb.DscpService_BinarySchema),
+			)
 			require.NoError(t, err)
-			replaceConfig(t, first, "targets: [{weight: 2}]\n")
+			replaceConfig(t, first, updatedMark)
 			if tc.data == "" {
 				require.NoError(t, os.Remove(second))
 			} else {
@@ -696,22 +704,20 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 			}
 			runPollingOperator(t, runnable)
 			require.Eventually(t, func() bool { return observed.Len() > 0 }, 5*time.Second, 5*time.Millisecond)
-			for _, request := range waitForRequests(t, gateway, 4) {
-				update := request.(*l3bpb.UpdateRealServerWeightRequest)
-				require.Equal(t, uint32(1), update.GetTargets()[0].GetWeight())
+			for _, request := range waitForDSCPUpdates(t, gateway, 4) {
+				require.Equal(t, uint32(1), request.Config(nil).DscpConfig(nil).Mark())
 			}
 
-			require.NoError(t, os.WriteFile(second+".next", []byte("targets: [{weight: 2}]\n"), 0o644))
+			require.NoError(t, os.WriteFile(second+".next", []byte(updatedMark), 0o644))
 			require.NoError(t, os.Rename(second+".next", second))
 			require.Eventually(t, func() bool {
 				changed := map[string]bool{}
-				for _, request := range gateway.Requests() {
-					update := request.(*l3bpb.UpdateRealServerWeightRequest)
-					if update.GetTargets()[0].GetWeight() == 2 {
-						changed[update.GetName()] = true
+				for _, request := range gateway.DSCPUpdates() {
+					if request.Config(nil).DscpConfig(nil).Mark() == 2 {
+						changed[string(request.Name())] = true
 					}
 				}
-				return changed["l3b0"] && changed["l3b1"]
+				return changed["dscp0"] && changed["dscp1"]
 			}, 5*time.Second, 5*time.Millisecond)
 		})
 	}
@@ -720,22 +726,23 @@ func Test_NewOperator_PollingPreservesSnapshotOnFailure(t *testing.T) {
 // Test_NewOperator_PollingPreemptsGatewayBackoff verifies that a file update
 // reaches a recovered gateway without waiting for its scheduled retry.
 func Test_NewOperator_PollingPreemptsGatewayBackoff(t *testing.T) {
-	path := writeModuleConfig(t, "targets: [{weight: 1}]\n")
+	path := writeModuleConfig(t, initialMark)
 	gateway, endpoint := startPollingGateway(t, nil)
 	gateway.SetFailure(status.Error(codes.Unavailable, "gateway unavailable"))
-	cfg := pollConfig(decodeConfig(t, weightInstance(path)), endpoint)
+	cfg := pollConfig(decodeConfig(t, dscpInstance(path)), endpoint)
 	core, observed := observer.New(zap.WarnLevel)
-	runnable, err := operator.NewOperator(cfg, operator.WithLog(zap.New(core)))
+	runnable, err := operator.NewOperator(
+		cfg, operator.WithLog(zap.New(core)), operator.WithFlatBuffers(dscpfb.DscpService_BinarySchema),
+	)
 	require.NoError(t, err)
 	runPollingOperator(t, runnable)
-	waitForRequests(t, gateway, 1)
+	waitForDSCPUpdates(t, gateway, 1)
 	require.Eventually(t, func() bool { return observed.Len() > 0 }, 5*time.Second, 5*time.Millisecond)
 
 	gateway.SetFailure(nil)
-	replaceConfig(t, path, "targets: [{weight: 2}]\n")
-	requests := waitForRequests(t, gateway, 2)
-	update := requests[1].(*l3bpb.UpdateRealServerWeightRequest)
-	require.Equal(t, uint32(2), update.GetTargets()[0].GetWeight())
+	replaceConfig(t, path, updatedMark)
+	requests := waitForDSCPUpdates(t, gateway, 2)
+	require.Equal(t, uint32(2), requests[1].Config(nil).DscpConfig(nil).Mark())
 }
 
 // Test_NewOperator_DecapPrefixes verifies that polling accepts CIDR strings
@@ -1374,15 +1381,24 @@ rules:
 	require.NoError(t, runnable.Close())
 }
 
+// hopLimit reads the value carried by an unlinked module's dynamic request.
+func hopLimit(request proto.Message) uint64 {
+	message := request.ProtoReflect()
+	return message.Get(message.Descriptor().Fields().ByName("hop_limit")).Uint()
+}
+
 // Test_NewOperator_MixedSchemas verifies that a bad FlatBuffers name holds
 // back a simultaneous protobuf change, then both update together on repair.
 func Test_NewOperator_MixedSchemas(t *testing.T) {
 	for _, source := range []string{"linked", "external"} {
 		t.Run(source, func(t *testing.T) {
-			first := writeModuleConfig(t, "targets: [{weight: 1}]\n")
+			first := writeModuleConfig(t, "hop_limit: 64\n")
 			second := writeModuleConfig(t, "rules: [{kind: L2, actions: [{kind: Deny}]}]\n")
-			gateway, endpoint := startPollingGateway(t, nil)
-			cfg := pollConfig(decodeConfig(t, weightInstance(first)), endpoint)
+			descriptors := writeDescriptorSet(t, unlinkedModule())
+			files, err := commonoperator.LoadDescriptorSet(descriptors)
+			require.NoError(t, err)
+			gateway, endpoint := startPollingGateway(t, files)
+			cfg := pollConfig(decodeConfig(t, unlinkedInstance(first, descriptors)), endpoint)
 			config := operator.ModuleConfig{
 				Name:   xcfg.MustNonEmptyString("edge"),
 				Method: xcfg.MustNonEmptyString(aclfb.ACLService_UpdateConfig_FullMethodName),
@@ -1406,11 +1422,11 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 			}, 5*time.Second, 5*time.Millisecond)
 			initial := aclUpdate{Name: "edge", Action: aclfb.ActionKindDeny}
 			require.Equal(t, []aclUpdate{initial}, gateway.ACLUpdates())
-			require.Equal(t, uint32(1), gateway.Requests()[0].(*l3bpb.UpdateRealServerWeightRequest).GetTargets()[0].GetWeight())
+			require.Equal(t, uint64(64), hopLimit(gateway.Requests()[0]))
 
 			const updated = "rules: [{kind: L2, actions: [{kind: Pass}]}]\n"
 			replaceConfig(t, second, "name: other\n"+updated)
-			replaceConfig(t, first, "targets: [{weight: 2}]\n")
+			replaceConfig(t, first, "hop_limit: 63\n")
 			require.Eventually(t, func() bool {
 				return observed.Len() >= 2
 			}, 5*time.Second, 5*time.Millisecond)
@@ -1421,7 +1437,7 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 				return len(gateway.Requests()) == 2 && len(gateway.ACLUpdates()) == 2
 			}, 5*time.Second, 5*time.Millisecond)
 			require.Equal(t, []aclUpdate{initial, {Name: "edge", Action: aclfb.ActionKindPass}}, gateway.ACLUpdates())
-			require.Equal(t, uint32(2), gateway.Requests()[1].(*l3bpb.UpdateRealServerWeightRequest).GetTargets()[0].GetWeight())
+			require.Equal(t, uint64(63), hopLimit(gateway.Requests()[1]))
 		})
 	}
 }
@@ -1429,11 +1445,11 @@ func Test_NewOperator_MixedSchemas(t *testing.T) {
 // Test_NewOperator_ExternalSchemaWins verifies that an explicit schema
 // cannot silently fall back to a linked method.
 func Test_NewOperator_ExternalSchemaWins(t *testing.T) {
-	cfg := decodeConfig(t, weightInstance(writeModuleConfig(t, "{}")))
+	cfg := decodeConfig(t, dscpInstance(writeModuleConfig(t, "{}")))
 	path := filepath.Join(t.TempDir(), "external.bfbs")
 	cfg.Configs[0].Descriptors = path
 	require.NoError(t, os.WriteFile(path, []byte(aclfb.ACLService_BinarySchema), 0o600))
-	_, err := operator.NewOperator(cfg)
+	_, err := operator.NewOperator(cfg, operator.WithFlatBuffers(dscpfb.DscpService_BinarySchema))
 	require.ErrorContains(t, err, "not in schema")
 	cfg.Configs[0].Method = xcfg.MustNonEmptyString(aclfb.ACLService_UpdateConfig_FullMethodName)
 	require.NoError(t, os.WriteFile(path, []byte("truncated"), 0o600))

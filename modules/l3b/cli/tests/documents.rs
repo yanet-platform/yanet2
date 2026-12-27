@@ -26,7 +26,7 @@ use tonic::{
 };
 // Production dependencies are exercised through the public executable.
 use {
-    base64 as _, clap as _, http_body as _, log as _, prost as _, serde as _, serde_ignored as _, serde_yaml as _,
+    base64 as _, clap as _, http_body as _, log as _, serde as _, serde_ignored as _, serde_yaml as _,
     unsafe_libyaml as _, ync as _,
 };
 
@@ -35,7 +35,7 @@ use {
 struct Recorder(Arc<Mutex<Vec<String>>>);
 
 impl NamedService for Recorder {
-    const NAME: &'static str = "modules.l3b.controlplane.l3bpb.v2.L3bService";
+    const NAME: &'static str = "modules.l3b.controlplane.l3bfb.v2.L3bService";
 }
 
 impl Service<Request<Body>> for Recorder {

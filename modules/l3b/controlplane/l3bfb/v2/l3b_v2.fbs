@@ -1,0 +1,675 @@
+namespace modules.l3b.controlplane.l3bfb.v2;
+
+// Full replacements and exports may not silently lose fields at any depth.
+attribute "reject_unknown_fields";
+
+enum Transport:int {
+  Unspecified = 0,
+  Tcp = 1,
+  Udp = 2
+}
+
+enum Scheduler:int {
+  Unspecified = 0,
+  Wrr = 1,
+  Hash = 2,
+  Wlc = 3
+}
+
+enum Encapsulation:int {
+  Unspecified = 0,
+  Ipip = 1,
+  Gre = 2
+}
+
+/// A create permit applies to one object class and name.
+enum Kind:int {
+  Unspecified = 0,
+  Service = 1,
+  VirtualService = 2,
+  ModuleConfig = 3
+}
+
+enum LayerRole:int {
+  Unspecified = 0,
+  Front = 1,
+  Back = 2
+}
+
+/// Adoption tracks how far a publication has reached its reader cohort.
+enum Adoption:int {
+  Unspecified = 0,
+  Adopted = 1,
+  Pending = 2,
+  Unavailable = 3,
+  NotApplicable = 4
+}
+
+/// Only an available group reports observed values and their provenance.
+enum Availability:int {
+  Unspecified = 0,
+  Available = 1,
+  Unavailable = 2,
+  NotApplicable = 3
+}
+
+enum ReadinessScope:int {
+  Unspecified = 0,
+  Selection = 1,
+  Session = 2,
+  Wlc = 3,
+  Publication = 4,
+  Serving = 5
+}
+
+/// The owner waits for session expiry and reader safety before reclamation.
+enum CleanupPhase:int {
+  Unspecified = 0,
+  Expiry = 1,
+  ReaderSafety = 2,
+  Reclamation = 3
+}
+
+enum WlcFreshness:int {
+  Unspecified = 0,
+  Fresh = 1,
+  Degraded = 2,
+  Fallback = 3
+}
+
+/// An accepted health submission can be superseded before publication.
+enum OutcomeState:int {
+  Unspecified = 0,
+  AcceptedPending = 1,
+  Published = 2,
+  SupersededBeforePublication = 3
+}
+
+/// Recreating a name assigns a new incarnation and invalidates old references.
+table ObjectRef (reject_unknown_fields) {
+  name:string;
+  incarnation:[ubyte];
+}
+
+/// The incarnation identifies the object. Its token guards one accepted version.
+table AcceptedVersion {
+  incarnation:[ubyte];
+  token:[ubyte];
+}
+
+/// An absent protocol selects both TCP and UDP. An absent port selects all
+/// ports, while an explicit zero selects port zero.
+table VsKey (reject_unknown_fields) {
+  vip:[ubyte];
+  protocol:Transport = null;
+  port:uint = null;
+}
+
+/// A portless destination and a destination on port zero are distinct reals.
+table RealKey (reject_unknown_fields) {
+  destination_address:[ubyte];
+  port:uint = null;
+}
+
+/// Removing and readding a real gives the same destination a new incarnation.
+table RealRef (reject_unknown_fields) {
+  key:RealKey;
+  incarnation:[ubyte];
+}
+
+/// Preserve host bits when deriving the tunnel's outer source address.
+table Ipv6SourceTemplate (reject_unknown_fields) {
+  address:[ubyte];
+  prefix_length:uint = null;
+}
+
+/// The initial weight applies only to a new real. Surviving reals keep their
+/// configured weights and administrative states across a replacement.
+table Real (reject_unknown_fields) {
+  key:RealKey;
+  initial_weight:uint = null;
+  metadata:string;
+}
+
+/// An empty list clears the set. Omitting the list is an error.
+table RealList (reject_unknown_fields) { members:[Real]; }
+
+/// The list is required. An empty list unlinks every virtual service.
+/// Binding order is significant.
+table BindingList (reject_unknown_fields) { members:[ObjectRef]; }
+
+/// Missing timeouts inherit their defaults in milliseconds. Zero is explicit.
+///
+/// The common TCP timeout is a fallback for all three TCP classes. SYN+ACK
+/// uses the SYN class. FIN and RST without SYN use the time-wait class.
+table SessionTimeouts (reject_unknown_fields) {
+  tcp:uint = null;
+  tcp_established:uint = null;
+  tcp_syn:uint = null;
+  tcp_time_wait:uint = null;
+  udp:uint = null;
+  other:uint = null;
+}
+
+/// The network selector and parent are immutable for this incarnation.
+/// The authored order of real servers survives a read and replacement.
+table VirtualService (reject_unknown_fields) {
+  name:string;
+  key:VsKey;
+  parent:ObjectRef;
+  reals:RealList;
+  scheduler:Scheduler = null;
+  ops:bool = null;
+  wlc_power:uint = null;
+  session_timeouts:SessionTimeouts;
+  source_base_ipv4:[ubyte];
+  source_base_ipv6:[ubyte];
+  source_override_ipv4:[ubyte];
+  source_template_ipv6:Ipv6SourceTemplate;
+  encapsulation:Encapsulation = null;
+  metadata:string;
+  max_session_slots:uint = null;
+}
+
+table ModuleConfig (reject_unknown_fields) {
+  name:string;
+  bindings:BindingList;
+  metadata:string;
+}
+
+/// A false decision disables the real. Omitting the decision is invalid.
+table SetState {
+  real:RealRef;
+  enabled:bool = null;
+}
+
+/// A zero weight is explicit. Omitting the weight is invalid.
+table SetWeight {
+  real:RealRef;
+  weight:uint = null;
+}
+
+/// A missing administrative observation differs from a recorded false.
+table AcceptedReal (reject_unknown_fields) {
+  real:RealRef (required);
+  configured_weight:uint;
+  admin_enabled:bool = null;
+}
+
+/// Diagnostics are strictly ordered by address, optional port and incarnation.
+///
+/// Compare addresses and incarnations by length first, then by bytes.
+/// An absent port precedes every numeric port. Duplicate identities invalidate
+/// the snapshot even if they report different weights.
+table VsExport (reject_unknown_fields) {
+  vs:VirtualService (required);
+  actual_slots:uint;
+  real_state:[AcceptedReal];
+}
+
+table ModuleConfigExport (reject_unknown_fields) { config:ModuleConfig (required); }
+
+/// Membership has its own revision and can change under the same service token.
+table ServiceExport (reject_unknown_fields) { name:string (required); }
+
+union Export { VsExport, ModuleConfigExport, ServiceExport }
+
+/// The requested object determines which union variant the reader accepts.
+table Snapshot (reject_unknown_fields) { body:Export (required); }
+
+root_type Snapshot;
+
+/// Concatenating contiguous chunks with the same accepted identity, total
+/// and encoding version (2) yields one complete Snapshot buffer.
+///
+/// Each incomplete page advances the offset and supplies a continuation.
+/// The final chunk ends at the total length and has no continuation.
+table SnapshotPage {
+  accepted:AcceptedVersion;
+  encoding_version:uint;
+  total_bytes:ulong;
+  offset:ulong;
+  chunk:[ubyte];
+  complete:bool;
+  next_cursor:[ubyte];
+}
+
+table InventoryPage {
+  members:[ObjectRef];
+  complete:bool;
+  next_cursor:[ubyte];
+}
+
+/// Sessions record the actual transport even for a mixed virtual service.
+/// Both ports are present or both are absent.
+table SessionKey {
+  protocol:Transport;
+  client:[ubyte];
+  vip:[ubyte];
+  client_port:uint = null;
+  vip_port:uint = null;
+}
+
+/// A session retains the real incarnation it was pinned to and its own expiry.
+table SessionRecord {
+  key:SessionKey;
+  real:RealRef;
+  expires_at_ms:ulong;
+  layer_id:[ubyte];
+  layer_role:LayerRole;
+}
+
+/// Expiry times and the page's clock reading share a millisecond clock domain.
+/// A sparse traversal can return an empty page with a continuation.
+table SessionPage {
+  vs:ObjectRef;
+  chain_id:[ubyte];
+  clock_domain:[ubyte];
+  now_ms:ulong;
+  records:[SessionRecord];
+  complete:bool;
+  next_cursor:[ubyte];
+}
+
+table PageEnd {
+  complete:bool;
+  next_cursor:[ubyte];
+}
+
+table WorkerStatus {
+  worker_id:[ubyte];
+  adoption:Adoption;
+  publication:[ubyte];
+}
+
+table CounterValue {
+  metric:string;
+  packets:ulong = null;
+  bytes:ulong = null;
+}
+
+/// Counters share a semantic identity, accumulation period and provenance.
+table CounterGroup {
+  semantic_id:[ubyte];
+  accumulation_id:[ubyte];
+  availability:Availability;
+  provenance:[ubyte];
+  values:[CounterValue];
+}
+
+/// The target publication and worker adoption are separate observations.
+/// Only module configurations report counter groups on this page.
+table PublicationStatusPage {
+  object:ObjectRef;
+  accepted_token:[ubyte];
+  target_publication:[ubyte];
+  cohort:[ubyte];
+  adoption:Adoption;
+  workers:[WorkerStatus];
+  groups:[CounterGroup];
+  end:PageEnd;
+}
+
+table ReadinessGroup {
+  scope:ReadinessScope;
+  availability:Availability;
+  ready:bool = null;
+  provenance:[ubyte];
+}
+
+/// Pending reclamation can outlive the virtual service's accepted configuration.
+table CleanupStatus {
+  availability:Availability;
+  phase:CleanupPhase;
+  retained_bytes:ulong = null;
+  provenance:[ubyte];
+}
+
+/// The applied weighted least connections result records its input and result
+/// publications separately so readers can evaluate freshness and adoption.
+table WlcStatus {
+  availability:Availability;
+  mode:Scheduler;
+  freshness:WlcFreshness;
+  applicable:bool = null;
+  sample_id:[ubyte];
+  input_publication:[ubyte];
+  result_publication:[ubyte];
+  confirmation_id:[ubyte];
+  adoption:Adoption;
+  cohort:[ubyte];
+}
+
+/// The designated weight source remains identifiable after its value expires.
+table QuorumObservation {
+  assignment_id:[ubyte];
+  config_revision:[ubyte];
+  checker_id:[ubyte];
+  weight:uint = null;
+  deadline_ms:ulong = null;
+}
+
+table RealRuntime {
+  real:RealRef;
+  admin_enabled:bool;
+  health:Availability;
+  health_eligible:bool = null;
+  effective_enabled:bool = null;
+  configured_weight:uint;
+  selector_weight:uint = null;
+  publication:[ubyte];
+  deadline_ms:ulong = null;
+  quorum:QuorumObservation;
+}
+
+table VsRuntime {
+  publication:[ubyte];
+  readiness:[ReadinessGroup];
+  cleanup:CleanupStatus;
+  front_slots:uint;
+  back_slots:uint = null;
+  wlc:WlcStatus;
+  front_occupied_slots:uint = null;
+  /// Empty until the configured assignment matches the current real incarnations.
+  health_activation_id:[ubyte];
+}
+
+/// The parent and virtual service have distinct incarnations. A cleanup page
+/// keeps the deleted virtual service's historical parent.
+table VsStatusPage {
+  vs:ObjectRef;
+  accepted_token:[ubyte];
+  parent:ObjectRef;
+  vs_state:VsRuntime;
+  reals:[RealRuntime];
+  groups:[CounterGroup];
+  end:PageEnd;
+}
+
+/// Request a permit for an absent name or resolve an earlier attempt.
+table PrepareCreateRequest (reject_unknown_fields) {
+  kind:Kind = null;
+  name:string;
+  /// Close only this attempt and observe the name under writer ordering.
+  resolve_incarnation:[ubyte];
+}
+
+/// A grant identifies the planned incarnation and the permit's lifetime.
+///
+/// Resolution never issues a permit. It identifies the resolved attempt and
+/// includes a current incarnation only when an object now exists.
+table PrepareCreateResponse {
+  permit:[ubyte];
+  valid_for_ms:uint;
+  planned_incarnation:[ubyte];
+  resolved_incarnation:[ubyte];
+  current_incarnation:[ubyte];
+}
+
+table CreateVirtualServiceRequest (reject_unknown_fields) {
+  vs:VirtualService;
+  permit:[ubyte];
+  /// Omission or zero selects the deployment default once, at creation.
+  initial_session_slots:uint = null;
+}
+
+table CreateVirtualServiceResponse { accepted:AcceptedVersion; }
+
+table UpdateVirtualServiceRequest (reject_unknown_fields) {
+  vs:VirtualService;
+  expected_token:[ubyte];
+}
+
+table UpdateVirtualServiceResponse { accepted:AcceptedVersion; }
+
+table DeleteVirtualServiceRequest (reject_unknown_fields) {
+  name:string;
+  expected_token:[ubyte];
+}
+
+table DeleteVirtualServiceResponse {}
+
+table ListVirtualServicesRequest (reject_unknown_fields) {
+  cursor:[ubyte];
+  limit:uint;
+  /// An optional filter pins membership to one exact parent incarnation.
+  parent:ObjectRef;
+}
+
+table ListVirtualServicesResponse { page:InventoryPage; }
+
+table CreateModuleConfigRequest (reject_unknown_fields) {
+  config:ModuleConfig;
+  permit:[ubyte];
+}
+
+table CreateModuleConfigResponse { accepted:AcceptedVersion; }
+
+/// Reinstatement depends on an observed publication and its boot-clock cutoff.
+table UpdateModuleConfigRequest (reject_unknown_fields) {
+  config:ModuleConfig;
+  expected_token:[ubyte];
+  expected_publication:[ubyte];
+  admit_before_ms:ulong = null;
+}
+
+table UpdateModuleConfigResponse { accepted:AcceptedVersion; }
+
+table ListModuleConfigsRequest (reject_unknown_fields) {
+  cursor:[ubyte];
+  limit:uint;
+}
+
+table ListModuleConfigsResponse { page:InventoryPage; }
+
+table UpdateRealServerStateRequest (reject_unknown_fields) {
+  name:string;
+  expected_token:[ubyte];
+  targets:[SetState];
+}
+
+table UpdateRealServerStateResponse { accepted:AcceptedVersion; }
+
+table UpdateRealServerWeightRequest (reject_unknown_fields) {
+  name:string;
+  expected_token:[ubyte];
+  targets:[SetWeight];
+}
+
+table UpdateRealServerWeightResponse { accepted:AcceptedVersion; }
+
+table GetVirtualServiceRequest (reject_unknown_fields) {
+  name:string;
+  cursor:[ubyte];
+}
+
+table GetVirtualServiceResponse { page:SnapshotPage; }
+
+table ListSessionsRequest (reject_unknown_fields) {
+  name:string;
+  cursor:[ubyte];
+  limit:uint;
+}
+
+table ListSessionsResponse { page:SessionPage; }
+
+table GetModuleConfigRequest (reject_unknown_fields) {
+  name:string;
+  cursor:[ubyte];
+}
+
+table GetModuleConfigResponse { page:SnapshotPage; }
+
+/// A resize may grow capacity. A target below the accepted size is invalid.
+table ResizeVirtualServiceSessionsRequest (reject_unknown_fields) {
+  name:string;
+  expected_token:[ubyte];
+  new_slots:uint = null;
+}
+
+table ResizeVirtualServiceSessionsResponse { accepted:AcceptedVersion; }
+
+table DeleteModuleConfigRequest (reject_unknown_fields) {
+  name:string;
+  expected_token:[ubyte];
+}
+
+table DeleteModuleConfigResponse {}
+
+table GetVirtualServiceStatusRequest (reject_unknown_fields) {
+  name:string;
+  cursor:[ubyte];
+  limit:uint;
+  incarnation:[ubyte];
+}
+
+table GetVirtualServiceStatusResponse { page:VsStatusPage; }
+
+table GetModuleConfigStatusRequest (reject_unknown_fields) {
+  name:string;
+  cursor:[ubyte];
+  limit:uint;
+}
+
+table GetModuleConfigStatusResponse { page:PublicationStatusPage; }
+
+table CreateServiceRequest (reject_unknown_fields) {
+  name:string;
+  permit:[ubyte];
+}
+
+table CreateServiceResponse { accepted:AcceptedVersion; }
+
+table DeleteServiceRequest (reject_unknown_fields) {
+  name:string;
+  expected_token:[ubyte];
+}
+
+table DeleteServiceResponse {}
+
+table ListServicesRequest (reject_unknown_fields) {
+  cursor:[ubyte];
+  limit:uint;
+}
+
+table ListServicesResponse { page:InventoryPage; }
+
+table GetServiceRequest (reject_unknown_fields) {
+  name:string;
+  cursor:[ubyte];
+}
+
+table GetServiceResponse { page:SnapshotPage; }
+
+table GetServiceStatusRequest (reject_unknown_fields) {
+  name:string;
+  cursor:[ubyte];
+  limit:uint;
+}
+
+table GetServiceStatusResponse { page:PublicationStatusPage; }
+
+/// Each submission belongs to one assignment activation and stream.
+/// Sequence numbers start at one.
+table HealthContext {
+  assignment_id:[ubyte];
+  activation_id:[ubyte];
+  stream_id:[ubyte];
+  seq:ulong;
+  config_revision:[ubyte];
+}
+
+/// A completed probe identifies the observed incarnations of both the
+/// virtual service and its real.
+table CheckerEvidence {
+  vs:ObjectRef;
+  real:RealRef;
+  checker_id:[ubyte];
+  probe_id:[ubyte];
+  probe_started_ms:ulong;
+  probe_completed_ms:ulong;
+  success:bool = null;
+  quorum_weight:uint = null;
+}
+
+table HealthOutcome {
+  accepted_sequence:ulong;
+  state:OutcomeState;
+  target_publication:[ubyte];
+  predecessor_publication:[ubyte];
+}
+
+table OpenHealthStreamRequest (reject_unknown_fields) {
+  assignment_id:[ubyte];
+  activation_id:[ubyte];
+}
+
+table OpenHealthStreamResponse {
+  stream_id:[ubyte];
+  valid_for_ms:uint;
+}
+
+table SubmitHealthViewRequest (reject_unknown_fields) {
+  context:HealthContext;
+  checks:[CheckerEvidence];
+}
+
+table SubmitHealthViewResponse { outcome:HealthOutcome; }
+
+table SubmitHealthDeltaRequest (reject_unknown_fields) {
+  context:HealthContext;
+  checks:[CheckerEvidence];
+}
+
+table SubmitHealthDeltaResponse { outcome:HealthOutcome; }
+
+table HeartbeatHealthRequest (reject_unknown_fields) { context:HealthContext; }
+
+table HeartbeatHealthResponse { outcome:HealthOutcome; }
+
+table GetHealthOutcomeRequest (reject_unknown_fields) { context:HealthContext; }
+
+table GetHealthOutcomeResponse { outcome:HealthOutcome; }
+
+/// Object names carry incarnations. Creates require permits, subsequent writes
+/// require the accepted token, and reads return bounded pages.
+rpc_service L3bService {
+  PrepareCreate(PrepareCreateRequest):PrepareCreateResponse;
+  CreateVirtualService(CreateVirtualServiceRequest):CreateVirtualServiceResponse;
+  /// Replace the complete writable block under the current token.
+  UpdateVirtualService(UpdateVirtualServiceRequest):UpdateVirtualServiceResponse;
+  DeleteVirtualService(DeleteVirtualServiceRequest):DeleteVirtualServiceResponse;
+  ListVirtualServices(ListVirtualServicesRequest):ListVirtualServicesResponse;
+  CreateModuleConfig(CreateModuleConfigRequest):CreateModuleConfigResponse;
+  UpdateModuleConfig(UpdateModuleConfigRequest):UpdateModuleConfigResponse;
+  ListModuleConfigs(ListModuleConfigsRequest):ListModuleConfigsResponse;
+  /// Apply the complete set of administrative decisions atomically.
+  UpdateRealServerState(UpdateRealServerStateRequest):UpdateRealServerStateResponse;
+  /// Apply all configured weight changes to the same accepted version.
+  UpdateRealServerWeight(UpdateRealServerWeightRequest):UpdateRealServerWeightResponse;
+  /// Read the accepted descriptor and diagnostics in byte order across pages.
+  GetVirtualService(GetVirtualServiceRequest):GetVirtualServiceResponse;
+  ListSessions(ListSessionsRequest):ListSessionsResponse;
+  GetModuleConfig(GetModuleConfigRequest):GetModuleConfigResponse;
+  ResizeVirtualServiceSessions(ResizeVirtualServiceSessionsRequest):ResizeVirtualServiceSessionsResponse;
+  DeleteModuleConfig(DeleteModuleConfigRequest):DeleteModuleConfigResponse;
+  /// Observe live state or pending cleanup of a pinned incarnation.
+  GetVirtualServiceStatus(GetVirtualServiceStatusRequest):GetVirtualServiceStatusResponse;
+  GetModuleConfigStatus(GetModuleConfigStatusRequest):GetModuleConfigStatusResponse;
+  CreateService(CreateServiceRequest):CreateServiceResponse;
+  /// Deletion requires an empty service. Adoption and reclamation are separate.
+  DeleteService(DeleteServiceRequest):DeleteServiceResponse;
+  ListServices(ListServicesRequest):ListServicesResponse;
+  GetService(GetServiceRequest):GetServiceResponse;
+  GetServiceStatus(GetServiceStatusRequest):GetServiceStatusResponse;
+  /// Open the outcome stream for one assignment activation.
+  OpenHealthStream(OpenHealthStreamRequest):OpenHealthStreamResponse;
+  /// Submit the first complete view of this activation.
+  SubmitHealthView(SubmitHealthViewRequest):SubmitHealthViewResponse;
+  /// Submit changes since the accepted sequence.
+  SubmitHealthDelta(SubmitHealthDeltaRequest):SubmitHealthDeltaResponse;
+  /// Keep an activation alive without supplying checker evidence.
+  HeartbeatHealth(HeartbeatHealthRequest):HeartbeatHealthResponse;
+  /// Re-read the stored outcome of an accepted submission.
+  GetHealthOutcome(GetHealthOutcomeRequest):GetHealthOutcomeResponse;
+}

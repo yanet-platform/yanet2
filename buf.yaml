@@ -22,10 +22,12 @@ breaking:
   use:
     - PACKAGE
   ignore_only:
-    # Remove these exceptions once the L3B v1 migration reaches the base.
+    # Remove these exceptions once the L3B v2 migration reaches the base.
     PACKAGE_NO_DELETE:
-      - modules/l3b/controlplane/l3bpb/v1/l3b.proto
+      - modules/l3b/controlplane/l3bpb/v2/l3b.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - modules/l3b/controlplane/l3bpb/v1/l3b.proto
+      - modules/l3b/controlplane/l3bpb/v2/l3b.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - modules/l3b/controlplane/l3bpb/v1/l3b.proto
+      - modules/l3b/controlplane/l3bpb/v2/l3b.proto
+    PACKAGE_ENUM_NO_DELETE:
+      - modules/l3b/controlplane/l3bpb/v2/l3b.proto

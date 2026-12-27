@@ -1,40 +1,48 @@
-//! Wire-shape tests of the v2 command surface.
-//!
-//! They pin the request the CLI builds from a document, so a change to a field
-//! name or an enum mapping fails here instead of at the first real call.
+//! Wire and document contracts of the L3B v2 command surface.
 
-use prost::Message;
+use core::assert_matches;
 
-use super::v2::{
-    AcceptedReal, EncapsulationDocument, ListCmd, ListVirtualServicesCmd, ModuleConfigDocument, ModuleConfigStatusCmd,
-    SchedulerDocument, ServiceExport, ServiceStatusCmd, SessionsCmd, SnapshotChain, StateTargetsDocument,
-    TransportDocument, V2Cmd, VirtualServiceDocument, VirtualServiceStatusCmd, VsExport, WeightTargetsDocument,
-    address_text, cleanup_text, comment_text, continuation, cursor, decode_bytes, encode_bytes, inventory,
-    inventory_hint, inventory_rows, list_hint, list_module_configs_request, list_services_request,
-    list_virtual_services_request, module_config_status_request, name_identity, page_object, parent_filter, port_text,
-    publication_status, read_document, request_identity, request_name, retained_cleanup, runtime_text,
-    service_status_request, session_clock, session_hint, session_page_identity, session_record_identity, session_row,
-    session_row_text, session_rows, sessions, sessions_request, status_continuation, status_hint,
-    virtual_service_status, virtual_service_status_request,
-};
-use crate::{document, l3bpb_v2 as pb};
+use super::*;
+
+fn service_bytes(document: &VirtualServiceDocument, name: &str) -> Vec<u8> {
+    let mut b = FlatBufferBuilder::new();
+    let root = document.pack(&mut b, name).unwrap();
+    b.finish_minimal(root);
+    b.finished_data().to_vec()
+}
+
+fn config_bytes(document: &ModuleConfigDocument, name: &str) -> Vec<u8> {
+    let mut b = FlatBufferBuilder::new();
+    let root = document.pack(&mut b, name).unwrap();
+    b.finish_minimal(root);
+    b.finished_data().to_vec()
+}
+
+fn version<'a>(b: &mut FlatBufferBuilder<'a>, incarnation: &[u8], token: &[u8]) -> WIPOffset<fb::AcceptedVersion<'a>> {
+    let args = fb::AcceptedVersionArgs {
+        incarnation: Some(b.create_vector(incarnation)),
+        token: Some(b.create_vector(token)),
+    };
+    fb::AcceptedVersion::create(b, &args)
+}
 
 #[test]
 fn test_mutation_receipt_requires_both_bounded_identities() {
     init_output();
-    let receipt = |incarnation, token| {
-        Some(pb::AcceptedVersion {
-            incarnation: vec![1; incarnation],
-            token: vec![2; token],
-        })
-    };
-    for version in [None, receipt(0, 1), receipt(1, 0), receipt(257, 1), receipt(1, 257)] {
-        let error = super::v2::accepted("create", version).unwrap_err();
-        assert_eq!(tonic::Code::DataLoss, error.code());
-        assert!(error.message().contains("may have applied"));
-    }
-    for version in [receipt(1, 256), receipt(256, 1)] {
-        super::v2::accepted("create", version).unwrap();
+    assert_eq!(accepted("create", None).unwrap_err().code(), tonic::Code::DataLoss);
+    for (incarnation, token) in [(0, 1), (1, 0), (257, 1), (1, 257), (1, 256), (256, 1)] {
+        let mut b = FlatBufferBuilder::new();
+        let root = version(&mut b, &vec![1; incarnation], &vec![2; token]);
+        b.finish_minimal(root);
+        let receipt = flatbuffers::root::<fb::AcceptedVersion>(b.finished_data()).unwrap();
+        let result = accepted("create", Some(receipt));
+        if incarnation <= 256 && token <= 256 && incarnation != 0 && token != 0 {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(tonic::Code::DataLoss, error.code());
+            assert!(error.message().contains("may have applied"));
+        }
     }
 }
 
@@ -74,28 +82,29 @@ fn test_service_document_maps_the_writable_block() {
     let (parsed, warnings) = document::parse::<VirtualServiceDocument>(SERVICE, false).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
 
-    let message = parsed.into_message("vs-a").unwrap();
+    let raw = service_bytes(&parsed, "vs-a");
+    let message = flatbuffers::root::<fb::VirtualService>(&raw).unwrap();
 
-    assert_eq!(message.name, "vs-a");
-    let key = message.key.unwrap();
-    assert_eq!(key.vip, vec![192, 0, 2, 10]);
-    assert_eq!(key.protocol, Some(1));
-    assert_eq!(key.port, Some(80));
-    assert_eq!(message.parent.unwrap().incarnation, vec![0x0a, 0x0b]);
+    assert_eq!(message.name(), Some("vs-a"));
+    let key = message.key().unwrap();
+    assert_eq!(bytes(key.vip()), &[192, 0, 2, 10]);
+    assert_eq!(key.protocol(), Some(fb::Transport::Tcp));
+    assert_eq!(key.port(), Some(80));
+    assert_eq!(bytes(message.parent().unwrap().incarnation()), &[0x0a, 0x0b]);
 
-    let reals = message.reals.unwrap().members;
+    let reals = message.reals().unwrap().members().unwrap();
     assert_eq!(reals.len(), 1);
-    assert_eq!(reals[0].key.as_ref().unwrap().destination_address, vec![10, 0, 0, 1]);
-    assert_eq!(reals[0].key.as_ref().unwrap().port, Some(8080));
-    assert_eq!(reals[0].initial_weight, Some(100));
-    assert_eq!(reals[0].metadata.as_deref(), Some("first"));
+    assert_eq!(bytes(reals.get(0).key().unwrap().destination_address()), &[10, 0, 0, 1]);
+    assert_eq!(reals.get(0).key().unwrap().port(), Some(8080));
+    assert_eq!(reals.get(0).initial_weight(), Some(100));
+    assert_eq!(reals.get(0).metadata(), Some("first"));
 
-    let timeouts = message.session_timeouts.unwrap();
-    assert_eq!(timeouts.tcp, Some(60000));
-    assert_eq!(timeouts.udp, None);
-    assert_eq!(message.scheduler, Some(3));
-    assert_eq!(message.encapsulation, Some(1));
-    assert_eq!(message.max_session_slots, Some(65536));
+    let timeouts = message.session_timeouts().unwrap();
+    assert_eq!(timeouts.tcp(), Some(60000));
+    assert_eq!(timeouts.udp(), None);
+    assert_eq!(message.scheduler(), Some(fb::Scheduler::Wlc));
+    assert_eq!(message.encapsulation(), Some(fb::Encapsulation::Ipip));
+    assert_eq!(message.max_session_slots(), Some(65536));
 }
 
 #[test]
@@ -110,14 +119,15 @@ session_timeouts: {}
     let omitted = minimal.replace("reals: []\n", "");
     assert!(document::parse::<VirtualServiceDocument>(&omitted, false).is_err());
     let (parsed, _) = document::parse::<VirtualServiceDocument>(minimal, false).unwrap();
-    let message = parsed.into_message("vs-b").unwrap();
+    let raw = service_bytes(&parsed, "vs-b");
+    let message = flatbuffers::root::<fb::VirtualService>(&raw).unwrap();
 
-    assert_eq!(message.key.unwrap().vip.len(), 16);
-    assert_eq!(message.scheduler, None);
-    assert_eq!(message.encapsulation, None);
-    assert_eq!(message.source_base_ipv4, None);
-    assert_eq!(message.max_session_slots, None);
-    assert_eq!(message.reals.unwrap().members.len(), 0);
+    assert_eq!(bytes(message.key().unwrap().vip()).len(), 16);
+    assert_eq!(message.scheduler(), None);
+    assert_eq!(message.encapsulation(), None);
+    assert!(message.source_base_ipv4().is_none());
+    assert_eq!(message.max_session_slots(), None);
+    assert_eq!(message.reals().unwrap().members().unwrap().len(), 0);
 }
 
 #[test]
@@ -138,13 +148,14 @@ bindings:
 metadata: fixture
 ";
     let (parsed, _) = document::parse::<ModuleConfigDocument>(document, false).unwrap();
-    let message = parsed.into_message("module-a").unwrap();
+    let raw = config_bytes(&parsed, "module-a");
+    let message = flatbuffers::root::<fb::ModuleConfig>(&raw).unwrap();
 
-    assert_eq!(message.name, "module-a");
-    let members = message.bindings.unwrap().members;
+    assert_eq!(message.name(), Some("module-a"));
+    let members = message.bindings().unwrap().members().unwrap();
     assert_eq!(members.len(), 2);
-    assert_eq!(members[1].incarnation, vec![0x0c]);
-    assert_eq!(message.metadata.as_deref(), Some("fixture"));
+    assert_eq!(bytes(members.get(1).incarnation()), &[0x0c]);
+    assert_eq!(message.metadata(), Some("fixture"));
 }
 
 #[test]
@@ -175,7 +186,7 @@ targets:
 }
 
 #[test]
-fn test_base64_helpers_accept_the_protojson_variants() {
+fn test_base64_helpers_accept_padded_and_url_safe_input() {
     assert_eq!(encode_bytes(&[0x00, 0xff]), "AP8=");
     assert_eq!(decode_bytes("token", "AP8=").unwrap(), vec![0x00, 0xff]);
     assert_eq!(decode_bytes("token", "AP8").unwrap(), vec![0x00, 0xff]);
@@ -211,7 +222,7 @@ fn test_virtual_service_enum_numbers_match_names() {
         .replace("encapsulation: gre", "encapsulation: 2");
     let (named, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, true).unwrap();
     let (numbered, _) = document::parse::<VirtualServiceDocument>(&numeric, true).unwrap();
-    assert_eq!(named.into_message("vs").unwrap(), numbered.into_message("vs").unwrap());
+    assert_eq!(service_bytes(&named, "vs"), service_bytes(&numbered, "vs"));
 }
 
 #[test]
@@ -260,300 +271,6 @@ metadata: fixture
 max_session_slots: 65536
 ";
 
-/// The accepted identity every page of a fixture chain reports.
-fn accepted() -> pb::AcceptedVersion {
-    pb::AcceptedVersion {
-        incarnation: vec![1, 2, 3],
-        token: vec![4, 5],
-    }
-}
-
-fn page(
-    accepted: &pb::AcceptedVersion,
-    total: u64,
-    offset: u64,
-    chunk: &[u8],
-    complete: bool,
-    next_cursor: &[u8],
-) -> pb::SnapshotPage {
-    pb::SnapshotPage {
-        accepted: Some(accepted.clone()),
-        encoding_version: 1,
-        total_bytes: total,
-        offset,
-        chunk: chunk.to_vec(),
-        complete,
-        next_cursor: next_cursor.to_vec(),
-    }
-}
-
-/// One page of a fixture export, cut in half.
-fn vs_export() -> VsExport {
-    let (parsed, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, false).unwrap();
-    VsExport {
-        vs: Some(parsed.into_message("vs-a").unwrap()),
-        actual_slots: 65536,
-        real_state: vec![AcceptedReal {
-            real: Some(pb::RealRef {
-                key: Some(pb::RealKey {
-                    destination_address: vec![10, 0, 0, 1],
-                    port: Some(8080),
-                }),
-                incarnation: vec![0x0a],
-            }),
-            configured_weight: 100,
-            admin_enabled: Some(true),
-        }],
-    }
-}
-
-/// A chain that already accepted its first page of bytes.
-fn started(bytes: &[u8]) -> (SnapshotChain, pb::AcceptedVersion) {
-    let identity = accepted();
-    let cut = bytes.len() / 2;
-    let mut chain = SnapshotChain::new();
-    assert!(
-        chain
-            .push(page(&identity, bytes.len() as u64, 0, &bytes[..cut], false, &[0x01]))
-            .unwrap()
-    );
-    (chain, identity)
-}
-
-#[test]
-fn test_snapshot_chain_assembles_two_pages() {
-    let export = vs_export();
-    let bytes = export.encode_to_vec();
-    let (mut chain, identity) = started(&bytes);
-    let cut = bytes.len() / 2;
-
-    assert_eq!(chain.next_cursor(), &[0x01]);
-    assert!(
-        !chain
-            .push(page(
-                &identity,
-                bytes.len() as u64,
-                cut as u64,
-                &bytes[cut..],
-                true,
-                &[],
-            ))
-            .unwrap()
-    );
-
-    assert_eq!(chain.finish::<VsExport>("export").unwrap(), export);
-    assert_eq!(chain.accepted().unwrap().token, identity.token);
-}
-
-#[test]
-fn test_snapshot_chain_refuses_a_broken_chain() {
-    let export = vs_export();
-    let bytes = export.encode_to_vec();
-    let cut = bytes.len() / 2;
-    let total = bytes.len() as u64;
-
-    type ChainCase = (&'static str, Box<dyn Fn(&mut pb::SnapshotPage)>, &'static str);
-    let cases: &[ChainCase] = &[
-        (
-            "noncontiguous offset",
-            Box::new(move |page| page.offset = cut as u64 + 1),
-            "expected",
-        ),
-        (
-            "another token",
-            Box::new(|page| {
-                page.accepted.as_mut().unwrap().token = vec![9];
-            }),
-            "identity changed",
-        ),
-        (
-            "another incarnation",
-            Box::new(|page| {
-                page.accepted.as_mut().unwrap().incarnation = vec![9];
-            }),
-            "identity changed",
-        ),
-        (
-            "an empty accepted incarnation",
-            Box::new(|page| {
-                page.accepted.as_mut().unwrap().incarnation = Vec::new();
-            }),
-            "empty accepted incarnation",
-        ),
-        (
-            "an empty accepted token",
-            Box::new(|page| {
-                page.accepted.as_mut().unwrap().token = Vec::new();
-            }),
-            "empty accepted token",
-        ),
-        ("another version", Box::new(|page| page.encoding_version = 2), "version"),
-        (
-            "another total",
-            Box::new(move |page| page.total_bytes = total + 1),
-            "total changed",
-        ),
-        (
-            "complete with a continuation",
-            Box::new(|page| {
-                page.complete = true;
-                page.next_cursor = vec![0x02];
-            }),
-            "continuation",
-        ),
-        (
-            "incomplete without a continuation",
-            Box::new(|page| {
-                page.complete = false;
-                page.chunk.truncate(1);
-                page.next_cursor = Vec::new();
-            }),
-            "no continuation",
-        ),
-        (
-            "oversized continuation",
-            Box::new(|page| {
-                page.complete = false;
-                page.chunk.truncate(1);
-                page.next_cursor = vec![1; 1025];
-            }),
-            "exceeds 1024",
-        ),
-        (
-            "chunk past the declared total",
-            Box::new(move |page| {
-                let length = page.chunk.len() + 1;
-                page.chunk = vec![0x2a; length];
-            }),
-            "past the declared",
-        ),
-        (
-            "incomplete at the declared total",
-            Box::new(|page| {
-                page.complete = false;
-                page.next_cursor = vec![0x02];
-            }),
-            "without completing",
-        ),
-        (
-            "incomplete without progress",
-            Box::new(|page| {
-                page.complete = false;
-                page.chunk = Vec::new();
-                page.next_cursor = vec![0x02];
-            }),
-            "no progress",
-        ),
-    ];
-
-    for (name, mutate, want) in cases {
-        let (mut chain, identity) = started(&bytes);
-        let mut second = page(&identity, total, cut as u64, &bytes[cut..], true, &[]);
-        mutate(&mut second);
-        let error = match chain.push(second) {
-            Ok(_) => panic!("{name}: accepted"),
-            Err(error) => error,
-        };
-        assert!(error.contains(want), "{name}: {error}");
-    }
-}
-
-#[test]
-fn test_snapshot_chain_refuses_an_unsupported_export_budget() {
-    let identity = accepted();
-    let mut chain = SnapshotChain::new();
-    let error = chain
-        .push(page(&identity, (4 << 20) + 1, 0, &[], false, &[0x01]))
-        .unwrap_err();
-    assert!(error.contains("above"), "{error}");
-    let mut larger = SnapshotChain::with_limit(8 << 20);
-    assert!(
-        larger
-            .push(page(&identity, (4 << 20) + 1, 0, &[1], false, &[1]))
-            .unwrap()
-    );
-    let mut smaller = SnapshotChain::with_limit(1);
-    assert!(smaller.push(page(&identity, 2, 0, &[1], false, &[1])).is_err());
-}
-
-#[test]
-fn test_snapshot_chain_bounds_the_page_count() {
-    let identity = accepted();
-    let total = 4u64 << 20;
-    let mut chain = SnapshotChain::new();
-    let mut error = None;
-
-    for offset in 0..70_000u64 {
-        let complete = offset == total;
-        match chain.push(page(
-            &identity,
-            total,
-            offset,
-            &[0x2a],
-            complete,
-            if complete { &[] } else { &[0x01] },
-        )) {
-            Ok(_) => {}
-            Err(reason) => {
-                error = Some(reason);
-                break;
-            }
-        }
-    }
-
-    assert!(error.unwrap().contains("pages"));
-}
-
-#[test]
-fn test_snapshot_chain_refuses_a_noncanonical_payload() {
-    // Two bodies in one chain read as one duplicated name field: last-wins on
-    // decode and one field on re-encode.
-    let out_of_order = [
-        ServiceExport { name: "first".to_owned() }.encode_to_vec(),
-        ServiceExport { name: "svc".to_owned() }.encode_to_vec(),
-    ]
-    .concat();
-
-    let identity = accepted();
-    let mut chain = SnapshotChain::new();
-    assert!(
-        !chain
-            .push(page(&identity, out_of_order.len() as u64, 0, &out_of_order, true, &[],))
-            .unwrap()
-    );
-    let error = chain.finish::<ServiceExport>("export").unwrap_err();
-    assert!(error.contains("canonically"), "{error}");
-
-    let mut unknown = ServiceExport { name: "svc".to_owned() }.encode_to_vec();
-    unknown.extend_from_slice(&[0x50, 0x00]);
-
-    // A duplicated field decodes last-wins and re-encodes once.
-    let duplicated = [
-        ServiceExport { name: "a".to_owned() }.encode_to_vec(),
-        ServiceExport { name: "b".to_owned() }.encode_to_vec(),
-    ]
-    .concat();
-
-    // The length prefix of the three-byte name is not minimal: 0x83 0x00.
-    let mut nonminimal = vec![0x0a, 0x83, 0x00];
-    nonminimal.extend_from_slice(b"svc");
-
-    for (name, bytes) in [
-        ("unknown field", unknown),
-        ("duplicated field", duplicated),
-        ("non-minimal varint", nonminimal),
-    ] {
-        let mut chain = SnapshotChain::new();
-        assert!(
-            !chain
-                .push(page(&identity, bytes.len() as u64, 0, &bytes, true, &[]))
-                .unwrap()
-        );
-        let error = chain.finish::<ServiceExport>("export").unwrap_err();
-        assert!(error.contains("canonically"), "{name}: {error}");
-    }
-}
-
 #[test]
 fn test_comment_text_keeps_one_line() {
     assert_eq!(comment_text("a\nb\rc"), "a b c");
@@ -563,16 +280,17 @@ fn test_comment_text_keeps_one_line() {
 #[test]
 fn test_virtual_service_descriptor_round_trips_through_update_input() {
     let (parsed, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, false).unwrap();
-    let message = parsed.into_message("vs-a").unwrap();
+    let raw = service_bytes(&parsed, "vs-a");
+    let message = flatbuffers::root::<fb::VirtualService>(&raw).unwrap();
 
-    let rebuilt = VirtualServiceDocument::from_message(message.clone()).unwrap();
+    let rebuilt = VirtualServiceDocument::from_message(message).unwrap();
     let yaml = serde_yaml::to_string(&rebuilt).unwrap();
     assert!(yaml.contains("incarnation: Cgs="), "{yaml}");
-    assert_eq!(rebuilt.into_message("vs-a").unwrap(), message);
+    assert_eq!(service_bytes(&rebuilt, "vs-a"), raw);
 
     let (strict, warnings) = document::parse::<VirtualServiceDocument>(&yaml, true).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(strict.into_message("vs-a").unwrap(), message);
+    assert_eq!(service_bytes(&strict, "vs-a"), raw);
 }
 
 #[test]
@@ -586,23 +304,15 @@ bindings:
 metadata: fixture
 ";
     let (parsed, _) = document::parse::<ModuleConfigDocument>(DOCUMENT, false).unwrap();
-    let message = parsed.into_message("cfg").unwrap();
+    let raw = config_bytes(&parsed, "cfg");
+    let message = flatbuffers::root::<fb::ModuleConfig>(&raw).unwrap();
 
-    let rebuilt = ModuleConfigDocument::from_message(message.clone()).unwrap();
+    let rebuilt = ModuleConfigDocument::from_message(message).unwrap();
     let yaml = serde_yaml::to_string(&rebuilt).unwrap();
-    assert_eq!(rebuilt.into_message("cfg").unwrap(), message);
+    assert_eq!(config_bytes(&rebuilt, "cfg"), raw);
 
     let (strict, _) = document::parse::<ModuleConfigDocument>(&yaml, true).unwrap();
-    assert_eq!(strict.into_message("cfg").unwrap(), message);
-}
-
-#[test]
-fn test_virtual_service_from_message_refuses_unknown_enum_values() {
-    let (parsed, _) = document::parse::<VirtualServiceDocument>(FULL_SERVICE, false).unwrap();
-    let mut message = parsed.into_message("vs-a").unwrap();
-    message.scheduler = Some(99);
-    let error = VirtualServiceDocument::from_message(message).unwrap_err();
-    assert!(error.contains("scheduler"), "{error}");
+    assert_eq!(config_bytes(&strict, "cfg"), raw);
 }
 
 #[test]
@@ -763,54 +473,25 @@ fn test_pagination_refuses_an_unusable_continuation() {
         Some("bmV4dA==".to_owned())
     );
 
-    // Positive control: an explicit complete end with no cursor is a finished
-    // page, so it carries no hint.
-    assert_eq!(
-        status_continuation(
-            &pb::PageEnd {
-                complete: true,
-                next_cursor: Vec::new(),
-            },
-            "vs0",
-            None,
-        ),
-        Ok(None)
-    );
-
-    // Positive control: an incomplete page with a cursor continues, and the
-    // hint names what the rerun needs.
-    let hint = status_continuation(
-        &pb::PageEnd {
-            complete: false,
-            next_cursor: vec![0x01, 0x02],
-        },
-        "vs0",
-        None,
-    )
-    .unwrap()
-    .expect("an incomplete status page continues");
-    assert_eq!(hint, "more available: rerun with --cursor=AQI= --name=vs0");
-
-    let error = status_continuation(
-        &pb::PageEnd {
-            complete: true,
-            next_cursor: vec![0x01, 0x02],
-        },
-        "vs0",
-        None,
-    )
-    .unwrap_err();
-    assert!(error.contains("complete status page still carries"), "{error}");
-    let error = status_continuation(
-        &pb::PageEnd {
-            complete: false,
-            next_cursor: Vec::new(),
-        },
-        "vs0",
-        None,
-    )
-    .unwrap_err();
-    assert!(error.contains("incomplete status page has no continuation"), "{error}");
+    assert_matches!(continuation(false, &[1; 1025], "status"), Err(_));
+    for (complete, cursor) in [(true, &[][..]), (false, &[1u8, 2]), (false, &[]), (true, &[1, 2])] {
+        let mut b = FlatBufferBuilder::new();
+        let args = fb::PageEndArgs {
+            complete,
+            next_cursor: Some(b.create_vector(cursor)),
+        };
+        let root = fb::PageEnd::create(&mut b, &args);
+        b.finish_minimal(root);
+        let end = flatbuffers::root::<fb::PageEnd>(b.finished_data()).unwrap();
+        let hint = status_continuation(end, "vs0", None);
+        if complete != cursor.is_empty() {
+            assert_matches!(hint, Err(_));
+        } else if complete {
+            assert_eq!(hint, Ok(None));
+        } else {
+            assert_eq!(hint, Ok(Some(status_hint("AQI=", "vs0", None))));
+        }
+    }
 }
 
 #[test]
@@ -888,69 +569,6 @@ fn test_references_reject_a_number_and_a_boolean() {
 }
 
 #[test]
-fn test_sessions_keep_absent_ports_apart_from_zero() {
-    let record = |client_port: Option<u32>, vip_port: Option<u32>| pb::SessionRecord {
-        key: Some(pb::SessionKey {
-            protocol: pb::Transport::Tcp as i32,
-            client: vec![10, 0, 0, 1],
-            vip: vec![10, 0, 0, 2],
-            client_port,
-            vip_port,
-        }),
-        expires_at_ms: 7,
-        ..Default::default()
-    };
-
-    let portless = session_row(&record(None, None));
-    assert_eq!(portless.client_port, None);
-    assert_eq!(portless.vip_port, None);
-    assert_eq!(port_text(portless.client_port), "-");
-
-    // A present zero is a port, not the absence of one.
-    let zero = session_row(&record(Some(0), Some(0)));
-    assert_eq!(zero.client_port, Some(0));
-    assert_eq!(port_text(zero.client_port), "0");
-
-    let specific = session_row(&record(Some(1234), Some(80)));
-    assert_eq!(port_text(specific.client_port), "1234");
-    assert_eq!(port_text(specific.vip_port), "80");
-
-    // The rendered row keeps that distinction in its column order.
-    assert!(session_row_text(&portless).starts_with("tcp\t10.0.0.1\t-\t10.0.0.2\t-\t\t7\t"));
-    assert!(session_row_text(&zero).starts_with("tcp\t10.0.0.1\t0\t10.0.0.2\t0\t\t7\t"));
-    assert!(session_row_text(&specific).starts_with("tcp\t10.0.0.1\t1234\t10.0.0.2\t80\t\t7\t"));
-    let row = session_row(&valid_record(1));
-    assert!(session_row_text(&row).ends_with("\t8080\tCQ==\tAQ==\tfront"));
-    let json = serde_json::to_value(row).unwrap();
-    assert_eq!(json["real_port"], 8080);
-    assert_eq!(json["real_incarnation"], "CQ==");
-    assert_eq!(json["layer_id"], "AQ==");
-    assert_eq!(json["layer_role"], "front");
-
-    // The serialized rows keep the same distinction: absent is null.
-    let json = serde_json::to_value(&portless).unwrap();
-    assert!(json["client_port"].is_null(), "{json}");
-    assert!(json["vip_port"].is_null(), "{json}");
-    let json = serde_json::to_value(&zero).unwrap();
-    assert_eq!(json["client_port"], 0);
-    assert_eq!(json["vip_port"], 0);
-}
-
-#[test]
-fn test_sessions_report_the_page_clock() {
-    let page = pb::SessionPage {
-        now_ms: 1_234_567_890,
-        clock_domain: vec![0xde, 0xad],
-        ..Default::default()
-    };
-    assert_eq!(session_clock(&page), "now_ms=1234567890 clock_domain=3q0=");
-
-    // An empty domain is still canonical base64, not a missing field.
-    let page = pb::SessionPage { now_ms: 0, ..Default::default() };
-    assert_eq!(session_clock(&page), "now_ms=0 clock_domain=");
-}
-
-#[test]
 fn test_parent_filter_is_optional_but_whole() {
     // O05: the filter is optional, but one parent is selected by the name and
     // the incarnation together.
@@ -986,6 +604,8 @@ fn test_an_explicitly_empty_cursor_is_refused() {
     // that was never set, and treating it as a start would loop over page one.
     assert_eq!(cursor(&None), Ok(Vec::new()));
     assert_eq!(cursor(&Some("Cg==".to_owned())), Ok(vec![0x0a]));
+    assert_eq!(cursor(&Some(encode_bytes(&[7; 1024]))).unwrap().len(), 1024);
+    assert_matches!(cursor(&Some(encode_bytes(&[7; 1025]))), Err(_));
     let error = cursor(&Some(String::new())).unwrap_err();
     assert!(error.contains("cursor is empty"), "{error}");
 }
@@ -1004,94 +624,6 @@ fn test_a_response_without_a_page_is_an_error() {
     assert!(publication_status(None, "svc").unwrap_err().contains("carries no page"));
 }
 
-fn list_cmd(parent: Option<&str>, incarnation: Option<&str>) -> ListVirtualServicesCmd {
-    ListVirtualServicesCmd {
-        parent: parent.map(str::to_owned),
-        parent_incarnation: incarnation.map(str::to_owned),
-        cursor: None,
-        limit: 0,
-    }
-}
-
-#[test]
-fn test_list_virtual_services_request_carries_the_whole_filter_or_none() {
-    // O05: the filter is optional, and a page of all virtual services is the
-    // default request.
-    let request = list_virtual_services_request(&list_cmd(None, None)).unwrap();
-    assert_eq!(request.parent, None);
-    assert_eq!(request.limit, 0);
-
-    let request = list_virtual_services_request(&list_cmd(Some("parent"), Some("Cg=="))).unwrap();
-    let parent = request.parent.unwrap();
-    assert_eq!(parent.name, "parent");
-    assert_eq!(parent.incarnation, vec![0x0a]);
-
-    // The call site cannot send half a filter, even if one reached it.
-    for (name, incarnation) in [(Some("parent"), None), (None, Some("Cg=="))] {
-        assert!(list_virtual_services_request(&list_cmd(name, incarnation)).is_err());
-    }
-}
-
-#[test]
-fn test_status_request_pins_only_a_well_formed_incarnation() {
-    let cmd = |incarnation: Option<&str>| VirtualServiceStatusCmd {
-        name: "vs0".to_owned(),
-        cursor: None,
-        limit: 0,
-        incarnation: incarnation.map(str::to_owned),
-    };
-
-    let request = virtual_service_status_request(&cmd(None)).unwrap();
-    assert_eq!(request.name, "vs0");
-    assert_eq!(request.incarnation, None);
-
-    let request = virtual_service_status_request(&cmd(Some("Cg=="))).unwrap();
-    assert_eq!(request.incarnation, Some(vec![0x0a]));
-
-    // An empty or oversized pin would select an identity no page can carry.
-    for value in ["", "not base64", &"A".repeat(400)] {
-        assert!(virtual_service_status_request(&cmd(Some(value))).is_err(), "{value:?}");
-    }
-    assert_eq!(request_identity("incarnation", "Cg=="), Ok(vec![0x0a]));
-    // The width is inclusive: a full 256-byte identity is a valid pin.
-    assert_eq!(
-        request_identity("incarnation", &encode_bytes(&[0x2a; 256])),
-        Ok(vec![0x2a; 256])
-    );
-}
-
-#[test]
-fn test_read_builders_accept_a_usable_name() {
-    // The negative cases alone would pass a builder that rejects every name, so
-    // each builder is also held to the request it should build.
-    let sessions = sessions_request(&SessionsCmd {
-        name: "vs0".to_owned(),
-        cursor: None,
-        limit: 7,
-    })
-    .unwrap();
-    assert_eq!(sessions.name, "vs0");
-    assert_eq!(sessions.limit, 7);
-
-    let service = service_status_request(&ServiceStatusCmd {
-        name: "svc0".to_owned(),
-        cursor: None,
-        limit: 8,
-    })
-    .unwrap();
-    assert_eq!(service.name, "svc0");
-    assert_eq!(service.limit, 8);
-
-    let module_config = module_config_status_request(&ModuleConfigStatusCmd {
-        name: "mc0".to_owned(),
-        cursor: None,
-        limit: 9,
-    })
-    .unwrap();
-    assert_eq!(module_config.name, "mc0");
-    assert_eq!(module_config.limit, 9);
-}
-
 #[test]
 fn test_timeouts_container_absent_null_or_empty_means_defaults() {
     // F18: absent, null and `{}` all mean every child absent, and an explicit
@@ -1102,17 +634,18 @@ fn test_timeouts_container_absent_null_or_empty_means_defaults() {
         let (parsed, warnings) =
             document::parse::<VirtualServiceDocument>(&text, true).unwrap_or_else(|err| panic!("{body:?}: {err}"));
         assert!(warnings.is_empty(), "{body:?}: {warnings:?}");
-        let message = parsed.into_message("vs").unwrap();
+        let raw = service_bytes(&parsed, "vs");
+        let message = flatbuffers::root::<fb::VirtualService>(&raw).unwrap();
         let timeouts = message
-            .session_timeouts
+            .session_timeouts()
             .expect("the request still carries the container");
         for (name, child) in [
-            ("tcp", timeouts.tcp),
-            ("tcp_established", timeouts.tcp_established),
-            ("tcp_syn", timeouts.tcp_syn),
-            ("tcp_time_wait", timeouts.tcp_time_wait),
-            ("udp", timeouts.udp),
-            ("other", timeouts.other),
+            ("tcp", timeouts.tcp()),
+            ("tcp_established", timeouts.tcp_established()),
+            ("tcp_syn", timeouts.tcp_syn()),
+            ("tcp_time_wait", timeouts.tcp_time_wait()),
+            ("udp", timeouts.udp()),
+            ("other", timeouts.other()),
         ] {
             assert_eq!(child, None, "{body:?}: {name}");
         }
@@ -1120,9 +653,13 @@ fn test_timeouts_container_absent_null_or_empty_means_defaults() {
 
     let text = format!("{head}session_timeouts:\n  tcp: 0\n  udp: 60000\n");
     let (parsed, _) = document::parse::<VirtualServiceDocument>(&text, true).unwrap();
-    let timeouts = parsed.into_message("vs").unwrap().session_timeouts.unwrap();
-    assert_eq!(timeouts.tcp, Some(0));
-    assert_eq!(timeouts.udp, Some(60000));
+    let raw = service_bytes(&parsed, "vs");
+    let timeouts = flatbuffers::root::<fb::VirtualService>(&raw)
+        .unwrap()
+        .session_timeouts()
+        .unwrap();
+    assert_eq!(timeouts.tcp(), Some(0));
+    assert_eq!(timeouts.udp(), Some(60000));
 
     for body in ["session_timeouts: 5\n", "session_timeouts: [1, 2]\n"] {
         let text = format!("{head}{body}");
@@ -1203,169 +740,14 @@ fn test_a_read_name_is_an_f01_identity() {
     assert!(error.contains("at most 255 bytes"), "{error}");
     let error = request_name("name", "a b").unwrap_err();
     assert!(error.contains("[A-Za-z0-9_.-]"), "{error}");
-
-    // The status request refuses an unusable name before it reaches the wire,
-    // so the failure is invalid input rather than a response about an object
-    // that never existed.
-    let cmd = VirtualServiceStatusCmd {
-        name: "a b".to_owned(),
-        cursor: None,
-        limit: 0,
-        incarnation: None,
-    };
-    let error = virtual_service_status_request(&cmd).unwrap_err();
-    assert!(error.contains("[A-Za-z0-9_.-]"), "{error}");
-
-    // Every read whose name reaches a hint line is covered, not just one: a
-    // guard that is never executed can be removed without a red test.
-    let sessions = SessionsCmd {
-        name: "a b".to_owned(),
-        cursor: None,
-        limit: 0,
-    };
-    let error = sessions_request(&sessions).unwrap_err();
-    assert!(error.contains("[A-Za-z0-9_.-]"), "{error}");
-
-    let service = ServiceStatusCmd {
-        name: "a b".to_owned(),
-        cursor: None,
-        limit: 0,
-    };
-    let error = service_status_request(&service).unwrap_err();
-    assert!(error.contains("[A-Za-z0-9_.-]"), "{error}");
-
-    let module_config = ModuleConfigStatusCmd {
-        name: "a b".to_owned(),
-        cursor: None,
-        limit: 0,
-    };
-    let error = module_config_status_request(&module_config).unwrap_err();
-    assert!(error.contains("[A-Za-z0-9_.-]"), "{error}");
-}
-
-#[test]
-fn test_page_identity_is_checked_before_rendering() {
-    let vs = pb::ObjectRef {
-        name: "vs0".to_owned(),
-        incarnation: vec![1],
-    };
-    assert_eq!(page_object(Some(&vs), "vs0", None, "session"), Ok(&vs));
-    assert_eq!(page_object(Some(&vs), "vs0", Some(&[1]), "session"), Ok(&vs));
-
-    let error = page_object(Some(&vs), "vs1", None, "session").unwrap_err();
-    assert!(error.contains("names another object than vs1"), "{error}");
-    let error = page_object(None, "vs0", None, "session").unwrap_err();
-    assert!(error.contains("no object identity"), "{error}");
-    let empty = pb::ObjectRef {
-        name: "vs0".to_owned(),
-        incarnation: Vec::new(),
-    };
-    let error = page_object(Some(&empty), "vs0", None, "session").unwrap_err();
-    assert!(error.contains("empty object incarnation"), "{error}");
-
-    // The status request can pin an incarnation, so a page for another one is
-    // not the answer.
-    let error = page_object(Some(&vs), "vs0", Some(&[2]), "virtual service status").unwrap_err();
-    assert!(error.contains("another incarnation"), "{error}");
-
-    // Response identities use the contract's 1..256 opaque-byte domain.
-    let oversized = pb::ObjectRef {
-        name: "vs0".to_owned(),
-        incarnation: vec![7; 257],
-    };
-    let error = page_object(Some(&oversized), "vs0", None, "session").unwrap_err();
-    assert!(error.contains("257 bytes"), "{error}");
-
-    // 256 bytes is the largest accepted identity, so the boundary is closed
-    // from both sides.
-    let longest = pb::ObjectRef {
-        name: "vs0".to_owned(),
-        incarnation: vec![7; 256],
-    };
-    assert_eq!(page_object(Some(&longest), "vs0", None, "session"), Ok(&longest));
-
-    let page = pb::SessionPage {
-        vs: Some(vs),
-        chain_id: vec![2],
-        clock_domain: vec![3],
-        ..Default::default()
-    };
-    assert_eq!(session_page_identity(&page, "vs0"), Ok(()));
-
-    let no_chain = pb::SessionPage { chain_id: Vec::new(), ..page.clone() };
-    let error = session_page_identity(&no_chain, "vs0").unwrap_err();
-    assert!(error.contains("empty chain identity"), "{error}");
-    let long_chain = pb::SessionPage {
-        chain_id: vec![7; 257],
-        ..page.clone()
-    };
-    let error = session_page_identity(&long_chain, "vs0").unwrap_err();
-    assert!(error.contains("257 bytes"), "{error}");
-    let no_clock = pb::SessionPage {
-        clock_domain: Vec::new(),
-        ..page.clone()
-    };
-    let error = session_page_identity(&no_clock, "vs0").unwrap_err();
-    assert!(error.contains("empty clock domain"), "{error}");
-
-    let longest_chain = pb::SessionPage {
-        chain_id: vec![7; 256],
-        ..page.clone()
-    };
-    assert_eq!(session_page_identity(&longest_chain, "vs0"), Ok(()));
-    let longest_clock = pb::SessionPage {
-        clock_domain: vec![7; 256],
-        ..page.clone()
-    };
-    assert_eq!(session_page_identity(&longest_clock, "vs0"), Ok(()));
-    let long_clock = pb::SessionPage { clock_domain: vec![7; 257], ..page };
-    let error = session_page_identity(&long_clock, "vs0").unwrap_err();
-    assert!(error.contains("257 bytes"), "{error}");
-}
-
-#[test]
-fn test_renderers_refuse_a_page_for_another_object() {
-    // The identity gate runs before the renderer writes anything, so a page
-    // naming another object is refused instead of shown as the answer. The
-    // accepting path is covered by the test below.
-    let reference = pb::ObjectRef {
-        name: "vs0".to_owned(),
-        incarnation: vec![1],
-    };
-    let page = pb::SessionPage {
-        vs: Some(reference.clone()),
-        chain_id: vec![2],
-        clock_domain: vec![3],
-        complete: true,
-        ..Default::default()
-    };
-    let error = sessions(Some(page), "vs1").unwrap_err();
-    assert!(error.contains("names another object than vs1"), "{error}");
-
-    let status = pb::VsStatusPage {
-        vs: Some(reference.clone()),
-        ..Default::default()
-    };
-    let error = virtual_service_status(Some(status.clone()), "vs1", None).unwrap_err();
-    assert!(error.contains("names another object than vs1"), "{error}");
-    // The renderer passes the pinned incarnation through to the gate.
-    let error = virtual_service_status(Some(status), "vs0", Some(&[9])).unwrap_err();
-    assert!(error.contains("another incarnation"), "{error}");
-
-    let publication = pb::PublicationStatusPage {
-        object: Some(reference),
-        ..Default::default()
-    };
-    let error = publication_status(Some(publication), "svc1").unwrap_err();
-    assert!(error.contains("names another object than svc1"), "{error}");
 }
 
 #[test]
 fn test_inventory_hint_repeats_the_filter_values() {
     // A filtered page continues under the same parent: the rerun needs the
     // values, because the incarnation is opaque and not kept by hand.
-    let parent = pb::ObjectRef {
-        name: "svc0".to_owned(),
+    let parent = ParentFilter {
+        name: "svc0",
         incarnation: vec![0x0a],
     };
     let filtered = inventory_hint("abc", Some(&parent));
@@ -1379,118 +761,6 @@ fn test_inventory_hint_repeats_the_filter_values() {
 }
 
 #[test]
-fn test_inventory_rows_refuse_a_member_without_an_identity() {
-    // F01/F41: a row carries a name and a 1..256-byte incarnation, so a page
-    // with a blank identity is refused instead of printed as a blank column.
-    let page = pb::InventoryPage {
-        members: vec![
-            pb::ObjectRef {
-                name: "vs0".to_owned(),
-                incarnation: vec![1],
-            },
-            pb::ObjectRef {
-                name: "vs1".to_owned(),
-                incarnation: vec![2],
-            },
-        ],
-        complete: true,
-        next_cursor: Vec::new(),
-    };
-    let rows = inventory_rows(&page).expect("both members are usable");
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].name, "vs1");
-    assert_eq!(rows[1].incarnation, "Ag==");
-
-    let mut unnamed = page.clone();
-    unnamed.members[1].name = String::new();
-    let Err(error) = inventory_rows(&unnamed) else {
-        panic!("an unnamed member was accepted");
-    };
-    assert!(error.contains("position 2"), "{error}");
-
-    let mut blank = page.clone();
-    blank.members[1].incarnation = Vec::new();
-    let Err(error) = inventory_rows(&blank) else {
-        panic!("a member without an incarnation was accepted");
-    };
-    assert!(error.contains("empty object 2 incarnation"), "{error}");
-
-    let mut oversized = page.clone();
-    oversized.members[0].incarnation = vec![7; 257];
-    let Err(error) = inventory_rows(&oversized) else {
-        panic!("an oversized incarnation was accepted");
-    };
-    assert!(error.contains("over-long object 1 incarnation"), "{error}");
-
-    // 256 bytes is the largest accepted identity.
-    let mut longest = page;
-    longest.members[0].incarnation = vec![7; 256];
-    assert_eq!(inventory_rows(&longest).expect("256 bytes is valid").len(), 2);
-}
-
-#[test]
-fn test_renderers_accept_a_page_for_the_requested_object() {
-    // The accepting path writes through the global output backend, so install
-    // one once for the suite: the gate must return Ok instead of refusing a
-    // page that names the requested object.
-    init_output();
-
-    let reference = pb::ObjectRef {
-        name: "vs0".to_owned(),
-        incarnation: vec![1],
-    };
-    assert_eq!(
-        sessions(
-            Some(pb::SessionPage {
-                vs: Some(reference.clone()),
-                chain_id: vec![2],
-                clock_domain: vec![3],
-                complete: true,
-                ..Default::default()
-            }),
-            "vs0"
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        virtual_service_status(
-            Some(pb::VsStatusPage {
-                vs: Some(reference.clone()),
-                parent: Some(pb::ObjectRef {
-                    name: "parent".to_owned(),
-                    incarnation: vec![4],
-                }),
-                accepted_token: vec![5],
-                end: Some(pb::PageEnd {
-                    complete: true,
-                    next_cursor: Vec::new(),
-                }),
-                ..Default::default()
-            }),
-            "vs0",
-            None
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        publication_status(
-            Some(pb::PublicationStatusPage {
-                object: Some(reference),
-                accepted_token: vec![5],
-                target_publication: vec![6],
-                end: Some(pb::PageEnd {
-                    complete: true,
-                    next_cursor: Vec::new(),
-                }),
-                ..Default::default()
-            }),
-            "vs0"
-        ),
-        Ok(())
-    );
-}
-
-#[test]
 fn test_session_hint_names_the_service_it_continues() {
     let hint = session_hint("abc", "vs0");
     assert!(hint.contains("--cursor=abc"), "{hint}");
@@ -1499,769 +769,6 @@ fn test_session_hint_names_the_service_it_continues() {
     // A hyphen-leading F01 name stays one value for the rerun.
     let hyphen = session_hint("abc", "-web");
     assert!(hyphen.contains("--name=-web"), "{hyphen}");
-}
-
-/// One record that carries every identity F33 requires.
-fn valid_record(index: u8) -> pb::SessionRecord {
-    pb::SessionRecord {
-        key: Some(pb::SessionKey {
-            protocol: pb::Transport::Tcp as i32,
-            client: vec![10, 0, 0, index],
-            vip: vec![192, 0, 2, 10],
-            client_port: Some(1000),
-            vip_port: Some(80),
-        }),
-        real: Some(pb::RealRef {
-            key: Some(pb::RealKey {
-                destination_address: vec![10, 0, 0, 200],
-                port: Some(8080),
-            }),
-            incarnation: vec![9],
-        }),
-        expires_at_ms: 42,
-        layer_id: vec![1],
-        layer_role: pb::LayerRole::Front as i32,
-    }
-}
-
-#[test]
-fn test_session_record_requires_its_identities() {
-    assert_eq!(session_record_identity(&valid_record(1), 1), Ok(()));
-
-    // Portless records omit both ports instead of inventing zero.
-    let mut portless = valid_record(1);
-    let key = portless.key.as_mut().unwrap();
-    key.client_port = None;
-    key.vip_port = None;
-    assert_eq!(session_record_identity(&portless, 1), Ok(()));
-
-    // 16-byte addresses are the other accepted family, all of them together.
-    let mut v6 = valid_record(1);
-    v6.key.as_mut().unwrap().client = vec![0xfe; 16];
-    v6.key.as_mut().unwrap().vip = vec![0xfd; 16];
-    v6.real.as_mut().unwrap().key.as_mut().unwrap().destination_address = vec![0xfc; 16];
-    assert_eq!(session_record_identity(&v6, 1), Ok(()));
-
-    // The flow endpoints are one family: a 4-byte client with a 16-byte VIP is
-    // not a row the contract describes.
-    let mut mixed_client = valid_record(1);
-    mixed_client.key.as_mut().unwrap().client = vec![10, 0, 0, 1];
-    mixed_client.key.as_mut().unwrap().vip = vec![0xfd; 16];
-    let error = session_record_identity(&mixed_client, 1).unwrap_err();
-    assert!(error.contains("mixes address families"), "{error}");
-
-    // F02/F03: ports are 16-bit values, so a wider one is a malformed record.
-    let mut wide_client_port = valid_record(1);
-    wide_client_port.key.as_mut().unwrap().client_port = Some(70_000);
-    let error = session_record_identity(&wide_client_port, 1).unwrap_err();
-    assert!(error.contains("port outside 0..65535"), "{error}");
-
-    let mut wide_real_port = valid_record(1);
-    wide_real_port.real.as_mut().unwrap().key.as_mut().unwrap().port = Some(u32::MAX);
-    let error = session_record_identity(&wide_real_port, 1).unwrap_err();
-    assert!(error.contains("real port outside 0..65535"), "{error}");
-
-    // 65535 is the largest port the domain allows.
-    let mut widest = valid_record(1);
-    widest.key.as_mut().unwrap().client_port = Some(65_535);
-    widest.key.as_mut().unwrap().vip_port = Some(65_535);
-    widest.real.as_mut().unwrap().key.as_mut().unwrap().port = Some(65_535);
-    assert_eq!(session_record_identity(&widest, 1), Ok(()));
-
-    // The real is the outer destination, so its family is independent of the
-    // inner flow: an IPv6 real behind an IPv4 VIP is a supported row.
-    let mut outer_v6 = valid_record(1);
-    outer_v6
-        .real
-        .as_mut()
-        .unwrap()
-        .key
-        .as_mut()
-        .unwrap()
-        .destination_address = vec![0xfc; 16];
-    assert_eq!(session_record_identity(&outer_v6, 1), Ok(()));
-
-    // Each defect must name the record and the field.
-    let mut no_key = valid_record(1);
-    no_key.key = None;
-    let mut bad_protocol = valid_record(1);
-    bad_protocol.key.as_mut().unwrap().protocol = pb::Transport::Unspecified as i32;
-    let mut short_client = valid_record(1);
-    short_client.key.as_mut().unwrap().client = vec![10, 0, 0];
-    let mut long_vip = valid_record(1);
-    long_vip.key.as_mut().unwrap().vip = vec![192, 0, 2, 10, 1];
-    let mut one_port = valid_record(1);
-    one_port.key.as_mut().unwrap().vip_port = None;
-    let mut no_real = valid_record(1);
-    no_real.real = None;
-    let mut no_real_key = valid_record(1);
-    no_real_key.real.as_mut().unwrap().key = None;
-    let mut bad_real_address = valid_record(1);
-    bad_real_address
-        .real
-        .as_mut()
-        .unwrap()
-        .key
-        .as_mut()
-        .unwrap()
-        .destination_address = vec![10, 0];
-    let mut empty_incarnation = valid_record(1);
-    empty_incarnation.real.as_mut().unwrap().incarnation = Vec::new();
-    let mut long_incarnation = valid_record(1);
-    long_incarnation.real.as_mut().unwrap().incarnation = vec![7; 257];
-    let mut empty_layer = valid_record(1);
-    empty_layer.layer_id = Vec::new();
-    let mut long_layer = valid_record(1);
-    long_layer.layer_id = vec![7; 257];
-    let mut no_role = valid_record(1);
-    no_role.layer_role = pb::LayerRole::Unspecified as i32;
-    let mut unknown_role = valid_record(1);
-    unknown_role.layer_role = 7;
-
-    let cases: [(pb::SessionRecord, &str); 13] = [
-        (no_key, "record 1 carries no flow key"),
-        (bad_protocol, "no TCP or UDP transport"),
-        (short_client, "3-byte client address"),
-        (long_vip, "5-byte virtual address"),
-        (one_port, "one transport port without the other"),
-        (no_real, "record 1 carries no real"),
-        (no_real_key, "carries no real key"),
-        (bad_real_address, "2-byte real address"),
-        (empty_incarnation, "empty record 1 real incarnation"),
-        (long_incarnation, "over-long record 1 real incarnation"),
-        (empty_layer, "empty record 1 layer identity"),
-        (long_layer, "over-long record 1 layer identity"),
-        (no_role, "no front or back layer role"),
-    ];
-    for (record, expected) in cases {
-        let error = session_record_identity(&record, 1).unwrap_err();
-        assert!(error.contains(expected), "{expected:?} not in {error:?}");
-    }
-
-    let error = session_record_identity(&unknown_role, 1).unwrap_err();
-    assert!(error.contains("no front or back layer role"), "{error}");
-
-    // The layer identity is bounded from both sides, like every other one.
-    let mut longest_layer = valid_record(1);
-    longest_layer.layer_id = vec![7; 256];
-    assert_eq!(session_record_identity(&longest_layer, 1), Ok(()));
-}
-
-#[test]
-fn test_session_rows_refuse_a_page_whose_second_record_is_bad() {
-    // The gate is a pre-pass: a page is either fully usable or not rendered at
-    // all, so one bad record refuses the whole page.
-    let page = pb::SessionPage {
-        vs: Some(pb::ObjectRef {
-            name: "vs0".to_owned(),
-            incarnation: vec![1],
-        }),
-        chain_id: vec![2],
-        clock_domain: vec![3],
-        complete: true,
-        records: vec![valid_record(1), valid_record(2)],
-        ..Default::default()
-    };
-    assert_eq!(session_rows(&page).unwrap().len(), 2);
-
-    let mut bad_second = page.clone();
-    bad_second.records[1].layer_id = Vec::new();
-    let Err(error) = session_rows(&bad_second) else {
-        panic!("a page with a bad second record was accepted");
-    };
-    assert!(error.contains("record 2"), "{error}");
-    assert!(error.contains("layer identity"), "{error}");
-
-    // The first record being bad is refused too, and names itself.
-    let mut bad_first = page;
-    bad_first.records[0].real = None;
-    let Err(error) = session_rows(&bad_first) else {
-        panic!("a page with a bad first record was accepted");
-    };
-    assert!(error.contains("record 1"), "{error}");
-}
-
-#[test]
-fn test_status_pages_require_the_identities_they_print() {
-    init_output();
-
-    let reference = pb::ObjectRef {
-        name: "vs0".to_owned(),
-        incarnation: vec![1],
-    };
-    let page = pb::VsStatusPage {
-        vs: Some(reference.clone()),
-        parent: Some(pb::ObjectRef {
-            name: "parent".to_owned(),
-            incarnation: vec![4],
-        }),
-        accepted_token: vec![5],
-        end: Some(pb::PageEnd {
-            complete: true,
-            next_cursor: Vec::new(),
-        }),
-        ..Default::default()
-    };
-    assert_eq!(virtual_service_status(Some(page.clone()), "vs0", None), Ok(()));
-
-    // O16: a returned group may carry no port, and a portless group is whole.
-    let valid_real = pb::VsStatusPage {
-        reals: vec![pb::RealRuntime {
-            real: Some(pb::RealRef {
-                key: Some(pb::RealKey {
-                    destination_address: vec![10, 0, 0, 200],
-                    port: None,
-                }),
-                incarnation: vec![9],
-            }),
-            ..Default::default()
-        }],
-        ..page.clone()
-    };
-    assert_eq!(virtual_service_status(Some(valid_real), "vs0", None), Ok(()));
-
-    // O16: a group that is present but names no real is refused instead of
-    // counted.
-    let no_real_identity = pb::VsStatusPage {
-        reals: vec![pb::RealRuntime { real: None, ..Default::default() }],
-        ..page.clone()
-    };
-    let error = virtual_service_status(Some(no_real_identity), "vs0", None).unwrap_err();
-    assert!(error.contains("real group 1 carries no identity"), "{error}");
-
-    let no_real_incarnation = pb::VsStatusPage {
-        reals: vec![pb::RealRuntime {
-            real: Some(pb::RealRef {
-                key: Some(pb::RealKey {
-                    destination_address: vec![10, 0, 0, 200],
-                    port: Some(8080),
-                }),
-                incarnation: Vec::new(),
-            }),
-            ..Default::default()
-        }],
-        ..page.clone()
-    };
-    let error = virtual_service_status(Some(no_real_incarnation), "vs0", None).unwrap_err();
-    assert!(error.contains("empty real group 1 incarnation"), "{error}");
-
-    let no_real_key = pb::VsStatusPage {
-        reals: vec![pb::RealRuntime {
-            real: Some(pb::RealRef { key: None, incarnation: vec![9] }),
-            ..Default::default()
-        }],
-        ..page.clone()
-    };
-    let error = virtual_service_status(Some(no_real_key), "vs0", None).unwrap_err();
-    assert!(error.contains("real group 1 carries no key"), "{error}");
-
-    // A page with no page end states neither completion nor continuation, so
-    // it is refused rather than printed as incomplete with no way onward.
-    let no_end = pb::VsStatusPage { end: None, ..page.clone() };
-    let error = virtual_service_status(Some(no_end), "vs0", None).unwrap_err();
-    assert!(error.contains("no page end"), "{error}");
-
-    let no_token = pb::VsStatusPage {
-        accepted_token: Vec::new(),
-        ..page.clone()
-    };
-    let error = virtual_service_status(Some(no_token), "vs0", None).unwrap_err();
-    assert!(error.contains("empty accepted token"), "{error}");
-
-    // A pin alone does not prove the incarnation is gone: a pinned page with
-    // no cleanup observation reads like a live service whose token is missing,
-    // so it is refused before output and names the real reason.
-    let pinned_live = pb::VsStatusPage {
-        accepted_token: Vec::new(),
-        ..page.clone()
-    };
-    let error = virtual_service_status(Some(pinned_live), "vs0", Some(&[1])).unwrap_err();
-    assert!(error.contains("page context is not established"), "{error}");
-
-    // A genuine retained-cleanup page reports an observable cleanup group of
-    // the pinned deleted incarnation.
-    let retained = pb::CleanupStatus {
-        availability: pb::Availability::Available as i32,
-        phase: pb::CleanupPhase::Expiry as i32,
-        ..Default::default()
-    };
-    let cleanup = pb::VsStatusPage {
-        accepted_token: Vec::new(),
-        vs_state: Some(pb::VsRuntime {
-            cleanup: Some(retained.clone()),
-            ..Default::default()
-        }),
-        ..page.clone()
-    };
-    assert_eq!(virtual_service_status(Some(cleanup.clone()), "vs0", Some(&[1])), Ok(()));
-    assert!(retained_cleanup(&cleanup, Some(&[1])));
-    assert_eq!(
-        runtime_text(cleanup.vs_state.as_ref(), retained_cleanup(&cleanup, Some(&[1]))),
-        "readiness=- front_slots=- back_slots=-"
-    );
-
-    // The exemption covers an absent token, not an unbounded one: a token the
-    // page does carry is still checked against 1..256 bytes.
-    let oversized_token = pb::VsStatusPage {
-        accepted_token: vec![1; 300],
-        ..cleanup.clone()
-    };
-    let error = virtual_service_status(Some(oversized_token), "vs0", Some(&[1])).unwrap_err();
-    assert!(error.contains("over-long accepted token"), "{error}");
-
-    // A readable observation is not the pin: a current-name request has no
-    // deleted incarnation to address, so the page is refused.
-    assert!(!retained_cleanup(&cleanup, None));
-    let error = virtual_service_status(Some(cleanup.clone()), "vs0", None).unwrap_err();
-    assert!(error.contains("empty accepted token"), "{error}");
-
-    // An available group with an unstated or unknown phase still admits a live
-    // page, so it cannot carry the absent token of a deleted incarnation. The
-    // same response with a valid token stands, and its runtime belongs to
-    // another observation group, so those numbers stay unblanked.
-    // Every phase the rule admits is pinned: dropping one arm of the matches!
-    // would otherwise refuse a real pending-cleanup page with a green suite.
-    for phase in [
-        pb::CleanupPhase::Expiry as i32,
-        pb::CleanupPhase::ReaderSafety as i32,
-        pb::CleanupPhase::Reclamation as i32,
-    ] {
-        let pending = pb::VsStatusPage {
-            vs_state: Some(pb::VsRuntime {
-                cleanup: Some(pb::CleanupStatus { phase, ..retained.clone() }),
-                ..Default::default()
-            }),
-            ..cleanup.clone()
-        };
-        assert!(retained_cleanup(&pending, Some(&[1])), "phase {phase}");
-        assert_eq!(
-            virtual_service_status(Some(pending), "vs0", Some(&[1])),
-            Ok(()),
-            "phase {phase}"
-        );
-    }
-
-    for phase in [pb::CleanupPhase::Unspecified as i32, 99] {
-        let unconfirmed = pb::VsStatusPage {
-            vs_state: Some(pb::VsRuntime {
-                cleanup: Some(pb::CleanupStatus { phase, ..retained.clone() }),
-                readiness: vec![pb::ReadinessGroup::default()],
-                front_slots: 5,
-                back_slots: Some(0),
-                ..Default::default()
-            }),
-            ..cleanup.clone()
-        };
-        assert!(!retained_cleanup(&unconfirmed, Some(&[1])));
-        let error = virtual_service_status(Some(unconfirmed.clone()), "vs0", Some(&[1])).unwrap_err();
-        assert!(error.contains("page context is not established"), "{error}");
-
-        let with_token = pb::VsStatusPage {
-            accepted_token: vec![5],
-            ..unconfirmed
-        };
-        assert!(!retained_cleanup(&with_token, Some(&[1])));
-        assert_eq!(
-            runtime_text(with_token.vs_state.as_ref(), retained_cleanup(&with_token, Some(&[1]))),
-            "readiness=1 front_slots=5 back_slots=0"
-        );
-        assert_eq!(virtual_service_status(Some(with_token), "vs0", Some(&[1])), Ok(()));
-    }
-
-    // An unavailable cleanup group is not evidence either way, so an empty
-    // token on such a page is refused as an unestablished context. An unknown
-    // availability number is treated the same.
-    for availability in [
-        pb::Availability::Unspecified as i32,
-        pb::Availability::Unavailable as i32,
-        pb::Availability::NotApplicable as i32,
-        99,
-    ] {
-        let unobserved = pb::VsStatusPage {
-            vs_state: Some(pb::VsRuntime {
-                cleanup: Some(pb::CleanupStatus { availability, ..retained.clone() }),
-                ..Default::default()
-            }),
-            ..cleanup.clone()
-        };
-        assert!(!retained_cleanup(&unobserved, Some(&[1])));
-        let error = virtual_service_status(Some(unobserved), "vs0", Some(&[1])).unwrap_err();
-        assert!(error.contains("page context is not established"), "{error}");
-    }
-
-    // A token alone does not establish a live publication.
-    let token_with_pending = pb::VsStatusPage {
-        accepted_token: vec![5],
-        vs_state: Some(pb::VsRuntime {
-            cleanup: Some(pb::CleanupStatus {
-                phase: pb::CleanupPhase::Expiry as i32,
-                ..retained.clone()
-            }),
-            readiness: vec![pb::ReadinessGroup::default()],
-            front_slots: 5,
-            back_slots: Some(0),
-            ..Default::default()
-        }),
-        ..cleanup.clone()
-    };
-    assert!(retained_cleanup(&token_with_pending, Some(&[1])));
-    let mut live = token_with_pending.clone();
-    live.vs_state.as_mut().unwrap().publication = vec![7];
-    assert!(!retained_cleanup(&live, Some(&[1])));
-    live.accepted_token.clear();
-    assert!(virtual_service_status(Some(live), "vs0", Some(&[1])).is_err());
-    assert_eq!(
-        runtime_text(
-            token_with_pending.vs_state.as_ref(),
-            retained_cleanup(&token_with_pending, Some(&[1]))
-        ),
-        "readiness=- front_slots=- back_slots=-"
-    );
-    assert_eq!(
-        virtual_service_status(Some(token_with_pending), "vs0", Some(&[1])),
-        Ok(())
-    );
-
-    // The blanking follows the same predicate, so it needs the pin: without
-    // one the page is the current incarnation and its numbers are observations,
-    // even when the cleanup group names a pending phase.
-    let unpinned_pending = pb::VsStatusPage {
-        accepted_token: vec![5],
-        vs_state: Some(pb::VsRuntime {
-            cleanup: Some(pb::CleanupStatus {
-                phase: pb::CleanupPhase::Expiry as i32,
-                ..retained.clone()
-            }),
-            readiness: vec![pb::ReadinessGroup::default()],
-            front_slots: 5,
-            back_slots: Some(0),
-            ..Default::default()
-        }),
-        ..page.clone()
-    };
-    assert!(!retained_cleanup(&unpinned_pending, None));
-    assert_eq!(
-        runtime_text(
-            unpinned_pending.vs_state.as_ref(),
-            retained_cleanup(&unpinned_pending, None)
-        ),
-        "readiness=1 front_slots=5 back_slots=0"
-    );
-    assert_eq!(virtual_service_status(Some(unpinned_pending), "vs0", None), Ok(()));
-
-    // A valid token stands on its own: an unobservable cleanup group does not
-    // invalidate the page, it only leaves the group unread.
-    let token_with_unobserved = pb::VsStatusPage {
-        accepted_token: vec![5],
-        vs_state: Some(pb::VsRuntime {
-            cleanup: Some(pb::CleanupStatus {
-                availability: pb::Availability::Unavailable as i32,
-                ..retained
-            }),
-            ..Default::default()
-        }),
-        ..cleanup
-    };
-    assert_eq!(
-        virtual_service_status(Some(token_with_unobserved), "vs0", Some(&[1])),
-        Ok(())
-    );
-
-    // F40: the parent is never absent, so the page is refused instead of
-    // printed as `parent=`.
-    let no_parent = pb::VsStatusPage { parent: None, ..page.clone() };
-    let error = virtual_service_status(Some(no_parent), "vs0", None).unwrap_err();
-    assert!(error.contains("no parent"), "{error}");
-
-    let no_parent_name = pb::VsStatusPage {
-        parent: Some(pb::ObjectRef {
-            name: String::new(),
-            incarnation: vec![4],
-        }),
-        ..page.clone()
-    };
-    let error = virtual_service_status(Some(no_parent_name), "vs0", None).unwrap_err();
-    assert!(error.contains("parent carries an empty name"), "{error}");
-
-    // A control byte in the parent name would forge a `key=value` line.
-    let forged_parent = pb::VsStatusPage {
-        parent: Some(pb::ObjectRef {
-            name: "parent\nreals=0".to_owned(),
-            incarnation: vec![4],
-        }),
-        ..page.clone()
-    };
-    let error = virtual_service_status(Some(forged_parent), "vs0", None).unwrap_err();
-    assert!(error.contains("[A-Za-z0-9_.-]"), "{error}");
-
-    let no_parent_incarnation = pb::VsStatusPage {
-        parent: Some(pb::ObjectRef {
-            name: "parent".to_owned(),
-            incarnation: Vec::new(),
-        }),
-        ..page
-    };
-    let error = virtual_service_status(Some(no_parent_incarnation), "vs0", None).unwrap_err();
-    assert!(error.contains("empty parent incarnation"), "{error}");
-
-    let publication = pb::PublicationStatusPage {
-        object: Some(reference),
-        accepted_token: vec![5],
-        target_publication: vec![6],
-        end: Some(pb::PageEnd {
-            complete: true,
-            next_cursor: Vec::new(),
-        }),
-        ..Default::default()
-    };
-    assert_eq!(publication_status(Some(publication.clone()), "vs0"), Ok(()));
-    let no_end = pb::PublicationStatusPage { end: None, ..publication.clone() };
-    let error = publication_status(Some(no_end), "vs0").unwrap_err();
-    assert!(error.contains("no page end"), "{error}");
-
-    let no_target = pb::PublicationStatusPage {
-        target_publication: Vec::new(),
-        ..publication.clone()
-    };
-    let error = publication_status(Some(no_target), "vs0").unwrap_err();
-    assert!(error.contains("no target publication"), "{error}");
-
-    // The target publication belongs to the page, not to the cohort, so a page
-    // whose adoption does not apply still names one and is still refused
-    // without.
-    let not_applicable = pb::PublicationStatusPage {
-        adoption: pb::Adoption::NotApplicable as i32,
-        ..publication.clone()
-    };
-    assert_eq!(publication_status(Some(not_applicable), "vs0"), Ok(()));
-    let not_applicable_no_target = pb::PublicationStatusPage {
-        adoption: pb::Adoption::NotApplicable as i32,
-        target_publication: Vec::new(),
-        ..publication.clone()
-    };
-    let error = publication_status(Some(not_applicable_no_target), "vs0").unwrap_err();
-    assert!(error.contains("no target publication"), "{error}");
-
-    // O17 states no width for a publication identity, so a long one is a valid
-    // page rather than a refused one.
-    let long_target = pb::PublicationStatusPage {
-        target_publication: vec![7; 400],
-        ..publication
-    };
-    assert_eq!(publication_status(Some(long_target), "vs0"), Ok(()));
-}
-
-#[test]
-fn test_accepted_export_reads_absent_timeouts_as_defaults() {
-    // F18: the container absent means every child absent, exactly like `{}`.
-    let export = pb::VirtualService {
-        name: "vs0".to_owned(),
-        key: Some(pb::VsKey {
-            vip: vec![192, 0, 2, 10],
-            protocol: None,
-            port: None,
-        }),
-        parent: Some(pb::ObjectRef {
-            name: "parent".to_owned(),
-            incarnation: vec![1],
-        }),
-        reals: Some(pb::RealList { members: Vec::new() }),
-        session_timeouts: None,
-        ..Default::default()
-    };
-    let mut missing = export.clone();
-    missing.reals = None;
-    assert!(VirtualServiceDocument::from_message(missing).is_err());
-    let document = VirtualServiceDocument::from_message(export).expect("absent timeouts use defaults");
-    assert!(document.reals.is_empty());
-    assert_eq!(document.session_timeouts.tcp, None);
-    assert_eq!(document.session_timeouts.other, None);
-}
-
-#[test]
-fn test_runtime_text_separates_unknown_from_zero() {
-    // Section 6: an unavailable observation is not a zero.
-    assert_eq!(runtime_text(None, false), "readiness=- front_slots=- back_slots=-");
-
-    // An observed zero is a value, not an absence.
-    let idle = pb::VsRuntime {
-        readiness: vec![pb::ReadinessGroup::default()],
-        front_slots: 0,
-        back_slots: Some(0),
-        ..Default::default()
-    };
-    assert_eq!(
-        runtime_text(Some(&idle), false),
-        "readiness=1 front_slots=0 back_slots=0"
-    );
-
-    // A field the page does not report is unknown, not zero.
-    let partial = pb::VsRuntime {
-        readiness: vec![pb::ReadinessGroup::default()],
-        front_slots: 7,
-        back_slots: None,
-        ..Default::default()
-    };
-    assert_eq!(
-        runtime_text(Some(&partial), false),
-        "readiness=1 front_slots=7 back_slots=-"
-    );
-
-    // The wire cannot say "zero readiness components", so an empty list is an
-    // observation nobody made, not a count of zero.
-    let no_readiness = pb::VsRuntime { front_slots: 3, ..Default::default() };
-    assert_eq!(
-        runtime_text(Some(&no_readiness), false),
-        "readiness=- front_slots=3 back_slots=-"
-    );
-
-    // A retained-cleanup page has no live runtime: its slot counts are wire
-    // defaults, so they are not reported as observations.
-    let cleanup_only = pb::VsRuntime {
-        // A producer may fill every field with a default; none of them is an
-        // observation, because the page has no live runtime.
-        readiness: vec![pb::ReadinessGroup::default()],
-        cleanup: Some(pb::CleanupStatus {
-            availability: pb::Availability::Available as i32,
-            phase: pb::CleanupPhase::Expiry as i32,
-            ..Default::default()
-        }),
-        front_slots: 5,
-        back_slots: Some(0),
-        ..Default::default()
-    };
-    assert_eq!(
-        runtime_text(Some(&cleanup_only), true),
-        "readiness=- front_slots=- back_slots=-"
-    );
-}
-
-#[test]
-fn test_cleanup_text_keeps_zero_apart_from_absence() {
-    // retained_bytes is optional on the wire, so an explicit zero reports zero
-    // and an absent value reports nothing.
-    let explicit_zero = pb::VsRuntime {
-        cleanup: Some(pb::CleanupStatus {
-            availability: pb::Availability::Available as i32,
-            phase: pb::CleanupPhase::Expiry as i32,
-            retained_bytes: Some(0),
-            provenance: vec![1],
-        }),
-        ..Default::default()
-    };
-    assert_eq!(
-        cleanup_text(Some(&explicit_zero)),
-        "cleanup=available cleanup_phase=expiry retained_bytes=0 provenance=AQ=="
-    );
-
-    let absent = pb::VsRuntime {
-        cleanup: Some(pb::CleanupStatus {
-            availability: pb::Availability::Available as i32,
-            phase: pb::CleanupPhase::Expiry as i32,
-            retained_bytes: None,
-            provenance: vec![1],
-        }),
-        ..Default::default()
-    };
-    assert_eq!(
-        cleanup_text(Some(&absent)),
-        "cleanup=available cleanup_phase=expiry retained_bytes=- provenance=AQ=="
-    );
-
-    // A retained page keeps its availability and its size beside the blanked
-    // runtime: that size is the retained work the surface exists to report.
-    let retained = pb::VsRuntime {
-        cleanup: Some(pb::CleanupStatus {
-            availability: pb::Availability::Available as i32,
-            phase: pb::CleanupPhase::Reclamation as i32,
-            retained_bytes: Some(4096),
-            provenance: vec![2, 3],
-        }),
-        ..Default::default()
-    };
-    assert_eq!(
-        cleanup_text(Some(&retained)),
-        "cleanup=available cleanup_phase=reclamation retained_bytes=4096 provenance=AgM="
-    );
-}
-
-#[test]
-fn test_cleanup_text_keeps_availability_and_blanks_unobservable_values() {
-    // Section 6: an unobservable group is UNAVAILABLE, not a fabricated zero,
-    // and its provenance is not an observation either. A producer may still
-    // fill the fields with defaults, so they must not be printed.
-    for (availability, name) in [
-        (pb::Availability::Unavailable as i32, "unavailable"),
-        (pb::Availability::NotApplicable as i32, "not-applicable"),
-        (pb::Availability::Unspecified as i32, "unspecified"),
-        (99, "unspecified"),
-    ] {
-        let state = pb::VsRuntime {
-            cleanup: Some(pb::CleanupStatus {
-                availability,
-                phase: pb::CleanupPhase::Expiry as i32,
-                retained_bytes: Some(4096),
-                provenance: vec![7],
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            cleanup_text(Some(&state)),
-            format!("cleanup={name} cleanup_phase=- retained_bytes=- provenance=-"),
-            "availability {availability}"
-        );
-    }
-
-    // Section 6: the three pending waits are told apart by name.
-    for (phase, name) in [
-        (pb::CleanupPhase::Expiry, "expiry"),
-        (pb::CleanupPhase::ReaderSafety, "reader-safety"),
-        (pb::CleanupPhase::Reclamation, "reclamation"),
-    ] {
-        let state = pb::VsRuntime {
-            cleanup: Some(pb::CleanupStatus {
-                availability: pb::Availability::Available as i32,
-                phase: phase as i32,
-                retained_bytes: Some(1),
-                provenance: Vec::new(),
-            }),
-            ..Default::default()
-        };
-        assert!(
-            cleanup_text(Some(&state)).contains(&format!("cleanup_phase={name}")),
-            "{name}"
-        );
-    }
-
-    // An unnamed or unknown number is not one of the three, so it gets no name.
-    // Only the phase is unnamed: the group is available, so its size and its
-    // provenance are still observations.
-    for phase in [pb::CleanupPhase::Unspecified as i32, 99] {
-        let state = pb::VsRuntime {
-            cleanup: Some(pb::CleanupStatus {
-                availability: pb::Availability::Available as i32,
-                phase,
-                retained_bytes: Some(1),
-                provenance: vec![7],
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            cleanup_text(Some(&state)),
-            "cleanup=available cleanup_phase=- retained_bytes=1 provenance=Bw==",
-            "phase {phase}"
-        );
-    }
-
-    // An absent group and an absent runtime observed nothing at all.
-    assert_eq!(
-        cleanup_text(Some(&pb::VsRuntime::default())),
-        "cleanup=- cleanup_phase=- retained_bytes=- provenance=-"
-    );
-    assert_eq!(
-        cleanup_text(None),
-        "cleanup=- cleanup_phase=- retained_bytes=- provenance=-"
-    );
 }
 
 #[test]
@@ -2287,140 +794,810 @@ fn test_inventory_names_obey_f01() {
     assert!(error.contains("[A-Za-z0-9_.-]"), "{error}");
 }
 
-#[test]
-fn test_snapshot_chain_bounds_both_accepted_identities() {
-    // F28 gives a returned incarnation and a returned token 1..256 bytes each,
-    // and F30 requires both on every page. The two fields are checked apart, so
-    // a page that names one of them badly cannot assemble a document.
-    let export = vs_export();
-    let bytes = export.encode_to_vec();
-    let total = bytes.len() as u64;
+#[derive(Clone, Copy)]
+struct Chunk<'a> {
+    accepted: Option<(&'a [u8], &'a [u8])>,
+    encoding_version: u32,
+    total: u64,
+    offset: u64,
+    data: &'a [u8],
+    complete: bool,
+    next: &'a [u8],
+}
 
-    for length in [1usize, 256] {
-        let identity = pb::AcceptedVersion {
-            incarnation: vec![7; length],
-            token: vec![8; length],
-        };
-        let mut chain = SnapshotChain::new();
-        assert!(
-            chain.push(page(&identity, total, 0, &bytes, true, &[])).is_ok(),
-            "a {length}-byte identity is inside the domain"
-        );
+impl<'a> Chunk<'a> {
+    fn whole(data: &'a [u8]) -> Self {
+        Self {
+            accepted: Some((&[1], &[2])),
+            encoding_version: 2,
+            total: data.len() as u64,
+            offset: 0,
+            data,
+            complete: true,
+            next: &[],
+        }
     }
 
-    for length in [0usize, 257] {
-        let identity = pb::AcceptedVersion {
-            incarnation: vec![7; length],
-            token: vec![8],
+    fn push(self, chain: &mut SnapshotChain) -> Result<bool, String> {
+        let mut b = FlatBufferBuilder::new();
+        let args = fb::SnapshotPageArgs {
+            accepted: self
+                .accepted
+                .map(|(incarnation, token)| version(&mut b, incarnation, token)),
+            encoding_version: self.encoding_version,
+            total_bytes: self.total,
+            offset: self.offset,
+            chunk: Some(b.create_vector(self.data)),
+            complete: self.complete,
+            next_cursor: Some(b.create_vector(self.next)),
         };
-        let mut chain = SnapshotChain::new();
-        let error = chain.push(page(&identity, total, 0, &bytes, true, &[])).unwrap_err();
-        assert!(error.contains("accepted incarnation"), "{error}");
-
-        let identity = pb::AcceptedVersion {
-            incarnation: vec![7],
-            token: vec![8; length],
-        };
-        let mut chain = SnapshotChain::new();
-        let error = chain.push(page(&identity, total, 0, &bytes, true, &[])).unwrap_err();
-        assert!(error.contains("accepted token"), "{error}");
+        let page = fb::SnapshotPage::create(&mut b, &args);
+        b.finish_minimal(page);
+        chain.push(flatbuffers::root::<fb::SnapshotPage>(b.finished_data()).unwrap())
     }
 }
 
-#[test]
-fn test_the_inventory_requests_carry_the_requested_limit() {
-    // A page size the caller asked for has to reach the wire: sending the
-    // default instead pages at the server's size and looks like a working run.
-    let cmd = ListCmd { cursor: None, limit: 500 };
-    assert_eq!(list_services_request(&cmd).unwrap().limit, 500);
-    assert_eq!(list_module_configs_request(&cmd).unwrap().limit, 500);
-
-    let virtual_services = ListVirtualServicesCmd {
-        parent: None,
-        parent_incarnation: None,
-        cursor: None,
-        limit: 500,
-    };
-    assert_eq!(list_virtual_services_request(&virtual_services).unwrap().limit, 500);
-}
-
-#[test]
-fn test_an_empty_provenance_prints_nothing_after_the_separator() {
-    // The line reports an absent provenance as nothing after the `=`, which is
-    // what the README promises; inventing a `-` here would read as an
-    // observation the page never made.
-    let state = pb::VsRuntime {
-        cleanup: Some(pb::CleanupStatus {
-            availability: pb::Availability::Available as i32,
-            phase: pb::CleanupPhase::Expiry as i32,
-            retained_bytes: Some(0),
-            provenance: Vec::new(),
-        }),
-        ..Default::default()
-    };
-    assert_eq!(
-        cleanup_text(Some(&state)),
-        "cleanup=available cleanup_phase=expiry retained_bytes=0 provenance="
+// A future service export can have a valid name followed by an unknown slot.
+fn service_snapshot(extended: bool) -> Vec<u8> {
+    let mut b = FlatBufferBuilder::new();
+    let name = b.create_string("dns");
+    let start = b.start_table();
+    b.push_slot_always(fb::ServiceExport::VT_NAME, name);
+    if extended {
+        b.push_slot_always(fb::ServiceExport::VT_NAME + 2, 42u32);
+    }
+    let body = b.end_table(start);
+    let root = fb::Snapshot::create(
+        &mut b,
+        &fb::SnapshotArgs {
+            body_type: fb::Export::ServiceExport,
+            body: Some(body.as_union_value()),
+        },
     );
+    b.finish_minimal(root);
+    b.finished_data().to_vec()
 }
 
 #[test]
-fn test_an_accepted_export_is_held_to_the_same_domains_as_a_page() {
-    // The export re-emits a write document, so a value the writer could never
-    // send must not read back: the identities and the port are the ones a
-    // status page refuses too.
-    let export =
-        |parent_name: &str, parent_incarnation: Vec<u8>, port: Option<u32>, address: Vec<u8>| pb::VirtualService {
-            name: "vs0".to_owned(),
-            key: Some(pb::VsKey {
-                vip: vec![192, 0, 2, 10],
-                protocol: None,
-                port: None,
-            }),
-            parent: Some(pb::ObjectRef {
-                name: parent_name.to_owned(),
-                incarnation: parent_incarnation,
-            }),
-            reals: Some(pb::RealList {
-                members: vec![pb::Real {
-                    key: Some(pb::RealKey { destination_address: address, port }),
-                    initial_weight: None,
-                    metadata: None,
-                }],
-            }),
+fn test_snapshot_chain_assembles_two_pages() {
+    let body = service_snapshot(false);
+    let mut chain = SnapshotChain::with_limit(body.len() as u32);
+    let whole = Chunk::whole(&body);
+    assert_matches!(chain.finish(), Err(_));
+    let first = Chunk {
+        data: &body[..3],
+        complete: false,
+        next: &[42],
+        ..whole
+    };
+    assert_eq!(first.push(&mut chain), Ok(true));
+    assert_eq!(chain.next_cursor, [42]);
+    assert_matches!(chain.finish(), Err(_));
+    let last = Chunk { data: &body[3..], offset: 3, ..whole };
+    assert_eq!(last.push(&mut chain), Ok(false));
+    let (version, snapshot) = chain.finish().unwrap();
+    assert_eq!(version.incarnation, "AQ==");
+    assert_eq!(version.token, "Ag==");
+    assert_eq!(snapshot.body_as_service_export().unwrap().name(), "dns");
+    assert!(snapshot.body_as_vs_export().is_none());
+    assert_matches!(last.push(&mut chain), Err(_));
+}
+
+#[test]
+fn test_snapshot_chain_refuses_a_broken_chain() {
+    let whole = Chunk::whole(&[4, 5, 6]);
+    let first = Chunk {
+        data: &[4],
+        complete: false,
+        next: &[8],
+        ..whole
+    };
+    let last = Chunk { data: &[5, 6], offset: 1, ..whole };
+    for broken in [
+        Chunk { accepted: None, ..last },
+        Chunk { accepted: Some((&[], &[2])), ..last },
+        Chunk { accepted: Some((&[1], &[])), ..last },
+        Chunk { accepted: Some((&[7], &[2])), ..last },
+        Chunk { accepted: Some((&[1], &[7])), ..last },
+        Chunk { encoding_version: 1, ..last },
+        Chunk { total: 4, ..last },
+        Chunk { offset: 0, ..last },
+        Chunk { offset: 2, ..last },
+        Chunk { offset: u64::MAX, ..last },
+        Chunk { data: &[5, 6, 7], ..last },
+        Chunk { data: &[5], ..last },
+        Chunk { next: &[9], ..last },
+        Chunk { complete: false, ..last },
+        Chunk { complete: false, next: &[9], ..last },
+        Chunk {
+            complete: false,
+            data: &[],
+            next: &[9],
+            ..last
+        },
+        Chunk {
+            complete: false,
+            data: &[5],
+            next: &[],
+            ..last
+        },
+        Chunk {
+            complete: false,
+            data: &[5],
+            next: &[9; 1025],
+            ..last
+        },
+    ] {
+        let mut chain = SnapshotChain::with_limit(10);
+        assert_eq!(first.push(&mut chain), Ok(true));
+        assert_matches!(broken.push(&mut chain), Err(_));
+        assert_eq!(last.push(&mut chain), Ok(false));
+    }
+}
+
+#[test]
+fn test_snapshot_chain_respects_the_configured_export_limit() {
+    let first = Chunk {
+        total: u64::from(DEFAULT_EXPORT_BYTES) + 1,
+        complete: false,
+        next: &[1],
+        ..Chunk::whole(&[42])
+    };
+    assert_matches!(first.push(&mut SnapshotChain::with_limit(DEFAULT_EXPORT_BYTES)), Err(_));
+    assert_eq!(Ok(true), first.push(&mut SnapshotChain::with_limit(8 << 20)));
+}
+
+#[test]
+fn test_snapshot_chain_bounds_pages_and_both_identities() {
+    let whole = Chunk::whole(&[1, 2]);
+    for invalid in [&[][..], &[1; 257]] {
+        for identity in [(invalid, &[2][..]), (&[1][..], invalid)] {
+            let chunk = Chunk { accepted: Some(identity), ..whole };
+            assert_matches!(chunk.push(&mut SnapshotChain::with_limit(2)), Err(_));
+        }
+    }
+    let valid = Chunk {
+        accepted: Some((&[1; 256], &[2; 256])),
+        ..whole
+    };
+    assert_eq!(valid.push(&mut SnapshotChain::with_limit(2)), Ok(false));
+    assert_matches!(whole.push(&mut SnapshotChain::with_limit(1)), Err(_));
+    let mut chain = SnapshotChain::with_limit(DEFAULT_EXPORT_BYTES);
+    let first = Chunk {
+        data: &[1],
+        complete: false,
+        next: &[7; 1024],
+        ..whole
+    };
+    assert_eq!(first.push(&mut chain), Ok(true));
+    chain.pages = 65536;
+    let last = Chunk { data: &[2], offset: 1, ..whole };
+    assert_matches!(last.push(&mut chain), Err(_));
+    chain.pages -= 1;
+    assert_eq!(last.push(&mut chain), Ok(false));
+}
+
+#[test]
+fn test_snapshot_rejects_malformed_and_unknown_nested_fields() {
+    for body in [vec![], vec![0; 4], service_snapshot(true)] {
+        let mut chain = SnapshotChain::with_limit(DEFAULT_EXPORT_BYTES);
+        assert_eq!(Chunk::whole(&body).push(&mut chain), Ok(false));
+        assert_matches!(chain.finish(), Err(_));
+    }
+    // PageEnd is extensible. Its reader accepts and ignores an extra slot.
+    let mut b = FlatBufferBuilder::new();
+    let start = b.start_table();
+    b.push_slot_always(fb::PageEnd::VT_COMPLETE, true);
+    b.push_slot_always(fb::PageEnd::VT_NEXT_CURSOR + 2, 42u32);
+    let root = b.end_table(start);
+    b.finish_minimal(root);
+    let end = flatbuffers::root::<fb::PageEnd>(b.finished_data()).unwrap();
+    assert!(end.complete());
+}
+
+#[test]
+fn test_accepted_descriptor_checks_enum_and_parent_domains() {
+    for (name, incarnation, scheduler, has_reals) in [
+        ("ok", &[1][..], fb::Scheduler::Wlc, true),
+        ("", &[1], fb::Scheduler::Wlc, true),
+        ("bad name", &[1], fb::Scheduler::Wlc, true),
+        ("ok", &[], fb::Scheduler::Wlc, true),
+        ("ok", &[1; 257], fb::Scheduler::Wlc, true),
+        ("ok", &[1], fb::Scheduler(99), true),
+        ("ok", &[1], fb::Scheduler::Wlc, false),
+    ] {
+        let mut b = FlatBufferBuilder::new();
+        let args = fb::VsKeyArgs {
+            vip: Some(b.create_vector(&[192u8, 0, 2, 1])),
             ..Default::default()
         };
+        let key = fb::VsKey::create(&mut b, &args);
+        let reals = fb::RealList::create(&mut b, &fb::RealListArgs::default());
+        let args = fb::VirtualServiceArgs {
+            key: Some(key),
+            parent: Some(object_ref(&mut b, name, incarnation)),
+            reals: has_reals.then_some(reals),
+            scheduler: Some(scheduler),
+            ..Default::default()
+        };
+        let root = fb::VirtualService::create(&mut b, &args);
+        b.finish_minimal(root);
+        let vs = flatbuffers::root::<fb::VirtualService>(b.finished_data()).unwrap();
+        let parsed = VirtualServiceDocument::from_message(vs);
+        if name == "ok" && incarnation.len() == 1 && scheduler == fb::Scheduler::Wlc && has_reals {
+            let doc = parsed.unwrap();
+            assert!(doc.reals.is_empty());
+            assert_eq!(None, doc.session_timeouts.tcp);
+            assert_eq!(None, doc.session_timeouts.udp);
+            assert_eq!(None, doc.session_timeouts.other);
+        } else {
+            assert_matches!(parsed, Err(_));
+        }
+    }
+}
 
-    let whole = export("parent", vec![1], Some(65535), vec![192, 0, 2, 20]);
-    let document = VirtualServiceDocument::from_message(whole).expect("a whole export reads back");
-    assert_eq!(document.parent.incarnation, "AQ==");
-    assert_eq!(document.reals[0].port, Some(65535));
+#[test]
+fn test_inventory_and_requested_object_identities() {
+    for (name, incarnation, valid) in [
+        ("svc", &[1][..], true),
+        ("svc", &[1; 256], true),
+        ("svc", &[1; 257], false),
+        ("svc", &[], false),
+        ("", &[1], false),
+        ("bad name", &[1], false),
+    ] {
+        let mut b = FlatBufferBuilder::new();
+        let first = object_ref(&mut b, "first", &[1]);
+        let second = object_ref(&mut b, name, incarnation);
+        let args = fb::InventoryPageArgs {
+            members: Some(b.create_vector(&[first, second])),
+            complete: true,
+            next_cursor: None,
+        };
+        let root = fb::InventoryPage::create(&mut b, &args);
+        b.finish_minimal(root);
+        let page = flatbuffers::root::<fb::InventoryPage>(b.finished_data()).unwrap();
+        let object = Some(page.members().unwrap().get(1));
+        if valid {
+            let rows = inventory_rows(page).unwrap();
+            assert_eq!(2, rows.len());
+            assert_eq!(name, rows[1].name);
+            assert_eq!(encode_bytes(incarnation), rows[1].incarnation);
+            page_object(object, "svc", Some(incarnation), "status").unwrap();
+            assert_matches!(page_object(object, "svc", Some(&[2]), "status"), Err(_));
+            assert_matches!(page_object(object, "other", None, "status"), Err(_));
+        } else {
+            assert!(inventory_rows(page).err().unwrap().contains('2'));
+            assert_matches!(page_object(object, "svc", None, "status"), Err(_));
+        }
+    }
+}
 
-    let at_the_limit = export("parent", vec![7; 256], None, vec![192, 0, 2, 20]);
-    assert!(
-        VirtualServiceDocument::from_message(at_the_limit).is_ok(),
-        "256 bytes is inside the domain"
+/// Builds two session records so a defect can be isolated to either row.
+fn session_fixture(cases: [&str; 2], port: Option<u32>) -> Vec<u8> {
+    let mut b = FlatBufferBuilder::new();
+    let mut records = Vec::new();
+    for issue in cases {
+        let mut flow = fb::SessionKeyArgs {
+            protocol: fb::Transport::Tcp,
+            client: Some(b.create_vector(&[10u8, 0, 0, 1])),
+            vip: Some(b.create_vector(&[192u8, 0, 2, 1])),
+            client_port: port,
+            vip_port: port,
+        };
+        let mut key = fb::RealKeyArgs {
+            destination_address: Some(b.create_vector(&[1u8; 16])),
+            port,
+        };
+        let mut incarnation = Some(b.create_vector(&[3u8]));
+        let mut layer_id = Some(b.create_vector(&[4u8]));
+        let mut layer_role = fb::LayerRole::Back;
+        match issue {
+            "ipv6" => {
+                flow.client = Some(b.create_vector(&[0xfeu8; 16]));
+                flow.vip = Some(b.create_vector(&[0xfdu8; 16]));
+            }
+            "longest layer" => layer_id = Some(b.create_vector(&[4u8; 256])),
+            "unspecified transport" => flow.protocol = fb::Transport::Unspecified,
+            "transport" => flow.protocol = fb::Transport(99),
+            "client" => flow.client = None,
+            "short client" => flow.client = Some(b.create_vector(&[1u8; 3])),
+            "vip" => flow.vip = None,
+            "long vip" => flow.vip = Some(b.create_vector(&[1u8; 5])),
+            "family" => flow.vip = Some(b.create_vector(&[1u8; 16])),
+            "unpaired" => flow.client_port = None,
+            "missing vip port" => flow.vip_port = None,
+            "client port" => flow.client_port = Some(65536),
+            "port" => flow.vip_port = Some(65536),
+            "address" => key.destination_address = None,
+            "short address" => key.destination_address = Some(b.create_vector(&[1u8; 2])),
+            "real port" => key.port = Some(65536),
+            "incarnation" => incarnation = None,
+            "long incarnation" => incarnation = Some(b.create_vector(&[3u8; 257])),
+            "layer" => layer_id = None,
+            "long layer" => layer_id = Some(b.create_vector(&[4u8; 257])),
+            "unspecified role" => layer_role = fb::LayerRole::Unspecified,
+            "role" => layer_role = fb::LayerRole(99),
+            _ => {}
+        }
+        let key = (issue != "real key").then(|| fb::RealKey::create(&mut b, &key));
+        let real = (issue != "real").then(|| fb::RealRef::create(&mut b, &fb::RealRefArgs { key, incarnation }));
+        let key = (issue != "flow").then(|| fb::SessionKey::create(&mut b, &flow));
+        records.push(fb::SessionRecord::create(
+            &mut b,
+            &fb::SessionRecordArgs {
+                key,
+                real,
+                layer_id,
+                layer_role,
+                expires_at_ms: 42,
+            },
+        ));
+    }
+    let args = fb::SessionPageArgs {
+        vs: Some(object_ref(&mut b, "vs", &[1])),
+        chain_id: Some(b.create_vector(&[2u8])),
+        clock_domain: Some(b.create_vector(&[3u8])),
+        now_ms: 0,
+        records: Some(b.create_vector(&records)),
+        complete: true,
+        next_cursor: None,
+    };
+    let root = fb::SessionPage::create(&mut b, &args);
+    b.finish_minimal(root);
+    b.finished_data().to_vec()
+}
+
+#[test]
+fn test_sessions_keep_absent_ports_apart_from_zero() {
+    for (port, text) in [(None, "-"), (Some(0), "0"), (Some(65535), "65535")] {
+        let raw = session_fixture(["ipv6", "longest layer"], port);
+        let page = flatbuffers::root::<fb::SessionPage>(&raw).unwrap();
+        session_page_identity(&page, "vs").unwrap();
+        assert_matches!(sessions(Some(page), "other"), Err(_));
+        let rows = session_rows(&page).unwrap();
+        assert_eq!(2, rows.len());
+        let row = &rows[1];
+        assert_eq!((port, port, port), (row.client_port, row.vip_port, row.real_port));
+        let line = session_row_text(row);
+        assert!(
+            line.starts_with(&format!("tcp\t10.0.0.1\t{text}\t192.0.2.1\t{text}\t")),
+            "{line}"
+        );
+        assert!(line.contains(&format!("\t42\t{text}\tAw==\t")), "{line}");
+        let data = serde_json::to_value(row).unwrap();
+        for field in ["client_port", "vip_port", "real_port"] {
+            assert_eq!(Some(&serde_json::json!(port)), data.get(field));
+        }
+        assert_eq!("Aw==", data["real_incarnation"]);
+        assert_eq!("back", data["layer_role"]);
+        assert_eq!(encode_bytes(&[4; 256]), data["layer_id"]);
+        assert_eq!("now_ms=0 clock_domain=Aw==", session_clock(&page));
+    }
+}
+
+#[test]
+fn test_session_rows_refuse_a_page_with_a_bad_record() {
+    for fault in [
+        "flow",
+        "unspecified transport",
+        "transport",
+        "client",
+        "short client",
+        "vip",
+        "long vip",
+        "family",
+        "unpaired",
+        "missing vip port",
+        "client port",
+        "port",
+        "real",
+        "real key",
+        "address",
+        "short address",
+        "real port",
+        "incarnation",
+        "long incarnation",
+        "layer",
+        "long layer",
+        "unspecified role",
+        "role",
+    ] {
+        let raw = session_fixture(["", fault], Some(0));
+        let page = flatbuffers::root::<fb::SessionPage>(&raw).unwrap();
+        assert!(session_rows(&page).err().unwrap().contains("record 2"), "{fault}");
+    }
+    let raw = session_fixture(["real", ""], None);
+    let page = flatbuffers::root::<fb::SessionPage>(&raw).unwrap();
+    assert!(session_rows(&page).err().unwrap().contains("record 1"));
+}
+
+#[test]
+fn test_session_page_requires_bounded_chain_and_clock_identities() {
+    init_output();
+    for (chain, clock, valid) in [
+        (&[1u8; 256][..], &[0xde, 0xad][..], true),
+        (&[1], &[2; 256], true),
+        (&[], &[2], false),
+        (&[1; 257], &[2], false),
+        (&[1], &[], false),
+        (&[1], &[2; 257], false),
+    ] {
+        let mut b = FlatBufferBuilder::new();
+        let args = fb::SessionPageArgs {
+            vs: Some(object_ref(&mut b, "vs", &[1])),
+            chain_id: Some(b.create_vector(chain)),
+            clock_domain: Some(b.create_vector(clock)),
+            now_ms: 1_234_567_890,
+            complete: true,
+            ..Default::default()
+        };
+        let root = fb::SessionPage::create(&mut b, &args);
+        b.finish_minimal(root);
+        let page = flatbuffers::root::<fb::SessionPage>(b.finished_data()).unwrap();
+        assert_eq!(
+            format!("now_ms=1234567890 clock_domain={}", encode_bytes(clock)),
+            session_clock(&page)
+        );
+        if valid {
+            sessions(Some(page), "vs").unwrap();
+        } else {
+            assert_matches!(sessions(Some(page), "vs"), Err(_));
+        }
+    }
+}
+
+#[test]
+fn test_runtime_counts_observed_readiness_groups() {
+    let mut b = FlatBufferBuilder::new();
+    let group = fb::ReadinessGroup::create(&mut b, &fb::ReadinessGroupArgs::default());
+    let args = fb::VsRuntimeArgs {
+        readiness: Some(b.create_vector(&[group])),
+        front_slots: 5,
+        back_slots: Some(0),
+        ..Default::default()
+    };
+    let root = fb::VsRuntime::create(&mut b, &args);
+    b.finish_minimal(root);
+    let state = flatbuffers::root::<fb::VsRuntime>(b.finished_data()).unwrap();
+    assert_eq!(
+        "readiness=1 front_slots=5 back_slots=0",
+        runtime_text(Some(state), false)
     );
+    assert_eq!(
+        "readiness=- front_slots=- back_slots=-",
+        runtime_text(Some(state), true)
+    );
+}
 
-    let error =
-        VirtualServiceDocument::from_message(export("parent", Vec::new(), None, vec![192, 0, 2, 20])).unwrap_err();
-    assert!(error.contains("empty parent incarnation"), "{error}");
+#[test]
+fn test_runtime_and_cleanup_keep_zero_apart_from_absence() {
+    let blank = "readiness=- front_slots=- back_slots=-";
+    assert_eq!(blank, runtime_text(None, false));
+    assert_eq!(
+        "cleanup=- cleanup_phase=- retained_bytes=- provenance=-",
+        cleanup_text(None)
+    );
+    for (availability, name) in [
+        (fb::Availability::Available, "available"),
+        (fb::Availability::Unavailable, "unavailable"),
+        (fb::Availability::NotApplicable, "not-applicable"),
+        (fb::Availability::Unspecified, "unspecified"),
+        (fb::Availability(99), "unspecified"),
+    ] {
+        for value in [None, Some(0u32), Some(42)] {
+            let mut b = FlatBufferBuilder::new();
+            let args = fb::CleanupStatusArgs {
+                availability,
+                phase: fb::CleanupPhase::Expiry,
+                retained_bytes: value.map(u64::from),
+                provenance: None,
+            };
+            let cleanup = fb::CleanupStatus::create(&mut b, &args);
+            let root = fb::VsRuntime::create(
+                &mut b,
+                &fb::VsRuntimeArgs {
+                    cleanup: Some(cleanup),
+                    back_slots: value,
+                    ..Default::default()
+                },
+            );
+            b.finish_minimal(root);
+            let state = flatbuffers::root::<fb::VsRuntime>(b.finished_data()).unwrap();
+            assert_eq!(blank, runtime_text(Some(state), true));
+            let text = value.map_or_else(|| "-".to_owned(), |v| v.to_string());
+            assert_eq!(
+                format!("readiness=- front_slots=0 back_slots={text}"),
+                runtime_text(Some(state), false)
+            );
+            let observed = cleanup_text(Some(state));
+            if availability == fb::Availability::Available {
+                assert_eq!(
+                    format!("cleanup=available cleanup_phase=expiry retained_bytes={text} provenance="),
+                    observed
+                );
+            } else {
+                assert_eq!(
+                    format!("cleanup={name} cleanup_phase=- retained_bytes=- provenance=-"),
+                    observed
+                );
+            }
+        }
+    }
+}
 
-    let error =
-        VirtualServiceDocument::from_message(export("parent", vec![7; 257], None, vec![192, 0, 2, 20])).unwrap_err();
-    assert!(error.contains("257-byte parent incarnation"), "{error}");
+#[test]
+fn test_unknown_cleanup_phase_keeps_observed_bytes_and_provenance() {
+    for phase in [fb::CleanupPhase::Unspecified, fb::CleanupPhase(99)] {
+        let mut b = FlatBufferBuilder::new();
+        let args = fb::CleanupStatusArgs {
+            availability: fb::Availability::Available,
+            phase,
+            retained_bytes: Some(4096),
+            provenance: Some(b.create_vector(&[7u8])),
+        };
+        let args = fb::VsRuntimeArgs {
+            cleanup: Some(fb::CleanupStatus::create(&mut b, &args)),
+            ..Default::default()
+        };
+        let root = fb::VsRuntime::create(&mut b, &args);
+        b.finish_minimal(root);
+        let state = flatbuffers::root::<fb::VsRuntime>(b.finished_data()).unwrap();
+        assert_eq!(
+            "cleanup=available cleanup_phase=- retained_bytes=4096 provenance=Bw==",
+            cleanup_text(Some(state))
+        );
+    }
+}
 
-    let error = VirtualServiceDocument::from_message(export("", vec![1], None, vec![192, 0, 2, 20])).unwrap_err();
-    assert!(error.contains("empty name"), "{error}");
+#[test]
+fn test_status_pages_require_the_identities_they_print() {
+    init_output();
+    for issue in [
+        "",
+        "ref",
+        "incarnation",
+        "token",
+        "oversized",
+        "parent",
+        "parent name",
+        "empty parent",
+        "newline in parent",
+        "parent incarnation",
+        "real",
+        "key",
+        "address",
+        "port",
+        "real incarnation",
+        "end",
+        "cursor",
+    ] {
+        let mut b = FlatBufferBuilder::new();
+        let vs = (issue != "ref").then(|| object_ref(&mut b, "vs", if issue == "incarnation" { &[] } else { &[1] }));
+        let parent = (issue != "parent").then(|| {
+            object_ref(
+                &mut b,
+                match issue {
+                    "parent name" => "bad name",
+                    "empty parent" => "",
+                    "newline in parent" => "parent\nreals=0",
+                    _ => "svc",
+                },
+                if issue == "parent incarnation" { &[] } else { &[2] },
+            )
+        });
+        let key = fb::RealKeyArgs {
+            destination_address: (issue != "address").then(|| b.create_vector(&[1u8; 4])),
+            port: (issue == "port").then_some(65536),
+        };
+        let args = fb::RealRefArgs {
+            key: (issue != "key").then(|| fb::RealKey::create(&mut b, &key)),
+            incarnation: (issue != "real incarnation").then(|| b.create_vector(&[4u8])),
+        };
+        let real = (issue != "real").then(|| fb::RealRef::create(&mut b, &args));
+        let real = fb::RealRuntime::create(&mut b, &fb::RealRuntimeArgs { real, ..Default::default() });
+        let end = (issue != "end").then(|| {
+            fb::PageEnd::create(
+                &mut b,
+                &fb::PageEndArgs {
+                    complete: issue != "cursor",
+                    next_cursor: None,
+                },
+            )
+        });
+        let args = fb::VsStatusPageArgs {
+            vs,
+            parent,
+            accepted_token: match issue {
+                "token" => None,
+                "oversized" => Some(b.create_vector(&[1u8; 257])),
+                _ => Some(b.create_vector(&[3u8])),
+            },
+            reals: Some(b.create_vector(&[real])),
+            end,
+            ..Default::default()
+        };
+        let root = fb::VsStatusPage::create(&mut b, &args);
+        b.finish_minimal(root);
+        let page = flatbuffers::root::<fb::VsStatusPage>(b.finished_data()).unwrap();
+        if issue.is_empty() {
+            virtual_service_status(Some(page), "vs", Some(&[1])).unwrap();
+            assert_matches!(virtual_service_status(Some(page), "other", None), Err(_));
+            assert_matches!(virtual_service_status(Some(page), "vs", Some(&[9])), Err(_));
+        } else {
+            assert_matches!(virtual_service_status(Some(page), "vs", None), Err(_), "{issue}");
+        }
+    }
+}
 
-    let error =
-        VirtualServiceDocument::from_message(export("bad name", vec![1], None, vec![192, 0, 2, 20])).unwrap_err();
-    assert!(error.contains("[A-Za-z0-9_.-]"), "{error}");
+#[test]
+fn test_publication_pages_require_a_target_and_an_accepted_token() {
+    init_output();
+    for (issue, adoption) in [
+        ("", fb::Adoption::Adopted),
+        ("object", fb::Adoption::Adopted),
+        ("token", fb::Adoption::Adopted),
+        ("target", fb::Adoption::Adopted),
+        ("end", fb::Adoption::Adopted),
+        ("", fb::Adoption::NotApplicable),
+        ("target", fb::Adoption::NotApplicable),
+    ] {
+        let mut b = FlatBufferBuilder::new();
+        let args = fb::PublicationStatusPageArgs {
+            object: (issue != "object").then(|| object_ref(&mut b, "svc", &[1])),
+            accepted_token: (issue != "token").then(|| b.create_vector(&[2u8])),
+            target_publication: (issue != "target").then(|| b.create_vector(&[3u8; 257])),
+            adoption,
+            end: (issue != "end")
+                .then(|| fb::PageEnd::create(&mut b, &fb::PageEndArgs { complete: true, next_cursor: None })),
+            ..Default::default()
+        };
+        let root = fb::PublicationStatusPage::create(&mut b, &args);
+        b.finish_minimal(root);
+        let page = flatbuffers::root::<fb::PublicationStatusPage>(b.finished_data()).unwrap();
+        if issue.is_empty() {
+            publication_status(Some(page), "svc").unwrap();
+            assert_matches!(publication_status(Some(page), "other"), Err(_));
+        } else {
+            assert_matches!(publication_status(Some(page), "svc"), Err(_), "{issue}");
+        }
+    }
+}
 
-    let error =
-        VirtualServiceDocument::from_message(export("parent", vec![1], Some(65536), vec![192, 0, 2, 20])).unwrap_err();
-    assert!(error.contains("port outside 0..65535"), "{error}");
+#[test]
+fn test_inventory_requests_carry_the_requested_limit_cursor_and_filter() {
+    let cmd = ListCmd {
+        cursor: Some("AQ==".to_owned()),
+        limit: 500,
+    };
+    let mut b = FlatBufferBuilder::new();
+    let root = list_services_request(&mut b, &cmd).unwrap();
+    b.finish_minimal(root);
+    let request = flatbuffers::root::<fb::ListServicesRequest>(b.finished_data()).unwrap();
+    assert_eq!(request.limit(), 500);
+    assert_eq!(bytes(request.cursor()), &[1]);
+    b.reset();
+    let root = list_module_configs_request(&mut b, &cmd).unwrap();
+    b.finish_minimal(root);
+    let request = flatbuffers::root::<fb::ListModuleConfigsRequest>(b.finished_data()).unwrap();
+    assert_eq!(request.limit(), 500);
+    assert_eq!(bytes(request.cursor()), &[1]);
+    for filter in [None, Some("parent")] {
+        b.reset();
+        let cmd = ListVirtualServicesCmd {
+            parent: filter.map(str::to_owned),
+            parent_incarnation: filter.map(|_| "Cg==".to_owned()),
+            cursor: Some("AQ==".to_owned()),
+            limit: 500,
+        };
+        let parent = parent_filter(cmd.parent.as_deref(), cmd.parent_incarnation.as_deref()).unwrap();
+        let root = list_virtual_services_request(&mut b, &cmd, parent.as_ref()).unwrap();
+        b.finish_minimal(root);
+        let request = flatbuffers::root::<fb::ListVirtualServicesRequest>(b.finished_data()).unwrap();
+        assert_eq!(request.limit(), 500);
+        assert_eq!(bytes(request.cursor()), &[1]);
+        assert_eq!(request.parent().and_then(|object| object.name()), filter);
+        if let Some(parent) = request.parent() {
+            assert_eq!(bytes(parent.incarnation()), &[10]);
+        }
+    }
+}
 
-    let error = VirtualServiceDocument::from_message(export("parent", vec![1], None, vec![192, 0, 2])).unwrap_err();
-    assert!(error.contains("3-byte address"), "{error}");
+#[test]
+fn test_read_builders_accept_a_usable_name() {
+    let mut b = FlatBufferBuilder::new();
+    let cmd = SessionsCmd::try_parse_from(["list-sessions", "--name", "vs0", "--limit", "7"]).unwrap();
+    let root = sessions_request(&mut b, &cmd).unwrap();
+    b.finish_minimal(root);
+    let request = flatbuffers::root::<fb::ListSessionsRequest>(b.finished_data()).unwrap();
+    assert_eq!((Some("vs0"), 7), (request.name(), request.limit()));
+
+    b.reset();
+    let cmd = ServiceStatusCmd::try_parse_from(["status", "--name", "svc0", "--limit", "8"]).unwrap();
+    let root = service_status_request(&mut b, &cmd).unwrap();
+    b.finish_minimal(root);
+    let request = flatbuffers::root::<fb::GetServiceStatusRequest>(b.finished_data()).unwrap();
+    assert_eq!((Some("svc0"), 8), (request.name(), request.limit()));
+
+    b.reset();
+    let cmd = ModuleConfigStatusCmd::try_parse_from(["status", "--name", "mc0", "--limit", "9"]).unwrap();
+    let root = module_config_status_request(&mut b, &cmd).unwrap();
+    b.finish_minimal(root);
+    let request = flatbuffers::root::<fb::GetModuleConfigStatusRequest>(b.finished_data()).unwrap();
+    assert_eq!((Some("mc0"), 9), (request.name(), request.limit()));
+}
+
+#[test]
+fn test_status_request_pins_only_a_well_formed_incarnation() {
+    for pin in [None, Some("Cg==")] {
+        let cmd = VirtualServiceStatusCmd {
+            name: "vs".to_owned(),
+            cursor: None,
+            limit: 0,
+            incarnation: pin.map(str::to_owned),
+        };
+        let incarnation = cmd
+            .incarnation
+            .as_deref()
+            .map(|value| request_identity("incarnation", value))
+            .transpose()
+            .unwrap();
+        let mut b = FlatBufferBuilder::new();
+        let root = virtual_service_status_request(&mut b, &cmd, incarnation.as_deref()).unwrap();
+        b.finish_minimal(root);
+        let request = flatbuffers::root::<fb::GetVirtualServiceStatusRequest>(b.finished_data()).unwrap();
+        assert_eq!(request.name(), Some("vs"));
+        assert_eq!(
+            request.incarnation().map(|value| value.bytes()),
+            pin.map(|_| &[10u8][..])
+        );
+    }
+    for value in ["", "not base64", &encode_bytes(&[1; 257])] {
+        assert_matches!(request_identity("incarnation", value), Err(_));
+    }
+    assert_eq!(
+        request_identity("incarnation", &encode_bytes(&[1; 256])).unwrap(),
+        vec![1; 256]
+    );
+}
+
+#[test]
+fn test_accepted_export_checks_real_addresses_and_ports() {
+    for (address, port, valid) in [
+        (&[192u8, 0, 2, 20][..], Some(65535), true),
+        (&[192, 0, 2, 20], Some(65536), false),
+        (&[192, 0, 2], None, false),
+    ] {
+        let mut b = FlatBufferBuilder::new();
+        let args = fb::RealKeyArgs {
+            destination_address: Some(b.create_vector(address)),
+            port,
+        };
+        let key = fb::RealKey::create(&mut b, &args);
+        let real = fb::Real::create(&mut b, &fb::RealArgs { key: Some(key), ..Default::default() });
+        let args = fb::RealListArgs {
+            members: Some(b.create_vector(&[real])),
+        };
+        let reals = fb::RealList::create(&mut b, &args);
+        let args = fb::VsKeyArgs {
+            vip: Some(b.create_vector(&[192u8, 0, 2, 10])),
+            ..Default::default()
+        };
+        let key = fb::VsKey::create(&mut b, &args);
+        let args = fb::VirtualServiceArgs {
+            key: Some(key),
+            parent: Some(object_ref(&mut b, "parent", &[7; 256])),
+            reals: Some(reals),
+            ..Default::default()
+        };
+        let root = fb::VirtualService::create(&mut b, &args);
+        b.finish_minimal(root);
+        let vs = flatbuffers::root::<fb::VirtualService>(b.finished_data()).unwrap();
+        let document = VirtualServiceDocument::from_message(vs);
+        if valid {
+            assert_eq!(document.unwrap().reals[0].port, port);
+        } else {
+            assert_matches!(document, Err(_));
+        }
+    }
 }

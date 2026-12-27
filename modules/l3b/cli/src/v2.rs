@@ -10,16 +10,55 @@ use base64::{
     },
 };
 use clap::{Parser, ValueEnum};
-use pb::{l3b_service_client::L3bServiceClient, l3b_service_server::SERVICE_NAME};
-use prost::Message;
+use flatbuffers::{FlatBufferBuilder, Vector, WIPOffset};
 use tonic::codec::CompressionEncoding;
 use ync::{
     client::{ConnectionArgs, LayeredChannel, Service},
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
 
-use crate::{document, l3bpb_v2 as pb};
+use crate::document;
+
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/l3b_v2_client.rs"));
+}
+
+use self::wire::{
+    l3b_service_client::L3bServiceClient, l3b_service_server::SERVICE_NAME,
+    modules::l_3b::controlplane::l_3bfb::v_2 as fb,
+};
+
+#[cfg(test)]
+#[path = "v2_test.rs"]
+mod tests;
+
+// Keep the CLI status format numeric for every enum, including new values.
+macro_rules! numeric_status {
+    ($($name:ident),+) => {
+        $(
+            impl serde::Serialize for fb::$name {
+                fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                    serializer.serialize_i32(self.0)
+                }
+            }
+        )+
+    };
+}
+
+numeric_status!(
+    Adoption,
+    Availability,
+    CleanupPhase,
+    ReadinessScope,
+    Scheduler,
+    WlcFreshness
+);
+
+fn bytes(value: Option<Vector<'_, u8>>) -> &[u8] {
+    value.unwrap_or_default().bytes()
+}
 
 /// Second generation of the l3b control protocol.
 #[derive(Debug, Clone, Parser)]
@@ -233,12 +272,12 @@ pub enum KindArg {
     ModuleConfig,
 }
 
-impl From<KindArg> for i32 {
+impl From<KindArg> for fb::Kind {
     fn from(value: KindArg) -> Self {
         match value {
-            KindArg::Service => pb::Kind::Service as i32,
-            KindArg::VirtualService => pb::Kind::VirtualService as i32,
-            KindArg::ModuleConfig => pb::Kind::ModuleConfig as i32,
+            KindArg::Service => Self::Service,
+            KindArg::VirtualService => Self::VirtualService,
+            KindArg::ModuleConfig => Self::ModuleConfig,
         }
     }
 }
@@ -625,83 +664,20 @@ pub struct WeightTargetDocument {
     pub weight: u32,
 }
 
-/// Builds the inventory request of one virtual service page.
-///
-/// The parent filter is optional (O05); when it is present, its name and
-/// incarnation select one parent together.
-pub(crate) fn list_virtual_services_request(
-    cmd: &ListVirtualServicesCmd,
-) -> Result<pb::ListVirtualServicesRequest, String> {
-    Ok(pb::ListVirtualServicesRequest {
-        cursor: cursor(&cmd.cursor)?,
-        limit: cmd.limit,
-        parent: parent_filter(cmd.parent.as_deref(), cmd.parent_incarnation.as_deref())?,
-    })
+/// A virtual service inventory is either unfiltered or pinned to one parent.
+#[derive(Debug, PartialEq)]
+struct ParentFilter<'a> {
+    name: &'a str,
+    incarnation: Vec<u8>,
 }
 
-/// Builds the service inventory request of one page.
-pub(crate) fn list_services_request(cmd: &ListCmd) -> Result<pb::ListServicesRequest, String> {
-    Ok(pb::ListServicesRequest {
-        cursor: cursor(&cmd.cursor)?,
-        limit: cmd.limit,
-    })
-}
-
-/// Builds the module-config inventory request of one page.
-pub(crate) fn list_module_configs_request(cmd: &ListCmd) -> Result<pb::ListModuleConfigsRequest, String> {
-    Ok(pb::ListModuleConfigsRequest {
-        cursor: cursor(&cmd.cursor)?,
-        limit: cmd.limit,
-    })
-}
-
-/// Builds the status request of one virtual service.
-///
-/// A pin is a request identity, so it obeys the same 1..256 domain as the
-/// response identities: an empty value would select an identity no page can
-/// carry.
-pub(crate) fn virtual_service_status_request(
-    cmd: &VirtualServiceStatusCmd,
-) -> Result<pb::GetVirtualServiceStatusRequest, String> {
-    request_name("name", &cmd.name)?;
-    Ok(pb::GetVirtualServiceStatusRequest {
-        name: cmd.name.clone(),
-        cursor: cursor(&cmd.cursor)?,
-        limit: cmd.limit,
-        incarnation: cmd
-            .incarnation
-            .as_deref()
-            .map(|incarnation| request_identity("incarnation", incarnation))
-            .transpose()?,
-    })
-}
-
-/// Decodes one request identity: a value the caller pins must be 1..256 bytes,
-/// because no page can carry an empty or oversized identity.
-pub(crate) fn request_identity(name: &str, value: &str) -> Result<Vec<u8>, String> {
-    let decoded = decode_bytes(name, value)?;
-    match decoded.len() {
-        0 => Err(format!("--{name} must not be empty")),
-        length if length > 256 => Err(format!("--{name} must be at most 256 bytes, not {length}")),
-        _ => Ok(decoded),
-    }
-}
-
-/// Builds the optional parent filter of the virtual service inventory.
-///
-/// O05 makes the filter optional, but the name and the incarnation select one
-/// parent together: one without the other is a caller mistake, not a partial
-/// filter.
-pub(crate) fn parent_filter(name: Option<&str>, incarnation: Option<&str>) -> Result<Option<pb::ObjectRef>, String> {
+fn parent_filter<'a>(name: Option<&'a str>, incarnation: Option<&str>) -> Result<Option<ParentFilter<'a>>, String> {
     match (name, incarnation) {
         (None, None) => Ok(None),
         (Some(name), Some(incarnation)) => {
-            // O05 makes the pair one identity, so the name half is held to F01
-            // as well: an empty or oversized name selects nothing the server
-            // could answer.
             name_identity(name, "parent filter")?;
-            Ok(Some(pb::ObjectRef {
-                name: name.to_owned(),
+            Ok(Some(ParentFilter {
+                name,
                 incarnation: request_identity("parent-incarnation", incarnation)?,
             }))
         }
@@ -710,24 +686,27 @@ pub(crate) fn parent_filter(name: Option<&str>, incarnation: Option<&str>) -> Re
     }
 }
 
-/// The wire octets of an address.
-fn octets(address: IpAddr) -> Vec<u8> {
-    match address {
-        IpAddr::V4(address) => address.octets().to_vec(),
-        IpAddr::V6(address) => address.octets().to_vec(),
+/// Decodes one request identity: a value the caller pins must be 1..256 bytes,
+/// because no page can carry an empty or oversized identity.
+fn request_identity(name: &str, value: &str) -> Result<Vec<u8>, String> {
+    let decoded = decode_bytes(name, value)?;
+    match decoded.len() {
+        0 => Err(format!("--{name} must not be empty")),
+        length if length > 256 => Err(format!("--{name} must be at most 256 bytes, not {length}")),
+        _ => Ok(decoded),
     }
 }
 
-/// Canonical padded base64 of an opaque byte string.
-///
-/// ProtoJSON emits bytes this way, and the CLI's YAML matches it so a value
-/// read from one format works in the other.
-pub fn encode_bytes(bytes: &[u8]) -> String {
-    BASE64.encode(bytes)
+fn address<'a>(builder: &mut FlatBufferBuilder<'a>, value: IpAddr) -> WIPOffset<Vector<'a, u8>> {
+    match value {
+        IpAddr::V4(address) => builder.create_vector(&address.octets()),
+        IpAddr::V6(address) => builder.create_vector(&address.octets()),
+    }
 }
 
-pub fn serialize_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&encode_bytes(bytes))
+/// Opaque identities use padded base64 in both JSON and YAML.
+pub fn encode_bytes(bytes: &[u8]) -> String {
+    BASE64.encode(bytes)
 }
 
 #[derive(serde::Serialize)]
@@ -743,7 +722,7 @@ struct Resolution {
     current_incarnation: Option<String>,
 }
 
-/// Decodes an opaque byte string, accepting the ProtoJSON base64 variants.
+/// Decodes an opaque byte string, accepting standard and URL-safe base64.
 ///
 /// A parser takes standard or URL-safe base64, with or without padding; an
 /// empty value decodes to empty. Decoding is not a validity check: identities
@@ -757,188 +736,143 @@ pub fn decode_bytes(field: &str, value: &str) -> Result<Vec<u8>, String> {
     Err(format!("{field} must be base64 encoded"))
 }
 
-fn real_ref(document: RealRefDocument) -> Result<pb::RealRef, String> {
-    Ok(pb::RealRef {
-        key: Some(pb::RealKey {
-            destination_address: octets(document.destination),
-            port: document.port,
-        }),
-        incarnation: decode_bytes("incarnation", &document.incarnation)?,
-    })
+impl RealRefDocument {
+    fn pack<'a>(&self, builder: &mut FlatBufferBuilder<'a>) -> Result<WIPOffset<fb::RealRef<'a>>, String> {
+        let destination_address = Some(address(builder, self.destination));
+        let key = fb::RealKey::create(builder, &fb::RealKeyArgs { destination_address, port: self.port });
+        let incarnation = Some(builder.create_vector(&decode_bytes("incarnation", &self.incarnation)?));
+        Ok(fb::RealRef::create(
+            builder,
+            &fb::RealRefArgs { key: Some(key), incarnation },
+        ))
+    }
 }
 
-fn object_ref(document: ObjectRefDocument) -> Result<pb::ObjectRef, String> {
-    Ok(pb::ObjectRef {
-        name: document.name,
-        incarnation: decode_bytes("incarnation", &document.incarnation)?,
-    })
+fn object_ref<'a>(builder: &mut FlatBufferBuilder<'a>, name: &str, incarnation: &[u8]) -> WIPOffset<fb::ObjectRef<'a>> {
+    let args = fb::ObjectRefArgs {
+        name: Some(builder.create_string(name)),
+        incarnation: Some(builder.create_vector(incarnation)),
+    };
+    fb::ObjectRef::create(builder, &args)
+}
+
+impl ObjectRefDocument {
+    fn pack<'a>(&self, builder: &mut FlatBufferBuilder<'a>) -> Result<WIPOffset<fb::ObjectRef<'a>>, String> {
+        Ok(object_ref(
+            builder,
+            &self.name,
+            &decode_bytes("incarnation", &self.incarnation)?,
+        ))
+    }
 }
 
 impl VirtualServiceDocument {
-    /// Builds the wire message of the service, named by the command.
-    pub fn into_message(self, name: &str) -> Result<pb::VirtualService, String> {
-        let reals = self
-            .reals
-            .into_iter()
-            .map(|real| pb::Real {
-                key: Some(pb::RealKey {
-                    destination_address: octets(real.destination),
-                    port: real.port,
-                }),
+    fn pack<'a>(
+        &self,
+        builder: &mut FlatBufferBuilder<'a>,
+        name: &str,
+    ) -> Result<WIPOffset<fb::VirtualService<'a>>, String> {
+        let key = fb::VsKeyArgs {
+            vip: Some(address(builder, self.key.vip)),
+            protocol: self.key.protocol.map(Into::into),
+            port: self.key.port,
+        };
+        let key = Some(fb::VsKey::create(builder, &key));
+        let parent = Some(self.parent.pack(builder)?);
+        let mut members = Vec::with_capacity(self.reals.len());
+        for real in &self.reals {
+            let destination_address = Some(address(builder, real.destination));
+            let key = fb::RealKey::create(builder, &fb::RealKeyArgs { destination_address, port: real.port });
+            let args = fb::RealArgs {
+                key: Some(key),
                 initial_weight: real.initial_weight,
-                metadata: real.metadata,
-            })
-            .collect();
-
-        let template = self.source_template_ipv6.map(|template| pb::Ipv6SourceTemplate {
-            address: octets(template.address),
-            prefix_length: template.prefix_length,
+                metadata: real.metadata.as_deref().map(|value| builder.create_string(value)),
+            };
+            members.push(fb::Real::create(builder, &args));
+        }
+        let members = Some(builder.create_vector(&members));
+        let reals = Some(fb::RealList::create(builder, &fb::RealListArgs { members }));
+        let timeouts = &self.session_timeouts;
+        let session_timeouts = Some(fb::SessionTimeouts::create(
+            builder,
+            &fb::SessionTimeoutsArgs {
+                tcp: timeouts.tcp,
+                tcp_established: timeouts.tcp_established,
+                tcp_syn: timeouts.tcp_syn,
+                tcp_time_wait: timeouts.tcp_time_wait,
+                udp: timeouts.udp,
+                other: timeouts.other,
+            },
+        ));
+        let source_template_ipv6 = self.source_template_ipv6.as_ref().map(|template| {
+            let args = fb::Ipv6SourceTemplateArgs {
+                address: Some(address(builder, template.address)),
+                prefix_length: template.prefix_length,
+            };
+            fb::Ipv6SourceTemplate::create(builder, &args)
         });
-
-        Ok(pb::VirtualService {
-            name: name.to_owned(),
-            key: Some(pb::VsKey {
-                vip: octets(self.key.vip),
-                protocol: self.key.protocol.map(|protocol| match protocol {
-                    TransportDocument::Tcp => pb::Transport::Tcp as i32,
-                    TransportDocument::Udp => pb::Transport::Udp as i32,
-                }),
-                port: self.key.port,
-            }),
-            parent: Some(object_ref(self.parent)?),
-            reals: Some(pb::RealList { members: reals }),
-            scheduler: self.scheduler.map(|scheduler| match scheduler {
-                SchedulerDocument::Wrr => pb::Scheduler::Wrr as i32,
-                SchedulerDocument::Hash => pb::Scheduler::Hash as i32,
-                SchedulerDocument::Wlc => pb::Scheduler::Wlc as i32,
-            }),
+        let args = fb::VirtualServiceArgs {
+            name: Some(builder.create_string(name)),
+            key,
+            parent,
+            reals,
+            scheduler: self.scheduler.map(Into::into),
             ops: self.ops,
             wlc_power: self.wlc_power,
-            session_timeouts: Some(pb::SessionTimeouts {
-                tcp: self.session_timeouts.tcp,
-                tcp_established: self.session_timeouts.tcp_established,
-                tcp_syn: self.session_timeouts.tcp_syn,
-                tcp_time_wait: self.session_timeouts.tcp_time_wait,
-                udp: self.session_timeouts.udp,
-                other: self.session_timeouts.other,
-            }),
-            source_base_ipv4: self.source_base_ipv4.map(octets),
-            source_base_ipv6: self.source_base_ipv6.map(octets),
-            source_override_ipv4: self.source_override_ipv4.map(octets),
-            source_template_ipv6: template,
-            encapsulation: self.encapsulation.map(|encapsulation| match encapsulation {
-                EncapsulationDocument::Ipip => pb::Encapsulation::Ipip as i32,
-                EncapsulationDocument::Gre => pb::Encapsulation::Gre as i32,
-            }),
-            metadata: self.metadata,
+            session_timeouts,
+            source_base_ipv4: self.source_base_ipv4.map(|value| address(builder, value)),
+            source_base_ipv6: self.source_base_ipv6.map(|value| address(builder, value)),
+            source_override_ipv4: self.source_override_ipv4.map(|value| address(builder, value)),
+            source_template_ipv6,
+            encapsulation: self.encapsulation.map(Into::into),
+            metadata: self.metadata.as_deref().map(|value| builder.create_string(value)),
             max_session_slots: self.max_session_slots,
-        })
+        };
+        Ok(fb::VirtualService::create(builder, &args))
     }
 }
 
 impl ModuleConfigDocument {
-    /// Builds the wire message of the configuration, named by the command.
-    pub fn into_message(self, name: &str) -> Result<pb::ModuleConfig, String> {
+    fn pack<'a>(
+        &self,
+        builder: &mut FlatBufferBuilder<'a>,
+        name: &str,
+    ) -> Result<WIPOffset<fb::ModuleConfig<'a>>, String> {
         let members = self
             .bindings
-            .into_iter()
-            .map(object_ref)
+            .iter()
+            .map(|reference| reference.pack(builder))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(pb::ModuleConfig {
-            name: name.to_owned(),
-            bindings: Some(pb::BindingList { members }),
-            metadata: self.metadata,
-        })
+        let members = Some(builder.create_vector(&members));
+        let args = fb::ModuleConfigArgs {
+            name: Some(builder.create_string(name)),
+            bindings: Some(fb::BindingList::create(builder, &fb::BindingListArgs { members })),
+            metadata: self.metadata.as_deref().map(|value| builder.create_string(value)),
+        };
+        Ok(fb::ModuleConfig::create(builder, &args))
     }
 }
 
-/// The version 1 payload of a virtual service snapshot.
-///
-/// F30 keeps the writable replacement descriptor and the read-only
-/// observations in one canonical message: `vs` is what an update sends back,
-/// `actual_slots` and `real_state` are diagnostics. The message is not part of
-/// the v2 wire proto; it is the body of `SnapshotPage.chunk`.
-#[derive(Clone, PartialEq, Message)]
-pub struct VsExport {
-    #[prost(message, optional, tag = "1")]
-    pub vs: Option<pb::VirtualService>,
-    #[prost(uint32, tag = "2")]
-    pub actual_slots: u32,
-    #[prost(message, repeated, tag = "3")]
-    pub real_state: Vec<AcceptedReal>,
-}
-
-/// One real server's accepted administrative state, read-only.
-#[derive(Clone, PartialEq, Message)]
-pub struct AcceptedReal {
-    #[prost(message, optional, tag = "1")]
-    pub real: Option<pb::RealRef>,
-    #[prost(uint32, tag = "2")]
-    pub configured_weight: u32,
-    /// Presence separates "not recorded" from a recorded `false`.
-    ///
-    /// F06 makes the administrative state mandatory knowledge in the accepted
-    /// configuration, so an export that omits it does not mean the real was
-    /// disabled. Declaring the field without presence would also make the
-    /// disabled body non-canonical: the re-encode in `finish` drops a plain
-    /// `false`, so an export that spells it out would be refused as bytes the
-    /// client cannot reproduce.
-    #[prost(bool, optional, tag = "3")]
-    pub admin_enabled: Option<bool>,
-}
-
-/// The version 1 payload of a module configuration snapshot.
-#[derive(Clone, PartialEq, Message)]
-pub struct ModuleConfigExport {
-    #[prost(message, optional, tag = "1")]
-    pub config: Option<pb::ModuleConfig>,
-}
-
-/// The version 1 payload of a service snapshot.
-#[derive(Clone, PartialEq, Message)]
-pub struct ServiceExport {
-    #[prost(string, tag = "1")]
-    pub name: String,
-}
-
-/// One accepted export assembled from its pages.
-///
-/// Every page is checked before its bytes are kept, so a document is only
-/// decoded from a chain that is contiguous, of one accepted identity and
-/// framed the way the contract describes. A partial chain never yields a
-/// document.
-pub struct SnapshotChain {
+/// The first page pins the identity and size until assembly finishes.
+struct SnapshotChain {
     max_bytes: u64,
-    accepted: Option<pb::AcceptedVersion>,
-    encoding_version: u32,
+    accepted: Option<(Vec<u8>, Vec<u8>)>,
     total_bytes: u64,
     bytes: Vec<u8>,
     next_cursor: Vec<u8>,
     pages: u32,
 }
 
+const SNAPSHOT_VERSION: u32 = 2;
 const MIN_SNAPSHOT_PAYLOAD: u64 = 4096 - 256;
 const MAX_CURSOR_BYTES: usize = 1024;
-
 const DEFAULT_EXPORT_BYTES: u32 = 4 << 20;
 
-impl Default for SnapshotChain {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SnapshotChain {
-    /// Starts an empty chain.
-    pub fn new() -> Self {
-        Self::with_limit(DEFAULT_EXPORT_BYTES)
-    }
-
-    pub(crate) fn with_limit(max_bytes: u32) -> Self {
+    fn with_limit(max_bytes: u32) -> Self {
         Self {
             max_bytes: max_bytes.into(),
             accepted: None,
-            encoding_version: 0,
             total_bytes: 0,
             bytes: Vec::new(),
             next_cursor: Vec::new(),
@@ -946,133 +880,93 @@ impl SnapshotChain {
         }
     }
 
-    /// The continuation to request the next page with.
-    pub fn next_cursor(&self) -> &[u8] {
-        &self.next_cursor
-    }
-
-    /// The accepted identity the first page reported.
-    pub fn accepted(&self) -> Option<&pb::AcceptedVersion> {
-        self.accepted.as_ref()
-    }
-
-    /// Checks one page, keeps its bytes and reports whether more are due.
-    pub fn push(&mut self, page: pb::SnapshotPage) -> Result<bool, String> {
-        let accepted = page.accepted.ok_or("a snapshot page has no accepted identity")?;
-        // F28 gives a returned incarnation and token 1..256 bytes each, and F30
-        // requires both on every page. Each field is checked on its own, before
-        // any byte is kept, so neither a first page nor a continuation can
-        // assemble a document from an identity no response may carry.
-        page_identity("accepted incarnation", &accepted.incarnation, "snapshot")?;
-        page_identity("accepted token", &accepted.token, "snapshot")?;
-
-        match self.accepted.as_ref() {
-            None => {
-                if page.encoding_version != 1 {
-                    return Err(format!(
-                        "snapshot encoding version {} is not supported; only version 1 is",
-                        page.encoding_version
-                    ));
-                }
-                if page.total_bytes > self.max_bytes {
-                    return Err(format!(
-                        "snapshot declares {} bytes, above the {} this client assembles",
-                        page.total_bytes, self.max_bytes
-                    ));
-                }
-                self.accepted = Some(accepted);
-                self.encoding_version = page.encoding_version;
-                self.total_bytes = page.total_bytes;
+    /// Retains only the bytes and identities needed after the response drops.
+    fn push(&mut self, page: fb::SnapshotPage<'_>) -> Result<bool, String> {
+        if self.pages != 0 && self.next_cursor.is_empty() {
+            return Err("snapshot is already complete".to_owned());
+        }
+        let accepted = page.accepted().ok_or("a snapshot page has no accepted identity")?;
+        let incarnation = bytes(accepted.incarnation());
+        let token = bytes(accepted.token());
+        page_identity("accepted incarnation", incarnation, "snapshot")?;
+        page_identity("accepted token", token, "snapshot")?;
+        if page.encoding_version() != SNAPSHOT_VERSION {
+            return Err(format!(
+                "snapshot encoding version {} is not supported",
+                page.encoding_version()
+            ));
+        }
+        let total = page.total_bytes();
+        if total > self.max_bytes {
+            return Err(format!(
+                "snapshot declares {total} bytes, above the {} this client assembles",
+                self.max_bytes
+            ));
+        }
+        if let Some((first_incarnation, first_token)) = &self.accepted {
+            if incarnation != first_incarnation || token != first_token {
+                return Err("snapshot accepted identity changed between pages".to_owned());
             }
-            Some(first) => {
-                if accepted.incarnation != first.incarnation || accepted.token != first.token {
-                    return Err("snapshot accepted identity changed between pages".to_owned());
-                }
-                if page.encoding_version != self.encoding_version {
-                    return Err("snapshot encoding version changed between pages".to_owned());
-                }
-                if page.total_bytes != self.total_bytes {
-                    return Err("snapshot total changed between pages".to_owned());
-                }
+            if total != self.total_bytes {
+                return Err("snapshot total changed between pages".to_owned());
             }
         }
-
-        if page.offset != self.bytes.len() as u64 {
+        let offset = page.offset();
+        let chunk = bytes(page.chunk());
+        let cursor = bytes(page.next_cursor());
+        if offset != self.bytes.len() as u64 {
             return Err(format!(
-                "snapshot page starts at offset {}, expected {}",
-                page.offset,
+                "snapshot page starts at offset {offset}, expected {}",
                 self.bytes.len()
             ));
         }
-        let end = page
-            .offset
-            .checked_add(page.chunk.len() as u64)
+        let end = offset
+            .checked_add(chunk.len() as u64)
             .ok_or("snapshot page offset overflows")?;
-        if end > self.total_bytes {
-            return Err(format!(
-                "snapshot page ends at {end}, past the declared {} bytes",
-                self.total_bytes
-            ));
+        if end > total {
+            return Err(format!("snapshot page ends at {end}, past the declared {total} bytes"));
         }
-        if page.complete {
-            if !page.next_cursor.is_empty() {
-                return Err("a complete snapshot page still carries a continuation".to_owned());
-            }
-            if end != self.total_bytes {
-                return Err(format!("snapshot completed at {end} of {} bytes", self.total_bytes));
-            }
-        } else {
-            if end == self.total_bytes {
-                return Err(format!(
-                    "snapshot reached its {} bytes without completing",
-                    self.total_bytes
-                ));
-            }
-            if page.next_cursor.is_empty() {
-                return Err("an incomplete snapshot page has no continuation".to_owned());
-            }
-            if page.next_cursor.len() > MAX_CURSOR_BYTES {
-                return Err("snapshot continuation exceeds 1024 bytes".to_owned());
-            }
-            if end == page.offset {
-                return Err("an incomplete snapshot page has no progress".to_owned());
-            }
+        if page.complete() != (end == total) || page.complete() != cursor.is_empty() {
+            return Err("inconsistent snapshot completion or cursor".to_owned());
         }
-
-        self.pages += 1;
+        if !page.complete() && chunk.is_empty() {
+            return Err("an incomplete snapshot page has no progress".to_owned());
+        }
+        if cursor.len() > MAX_CURSOR_BYTES {
+            return Err("snapshot continuation exceeds 1024 bytes".to_owned());
+        }
         let max_pages = 65_536.max(self.max_bytes.div_ceil(MIN_SNAPSHOT_PAYLOAD));
-        if u64::from(self.pages) > max_pages {
+        if u64::from(self.pages) >= max_pages {
             return Err(format!("snapshot exceeded {max_pages} pages before completing"));
         }
-        self.bytes.extend_from_slice(&page.chunk);
-        self.next_cursor = page.next_cursor;
-
-        Ok(!page.complete)
+        if self.accepted.is_none() {
+            self.accepted = Some((incarnation.to_vec(), token.to_vec()));
+            self.total_bytes = total;
+        }
+        self.pages += 1;
+        self.bytes.extend_from_slice(chunk);
+        self.next_cursor.clear();
+        self.next_cursor.extend_from_slice(cursor);
+        Ok(!page.complete())
     }
 
-    /// Decodes the assembled bytes as the version 1 export.
-    ///
-    /// Re-encoding must reproduce the received bytes exactly: that is how an
-    /// unknown field, a duplicated field, a non-minimal varint or an
-    /// out-of-order field is refused. Prost sorts the fields by tag before it
-    /// emits the encoder and drops unknown fields, so tag order is canonical
-    /// regardless of declaration order and the comparison is the canonical
-    /// encoder check, not a second implementation of it.
-    pub fn finish<M: Message + Default>(&self, field: &str) -> Result<M, String> {
-        let message = M::decode(self.bytes.as_slice()).map_err(|err| format!("{field} is not a v1 export: {err}"))?;
-        let mut canonical = Vec::with_capacity(self.bytes.len());
-        message
-            .encode(&mut canonical)
-            .map_err(|err| format!("{field} cannot be re-encoded: {err}"))?;
-        if canonical != self.bytes {
-            return Err(format!("{field} is not canonically encoded"));
+    /// The assembled buffer has a separate root from its page envelopes.
+    fn finish(&self) -> Result<(AcceptedIdentity, fb::Snapshot<'_>), String> {
+        let (incarnation, token) = self.accepted.as_ref().ok_or("missing snapshot")?;
+        if !self.next_cursor.is_empty() {
+            return Err("incomplete snapshot".to_owned());
         }
-        Ok(message)
+        let snapshot = fb::root_as_snapshot(&self.bytes).map_err(|err| format!("invalid snapshot: {err}"))?;
+        let accepted = AcceptedIdentity {
+            incarnation: encode_bytes(incarnation),
+            token: encode_bytes(token),
+        };
+        Ok((accepted, snapshot))
     }
 }
 
 /// The accepted version a descriptor was read from.
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 struct AcceptedIdentity {
     incarnation: String,
     token: String,
@@ -1120,7 +1014,7 @@ struct ServiceDescriptor<'a> {
 /// Renders a host address as text, as the contract requires for YAML and
 /// tables; a value that is not 4 or 16 bytes falls back to base64 so a
 /// diagnostic row still shows the bytes it was given.
-pub(crate) fn address_text(bytes: &[u8]) -> String {
+fn address_text(bytes: &[u8]) -> String {
     if let Ok(address) = <[u8; 4]>::try_from(bytes) {
         return IpAddr::from(address).to_string();
     }
@@ -1173,19 +1067,21 @@ fn compare_identities(left: RealIdentity<'_>, right: RealIdentity<'_>) -> Orderi
 /// Validation preserves the accepted snapshot and finishes before stdout.
 /// The first failing adjacent comparison determines the diagnostic: equal
 /// identities are duplicates; a descending pair violates the order.
-fn check_real_state(real_state: &[AcceptedReal]) -> Result<(), String> {
+fn real_states(export: fb::VsExport<'_>) -> Result<Vec<RealState>, String> {
+    let states = export.real_state().unwrap_or_default();
+    let mut result = Vec::with_capacity(states.len());
     let mut previous: Option<RealIdentity<'_>> = None;
-    for state in real_state {
-        let reference = state
-            .real
-            .as_ref()
-            .ok_or("an accepted real state has no real reference")?;
-        let key = reference.key.as_ref().ok_or("an accepted real state has no real key")?;
-        let current: RealIdentity<'_> = (
-            key.destination_address.as_slice(),
-            key.port,
-            reference.incarnation.as_slice(),
-        );
+    for state in states.iter() {
+        let reference = state.real();
+        let key = reference.key().ok_or("an accepted real state has no real key")?;
+        let destination = bytes(key.destination_address());
+        let incarnation = bytes(reference.incarnation());
+        address_identity(destination, "an accepted real state", "address")?;
+        export_identity("real incarnation", incarnation)?;
+        if key.port().is_some_and(|port| port > u16::MAX.into()) {
+            return Err("an accepted real state carries a port outside 0..65535".to_owned());
+        }
+        let current = (destination, key.port(), incarnation);
         if let Some(previous) = previous {
             match compare_identities(previous, current) {
                 Ordering::Less => {}
@@ -1205,8 +1101,15 @@ fn check_real_state(real_state: &[AcceptedReal]) -> Result<(), String> {
             }
         }
         previous = Some(current);
+        result.push(RealState {
+            destination: address_text(destination),
+            port: key.port(),
+            incarnation: encode_bytes(incarnation),
+            configured_weight: state.configured_weight(),
+            admin_enabled: state.admin_enabled(),
+        });
     }
-    Ok(())
+    Ok(result)
 }
 
 /// Reads a 4- or 16-byte address of an accepted export.
@@ -1255,14 +1158,33 @@ where
     }
 }
 
+impl From<TransportDocument> for fb::Transport {
+    fn from(value: TransportDocument) -> Self {
+        match value {
+            TransportDocument::Tcp => Self::Tcp,
+            TransportDocument::Udp => Self::Udp,
+        }
+    }
+}
+
 impl TryFrom<i32> for TransportDocument {
     type Error = String;
 
     fn try_from(value: i32) -> Result<Self, String> {
-        match pb::Transport::try_from(value) {
-            Ok(pb::Transport::Tcp) => Ok(Self::Tcp),
-            Ok(pb::Transport::Udp) => Ok(Self::Udp),
+        match fb::Transport(value) {
+            fb::Transport::Tcp => Ok(Self::Tcp),
+            fb::Transport::Udp => Ok(Self::Udp),
             _ => Err(format!("invalid transport {value}")),
+        }
+    }
+}
+
+impl From<SchedulerDocument> for fb::Scheduler {
+    fn from(value: SchedulerDocument) -> Self {
+        match value {
+            SchedulerDocument::Wrr => Self::Wrr,
+            SchedulerDocument::Hash => Self::Hash,
+            SchedulerDocument::Wlc => Self::Wlc,
         }
     }
 }
@@ -1271,11 +1193,20 @@ impl TryFrom<i32> for SchedulerDocument {
     type Error = String;
 
     fn try_from(value: i32) -> Result<Self, String> {
-        match pb::Scheduler::try_from(value) {
-            Ok(pb::Scheduler::Wrr) => Ok(Self::Wrr),
-            Ok(pb::Scheduler::Hash) => Ok(Self::Hash),
-            Ok(pb::Scheduler::Wlc) => Ok(Self::Wlc),
+        match fb::Scheduler(value) {
+            fb::Scheduler::Wrr => Ok(Self::Wrr),
+            fb::Scheduler::Hash => Ok(Self::Hash),
+            fb::Scheduler::Wlc => Ok(Self::Wlc),
             _ => Err(format!("invalid scheduler {value}")),
+        }
+    }
+}
+
+impl From<EncapsulationDocument> for fb::Encapsulation {
+    fn from(value: EncapsulationDocument) -> Self {
+        match value {
+            EncapsulationDocument::Ipip => Self::Ipip,
+            EncapsulationDocument::Gre => Self::Gre,
         }
     }
 }
@@ -1284,9 +1215,9 @@ impl TryFrom<i32> for EncapsulationDocument {
     type Error = String;
 
     fn try_from(value: i32) -> Result<Self, String> {
-        match pb::Encapsulation::try_from(value) {
-            Ok(pb::Encapsulation::Ipip) => Ok(Self::Ipip),
-            Ok(pb::Encapsulation::Gre) => Ok(Self::Gre),
+        match fb::Encapsulation(value) {
+            fb::Encapsulation::Ipip => Ok(Self::Ipip),
+            fb::Encapsulation::Gre => Ok(Self::Gre),
             _ => Err(format!("invalid encapsulation {value}")),
         }
     }
@@ -1294,103 +1225,117 @@ impl TryFrom<i32> for EncapsulationDocument {
 
 impl VirtualServiceDocument {
     /// Rebuilds the writable block from an accepted export.
-    pub fn from_message(vs: pb::VirtualService) -> Result<Self, String> {
-        let key = vs.key.ok_or("the accepted virtual service has no key")?;
-        let parent = vs.parent.ok_or("the accepted virtual service has no parent")?;
-        let reals = vs.reals.ok_or("the accepted virtual service has no reals")?;
-        let timeouts = vs.session_timeouts.unwrap_or_default();
+    fn from_message(vs: fb::VirtualService<'_>) -> Result<Self, String> {
+        let key = vs.key().ok_or("the accepted virtual service has no key")?;
+        let parent = vs.parent().ok_or("the accepted virtual service has no parent")?;
+        let reals = vs.reals().ok_or("the accepted virtual service has no reals")?;
+        let timeouts = vs.session_timeouts();
         // The export re-emits a write document, so a value the writer could
         // never send must not read back: the identities a status page checks
         // are the same ones here (F28).
-        name_identity(&parent.name, "accepted parent")?;
-        export_identity("parent incarnation", &parent.incarnation)?;
+        name_identity(parent.name().unwrap_or_default(), "accepted parent")?;
+        export_identity("parent incarnation", bytes(parent.incarnation()))?;
 
         Ok(Self {
             key: VirtualServiceKeyDocument {
-                vip: ip_address("key.vip", &key.vip)?,
-                protocol: key.protocol.map(TransportDocument::try_from).transpose()?,
-                port: key.port,
+                vip: ip_address("key.vip", bytes(key.vip()))?,
+                protocol: key
+                    .protocol()
+                    .map(|value| TransportDocument::try_from(value.0))
+                    .transpose()?,
+                port: key.port(),
             },
             parent: ObjectRefDocument {
-                name: parent.name,
-                incarnation: encode_bytes(&parent.incarnation),
+                name: parent.name().unwrap_or_default().to_owned(),
+                incarnation: encode_bytes(bytes(parent.incarnation())),
             },
             reals: reals
-                .members
-                .into_iter()
+                .members()
+                .unwrap_or_default()
+                .iter()
                 .map(|real| {
-                    let key = real.key.ok_or("an accepted real has no key")?;
-                    address_identity(&key.destination_address, "an accepted real", "address")?;
-                    if key.port.is_some_and(|port| port > u16::MAX.into()) {
+                    let key = real.key().ok_or("an accepted real has no key")?;
+                    address_identity(bytes(key.destination_address()), "an accepted real", "address")?;
+                    if key.port().is_some_and(|port| port > u16::MAX.into()) {
                         return Err("an accepted real carries a port outside 0..65535".to_owned());
                     }
                     Ok(RealDocument {
-                        destination: ip_address("real.destination_address", &key.destination_address)?,
-                        port: key.port,
-                        initial_weight: real.initial_weight,
-                        metadata: real.metadata,
+                        destination: ip_address("real.destination_address", bytes(key.destination_address()))?,
+                        port: key.port(),
+                        initial_weight: real.initial_weight(),
+                        metadata: real.metadata().map(str::to_owned),
                     })
                 })
                 .collect::<Result<_, String>>()?,
-            scheduler: vs.scheduler.map(SchedulerDocument::try_from).transpose()?,
-            ops: vs.ops,
-            wlc_power: vs.wlc_power,
+            scheduler: vs
+                .scheduler()
+                .map(|value| SchedulerDocument::try_from(value.0))
+                .transpose()?,
+            ops: vs.ops(),
+            wlc_power: vs.wlc_power(),
             session_timeouts: TimeoutsDocument {
-                tcp: timeouts.tcp,
-                tcp_established: timeouts.tcp_established,
-                tcp_syn: timeouts.tcp_syn,
-                tcp_time_wait: timeouts.tcp_time_wait,
-                udp: timeouts.udp,
-                other: timeouts.other,
+                tcp: timeouts.and_then(|timeouts| timeouts.tcp()),
+                tcp_established: timeouts.and_then(|timeouts| timeouts.tcp_established()),
+                tcp_syn: timeouts.and_then(|timeouts| timeouts.tcp_syn()),
+                tcp_time_wait: timeouts.and_then(|timeouts| timeouts.tcp_time_wait()),
+                udp: timeouts.and_then(|timeouts| timeouts.udp()),
+                other: timeouts.and_then(|timeouts| timeouts.other()),
             },
             source_base_ipv4: vs
-                .source_base_ipv4
-                .as_deref()
-                .map(|address| ipv4_address("source_base_ipv4", address))
+                .source_base_ipv4()
+                .map(|address| ipv4_address("source_base_ipv4", address.bytes()))
                 .transpose()?,
             source_base_ipv6: vs
-                .source_base_ipv6
-                .as_deref()
-                .map(|address| ipv6_address("source_base_ipv6", address))
+                .source_base_ipv6()
+                .map(|address| ipv6_address("source_base_ipv6", address.bytes()))
                 .transpose()?,
             source_override_ipv4: vs
-                .source_override_ipv4
-                .as_deref()
-                .map(|address| ipv4_address("source_override_ipv4", address))
+                .source_override_ipv4()
+                .map(|address| ipv4_address("source_override_ipv4", address.bytes()))
                 .transpose()?,
             source_template_ipv6: vs
-                .source_template_ipv6
+                .source_template_ipv6()
                 .map(|template| -> Result<TemplateDocument, String> {
                     Ok(TemplateDocument {
-                        address: ipv6_address("source_template_ipv6.address", &template.address)?,
-                        prefix_length: template.prefix_length,
+                        address: ipv6_address("source_template_ipv6.address", bytes(template.address()))?,
+                        prefix_length: template.prefix_length(),
                     })
                 })
                 .transpose()?,
-            encapsulation: vs.encapsulation.map(EncapsulationDocument::try_from).transpose()?,
-            metadata: vs.metadata,
-            max_session_slots: vs.max_session_slots,
+            encapsulation: vs
+                .encapsulation()
+                .map(|value| EncapsulationDocument::try_from(value.0))
+                .transpose()?,
+            metadata: vs.metadata().map(str::to_owned),
+            max_session_slots: vs.max_session_slots(),
         })
     }
 }
 
 impl ModuleConfigDocument {
     /// Rebuilds the writable block from an accepted export.
-    pub fn from_message(config: pb::ModuleConfig) -> Result<Self, String> {
+    fn from_message(config: fb::ModuleConfig<'_>) -> Result<Self, String> {
         let bindings = config
-            .bindings
+            .bindings()
             .ok_or("the accepted module configuration has no bindings")?;
 
         Ok(Self {
             bindings: bindings
-                .members
-                .into_iter()
-                .map(|member| ObjectRefDocument {
-                    name: member.name,
-                    incarnation: encode_bytes(&member.incarnation),
+                .members()
+                .unwrap_or_default()
+                .iter()
+                .map(|member| {
+                    let name = member.name().unwrap_or_default();
+                    name_identity(name, "accepted binding")?;
+                    let incarnation = bytes(member.incarnation());
+                    export_identity("binding incarnation", incarnation)?;
+                    Ok(ObjectRefDocument {
+                        name: name.to_owned(),
+                        incarnation: encode_bytes(incarnation),
+                    })
                 })
-                .collect(),
-            metadata: config.metadata,
+                .collect::<Result<_, String>>()?,
+            metadata: config.metadata().map(str::to_owned),
         })
     }
 }
@@ -1409,20 +1354,11 @@ fn export_identity(field: &str, value: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// The accepted identity of an assembled chain.
-fn accepted_identity(chain: &SnapshotChain) -> Result<AcceptedIdentity, String> {
-    let accepted = chain.accepted().ok_or("the snapshot reported no accepted identity")?;
-    Ok(AcceptedIdentity {
-        incarnation: encode_bytes(&accepted.incarnation),
-        token: encode_bytes(&accepted.token),
-    })
-}
-
 /// Flattens a value interpolated into a comment line.
 ///
 /// The human render promises that stdout is still one YAML document, and a
 /// line break inside a comment would end the comment and break that promise.
-pub(crate) fn comment_text(value: &str) -> String {
+fn comment_text(value: &str) -> String {
     value.replace(['\n', '\r'], " ")
 }
 
@@ -1466,7 +1402,7 @@ fn render_service(name: &str, accepted: &AcceptedIdentity) {
     );
 }
 
-pub(crate) fn read_document<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T, String> {
+fn read_document<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T, String> {
     let content = std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
     // A write input is strict: a field the writable block does not carry —
     // an observation such as `actual_slots`, or a misspelt name — is an error,
@@ -1477,33 +1413,113 @@ pub(crate) fn read_document<T: serde::de::DeserializeOwned>(path: &std::path::Pa
         .map_err(|err| format!("{}: {err}", path.display()))
 }
 
-/// Client of the v2 service.
-pub struct V2Service {
-    service: Service<L3bServiceClient<LayeredChannel>>,
+async fn connect(
+    connection: &ConnectionArgs,
+    action: &'static str,
+) -> Result<Service<L3bServiceClient<LayeredChannel>>, Error> {
+    Service::connect_for(connection, action, SERVICE_NAME, |channel| {
+        L3bServiceClient::new(channel)
+            .max_decoding_message_size(256 * 1024 * 1024)
+            .send_compressed(CompressionEncoding::Zstd)
+            .accept_compressed(CompressionEncoding::Zstd)
+            .accept_compressed(CompressionEncoding::Gzip)
+    })
+    .await
 }
 
-impl V2Service {
-    async fn new(connection: &ConnectionArgs, action: &'static str) -> Result<Self, Error> {
-        let service = Service::connect_for(connection, action, SERVICE_NAME, |channel| {
-            L3bServiceClient::new(channel)
-                .max_decoding_message_size(256 * 1024 * 1024)
-                .send_compressed(CompressionEncoding::Zstd)
-                .accept_compressed(CompressionEncoding::Zstd)
-                .accept_compressed(CompressionEncoding::Gzip)
-        })
-        .await?;
-        Ok(Self { service })
-    }
+fn list_virtual_services_request<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    cmd: &ListVirtualServicesCmd,
+    parent: Option<&ParentFilter<'_>>,
+) -> Result<WIPOffset<fb::ListVirtualServicesRequest<'a>>, String> {
+    let args = fb::ListVirtualServicesRequestArgs {
+        cursor: Some(builder.create_vector(&cursor(&cmd.cursor)?)),
+        limit: cmd.limit,
+        parent: parent.map(|filter| object_ref(builder, filter.name, &filter.incarnation)),
+    };
+    Ok(fb::ListVirtualServicesRequest::create(builder, &args))
+}
 
-    fn invalid(&self, action: &'static str, message: String) -> Error {
-        self.service.invalid(action, message)
-    }
+fn virtual_service_status_request<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    cmd: &VirtualServiceStatusCmd,
+    incarnation: Option<&[u8]>,
+) -> Result<WIPOffset<fb::GetVirtualServiceStatusRequest<'a>>, String> {
+    request_name("name", &cmd.name)?;
+    let args = fb::GetVirtualServiceStatusRequestArgs {
+        name: Some(builder.create_string(&cmd.name)),
+        cursor: Some(builder.create_vector(&cursor(&cmd.cursor)?)),
+        limit: cmd.limit,
+        incarnation: incarnation.map(|value| builder.create_vector(value)),
+    };
+    Ok(fb::GetVirtualServiceStatusRequest::create(builder, &args))
+}
+
+fn sessions_request<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    cmd: &SessionsCmd,
+) -> Result<WIPOffset<fb::ListSessionsRequest<'a>>, String> {
+    request_name("name", &cmd.name)?;
+    let args = fb::ListSessionsRequestArgs {
+        name: Some(builder.create_string(&cmd.name)),
+        cursor: Some(builder.create_vector(&cursor(&cmd.cursor)?)),
+        limit: cmd.limit,
+    };
+    Ok(fb::ListSessionsRequest::create(builder, &args))
+}
+
+fn service_status_request<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    cmd: &ServiceStatusCmd,
+) -> Result<WIPOffset<fb::GetServiceStatusRequest<'a>>, String> {
+    request_name("name", &cmd.name)?;
+    let args = fb::GetServiceStatusRequestArgs {
+        name: Some(builder.create_string(&cmd.name)),
+        cursor: Some(builder.create_vector(&cursor(&cmd.cursor)?)),
+        limit: cmd.limit,
+    };
+    Ok(fb::GetServiceStatusRequest::create(builder, &args))
+}
+
+fn module_config_status_request<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    cmd: &ModuleConfigStatusCmd,
+) -> Result<WIPOffset<fb::GetModuleConfigStatusRequest<'a>>, String> {
+    request_name("name", &cmd.name)?;
+    let args = fb::GetModuleConfigStatusRequestArgs {
+        name: Some(builder.create_string(&cmd.name)),
+        cursor: Some(builder.create_vector(&cursor(&cmd.cursor)?)),
+        limit: cmd.limit,
+    };
+    Ok(fb::GetModuleConfigStatusRequest::create(builder, &args))
+}
+
+fn list_services_request<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    cmd: &ListCmd,
+) -> Result<WIPOffset<fb::ListServicesRequest<'a>>, String> {
+    let args = fb::ListServicesRequestArgs {
+        cursor: Some(builder.create_vector(&cursor(&cmd.cursor)?)),
+        limit: cmd.limit,
+    };
+    Ok(fb::ListServicesRequest::create(builder, &args))
+}
+
+fn list_module_configs_request<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    cmd: &ListCmd,
+) -> Result<WIPOffset<fb::ListModuleConfigsRequest<'a>>, String> {
+    let args = fb::ListModuleConfigsRequestArgs {
+        cursor: Some(builder.create_vector(&cursor(&cmd.cursor)?)),
+        limit: cmd.limit,
+    };
+    Ok(fb::ListModuleConfigsRequest::create(builder, &args))
 }
 
 /// Runs one v2 command.
 pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
     let action = cmd.command.action_name();
-    let connect = V2Service::new(connection, action);
+    let connect = connect(connection, action);
     let invalid = |message: String| {
         let label = ync::client::resolve_label(connection, action).unwrap_or_default();
         Error::invalid_argument(action, label, message)
@@ -1520,32 +1536,32 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             if planned.as_ref().is_some_and(|id| id.len() != 32) {
                 return Err(invalid("resolve_incarnation must contain 32 bytes".into()));
             }
-            let request = pb::PrepareCreateRequest {
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::PrepareCreateRequestArgs {
                 kind: Some(cmd.kind.into()),
-                name: cmd.name,
-                resolve_incarnation: planned.clone(),
+                name: Some(builder.create_string(&cmd.name)),
+                resolve_incarnation: planned.as_deref().map(|value| builder.create_vector(value)),
             };
+            let root = fb::PrepareCreateRequest::create(&mut builder, &args);
             let mut service = connect.await?;
-            log::trace!("prepare create request: {request:?}");
             let response = service
-                .service
-                .client()
-                .prepare_create(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.prepare_create(request).await
+                })
+                .await?;
+            let response = response.root();
             if let Some(planned) = planned {
-                if response.resolved_incarnation != planned
-                    || response.current_incarnation.as_ref().is_some_and(|id| id.len() != 32)
-                    || !response.permit.is_empty()
-                    || !response.planned_incarnation.is_empty()
-                    || response.valid_for_ms != 0
+                if bytes(response.resolved_incarnation()) != planned
+                    || response.current_incarnation().is_some_and(|id| id.len() != 32)
+                    || !bytes(response.permit()).is_empty()
+                    || !bytes(response.planned_incarnation()).is_empty()
+                    || response.valid_for_ms() != 0
                 {
-                    return Err(service.invalid(action, "invalid creation resolution".into()));
+                    return Err(service.invalid(action, "invalid creation resolution"));
                 }
                 let resolution = Resolution {
                     resolved_incarnation: encode_bytes(&planned),
-                    current_incarnation: response.current_incarnation.as_deref().map(encode_bytes),
+                    current_incarnation: response.current_incarnation().map(|value| encode_bytes(value.bytes())),
                 };
                 output::data(
                     || &resolution,
@@ -1558,18 +1574,18 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                     },
                 );
             } else {
-                if !(1..=256).contains(&response.permit.len())
-                    || response.valid_for_ms == 0
-                    || response.planned_incarnation.len() != 32
-                    || !response.resolved_incarnation.is_empty()
-                    || response.current_incarnation.is_some()
+                if !(1..=256).contains(&bytes(response.permit()).len())
+                    || response.valid_for_ms() == 0
+                    || bytes(response.planned_incarnation()).len() != 32
+                    || !bytes(response.resolved_incarnation()).is_empty()
+                    || response.current_incarnation().is_some()
                 {
-                    return Err(service.invalid(action, "invalid create permit response".into()));
+                    return Err(service.invalid(action, "invalid create permit response"));
                 }
                 let grant = Permit {
-                    permit: encode_bytes(&response.permit),
-                    valid_for_ms: response.valid_for_ms,
-                    planned_incarnation: encode_bytes(&response.planned_incarnation),
+                    permit: encode_bytes(bytes(response.permit())),
+                    valid_for_ms: response.valid_for_ms(),
+                    planned_incarnation: encode_bytes(bytes(response.planned_incarnation())),
                 };
                 output::data(
                     || &grant,
@@ -1584,137 +1600,103 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
         }
         Operation::CreateVirtualService(cmd) => {
             let document = read_document::<VirtualServiceDocument>(&cmd.file).map_err(invalid)?;
-            let mut service = connect.await?;
-            let request = pb::CreateVirtualServiceRequest {
-                vs: Some(
-                    document
-                        .into_message(&cmd.name)
-                        .map_err(|err| service.invalid(action, err))?,
-                ),
-                permit: decode_bytes("permit", &cmd.permit).map_err(|err| service.invalid(action, err))?,
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::CreateVirtualServiceRequestArgs {
+                vs: Some(document.pack(&mut builder, &cmd.name).map_err(invalid)?),
+                permit: Some(builder.create_vector(&decode_bytes("permit", &cmd.permit).map_err(invalid)?)),
                 initial_session_slots: cmd.initial_session_slots,
             };
-            log::trace!("create virtual service request: {request:?}");
+            let root = fb::CreateVirtualServiceRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             let response = service
-                .service
-                .client()
-                .create_virtual_service(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.create_virtual_service(request).await
+                })
+                .await?;
+            accepted(action, response.root().accepted()).map_err(service.status(action))?;
         }
         Operation::UpdateVirtualService(cmd) => {
             let document = read_document::<VirtualServiceDocument>(&cmd.file).map_err(invalid)?;
-            let mut service = connect.await?;
-            let request = pb::UpdateVirtualServiceRequest {
-                vs: Some(
-                    document
-                        .into_message(&cmd.name)
-                        .map_err(|err| service.invalid(action, err))?,
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::UpdateVirtualServiceRequestArgs {
+                vs: Some(document.pack(&mut builder, &cmd.name).map_err(invalid)?),
+                expected_token: Some(
+                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
                 ),
-                expected_token: decode_bytes("expected_token", &cmd.expected_token)
-                    .map_err(|err| service.invalid(action, err))?,
             };
-            log::trace!("update virtual service request: {request:?}");
+            let root = fb::UpdateVirtualServiceRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             let response = service
-                .service
-                .client()
-                .update_virtual_service(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.update_virtual_service(request).await
+                })
+                .await?;
+            accepted(action, response.root().accepted()).map_err(service.status(action))?;
         }
         Operation::DeleteVirtualService(cmd) => {
-            let mut service = connect.await?;
-            let request = pb::DeleteVirtualServiceRequest {
-                name: cmd.name.clone(),
-                expected_token: decode_bytes("expected_token", &cmd.expected_token)
-                    .map_err(|err| service.invalid(action, err))?,
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::DeleteVirtualServiceRequestArgs {
+                name: Some(builder.create_string(&cmd.name)),
+                expected_token: Some(
+                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
+                ),
             };
-            log::trace!("delete virtual service request: {request:?}");
+            let root = fb::DeleteVirtualServiceRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             service
-                .service
-                .client()
-                .delete_virtual_service(request)
-                .await
-                .map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.delete_virtual_service(request).await
+                })
+                .await?;
             output::success(action, format_args!("Deleted virtual service {}.", cmd.name));
         }
         Operation::ListVirtualServices(cmd) => {
+            let parent = parent_filter(cmd.parent.as_deref(), cmd.parent_incarnation.as_deref()).map_err(invalid)?;
+            let mut builder = FlatBufferBuilder::new();
+            let root = list_virtual_services_request(&mut builder, &cmd, parent.as_ref()).map_err(invalid)?;
             let mut service = connect.await?;
-            let request = list_virtual_services_request(&cmd).map_err(|err| service.invalid(action, err))?;
-            // The hint repeats the filter the request carries, so it is read
-            // from the request rather than derived from the flags again.
-            let parent = request.parent.clone();
-            log::trace!("list virtual services request: {request:?}");
             let response = service
-                .service
-                .client()
-                .list_virtual_services(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            inventory(response.page, parent.as_ref()).map_err(|err| service.invalid(action, err))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.list_virtual_services(request).await
+                })
+                .await?;
+
+            inventory(response.root().page(), parent.as_ref()).map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetVirtualService(cmd) => {
             let mut service = connect.await?;
             let mut chain = SnapshotChain::with_limit(cmd.config_max_export_bytes);
             loop {
-                let request = pb::GetVirtualServiceRequest {
-                    name: cmd.name.clone(),
-                    cursor: chain.next_cursor().to_vec(),
+                let mut builder = FlatBufferBuilder::new();
+                let args = fb::GetVirtualServiceRequestArgs {
+                    name: Some(builder.create_string(&cmd.name)),
+                    cursor: Some(builder.create_vector(&chain.next_cursor)),
                 };
-                log::trace!("get virtual service request: {request:?}");
-                let page = service
-                    .service
-                    .client()
-                    .get_virtual_service(request)
-                    .await
-                    .map_err(service.service.status(action))?
-                    .into_inner()
-                    .page
-                    .ok_or_else(|| service.invalid(action, "the response has no page".to_owned()))?;
+                let root = fb::GetVirtualServiceRequest::create(&mut builder, &args);
+                let response = service
+                    .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                        client.get_virtual_service(request).await
+                    })
+                    .await?;
+                let page = response
+                    .root()
+                    .page()
+                    .ok_or_else(|| service.invalid(action, "missing snapshot page"))?;
                 if !chain.push(page).map_err(|err| service.invalid(action, err))? {
                     break;
                 }
             }
-
-            let export: VsExport = chain
-                .finish("the virtual service export")
-                .map_err(|err| service.invalid(action, err))?;
-            check_real_state(&export.real_state).map_err(|err| service.invalid(action, err))?;
-            let vs = export
-                .vs
-                .ok_or_else(|| service.invalid(action, "the export carries no virtual service".to_owned()))?;
-            if vs.name != cmd.name {
-                return Err(service.invalid(action, format!("the export names {}, not {}", vs.name, cmd.name)));
+            let (accepted, snapshot) = chain.finish().map_err(|err| service.invalid(action, err))?;
+            let export = snapshot
+                .body_as_vs_export()
+                .ok_or_else(|| service.invalid(action, "unexpected snapshot type"))?;
+            let descriptor = export.vs();
+            if descriptor.name() != Some(cmd.name.as_str()) {
+                return Err(service.invalid(action, "snapshot names another object"));
             }
-            let document = VirtualServiceDocument::from_message(vs).map_err(|err| service.invalid(action, err))?;
-            // `real_state` is map-like, so one real identity has one element.
-            // The order and the absence of duplicates are checked above, before
-            // any part of the descriptor is rendered.
-            let real_state = export
-                .real_state
-                .iter()
-                .map(|real| {
-                    let reference = real
-                        .real
-                        .as_ref()
-                        .ok_or("an accepted real state has no real reference")?;
-                    let key = reference.key.as_ref().ok_or("an accepted real state has no real key")?;
-                    Ok(RealState {
-                        destination: address_text(&key.destination_address),
-                        port: key.port,
-                        incarnation: encode_bytes(&reference.incarnation),
-                        configured_weight: real.configured_weight,
-                        admin_enabled: real.admin_enabled,
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()
-                .map_err(|err| service.invalid(action, err))?;
-            let accepted = accepted_identity(&chain).map_err(|err| service.invalid(action, err))?;
+            let document =
+                VirtualServiceDocument::from_message(descriptor).map_err(|err| service.invalid(action, err))?;
+            let real_state = real_states(export).map_err(|err| service.invalid(action, err))?;
             let yaml = serde_yaml::to_string(&document)
                 .map_err(|err| service.invalid(action, format!("cannot render the descriptor: {err}")))?;
 
@@ -1724,167 +1706,159 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
                     accepted: &accepted,
                     document: &document,
                     diagnostics: VsDiagnostics {
-                        actual_slots: export.actual_slots,
+                        actual_slots: export.actual_slots(),
                         real_state: &real_state,
                     },
                 },
-                || render_vs(&cmd.name, &accepted, &yaml, export.actual_slots, &real_state),
+                || render_vs(&cmd.name, &accepted, &yaml, export.actual_slots(), &real_state),
             );
         }
         Operation::GetVirtualServiceStatus(cmd) => {
+            let incarnation = cmd
+                .incarnation
+                .as_deref()
+                .map(|value| request_identity("incarnation", value))
+                .transpose()
+                .map_err(invalid)?;
+            let mut builder = FlatBufferBuilder::new();
+            let root = virtual_service_status_request(&mut builder, &cmd, incarnation.as_deref()).map_err(invalid)?;
             let mut service = connect.await?;
-            let request = virtual_service_status_request(&cmd).map_err(|err| service.invalid(action, err))?;
-            let incarnation = request.incarnation.clone();
-            log::trace!("get virtual service status request: {request:?}");
             let response = service
-                .service
-                .client()
-                .get_virtual_service_status(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            virtual_service_status(response.page, &cmd.name, incarnation.as_deref())
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.get_virtual_service_status(request).await
+                })
+                .await?;
+
+            virtual_service_status(response.root().page(), &cmd.name, incarnation.as_deref())
                 .map_err(|err| service.invalid(action, err))?;
         }
         Operation::ResizeVirtualServiceSessions(cmd) => {
-            let mut service = connect.await?;
-            let request = pb::ResizeVirtualServiceSessionsRequest {
-                name: cmd.name.clone(),
-                expected_token: decode_bytes("expected_token", &cmd.expected_token)
-                    .map_err(|err| service.invalid(action, err))?,
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::ResizeVirtualServiceSessionsRequestArgs {
+                name: Some(builder.create_string(&cmd.name)),
+                expected_token: Some(
+                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
+                ),
                 new_slots: Some(cmd.new_slots),
             };
-            log::trace!("resize virtual service sessions request: {request:?}");
+            let root = fb::ResizeVirtualServiceSessionsRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             let response = service
-                .service
-                .client()
-                .resize_virtual_service_sessions(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.resize_virtual_service_sessions(request).await
+                })
+                .await?;
+            accepted(action, response.root().accepted()).map_err(service.status(action))?;
         }
         Operation::ListSessions(cmd) => {
+            let mut builder = FlatBufferBuilder::new();
+            let root = sessions_request(&mut builder, &cmd).map_err(invalid)?;
             let mut service = connect.await?;
-            let request = sessions_request(&cmd).map_err(|err| service.invalid(action, err))?;
-            log::trace!("list sessions request: {request:?}");
             let response = service
-                .service
-                .client()
-                .list_sessions(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            sessions(response.page, &cmd.name).map_err(|err| service.invalid(action, err))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.list_sessions(request).await
+                })
+                .await?;
+
+            sessions(response.root().page(), &cmd.name).map_err(|err| service.invalid(action, err))?;
         }
         Operation::CreateModuleConfig(cmd) => {
             let document = read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
-            let mut service = connect.await?;
-            let request = pb::CreateModuleConfigRequest {
-                config: Some(
-                    document
-                        .into_message(&cmd.name)
-                        .map_err(|err| service.invalid(action, err))?,
-                ),
-                permit: decode_bytes("permit", &cmd.permit).map_err(|err| service.invalid(action, err))?,
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::CreateModuleConfigRequestArgs {
+                config: Some(document.pack(&mut builder, &cmd.name).map_err(invalid)?),
+                permit: Some(builder.create_vector(&decode_bytes("permit", &cmd.permit).map_err(invalid)?)),
             };
-            log::trace!("create module config request: {request:?}");
+            let root = fb::CreateModuleConfigRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             let response = service
-                .service
-                .client()
-                .create_module_config(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.create_module_config(request).await
+                })
+                .await?;
+            accepted(action, response.root().accepted()).map_err(service.status(action))?;
         }
         Operation::UpdateModuleConfig(cmd) => {
             let document = read_document::<ModuleConfigDocument>(&cmd.file).map_err(invalid)?;
-            let mut service = connect.await?;
-            let request = pb::UpdateModuleConfigRequest {
-                expected_publication: None,
-                admit_before_ms: None,
-                config: Some(
-                    document
-                        .into_message(&cmd.name)
-                        .map_err(|err| service.invalid(action, err))?,
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::UpdateModuleConfigRequestArgs {
+                config: Some(document.pack(&mut builder, &cmd.name).map_err(invalid)?),
+                expected_token: Some(
+                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
                 ),
-                expected_token: decode_bytes("expected_token", &cmd.expected_token)
-                    .map_err(|err| service.invalid(action, err))?,
+                ..Default::default()
             };
-            log::trace!("update module config request: {request:?}");
+            let root = fb::UpdateModuleConfigRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             let response = service
-                .service
-                .client()
-                .update_module_config(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.update_module_config(request).await
+                })
+                .await?;
+            accepted(action, response.root().accepted()).map_err(service.status(action))?;
         }
         Operation::DeleteModuleConfig(cmd) => {
-            let mut service = connect.await?;
-            let request = pb::DeleteModuleConfigRequest {
-                name: cmd.name.clone(),
-                expected_token: decode_bytes("expected_token", &cmd.expected_token)
-                    .map_err(|err| service.invalid(action, err))?,
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::DeleteModuleConfigRequestArgs {
+                name: Some(builder.create_string(&cmd.name)),
+                expected_token: Some(
+                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
+                ),
             };
-            log::trace!("delete module config request: {request:?}");
+            let root = fb::DeleteModuleConfigRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             service
-                .service
-                .client()
-                .delete_module_config(request)
-                .await
-                .map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.delete_module_config(request).await
+                })
+                .await?;
             output::success(action, format_args!("Deleted module configuration {}.", cmd.name));
         }
         Operation::ListModuleConfigs(cmd) => {
+            let mut builder = FlatBufferBuilder::new();
+            let root = list_module_configs_request(&mut builder, &cmd).map_err(invalid)?;
             let mut service = connect.await?;
-            let request = list_module_configs_request(&cmd).map_err(|err| service.invalid(action, err))?;
-            log::trace!("list module configs request: {request:?}");
             let response = service
-                .service
-                .client()
-                .list_module_configs(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            inventory(response.page, None).map_err(|err| service.invalid(action, err))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.list_module_configs(request).await
+                })
+                .await?;
+
+            inventory(response.root().page(), None).map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetModuleConfig(cmd) => {
             let mut service = connect.await?;
             let mut chain = SnapshotChain::with_limit(cmd.config_max_export_bytes);
             loop {
-                let request = pb::GetModuleConfigRequest {
-                    name: cmd.name.clone(),
-                    cursor: chain.next_cursor().to_vec(),
+                let mut builder = FlatBufferBuilder::new();
+                let args = fb::GetModuleConfigRequestArgs {
+                    name: Some(builder.create_string(&cmd.name)),
+                    cursor: Some(builder.create_vector(&chain.next_cursor)),
                 };
-                log::trace!("get module config request: {request:?}");
-                let page = service
-                    .service
-                    .client()
-                    .get_module_config(request)
-                    .await
-                    .map_err(service.service.status(action))?
-                    .into_inner()
-                    .page
-                    .ok_or_else(|| service.invalid(action, "the response has no page".to_owned()))?;
+                let root = fb::GetModuleConfigRequest::create(&mut builder, &args);
+                let response = service
+                    .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                        client.get_module_config(request).await
+                    })
+                    .await?;
+                let page = response
+                    .root()
+                    .page()
+                    .ok_or_else(|| service.invalid(action, "missing snapshot page"))?;
                 if !chain.push(page).map_err(|err| service.invalid(action, err))? {
                     break;
                 }
             }
-
-            let export: ModuleConfigExport = chain
-                .finish("the module configuration export")
-                .map_err(|err| service.invalid(action, err))?;
-            let config = export
-                .config
-                .ok_or_else(|| service.invalid(action, "the export carries no module configuration".to_owned()))?;
-            if config.name != cmd.name {
-                return Err(service.invalid(action, format!("the export names {}, not {}", config.name, cmd.name)));
+            let (accepted, snapshot) = chain.finish().map_err(|err| service.invalid(action, err))?;
+            let export = snapshot
+                .body_as_module_config_export()
+                .ok_or_else(|| service.invalid(action, "unexpected snapshot type"))?;
+            let descriptor = export.config();
+            if descriptor.name() != Some(cmd.name.as_str()) {
+                return Err(service.invalid(action, "snapshot names another object"));
             }
-            let document = ModuleConfigDocument::from_message(config).map_err(|err| service.invalid(action, err))?;
-            let accepted = accepted_identity(&chain).map_err(|err| service.invalid(action, err))?;
+            let document =
+                ModuleConfigDocument::from_message(descriptor).map_err(|err| service.invalid(action, err))?;
             let yaml = serde_yaml::to_string(&document)
                 .map_err(|err| service.invalid(action, format!("cannot render the descriptor: {err}")))?;
 
@@ -1898,179 +1872,168 @@ pub async fn run(connection: &ConnectionArgs, cmd: V2Cmd) -> Result<(), Error> {
             );
         }
         Operation::GetModuleConfigStatus(cmd) => {
+            let mut builder = FlatBufferBuilder::new();
+            let root = module_config_status_request(&mut builder, &cmd).map_err(invalid)?;
             let mut service = connect.await?;
-            let request = module_config_status_request(&cmd).map_err(|err| service.invalid(action, err))?;
-            log::trace!("get module config status request: {request:?}");
             let response = service
-                .service
-                .client()
-                .get_module_config_status(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            publication_status(response.page, &cmd.name).map_err(|err| service.invalid(action, err))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.get_module_config_status(request).await
+                })
+                .await?;
+
+            publication_status(response.root().page(), &cmd.name).map_err(|err| service.invalid(action, err))?;
         }
         Operation::UpdateRealServerState(cmd) => {
             let document = read_document::<StateTargetsDocument>(&cmd.file).map_err(invalid)?;
-            let mut service = connect.await?;
-            let targets = document
-                .targets
-                .into_iter()
-                .map(|target| {
-                    Ok(pb::SetState {
-                        real: Some(real_ref(target.real)?),
-                        enabled: Some(target.enabled),
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()
-                .map_err(|err| service.invalid(action, err))?;
-            let request = pb::UpdateRealServerStateRequest {
-                name: cmd.name.clone(),
-                expected_token: decode_bytes("expected_token", &cmd.expected_token)
-                    .map_err(|err| service.invalid(action, err))?,
-                targets,
+            let mut builder = FlatBufferBuilder::new();
+            let mut targets = Vec::with_capacity(document.targets.len());
+            for target in document.targets {
+                let args = fb::SetStateArgs {
+                    real: Some(target.real.pack(&mut builder).map_err(invalid)?),
+                    enabled: Some(target.enabled),
+                };
+                targets.push(fb::SetState::create(&mut builder, &args));
+            }
+            let args = fb::UpdateRealServerStateRequestArgs {
+                name: Some(builder.create_string(&cmd.name)),
+                expected_token: Some(
+                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
+                ),
+                targets: Some(builder.create_vector(&targets)),
             };
-            log::trace!("update real server state request: {request:?}");
+            let root = fb::UpdateRealServerStateRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             let response = service
-                .service
-                .client()
-                .update_real_server_state(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.update_real_server_state(request).await
+                })
+                .await?;
+            accepted(action, response.root().accepted()).map_err(service.status(action))?;
         }
         Operation::UpdateRealServerWeight(cmd) => {
             let document = read_document::<WeightTargetsDocument>(&cmd.file).map_err(invalid)?;
-            let mut service = connect.await?;
-            let targets = document
-                .targets
-                .into_iter()
-                .map(|target| {
-                    Ok(pb::SetWeight {
-                        real: Some(real_ref(target.real)?),
-                        weight: Some(target.weight),
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()
-                .map_err(|err| service.invalid(action, err))?;
-            let request = pb::UpdateRealServerWeightRequest {
-                name: cmd.name.clone(),
-                expected_token: decode_bytes("expected_token", &cmd.expected_token)
-                    .map_err(|err| service.invalid(action, err))?,
-                targets,
+            let mut builder = FlatBufferBuilder::new();
+            let mut targets = Vec::with_capacity(document.targets.len());
+            for target in document.targets {
+                let args = fb::SetWeightArgs {
+                    real: Some(target.real.pack(&mut builder).map_err(invalid)?),
+                    weight: Some(target.weight),
+                };
+                targets.push(fb::SetWeight::create(&mut builder, &args));
+            }
+            let args = fb::UpdateRealServerWeightRequestArgs {
+                name: Some(builder.create_string(&cmd.name)),
+                expected_token: Some(
+                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
+                ),
+                targets: Some(builder.create_vector(&targets)),
             };
-            log::trace!("update real server weight request: {request:?}");
+            let root = fb::UpdateRealServerWeightRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             let response = service
-                .service
-                .client()
-                .update_real_server_weight(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.update_real_server_weight(request).await
+                })
+                .await?;
+            accepted(action, response.root().accepted()).map_err(service.status(action))?;
         }
         Operation::CreateService(cmd) => {
-            let mut service = connect.await?;
-            let request = pb::CreateServiceRequest {
-                name: cmd.name.clone(),
-                permit: decode_bytes("permit", &cmd.permit).map_err(|err| service.invalid(action, err))?,
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::CreateServiceRequestArgs {
+                name: Some(builder.create_string(&cmd.name)),
+                permit: Some(builder.create_vector(&decode_bytes("permit", &cmd.permit).map_err(invalid)?)),
             };
-            log::trace!("create service request: {request:?}");
+            let root = fb::CreateServiceRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             let response = service
-                .service
-                .client()
-                .create_service(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            accepted(action, response.accepted).map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.create_service(request).await
+                })
+                .await?;
+            accepted(action, response.root().accepted()).map_err(service.status(action))?;
         }
         Operation::DeleteService(cmd) => {
-            let mut service = connect.await?;
-            let request = pb::DeleteServiceRequest {
-                name: cmd.name.clone(),
-                expected_token: decode_bytes("expected_token", &cmd.expected_token)
-                    .map_err(|err| service.invalid(action, err))?,
+            let mut builder = FlatBufferBuilder::new();
+            let args = fb::DeleteServiceRequestArgs {
+                name: Some(builder.create_string(&cmd.name)),
+                expected_token: Some(
+                    builder.create_vector(&decode_bytes("expected_token", &cmd.expected_token).map_err(invalid)?),
+                ),
             };
-            log::trace!("delete service request: {request:?}");
+            let root = fb::DeleteServiceRequest::create(&mut builder, &args);
+            let mut service = connect.await?;
             service
-                .service
-                .client()
-                .delete_service(request)
-                .await
-                .map_err(service.service.status(action))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.delete_service(request).await
+                })
+                .await?;
             output::success(action, format_args!("Deleted service {}.", cmd.name));
         }
         Operation::ListServices(cmd) => {
+            let mut builder = FlatBufferBuilder::new();
+            let root = list_services_request(&mut builder, &cmd).map_err(invalid)?;
             let mut service = connect.await?;
-            let request = list_services_request(&cmd).map_err(|err| service.invalid(action, err))?;
-            log::trace!("list services request: {request:?}");
             let response = service
-                .service
-                .client()
-                .list_services(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            inventory(response.page, None).map_err(|err| service.invalid(action, err))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.list_services(request).await
+                })
+                .await?;
+
+            inventory(response.root().page(), None).map_err(|err| service.invalid(action, err))?;
         }
         Operation::GetService(cmd) => {
             let mut service = connect.await?;
             let mut chain = SnapshotChain::with_limit(cmd.config_max_export_bytes);
             loop {
-                let request = pb::GetServiceRequest {
-                    name: cmd.name.clone(),
-                    cursor: chain.next_cursor().to_vec(),
+                let mut builder = FlatBufferBuilder::new();
+                let args = fb::GetServiceRequestArgs {
+                    name: Some(builder.create_string(&cmd.name)),
+                    cursor: Some(builder.create_vector(&chain.next_cursor)),
                 };
-                log::trace!("get service request: {request:?}");
-                let page = service
-                    .service
-                    .client()
-                    .get_service(request)
-                    .await
-                    .map_err(service.service.status(action))?
-                    .into_inner()
-                    .page
-                    .ok_or_else(|| service.invalid(action, "the response has no page".to_owned()))?;
+                let root = fb::GetServiceRequest::create(&mut builder, &args);
+                let response = service
+                    .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                        client.get_service(request).await
+                    })
+                    .await?;
+                let page = response
+                    .root()
+                    .page()
+                    .ok_or_else(|| service.invalid(action, "missing snapshot page"))?;
                 if !chain.push(page).map_err(|err| service.invalid(action, err))? {
                     break;
                 }
             }
-
-            let export: ServiceExport = chain
-                .finish("the service export")
-                .map_err(|err| service.invalid(action, err))?;
-            if export.name != cmd.name {
-                return Err(service.invalid(action, format!("the export names {}, not {}", export.name, cmd.name)));
+            let (accepted, snapshot) = chain.finish().map_err(|err| service.invalid(action, err))?;
+            let export = snapshot
+                .body_as_service_export()
+                .ok_or_else(|| service.invalid(action, "unexpected snapshot type"))?;
+            if export.name() != cmd.name {
+                return Err(service.invalid(action, "snapshot names another service"));
             }
-            let accepted = accepted_identity(&chain).map_err(|err| service.invalid(action, err))?;
-
             output::data(
                 || ServiceDescriptor { name: &cmd.name, accepted: &accepted },
                 || render_service(&cmd.name, &accepted),
             );
         }
         Operation::GetServiceStatus(cmd) => {
+            let mut builder = FlatBufferBuilder::new();
+            let root = service_status_request(&mut builder, &cmd).map_err(invalid)?;
             let mut service = connect.await?;
-            let request = service_status_request(&cmd).map_err(|err| service.invalid(action, err))?;
-            log::trace!("get service status request: {request:?}");
             let response = service
-                .service
-                .client()
-                .get_service_status(request)
-                .await
-                .map_err(service.service.status(action))?
-                .into_inner();
-            publication_status(response.page, &cmd.name).map_err(|err| service.invalid(action, err))?;
+                .unary(action, FlatRequest::finish(builder, root), async |client, request| {
+                    client.get_service_status(request).await
+                })
+                .await?;
+
+            publication_status(response.root().page(), &cmd.name).map_err(|err| service.invalid(action, err))?;
         }
     }
-
     Ok(())
 }
 
 /// Decodes an optional continuation; an absent flag starts the listing.
-pub(crate) fn cursor(value: &Option<String>) -> Result<Vec<u8>, String> {
+fn cursor(value: &Option<String>) -> Result<Vec<u8>, String> {
     match value {
         Some(value) => {
             let cursor = decode_bytes("cursor", value)?;
@@ -2079,34 +2042,40 @@ pub(crate) fn cursor(value: &Option<String>) -> Result<Vec<u8>, String> {
             if cursor.is_empty() {
                 return Err("the cursor is empty; omit the flag to start from the first page".to_owned());
             }
+            if cursor.len() > MAX_CURSOR_BYTES {
+                return Err("the cursor exceeds 1024 bytes".to_owned());
+            }
             Ok(cursor)
         }
         None => Ok(Vec::new()),
     }
 }
 
-pub fn accepted(action: &'static str, accepted: Option<pb::AcceptedVersion>) -> Result<(), tonic::Status> {
+fn accepted(action: &'static str, accepted: Option<fb::AcceptedVersion<'_>>) -> Result<(), tonic::Status> {
     let uncertain =
         |reason: &str| tonic::Status::data_loss(format!("invalid receipt: {reason}; the mutation may have applied"));
     let accepted = accepted.ok_or_else(|| uncertain("missing accepted version"))?;
-    for (field, bytes) in [("incarnation", &accepted.incarnation), ("token", &accepted.token)] {
+    for (field, bytes) in [
+        ("incarnation", bytes(accepted.incarnation())),
+        ("token", bytes(accepted.token())),
+    ] {
         page_identity(field, bytes, "mutation").map_err(|err| uncertain(&err))?;
     }
     output::success(
         action,
         format_args!(
             "accepted incarnation={} token={}",
-            encode_bytes(&accepted.incarnation),
-            encode_bytes(&accepted.token)
+            encode_bytes(bytes(accepted.incarnation())),
+            encode_bytes(bytes(accepted.token()))
         ),
     );
     Ok(())
 }
 
 #[derive(serde::Serialize)]
-pub(crate) struct InventoryRow<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) incarnation: String,
+struct InventoryRow<'a> {
+    name: &'a str,
+    incarnation: String,
 }
 
 /// Prints the continuation instruction for a truncated page.
@@ -2120,14 +2089,14 @@ fn continuation_hint(hint: &str) {
     eprintln!("    hint: {}", output::dim(hint));
 }
 
-pub(crate) fn inventory(page: Option<pb::InventoryPage>, parent: Option<&pb::ObjectRef>) -> Result<(), String> {
+fn inventory(page: Option<fb::InventoryPage<'_>>, parent: Option<&ParentFilter<'_>>) -> Result<(), String> {
     let Some(page) = page else {
         return Err("the object inventory response carries no page".to_owned());
     };
-    let continuation = continuation(page.complete, &page.next_cursor, "object")?;
+    let continuation = continuation(page.complete(), bytes(page.next_cursor()), "object")?;
     // Every member is checked before the first row is written, so a page with
     // one unusable identity is refused instead of half-shown.
-    let members = inventory_rows(&page)?;
+    let members = inventory_rows(page)?;
     let mut rows = output::rows(
         || println!("NAME\tINCARNATION"),
         |row: &InventoryRow| println!("{}\t{}", row.name, row.incarnation),
@@ -2142,47 +2111,13 @@ pub(crate) fn inventory(page: Option<pb::InventoryPage>, parent: Option<&pb::Obj
     Ok(())
 }
 
-/// Builds the session-page request, holding its name to F01 first.
-pub(crate) fn sessions_request(cmd: &SessionsCmd) -> Result<pb::ListSessionsRequest, String> {
-    request_name("name", &cmd.name)?;
-    Ok(pb::ListSessionsRequest {
-        name: cmd.name.clone(),
-        cursor: cursor(&cmd.cursor)?,
-        limit: cmd.limit,
-    })
-}
-
-/// Builds the publication-status request of a module configuration, holding its
-/// name to F01 first.
-pub(crate) fn module_config_status_request(
-    cmd: &ModuleConfigStatusCmd,
-) -> Result<pb::GetModuleConfigStatusRequest, String> {
-    request_name("name", &cmd.name)?;
-    Ok(pb::GetModuleConfigStatusRequest {
-        name: cmd.name.clone(),
-        cursor: cursor(&cmd.cursor)?,
-        limit: cmd.limit,
-    })
-}
-
-/// Builds the publication-status request of a service, holding its name to F01
-/// first.
-pub(crate) fn service_status_request(cmd: &ServiceStatusCmd) -> Result<pb::GetServiceStatusRequest, String> {
-    request_name("name", &cmd.name)?;
-    Ok(pb::GetServiceStatusRequest {
-        name: cmd.name.clone(),
-        cursor: cursor(&cmd.cursor)?,
-        limit: cmd.limit,
-    })
-}
-
 /// Checks a name the request puts on the wire.
 ///
 /// The server holds a request name to the same F01 domain, so an unusable one
 /// is refused here as invalid input rather than answered as a page about an
 /// object that never existed. A name with a space or a newline also never
 /// reaches a hint line.
-pub(crate) fn request_name(flag: &str, value: &str) -> Result<(), String> {
+fn request_name(flag: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("--{flag} must not be empty"));
     }
@@ -2203,7 +2138,7 @@ pub(crate) fn request_name(flag: &str, value: &str) -> Result<(), String> {
 /// A name is an exact identifier, so a control byte, a space or a non-ASCII
 /// character is a malformed response rather than something to print; a control
 /// byte would otherwise forge a table row or a `key=value` line.
-pub(crate) fn name_identity(name: &str, what: &str) -> Result<(), String> {
+fn name_identity(name: &str, what: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err(format!("the {what} carries an empty name"));
     }
@@ -2224,40 +2159,44 @@ pub(crate) fn name_identity(name: &str, what: &str) -> Result<(), String> {
 ///
 /// It runs as a pre-pass: the caller prints only after every member passed, so
 /// an unusable identity cannot reach the table as a blank column.
-pub(crate) fn inventory_rows(page: &pb::InventoryPage) -> Result<Vec<InventoryRow<'_>>, String> {
-    page.members
+fn inventory_rows(page: fb::InventoryPage<'_>) -> Result<Vec<InventoryRow<'_>>, String> {
+    page.members()
+        .unwrap_or_default()
         .iter()
         .enumerate()
         .map(|(index, member)| {
             let position = index + 1;
-            name_identity(&member.name, &format!("inventory page at position {position}"))?;
+            name_identity(
+                member.name().unwrap_or_default(),
+                &format!("inventory page at position {position}"),
+            )?;
             page_identity(
                 &format!("object {position} incarnation"),
-                &member.incarnation,
+                bytes(member.incarnation()),
                 "inventory",
             )?;
             Ok(InventoryRow {
-                name: &member.name,
-                incarnation: encode_bytes(&member.incarnation),
+                name: member.name().unwrap_or_default(),
+                incarnation: encode_bytes(bytes(member.incarnation())),
             })
         })
         .collect()
 }
 
-pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result<(), String> {
+fn sessions(page: Option<fb::SessionPage<'_>>, requested: &str) -> Result<(), String> {
     let Some(page) = page else {
         return Err("the session response carries no page".to_owned());
     };
     session_page_identity(&page, requested)?;
-    let continuation = continuation(page.complete, &page.next_cursor, "session")?;
+    let continuation = continuation(page.complete(), bytes(page.next_cursor()), "session")?;
     // Every record is checked before the first row is written, so a page with
     // one unusable record is refused instead of half-shown.
     let records = session_rows(&page)?;
     let clock = session_clock(&page);
-    let vs = page.vs.as_ref().ok_or("missing session VS")?;
-    let vs_incarnation = encode_bytes(&vs.incarnation);
-    let chain_id = encode_bytes(&page.chain_id);
-    let clock_domain = encode_bytes(&page.clock_domain);
+    let vs = page.vs().ok_or("missing session VS")?;
+    let vs_incarnation = encode_bytes(bytes(vs.incarnation()));
+    let chain_id = encode_bytes(bytes(page.chain_id()));
+    let clock_domain = encode_bytes(bytes(page.clock_domain()));
     #[derive(serde::Serialize)]
     struct SessionLine<'a> {
         vs: &'a str,
@@ -2279,10 +2218,10 @@ pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result
     );
     for record in &records {
         rows.push(&SessionLine {
-            vs: &vs.name,
+            vs: vs.name().unwrap_or_default(),
             vs_incarnation: &vs_incarnation,
             chain_id: &chain_id,
-            now_ms: page.now_ms,
+            now_ms: page.now_ms(),
             clock_domain: &clock_domain,
             record,
         });
@@ -2298,14 +2237,17 @@ pub(crate) fn sessions(page: Option<pb::SessionPage>, requested: &str) -> Result
 ///
 /// The service name is required by the rerun as much as the cursor is, so the
 /// hint names both.
-pub(crate) fn session_hint(cursor: &str, requested: &str) -> String {
+fn session_hint(cursor: &str, requested: &str) -> String {
     format!("{} --name={requested}", list_hint("session", cursor))
 }
 
 /// Checks that a page can be continued as it claims and returns its canonical
 /// next cursor. It runs before anything is printed, so an inconsistent page is
 /// refused rather than half-shown.
-pub(crate) fn continuation(complete: bool, next_cursor: &[u8], page: &str) -> Result<Option<String>, String> {
+fn continuation(complete: bool, next_cursor: &[u8], page: &str) -> Result<Option<String>, String> {
+    if next_cursor.len() > MAX_CURSOR_BYTES {
+        return Err(format!("the {page} continuation exceeds 1024 bytes"));
+    }
     match (complete, next_cursor.is_empty()) {
         (true, true) => Ok(None),
         (true, false) => Err(format!("a complete {page} page still carries a continuation")),
@@ -2319,19 +2261,19 @@ pub(crate) fn continuation(complete: bool, next_cursor: &[u8], page: &str) -> Re
 ///
 /// It runs before anything is printed, so a page for another object is refused
 /// rather than rendered as the answer to this request.
-pub(crate) fn page_object<'a>(
-    reference: Option<&'a pb::ObjectRef>,
+fn page_object<'a>(
+    reference: Option<fb::ObjectRef<'a>>,
     requested: &str,
     requested_incarnation: Option<&[u8]>,
     page: &str,
-) -> Result<&'a pb::ObjectRef, String> {
+) -> Result<fb::ObjectRef<'a>, String> {
     let reference = reference.ok_or_else(|| format!("the {page} page carries no object identity"))?;
-    if reference.name != requested {
+    if reference.name() != Some(requested) {
         return Err(format!("the {page} page names another object than {requested}"));
     }
-    page_identity("object incarnation", &reference.incarnation, page)?;
+    page_identity("object incarnation", bytes(reference.incarnation()), page)?;
     if let Some(requested) = requested_incarnation
-        && reference.incarnation != requested
+        && bytes(reference.incarnation()) != requested
     {
         return Err(format!(
             "the {page} page carries another incarnation than the one requested"
@@ -2359,10 +2301,10 @@ fn page_identity(name: &str, value: &[u8], page: &str) -> Result<(), String> {
 
 /// Checks the identity of a session page: the requested virtual service and
 /// incarnation, and the page's own chain and clock domains.
-pub(crate) fn session_page_identity(page: &pb::SessionPage, requested: &str) -> Result<(), String> {
-    page_object(page.vs.as_ref(), requested, None, "session")?;
-    page_identity("chain identity", &page.chain_id, "session")?;
-    page_identity("clock domain", &page.clock_domain, "session")?;
+fn session_page_identity(page: &fb::SessionPage<'_>, requested: &str) -> Result<(), String> {
+    page_object(page.vs(), requested, None, "session")?;
+    page_identity("chain identity", bytes(page.chain_id()), "session")?;
+    page_identity("clock domain", bytes(page.clock_domain()), "session")?;
     Ok(())
 }
 
@@ -2373,19 +2315,19 @@ pub(crate) fn session_page_identity(page: &pb::SessionPage, requested: &str) -> 
 /// incarnation is an opaque value the operator does not keep by hand. Values
 /// are glued with `=`, because F01 allows a name that starts with `-` and the
 /// space form would then be read as a flag.
-pub(crate) fn inventory_hint(cursor: &str, parent: Option<&pb::ObjectRef>) -> String {
-    let filter = parent.map_or_else(String::new, |parent| {
+fn inventory_hint(cursor: &str, parent: Option<&ParentFilter<'_>>) -> String {
+    let filter = parent.map_or_else(String::new, |filter| {
         format!(
             " --parent={} --parent-incarnation={}",
-            parent.name,
-            encode_bytes(&parent.incarnation)
+            filter.name,
+            encode_bytes(&filter.incarnation)
         )
     });
     format!("{}{filter}", list_hint("object", cursor))
 }
 
 /// Composes the continuation hint of a list page.
-pub(crate) fn list_hint(what: &str, cursor: &str) -> String {
+fn list_hint(what: &str, cursor: &str) -> String {
     format!("more {what}s available: rerun with --cursor={cursor}")
 }
 
@@ -2395,12 +2337,9 @@ pub(crate) fn list_hint(what: &str, cursor: &str) -> String {
 /// The page end is required. A page that does not state whether it is complete
 /// is neither complete nor continuable, so the CLI refuses it instead of
 /// choosing one of the two.
-pub(crate) fn status_continuation(
-    end: &pb::PageEnd,
-    name: &str,
-    incarnation: Option<&[u8]>,
-) -> Result<Option<String>, String> {
-    Ok(continuation(end.complete, &end.next_cursor, "status")?.map(|cursor| status_hint(&cursor, name, incarnation)))
+fn status_continuation(end: fb::PageEnd<'_>, name: &str, incarnation: Option<&[u8]>) -> Result<Option<String>, String> {
+    Ok(continuation(end.complete(), bytes(end.next_cursor()), "status")?
+        .map(|cursor| status_hint(&cursor, name, incarnation)))
 }
 
 /// Tells whether the page reports pending cleanup of the pinned incarnation.
@@ -2414,36 +2353,36 @@ pub(crate) fn status_continuation(
 /// - the phase is a pending-cleanup phase. `UNSPECIFIED` states no work, and an
 ///   `AVAILABLE` group with an unstated phase still admits a live page, so it
 ///   cannot carry the absent token of a deleted incarnation.
-pub(crate) fn retained_cleanup(page: &pb::VsStatusPage, requested_incarnation: Option<&[u8]>) -> bool {
-    let Some(state) = page.vs_state.as_ref() else {
+fn retained_cleanup(page: &fb::VsStatusPage<'_>, requested_incarnation: Option<&[u8]>) -> bool {
+    let Some(state) = page.vs_state() else {
         return false;
     };
-    let live = !state.publication.is_empty() && state.front_slots != 0;
+    let live = !bytes(state.publication()).is_empty() && state.front_slots() != 0;
     requested_incarnation.is_some()
         && !live
-        && state.cleanup.as_ref().is_some_and(|cleanup| {
-            cleanup.availability == pb::Availability::Available as i32 && cleanup_phase_name(cleanup.phase).is_some()
+        && state.cleanup().is_some_and(|cleanup| {
+            cleanup.availability() == fb::Availability::Available && cleanup_phase_name(cleanup.phase()).is_some()
         })
 }
 
 /// Renders the runtime observation of a status page.
 ///
 /// Missing observations and cleanup-only pages have no live slot counts.
-pub(crate) fn runtime_text(state: Option<&pb::VsRuntime>, retained: bool) -> String {
+fn runtime_text(state: Option<fb::VsRuntime<'_>>, retained: bool) -> String {
     let Some(state) = state else {
         return "readiness=- front_slots=- back_slots=-".to_owned();
     };
     if retained {
         return "readiness=- front_slots=- back_slots=-".to_owned();
     }
-    let readiness = if state.readiness.is_empty() {
+    let readiness = if state.readiness().unwrap_or_default().is_empty() {
         "-".to_owned()
     } else {
-        state.readiness.len().to_string()
+        state.readiness().unwrap_or_default().len().to_string()
     };
-    let front = state.front_slots.to_string();
+    let front = state.front_slots().to_string();
     let back = state
-        .back_slots
+        .back_slots()
         .map_or_else(|| "-".to_owned(), |slots| slots.to_string());
     format!("readiness={readiness} front_slots={front} back_slots={back}")
 }
@@ -2459,41 +2398,41 @@ pub(crate) fn runtime_text(state: Option<&pb::VsRuntime>, retained: bool) -> Str
 /// `retained_bytes` is optional on the wire, so an explicit zero and an absent
 /// value say different things; provenance uses the same opaque-bytes form as
 /// every other byte field.
-pub(crate) fn cleanup_text(state: Option<&pb::VsRuntime>) -> String {
-    let Some(cleanup) = state.and_then(|state| state.cleanup.as_ref()) else {
+fn cleanup_text(state: Option<fb::VsRuntime<'_>>) -> String {
+    let Some(cleanup) = state.and_then(|state| state.cleanup()) else {
         return "cleanup=- cleanup_phase=- retained_bytes=- provenance=-".to_owned();
     };
-    let availability = availability_name(cleanup.availability);
-    if cleanup.availability != pb::Availability::Available as i32 {
+    let availability = availability_name(cleanup.availability());
+    if cleanup.availability() != fb::Availability::Available {
         return format!("cleanup={availability} cleanup_phase=- retained_bytes=- provenance=-");
     }
     let retained = cleanup
-        .retained_bytes
+        .retained_bytes()
         .map_or_else(|| "-".to_owned(), |bytes| bytes.to_string());
     format!(
         "cleanup={availability} cleanup_phase={} retained_bytes={retained} provenance={}",
-        cleanup_phase_name(cleanup.phase).unwrap_or("-"),
-        encode_bytes(&cleanup.provenance)
+        cleanup_phase_name(cleanup.phase()).unwrap_or("-"),
+        encode_bytes(bytes(cleanup.provenance()))
     )
 }
 
 /// Names one pending cleanup phase. Section 6 requires the surface to tell the
 /// three waits apart; an unnamed or unknown phase is not one of them, so it has
 /// no name to print.
-fn cleanup_phase_name(phase: i32) -> Option<&'static str> {
-    match pb::CleanupPhase::try_from(phase) {
-        Ok(pb::CleanupPhase::Expiry) => Some("expiry"),
-        Ok(pb::CleanupPhase::ReaderSafety) => Some("reader-safety"),
-        Ok(pb::CleanupPhase::Reclamation) => Some("reclamation"),
+fn cleanup_phase_name(phase: fb::CleanupPhase) -> Option<&'static str> {
+    match phase {
+        fb::CleanupPhase::Expiry => Some("expiry"),
+        fb::CleanupPhase::ReaderSafety => Some("reader-safety"),
+        fb::CleanupPhase::Reclamation => Some("reclamation"),
         _ => None,
     }
 }
 
-fn availability_name(availability: i32) -> &'static str {
-    match pb::Availability::try_from(availability) {
-        Ok(pb::Availability::Available) => "available",
-        Ok(pb::Availability::Unavailable) => "unavailable",
-        Ok(pb::Availability::NotApplicable) => "not-applicable",
+fn availability_name(availability: fb::Availability) -> &'static str {
+    match availability {
+        fb::Availability::Available => "available",
+        fb::Availability::Unavailable => "unavailable",
+        fb::Availability::NotApplicable => "not-applicable",
         _ => "unspecified",
     }
 }
@@ -2504,7 +2443,7 @@ fn availability_name(availability: i32) -> &'static str {
 /// without the pin the same command answers about the current incarnation,
 /// which is not the page the operator was reading. Values are glued with `=`,
 /// because F01 allows a name that starts with `-`.
-pub(crate) fn status_hint(cursor: &str, name: &str, incarnation: Option<&[u8]>) -> String {
+fn status_hint(cursor: &str, name: &str, incarnation: Option<&[u8]>) -> String {
     let pin = incarnation.map_or_else(String::new, |incarnation| {
         format!(" --incarnation={}", encode_bytes(incarnation))
     });
@@ -2512,12 +2451,12 @@ pub(crate) fn status_hint(cursor: &str, name: &str, incarnation: Option<&[u8]>) 
 }
 
 /// Renders a session port, keeping a portless session apart from port zero.
-pub(crate) fn port_text(port: Option<u32>) -> String {
+fn port_text(port: Option<u32>) -> String {
     port.map_or_else(|| "-".to_owned(), |port| port.to_string())
 }
 
 /// Renders one session as a tab-separated table row, in header order.
-pub(crate) fn session_row_text(row: &SessionRow) -> String {
+fn session_row_text(row: &SessionRow) -> String {
     format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         row.protocol,
@@ -2535,11 +2474,11 @@ pub(crate) fn session_row_text(row: &SessionRow) -> String {
 }
 
 /// Renders the page clock of a session page: the reading and its domain.
-pub(crate) fn session_clock(page: &pb::SessionPage) -> String {
+fn session_clock(page: &fb::SessionPage<'_>) -> String {
     format!(
         "now_ms={} clock_domain={}",
-        page.now_ms,
-        encode_bytes(&page.clock_domain)
+        page.now_ms(),
+        encode_bytes(bytes(page.clock_domain()))
     )
 }
 
@@ -2548,13 +2487,14 @@ pub(crate) fn session_clock(page: &pb::SessionPage) -> String {
 ///
 /// It runs as a pre-pass: the caller prints only after every record passed, so
 /// a page with one bad record produces no rows at all.
-pub(crate) fn session_rows(page: &pb::SessionPage) -> Result<Vec<SessionRow>, String> {
-    page.records
+fn session_rows(page: &fb::SessionPage<'_>) -> Result<Vec<SessionRow>, String> {
+    page.records()
+        .unwrap_or_default()
         .iter()
         .enumerate()
         .map(|(index, record)| {
-            session_record_identity(record, index + 1)?;
-            Ok(session_row(record))
+            session_record_identity(&record, index + 1)?;
+            Ok(session_row(&record))
         })
         .collect()
 }
@@ -2565,58 +2505,59 @@ pub(crate) fn session_rows(page: &pb::SessionPage) -> Result<Vec<SessionRow>, St
 ///
 /// Nothing here is reconstructed from a current lookup or defaulted: a record
 /// that lacks any of it is an invalid response, not a row with blanks.
-pub(crate) fn session_record_identity(record: &pb::SessionRecord, number: usize) -> Result<(), String> {
+fn session_record_identity(record: &fb::SessionRecord<'_>, number: usize) -> Result<(), String> {
     let key = record
-        .key
-        .as_ref()
+        .key()
         .ok_or_else(|| format!("record {number} carries no flow key"))?;
-    match pb::Transport::try_from(key.protocol) {
-        Ok(pb::Transport::Tcp) | Ok(pb::Transport::Udp) => {}
+    match key.protocol() {
+        fb::Transport::Tcp | fb::Transport::Udp => {}
         _ => return Err(format!("record {number} carries no TCP or UDP transport")),
     }
-    address_identity(&key.client, &format!("record {number}"), "client address")?;
-    address_identity(&key.vip, &format!("record {number}"), "virtual address")?;
-    if key.client.len() != key.vip.len() {
+    address_identity(bytes(key.client()), &format!("record {number}"), "client address")?;
+    address_identity(bytes(key.vip()), &format!("record {number}"), "virtual address")?;
+    if bytes(key.client()).len() != bytes(key.vip()).len() {
         return Err(format!("record {number} mixes address families"));
     }
-    if key.client_port.is_some() != key.vip_port.is_some() {
+    if key.client_port().is_some() != key.vip_port().is_some() {
         return Err(format!("record {number} carries one transport port without the other"));
     }
     // F02/F03: a port is a 16-bit value, so a wider one is a malformed record
     // rather than a port the dataplane could have seen.
-    for port in [key.client_port, key.vip_port].into_iter().flatten() {
+    for port in [key.client_port(), key.vip_port()].into_iter().flatten() {
         if port > u16::MAX.into() {
             return Err(format!("record {number} carries a port outside 0..65535"));
         }
     }
 
     let real = record
-        .real
-        .as_ref()
+        .real()
         .ok_or_else(|| format!("record {number} carries no real"))?;
     let real_key = real
-        .key
-        .as_ref()
+        .key()
         .ok_or_else(|| format!("record {number} carries no real key"))?;
     // The real is the outer destination, so its family is independent of the
     // inner flow: an IPv6 real behind an IPv4 VIP is a supported configuration.
     address_identity(
-        &real_key.destination_address,
+        bytes(real_key.destination_address()),
         &format!("record {number}"),
         "real address",
     )?;
-    if real_key.port.is_some_and(|port| port > u16::MAX.into()) {
+    if real_key.port().is_some_and(|port| port > u16::MAX.into()) {
         return Err(format!("record {number} carries a real port outside 0..65535"));
     }
     page_identity(
         &format!("record {number} real incarnation"),
-        &real.incarnation,
+        bytes(real.incarnation()),
         "session",
     )?;
 
-    page_identity(&format!("record {number} layer identity"), &record.layer_id, "session")?;
-    match pb::LayerRole::try_from(record.layer_role) {
-        Ok(pb::LayerRole::Front) | Ok(pb::LayerRole::Back) => Ok(()),
+    page_identity(
+        &format!("record {number} layer identity"),
+        bytes(record.layer_id()),
+        "session",
+    )?;
+    match record.layer_role() {
+        fb::LayerRole::Front | fb::LayerRole::Back => Ok(()),
         _ => Err(format!("record {number} carries no front or back layer role")),
     }
 }
@@ -2632,62 +2573,64 @@ fn address_identity(value: &[u8], subject: &str, name: &str) -> Result<(), Strin
     }
 }
 
-pub(crate) fn session_row(record: &pb::SessionRecord) -> SessionRow {
-    let key = record.key.as_ref();
-    let real = record.real.as_ref();
-    let target = real.and_then(|real| real.key.as_ref());
+fn session_row(record: &fb::SessionRecord<'_>) -> SessionRow {
+    let key = record.key();
+    let real = record.real();
+    let target = real.and_then(|real| real.key());
     SessionRow {
-        protocol: key.map(|key| transport_name(key.protocol)).unwrap_or("unknown"),
-        client: key.map(|key| address_text(&key.client)).unwrap_or_default(),
-        client_port: key.and_then(|key| key.client_port),
-        vip: key.map(|key| address_text(&key.vip)).unwrap_or_default(),
-        vip_port: key.and_then(|key| key.vip_port),
+        protocol: key.map(|key| transport_name(key.protocol())).unwrap_or("unknown"),
+        client: key.map(|key| address_text(bytes(key.client()))).unwrap_or_default(),
+        client_port: key.and_then(|key| key.client_port()),
+        vip: key.map(|key| address_text(bytes(key.vip()))).unwrap_or_default(),
+        vip_port: key.and_then(|key| key.vip_port()),
         real: target
-            .map(|key| address_text(&key.destination_address))
+            .map(|key| address_text(bytes(key.destination_address())))
             .unwrap_or_default(),
-        real_port: target.and_then(|key| key.port),
-        real_incarnation: real.map(|real| encode_bytes(&real.incarnation)).unwrap_or_default(),
-        layer_id: encode_bytes(&record.layer_id),
+        real_port: target.and_then(|key| key.port()),
+        real_incarnation: real
+            .map(|real| encode_bytes(bytes(real.incarnation())))
+            .unwrap_or_default(),
+        layer_id: encode_bytes(bytes(record.layer_id())),
         layer_role: match record.layer_role() {
-            pb::LayerRole::Front => "front",
-            pb::LayerRole::Back => "back",
+            fb::LayerRole::Front => "front",
+            fb::LayerRole::Back => "back",
             _ => "unknown",
         },
-        expires_at_ms: record.expires_at_ms,
+        expires_at_ms: record.expires_at_ms(),
     }
 }
 
 #[derive(serde::Serialize)]
-pub(crate) struct SessionRow {
-    pub(crate) protocol: &'static str,
-    pub(crate) client: String,
-    pub(crate) client_port: Option<u32>,
-    pub(crate) vip: String,
-    pub(crate) vip_port: Option<u32>,
-    pub(crate) real: String,
-    pub(crate) real_port: Option<u32>,
-    pub(crate) real_incarnation: String,
-    pub(crate) layer_id: String,
-    pub(crate) layer_role: &'static str,
-    pub(crate) expires_at_ms: u64,
+struct SessionRow {
+    protocol: &'static str,
+    client: String,
+    client_port: Option<u32>,
+    vip: String,
+    vip_port: Option<u32>,
+    real: String,
+    real_port: Option<u32>,
+    real_incarnation: String,
+    layer_id: String,
+    layer_role: &'static str,
+    expires_at_ms: u64,
 }
 
-fn transport_name(protocol: i32) -> &'static str {
-    match pb::Transport::try_from(protocol) {
-        Ok(pb::Transport::Tcp) => "tcp",
-        Ok(pb::Transport::Udp) => "udp",
+fn transport_name(protocol: fb::Transport) -> &'static str {
+    match protocol {
+        fb::Transport::Tcp => "tcp",
+        fb::Transport::Udp => "udp",
         _ => "unknown",
     }
 }
 
-fn status_json(page: &pb::VsStatusPage, retained: bool) -> serde_json::Value {
+fn status_json(page: &fb::VsStatusPage<'_>, retained: bool) -> serde_json::Value {
     let mut data = serde_json::to_value(page).expect("status fields are JSON-compatible");
     if let Some(state) = data["vs_state"].as_object_mut() {
         if retained {
             state.retain(|field, _| field == "cleanup");
         }
         if let Some(cleanup) = state.get_mut("cleanup").and_then(serde_json::Value::as_object_mut)
-            && cleanup["availability"] != pb::Availability::Available as i32
+            && cleanup["availability"] != fb::Availability::Available.0
         {
             cleanup.retain(|field, _| field == "availability");
         }
@@ -2695,27 +2638,22 @@ fn status_json(page: &pb::VsStatusPage, retained: bool) -> serde_json::Value {
     data
 }
 
-pub(crate) fn virtual_service_status(
-    page: Option<pb::VsStatusPage>,
+fn virtual_service_status(
+    page: Option<fb::VsStatusPage<'_>>,
     requested: &str,
     requested_incarnation: Option<&[u8]>,
 ) -> Result<(), String> {
     let Some(page) = page else {
         return Err("the virtual service status response carries no page".to_owned());
     };
-    let object = page_object(
-        page.vs.as_ref(),
-        requested,
-        requested_incarnation,
-        "virtual service status",
-    )?;
+    let object = page_object(page.vs(), requested, requested_incarnation, "virtual service status")?;
     // A retained-cleanup page has no accepted configuration left, so its token
     // may be empty; every other page must carry a valid one, and a token that
     // is present is checked even here. An empty token without an established
     // deleted context is refused before any output: the response cannot tell a
     // deleted virtual service from a live one whose token is missing.
     let retained = retained_cleanup(&page, requested_incarnation);
-    if page.accepted_token.is_empty() {
+    if bytes(page.accepted_token()).is_empty() {
         if !retained {
             return Err(if requested_incarnation.is_some() {
                 "the page context is not established: a deleted virtual service and a live one \
@@ -2726,7 +2664,7 @@ pub(crate) fn virtual_service_status(
             });
         }
     } else {
-        page_identity("accepted token", &page.accepted_token, "virtual service status")?;
+        page_identity("accepted token", bytes(page.accepted_token()), "virtual service status")?;
     }
     // F40 and O16: every virtual service has exactly one immutable parent, and
     // a status page identifies the parent incarnation separately from the VS
@@ -2735,11 +2673,14 @@ pub(crate) fn virtual_service_status(
     // parent up by its current name. So an absent parent is as invalid as an
     // unnamed one, on every page.
     let parent = page
-        .parent
-        .as_ref()
+        .parent()
         .ok_or("the virtual service status page carries no parent")?;
-    name_identity(&parent.name, "virtual service status page parent")?;
-    page_identity("parent incarnation", &parent.incarnation, "virtual service status")?;
+    name_identity(parent.name().unwrap_or_default(), "virtual service status page parent")?;
+    page_identity(
+        "parent incarnation",
+        bytes(parent.incarnation()),
+        "virtual service status",
+    )?;
     // O16 requires the page to distinguish the contexts it reports: the VS
     // incarnation and the parent incarnation are taken from the page that
     // passed the checks above, never from the request or a later lookup, so a
@@ -2748,95 +2689,99 @@ pub(crate) fn virtual_service_status(
     //
     // O16: each returned real group carries its full key and incarnation. The
     // list may be empty, but a group that is present must be whole.
-    for (index, real) in page.reals.iter().enumerate() {
+    for (index, real) in page.reals().unwrap_or_default().iter().enumerate() {
         let number = index + 1;
         let reference = real
-            .real
-            .as_ref()
+            .real()
             .ok_or_else(|| format!("real group {number} carries no identity"))?;
         let key = reference
-            .key
-            .as_ref()
+            .key()
             .ok_or_else(|| format!("real group {number} carries no key"))?;
-        address_identity(&key.destination_address, &format!("real group {number}"), "address")?;
-        if key.port.is_some_and(|port| port > u16::MAX.into()) {
+        address_identity(
+            bytes(key.destination_address()),
+            &format!("real group {number}"),
+            "address",
+        )?;
+        if key.port().is_some_and(|port| port > u16::MAX.into()) {
             return Err(format!("real group {number} carries a port outside 0..65535"));
         }
         page_identity(
             &format!("real group {number} incarnation"),
-            &reference.incarnation,
+            bytes(reference.incarnation()),
             "virtual service status",
         )?;
     }
     let end = page
-        .end
-        .as_ref()
+        .end()
         .ok_or("the virtual service status page carries no page end")?;
     let continuation = status_continuation(end, requested, requested_incarnation)?;
     output::data(
         || status_json(&page, retained),
         || {
-            let mut details = counter_text(&page.groups);
-            if let Some(state) = page.vs_state.as_ref().filter(|_| !retained) {
-                write!(details, "\npublication={}", encode_bytes(&state.publication)).unwrap();
-                for item in &state.readiness {
+            let mut details = counter_text(page.groups().unwrap_or_default().iter());
+            if let Some(state) = page.vs_state().filter(|_| !retained) {
+                write!(details, "\npublication={}", encode_bytes(bytes(state.publication()))).unwrap();
+                for item in state.readiness().unwrap_or_default().iter() {
                     write!(
                         details,
-                        "\nscope={} availability={} ready={}",
-                        item.scope().as_str_name(),
-                        availability_name(item.availability),
-                        observed(item.ready)
+                        "\nscope=READINESS_SCOPE_{} availability={} ready={}",
+                        item.scope()
+                            .variant_name()
+                            .unwrap_or("Unspecified")
+                            .to_ascii_uppercase(),
+                        availability_name(item.availability()),
+                        observed(item.ready())
                     )
                     .unwrap();
                 }
-                if let Some(wlc) = &state.wlc {
+                if let Some(wlc) = state.wlc() {
                     write!(
                         details,
-                        "\nwlc={} mode={} freshness={} applicable={} sample={} adoption={} input_publication={} result_publication={} confirmation_id={} cohort={}",
-                        availability_name(wlc.availability),
-                        wlc.mode().as_str_name(),
-                        wlc.freshness().as_str_name(),
-                        observed(wlc.applicable),
-                        encode_bytes(&wlc.sample_id),
-                        adoption_name(wlc.adoption),
-                        encode_bytes(&wlc.input_publication),
-                        encode_bytes(&wlc.result_publication),
-                        encode_bytes(&wlc.confirmation_id),
-                        encode_bytes(&wlc.cohort)
+                        "\nwlc={} mode=SCHEDULER_{} freshness=WLC_FRESHNESS_{} applicable={} sample={} adoption={} input_publication={} result_publication={} confirmation_id={} cohort={}",
+                        availability_name(wlc.availability()),
+                        wlc.mode().variant_name().unwrap_or("Unspecified").to_ascii_uppercase(),
+                        wlc.freshness().variant_name().unwrap_or("Unspecified").to_ascii_uppercase(),
+                        observed(wlc.applicable()),
+                        encode_bytes(bytes(wlc.sample_id())),
+                        adoption_name(wlc.adoption()),
+                        encode_bytes(bytes(wlc.input_publication())),
+                        encode_bytes(bytes(wlc.result_publication())),
+                        encode_bytes(bytes(wlc.confirmation_id())),
+                        encode_bytes(bytes(wlc.cohort()))
                     )
                     .unwrap();
                 }
             }
-            for item in &page.reals {
-                let Some(real) = &item.real else { continue };
-                let Some(key) = &real.key else { continue };
+            for item in page.reals().unwrap_or_default().iter() {
+                let Some(real) = item.real() else { continue };
+                let Some(key) = real.key() else { continue };
                 write!(
                     details,
                     "\nreal={} port={} incarnation={} admin_enabled={} health={} health_eligible={} effective_enabled={} configured_weight={} selector_weight={} publication={} deadline_ms={}",
-                    address_text(&key.destination_address),
-                    port_text(key.port),
-                    encode_bytes(&real.incarnation),
-                    item.admin_enabled,
-                    availability_name(item.health),
-                    observed(item.health_eligible),
-                    observed(item.effective_enabled),
-                    item.configured_weight,
-                    observed(item.selector_weight),
-                    encode_bytes(&item.publication),
-                    observed(item.deadline_ms)
+                    address_text(bytes(key.destination_address())),
+                    port_text(key.port()),
+                    encode_bytes(bytes(real.incarnation())),
+                    item.admin_enabled(),
+                    availability_name(item.health()),
+                    observed(item.health_eligible()),
+                    observed(item.effective_enabled()),
+                    item.configured_weight(),
+                    observed(item.selector_weight()),
+                    encode_bytes(bytes(item.publication())),
+                    observed(item.deadline_ms())
                 )
                 .unwrap();
             }
             println!(
                 "accepted_token={} vs_incarnation={} parent={} parent_incarnation={} reals={} {} {} complete={}{details}",
-                encode_bytes(&page.accepted_token),
-                encode_bytes(&object.incarnation),
-                parent.name,
-                encode_bytes(&parent.incarnation),
-                page.reals.len(),
-                runtime_text(page.vs_state.as_ref(), retained),
-                cleanup_text(page.vs_state.as_ref()),
-                end.complete,
+                encode_bytes(bytes(page.accepted_token())),
+                encode_bytes(bytes(object.incarnation())),
+                parent.name().unwrap_or_default(),
+                encode_bytes(bytes(parent.incarnation())),
+                page.reals().unwrap_or_default().len(),
+                runtime_text(page.vs_state(), retained),
+                cleanup_text(page.vs_state()),
+                end.complete(),
             )
         },
     );
@@ -2846,49 +2791,46 @@ pub(crate) fn virtual_service_status(
     Ok(())
 }
 
-pub(crate) fn publication_status(page: Option<pb::PublicationStatusPage>, requested: &str) -> Result<(), String> {
+fn publication_status(page: Option<fb::PublicationStatusPage<'_>>, requested: &str) -> Result<(), String> {
     let Some(page) = page else {
         return Err("the publication status response carries no page".to_owned());
     };
-    let object = page_object(page.object.as_ref(), requested, None, "publication status")?;
-    page_identity("accepted token", &page.accepted_token, "publication status")?;
+    let object = page_object(page.object(), requested, None, "publication status")?;
+    page_identity("accepted token", bytes(page.accepted_token()), "publication status")?;
     // O17 returns the target publication separately from the adoption state, so
     // every publication page names one, including a NOT_APPLICABLE page whose
     // cohort is empty. The contract states no width for a publication identity,
     // so only its presence is checked: an invented bound would refuse a valid
     // page.
-    if page.target_publication.is_empty() {
+    if bytes(page.target_publication()).is_empty() {
         return Err("the publication status page carries no target publication".to_owned());
     }
-    let end = page
-        .end
-        .as_ref()
-        .ok_or("the publication status page carries no page end")?;
+    let end = page.end().ok_or("the publication status page carries no page end")?;
     let continuation = status_continuation(end, requested, None)?;
     output::data(
         || &page,
         || {
-            let mut details = counter_text(&page.groups);
-            for worker in &page.workers {
+            let mut details = counter_text(page.groups().unwrap_or_default().iter());
+            for worker in page.workers().unwrap_or_default().iter() {
                 write!(
                     details,
                     "\nworker={} adoption={} publication={}",
-                    encode_bytes(&worker.worker_id),
-                    adoption_name(worker.adoption),
-                    encode_bytes(&worker.publication)
+                    encode_bytes(bytes(worker.worker_id())),
+                    adoption_name(worker.adoption()),
+                    encode_bytes(bytes(worker.publication()))
                 )
                 .unwrap();
             }
             println!(
                 "object={} accepted_token={} target_publication={} cohort={} adoption={} workers={} groups={} complete={}{details}",
-                object.name,
-                encode_bytes(&page.accepted_token),
-                encode_bytes(&page.target_publication),
-                encode_bytes(&page.cohort),
-                adoption_name(page.adoption),
-                page.workers.len(),
-                page.groups.len(),
-                end.complete,
+                object.name().unwrap_or_default(),
+                encode_bytes(bytes(page.accepted_token())),
+                encode_bytes(bytes(page.target_publication())),
+                encode_bytes(bytes(page.cohort())),
+                adoption_name(page.adoption()),
+                page.workers().unwrap_or_default().len(),
+                page.groups().unwrap_or_default().len(),
+                end.complete(),
             )
         },
     );
@@ -2902,24 +2844,24 @@ fn observed(value: Option<impl ToString>) -> String {
     value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 
-fn counter_text(groups: &[pb::CounterGroup]) -> String {
+fn counter_text<'a>(groups: impl Iterator<Item = fb::CounterGroup<'a>>) -> String {
     let mut text = String::new();
     for group in groups {
         write!(
             text,
             "\ngroup={} accumulation={} availability={}",
-            encode_bytes(&group.semantic_id),
-            encode_bytes(&group.accumulation_id),
-            availability_name(group.availability)
+            encode_bytes(bytes(group.semantic_id())),
+            encode_bytes(bytes(group.accumulation_id())),
+            availability_name(group.availability())
         )
         .unwrap();
-        for value in &group.values {
+        for value in group.values().unwrap_or_default().iter() {
             write!(
                 text,
                 "\n  metric={:?} packets={} bytes={}",
-                value.metric,
-                observed(value.packets),
-                observed(value.bytes)
+                value.metric().unwrap_or_default(),
+                observed(value.packets()),
+                observed(value.bytes())
             )
             .unwrap();
         }
@@ -2927,12 +2869,12 @@ fn counter_text(groups: &[pb::CounterGroup]) -> String {
     text
 }
 
-fn adoption_name(adoption: i32) -> &'static str {
-    match pb::Adoption::try_from(adoption) {
-        Ok(pb::Adoption::Adopted) => "adopted",
-        Ok(pb::Adoption::Pending) => "pending",
-        Ok(pb::Adoption::Unavailable) => "unavailable",
-        Ok(pb::Adoption::NotApplicable) => "not-applicable",
+fn adoption_name(adoption: fb::Adoption) -> &'static str {
+    match adoption {
+        fb::Adoption::Adopted => "adopted",
+        fb::Adoption::Pending => "pending",
+        fb::Adoption::Unavailable => "unavailable",
+        fb::Adoption::NotApplicable => "not-applicable",
         _ => "unspecified",
     }
 }

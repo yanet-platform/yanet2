@@ -22,10 +22,12 @@ pub const CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/grpc
 
 type HttpResponse = Result<http::Response<Body>, BoxError>;
 
-/// Verifies a table offset and its vtable metadata header.
+/// Verifies a table offset and its vtable metadata header. A strict table
+/// bounds the vtable at its last known field. Extensible tables use u16::MAX.
 pub fn verify_table_header(
     verifier: &mut flatbuffers::Verifier<'_, '_>,
     position: usize,
+    max_vtable_len: u16,
 ) -> core::result::Result<(), flatbuffers::InvalidFlatbuffer> {
     let soffset = verifier.get_uoffset(position)? as i32;
     let invalid_offset = || flatbuffers::InvalidFlatbuffer::SignedOffsetOutOfBounds {
@@ -40,7 +42,7 @@ pub fn verify_table_header(
         .checked_sub_signed(soffset as isize)
         .ok_or_else(invalid_offset)?;
     let length = u16::from_le_bytes([verifier.get_u8(vtable)?, verifier.get_u8(vtable + 1)?]);
-    if length < 4 {
+    if length < 4 || length > max_vtable_len {
         return Err(flatbuffers::InvalidFlatbuffer::RangeOutOfBounds {
             range: vtable..vtable.saturating_add(4),
             error_trace: Default::default(),

@@ -6,19 +6,16 @@
 //! error report. A control page proves the stand-in works, so a broken endpoint
 //! cannot make a refusal look right.
 //!
-//! The wire tags below mirror `l3bpb/v2/l3b.proto`. An integration test cannot
-//! see the binary crate's generated types, so a proto change does not fail
-//! here: the tags must be updated by hand with the schema.
-//!
 //! A refusal writes nothing to stdout under `--format human`, where the error
 //! goes to stderr. Under `--format json` the error envelope is written to
 //! stdout by design, so those cases assert that the envelope carries no part of
 //! the page rather than that stdout is empty.
 
+mod support;
+
 use core::{
     convert::Infallible,
-    future::{Ready, ready},
-    pin::Pin,
+    future::Ready,
     task::{Context, Poll},
     time::Duration,
 };
@@ -27,86 +24,66 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use flatbuffers as _;
+use flatbuffers::FlatBufferBuilder;
 use netip as _;
 use rules as _;
+use support::{GrpcBody, Page, fb, finish, hex, object, real};
 use tabled as _;
 use tokio::{process::Command, time::timeout};
 use tonic::{
     body::Body,
     codegen::{
-        Bytes, Service,
-        http::{HeaderMap, Request, Response, header},
+        Service,
+        http::{Request, Response},
     },
     server::NamedService,
     transport::{Server, server::TcpIncoming},
 };
 
-/// One response body: the framed message, then the status trailers.
-struct GrpcBody {
-    data: Option<Bytes>,
-    trailers: Option<HeaderMap>,
-}
+// The CLI reads fixed Go replies independently of the Rust builder.
+//
+// A grant carries the planned incarnation. Resolution closes the attempt
+// and reports the current incarnation only when the name exists.
+const GRANT_MISSING_PLANNED: &str = "
+    0c 00 00 00 08 00 0c 00 08 00 04 00 08 00 00 00
+    01 00 00 00 04 00 00 00 01 00 00 00 02 00 00 00";
+const GRANT: &str = "
+    10 00 00 00 00 00 0a 00 10 00 0c 00 08 00 04 00
+    0a 00 00 00 0c 00 00 00 01 00 00 00 2c 00 00 00
+    20 00 00 00 01 01 01 01 01 01 01 01 01 01 01 01
+    01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01
+    01 01 01 01 00 00 00 00 01 00 00 00 02 00 00 00";
+const RESOLVED_ABSENT: &str = "
+    10 00 00 00 0c 00 08 00 00 00 00 00 00 00 04 00
+    0c 00 00 00 04 00 00 00 20 00 00 00 01 01 01 01
+    01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01
+    01 01 01 01 01 01 01 01 01 01 01 01 00 00 00 00";
+const RESOLVED_PRESENT: &str = "
+    14 00 00 00 00 00 0e 00 0c 00 00 00 00 00 00 00
+    08 00 04 00 0e 00 00 00 08 00 00 00 2c 00 00 00
+    20 00 00 00 02 02 02 02 02 02 02 02 02 02 02 02
+    02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02
+    02 02 02 02 00 00 00 00 20 00 00 00 01 01 01 01
+    01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01
+    01 01 01 01 01 01 01 01 01 01 01 01 00 00 00 00";
 
-impl http_body::Body for GrpcBody {
-    type Data = Bytes;
-    type Error = Infallible;
+const EMPTY_RECEIPT: &str = "08 00 00 00 04 00 04 00 04 00 00 00";
+const MISSING_TOKEN: &str = "
+    04 00 00 00 f6 ff ff ff 0c 00 00 00 00 00 06 00
+    08 00 04 00 06 00 00 00 04 00 00 00 01 00 00 00
+    01 00 00 00";
 
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        let this = self.get_mut();
-        if let Some(data) = this.data.take() {
-            return Poll::Ready(Some(Ok(http_body::Frame::data(data))));
-        }
-        this.trailers
-            .take()
-            .map(|trailers| Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers)))))
-            .unwrap_or(Poll::Ready(None))
-    }
-}
-
-/// Serves one prepared response body on every path: the tests below drive one
-/// surface at a time, and the control page proves which body the binary speaks.
-#[derive(Clone)]
-struct Page(Arc<Vec<u8>>);
-
-impl NamedService for Page {
-    const NAME: &'static str = "modules.l3b.controlplane.l3bpb.v2.L3bService";
-}
-
-impl Service<Request<Body>> for Page {
-    type Response = Response<GrpcBody>;
-    type Error = Infallible;
-    type Future = Ready<Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, _: Request<Body>) -> Self::Future {
-        // gRPC frames a message as a compression flag, its length and the
-        // bytes.
-        let mut framed = Vec::with_capacity(self.0.len() + 5);
-        framed.push(0u8);
-        framed.extend_from_slice(&(self.0.len() as u32).to_be_bytes());
-        framed.extend_from_slice(&self.0);
-
-        let mut trailers = HeaderMap::new();
-        trailers.insert("grpc-status", "0".parse().expect("a status value"));
-
-        let mut response = Response::new(GrpcBody {
-            data: Some(Bytes::from(framed)),
-            trailers: Some(trailers),
-        });
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            "application/grpc".parse().expect("a content type"),
-        );
-        ready(Ok(response))
-    }
-}
+// The module configuration has a token, a publication and worker adoption.
+const PUBLICATION: &str = "
+    0c 00 00 00 00 00 06 00 08 00 04 00 06 00 00 00
+    18 00 00 00 14 00 1a 00 14 00 10 00 0c 00 00 00
+    08 00 00 00 00 00 04 00 14 00 00 00 1c 00 00 00
+    01 00 00 00 1c 00 00 00 20 00 00 00 2c 00 00 00
+    00 00 06 00 08 00 07 00 06 00 00 00 00 00 00 01
+    01 00 00 00 03 00 00 00 01 00 00 00 02 00 00 00
+    08 00 0c 00 08 00 04 00 08 00 00 00 08 00 00 00
+    0c 00 00 00 01 00 00 00 01 00 00 00 03 00 00 00
+    64 6e 73 00";
 
 /// Serves an empty message on every path and records the path it was called on.
 ///
@@ -133,223 +110,48 @@ impl Service<Request<Body>> for Recorder {
             .expect("the path recorder")
             .push(request.uri().path().to_owned());
 
-        // A zero compression flag, a zero length and no message bytes: the
-        // empty message every response type decodes from.
-        let framed = Bytes::from_static(&[0u8; 5]);
-        let mut trailers = HeaderMap::new();
-        trailers.insert("grpc-status", "0".parse().expect("a status value"));
-        let mut response = Response::new(GrpcBody {
-            data: Some(framed),
-            trailers: Some(trailers),
-        });
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            "application/grpc".parse().expect("a content type"),
-        );
-        ready(Ok(response))
+        Page(Arc::new(hex(EMPTY_RECEIPT))).call(request)
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
-struct ObjectRef {
-    #[prost(string, tag = "1")]
-    name: String,
-    #[prost(bytes = "vec", tag = "2")]
-    incarnation: Vec<u8>,
+fn page(name: &str, layers: &[&[u8]]) -> Vec<u8> {
+    page_of(name, layers, true, &[])
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
-struct SessionKey {
-    #[prost(int32, tag = "1")]
-    protocol: i32,
-    #[prost(bytes = "vec", tag = "2")]
-    client: Vec<u8>,
-    #[prost(bytes = "vec", tag = "3")]
-    vip: Vec<u8>,
-    #[prost(uint32, optional, tag = "4")]
-    client_port: Option<u32>,
-    #[prost(uint32, optional, tag = "5")]
-    vip_port: Option<u32>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct RealKey {
-    #[prost(bytes = "vec", tag = "1")]
-    destination_address: Vec<u8>,
-    #[prost(uint32, optional, tag = "2")]
-    port: Option<u32>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct RealRef {
-    #[prost(message, optional, tag = "1")]
-    key: Option<RealKey>,
-    #[prost(bytes = "vec", tag = "2")]
-    incarnation: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct SessionRecord {
-    #[prost(message, optional, tag = "17")]
-    key: Option<SessionKey>,
-    #[prost(message, optional, tag = "18")]
-    real: Option<RealRef>,
-    #[prost(uint64, tag = "19")]
-    expires_at_ms: u64,
-    #[prost(bytes = "vec", tag = "20")]
-    layer_id: Vec<u8>,
-    #[prost(int32, tag = "21")]
-    layer_role: i32,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct SessionPage {
-    #[prost(message, optional, tag = "1")]
-    vs: Option<ObjectRef>,
-    #[prost(bytes = "vec", tag = "2")]
-    chain_id: Vec<u8>,
-    #[prost(bytes = "vec", tag = "3")]
-    clock_domain: Vec<u8>,
-    #[prost(uint64, tag = "4")]
-    now_ms: u64,
-    #[prost(message, repeated, tag = "5")]
-    records: Vec<SessionRecord>,
-    #[prost(bool, tag = "6")]
-    complete: bool,
-    #[prost(bytes = "vec", tag = "7")]
-    next_cursor: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct ListSessionsResponse {
-    #[prost(message, optional, tag = "17")]
-    page: Option<SessionPage>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct PageEnd {
-    #[prost(bool, tag = "1")]
-    complete: bool,
-    #[prost(bytes = "vec", tag = "2")]
-    next_cursor: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct ListVirtualServicesResponse {
-    #[prost(message, optional, tag = "1")]
-    page: Option<InventoryPage>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct InventoryPage {
-    #[prost(message, repeated, tag = "1")]
-    members: Vec<ObjectRef>,
-    #[prost(bool, tag = "2")]
-    complete: bool,
-    #[prost(bytes = "vec", tag = "3")]
-    next_cursor: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct CleanupStatus {
-    #[prost(int32, tag = "1")]
-    availability: i32,
-    #[prost(int32, tag = "2")]
-    phase: i32,
-    // Optional on the wire: an explicit zero is not an absent value.
-    #[prost(uint64, optional, tag = "3")]
-    retained_bytes: Option<u64>,
-    #[prost(bytes = "vec", tag = "4")]
-    provenance: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct VsRuntime {
-    #[prost(bytes = "vec", tag = "1")]
-    publication: Vec<u8>,
-    #[prost(message, optional, tag = "3")]
-    cleanup: Option<CleanupStatus>,
-    #[prost(uint32, tag = "4")]
-    front_slots: u32,
-    #[prost(uint32, optional, tag = "5")]
-    back_slots: Option<u32>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct RealRuntime {
-    #[prost(message, optional, tag = "1")]
-    real: Option<RealRef>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct VsStatusPage {
-    #[prost(message, optional, tag = "1")]
-    vs: Option<ObjectRef>,
-    #[prost(bytes = "vec", tag = "2")]
-    accepted_token: Vec<u8>,
-    #[prost(message, optional, tag = "3")]
-    parent: Option<ObjectRef>,
-    #[prost(message, optional, tag = "5")]
-    vs_state: Option<VsRuntime>,
-    #[prost(message, repeated, tag = "6")]
-    reals: Vec<RealRuntime>,
-    #[prost(message, optional, tag = "8")]
-    end: Option<PageEnd>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct GetVirtualServiceStatusResponse {
-    #[prost(message, optional, tag = "1")]
-    page: Option<VsStatusPage>,
-}
-
-/// One record with every identity the response contract requires.
-fn record(layer_id: Vec<u8>) -> SessionRecord {
-    SessionRecord {
-        key: Some(SessionKey {
-            protocol: 1,
-            client: vec![10, 0, 0, 1],
-            vip: vec![192, 0, 2, 10],
-            client_port: Some(1000),
-            vip_port: Some(80),
-        }),
-        real: Some(RealRef {
-            key: Some(RealKey {
-                destination_address: vec![10, 0, 0, 200],
-                port: Some(8080),
-            }),
-            incarnation: vec![9],
-        }),
-        expires_at_ms: 42,
-        layer_id,
-        layer_role: 1,
-    }
-}
-
-/// The page of one request: a service name, and the records to answer with.
-fn page(name: &str, records: Vec<SessionRecord>) -> Vec<u8> {
-    page_of(name, records, true, Vec::new())
-}
-
-/// The same page with its continuation stated explicitly.
-fn page_of(name: &str, records: Vec<SessionRecord>, complete: bool, next_cursor: Vec<u8>) -> Vec<u8> {
-    use prost::Message as _;
-
-    ListSessionsResponse {
-        page: Some(SessionPage {
-            vs: Some(ObjectRef {
-                name: name.to_owned(),
-                incarnation: vec![1],
-            }),
-            chain_id: vec![2],
-            clock_domain: vec![3],
-            now_ms: 1,
-            records,
-            complete,
-            next_cursor,
-        }),
-    }
-    .encode_to_vec()
+fn page_of(name: &str, layers: &[&[u8]], complete: bool, next_cursor: &[u8]) -> Vec<u8> {
+    let mut b = FlatBufferBuilder::new();
+    let records: Vec<_> = layers
+        .iter()
+        .map(|layer| {
+            let args = fb::SessionKeyArgs {
+                protocol: fb::Transport::Tcp,
+                client: Some(b.create_vector(&[10u8, 0, 0, 1])),
+                vip: Some(b.create_vector(&[192u8, 0, 2, 10])),
+                client_port: Some(1000),
+                vip_port: Some(80),
+            };
+            let args = fb::SessionRecordArgs {
+                key: Some(fb::SessionKey::create(&mut b, &args)),
+                real: Some(real(&mut b, &[10, 0, 0, 200], Some(8080), &[9])),
+                expires_at_ms: 42,
+                layer_id: Some(b.create_vector(layer)),
+                layer_role: fb::LayerRole::Front,
+            };
+            fb::SessionRecord::create(&mut b, &args)
+        })
+        .collect();
+    let args = fb::SessionPageArgs {
+        vs: Some(object(&mut b, name, &[1])),
+        chain_id: Some(b.create_vector(&[2u8])),
+        clock_domain: Some(b.create_vector(&[3u8])),
+        now_ms: 1,
+        records: Some(b.create_vector(&records)),
+        complete,
+        next_cursor: Some(b.create_vector(next_cursor)),
+    };
+    let page = fb::SessionPage::create(&mut b, &args);
+    let root = fb::ListSessionsResponse::create(&mut b, &fb::ListSessionsResponseArgs { page: Some(page) });
+    finish(b, root)
 }
 
 #[tokio::test]
@@ -361,17 +163,12 @@ async fn test_prepare_create_distinguishes_grant_and_resolution() {
     let prepare = vec!["prepare-create", "service", "dns"];
     let mut resolve = prepare.clone();
     resolve.extend(["--resolve-incarnation", planned]);
-    // O01 tags 1..3 issue a grant; tags 4..5 resolve that attempt.
-    let old = vec![10, 1, 2, 16, 1];
-    let grant = [old.as_slice(), &[26, 32], &[1; 32]].concat();
-    let closed = [&[34, 32][..], &[1; 32]].concat();
-    let present = [closed.as_slice(), &[42, 32], &[2; 32]].concat();
     for (response, args, expected) in [
-        (old, &prepare, None),
-        (grant.clone(), &prepare, Some(planned)),
-        (grant, &resolve, None),
-        (closed, &resolve, Some("current_incarnation=absent")),
-        (present, &resolve, Some("current_incarnation=AgIC")),
+        (hex(GRANT_MISSING_PLANNED), &prepare, None),
+        (hex(GRANT), &prepare, Some(planned)),
+        (hex(GRANT), &resolve, None),
+        (hex(RESOLVED_ABSENT), &resolve, Some("current_incarnation=absent")),
+        (hex(RESOLVED_PRESENT), &resolve, Some("current_incarnation=AgIC")),
     ] {
         let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
@@ -437,9 +234,63 @@ async fn test_json_status_suppresses_unobserved_fields() {
 }
 
 #[tokio::test]
+async fn test_missing_token_requires_a_pinned_observable_cleanup_phase() {
+    let args = ["vs", "status", "--name", "vs0", "--incarnation", "BA=="];
+    for (availability, phase) in [
+        (None, fb::CleanupPhase::Expiry),
+        (Some(fb::Availability::Unspecified), fb::CleanupPhase::Expiry),
+        (Some(fb::Availability::Unavailable), fb::CleanupPhase::Expiry),
+        (Some(fb::Availability::NotApplicable), fb::CleanupPhase::Expiry),
+        (Some(fb::Availability(99)), fb::CleanupPhase::Expiry),
+        (Some(fb::Availability::Available), fb::CleanupPhase::Unspecified),
+        (Some(fb::Availability::Available), fb::CleanupPhase(99)),
+    ] {
+        let page = Status {
+            token: None,
+            availability,
+            phase,
+            ..Default::default()
+        }
+        .build();
+        let data = json_reply(page, &args, false).await;
+        assert_eq!(false, data["ok"]);
+        assert!(data.get("vs_state").is_none());
+    }
+}
+
+#[tokio::test]
+async fn test_pinned_live_publication_keeps_slots_during_cleanup_and_requires_a_token() {
+    let args = ["vs", "status", "--name", "vs0", "--incarnation", "BA=="];
+    let live = Status {
+        published: true,
+        ..Default::default()
+    }
+    .build();
+    let data = json_reply(live, &args, true).await;
+    assert_eq!(5, data["vs_state"]["front_slots"]);
+    assert_eq!(0, data["vs_state"]["back_slots"]);
+
+    for page in [
+        Status {
+            token: None,
+            published: true,
+            ..Default::default()
+        },
+        Status {
+            token: Some(&[1; 257]),
+            ..Default::default()
+        },
+    ] {
+        let data = json_reply(page.build(), &args, false).await;
+        assert_eq!(false, data["ok"]);
+        assert!(data.get("vs_state").is_none());
+    }
+}
+
+#[tokio::test]
 async fn test_malformed_receipt_is_data_loss() {
     let args = ["service", "create", "--name", "dns", "--permit", "AQ=="];
-    for response in [vec![], vec![138, 1, 3, 10, 1, 1]] {
+    for response in [hex(EMPTY_RECEIPT), hex(MISSING_TOKEN)] {
         let data = json_reply(response, &args, false).await;
         assert_eq!(false, data["ok"]);
         assert_eq!("DataLoss", data["error"]["code"]);
@@ -453,11 +304,8 @@ async fn test_lab_reads_return_structured_identities() {
     let config = directory.path().join("cli.yaml");
     fs::write(&config, "{}").unwrap();
     let planned = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
-    let grant = [&[10, 1, 2, 16, 1, 26, 32][..], &[1; 32]].concat();
-    let closed = [&[34, 32][..], &[1; 32]].concat();
-    let present = [closed.as_slice(), &[42, 32], &[2; 32]].concat();
     let resolved = json_reply(
-        present,
+        hex(RESOLVED_PRESENT),
         &["prepare-create", "service", "dns", "--resolve-incarnation", planned],
         true,
     )
@@ -467,17 +315,13 @@ async fn test_lab_reads_return_structured_identities() {
         "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
         resolved["current_incarnation"]
     );
-    // A complete publication for dns, with a token, target and adoption.
-    let publication = vec![
-        10, 22, 10, 8, 10, 3, 100, 110, 115, 18, 1, 1, 18, 1, 2, 26, 1, 3, 40, 1, 66, 2, 8, 1,
-    ];
     for (response, args) in [
-        (grant, vec!["prepare-create", "service", "dns"]),
+        (hex(GRANT), vec!["prepare-create", "service", "dns"]),
         (
-            closed,
+            hex(RESOLVED_ABSENT),
             vec!["prepare-create", "service", "dns", "--resolve-incarnation", planned],
         ),
-        (publication, vec!["module-config", "status", "--name", "dns"]),
+        (hex(PUBLICATION), vec!["module-config", "status", "--name", "dns"]),
     ] {
         let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
@@ -519,10 +363,10 @@ async fn test_refused_session_page_writes_nothing_to_stdout() {
     // The control page carries one usable record; the other page carries a
     // usable first record and a second one with no layer identity.
     let good = Server::builder()
-        .add_service(Page(Arc::new(page("vs0", vec![record(vec![1])]))))
+        .add_service(Page(Arc::new(page("vs0", &[&[1]]))))
         .serve_with_incoming(good_incoming);
     let bad = Server::builder()
-        .add_service(Page(Arc::new(page("vs0", vec![record(vec![1]), record(Vec::new())]))))
+        .add_service(Page(Arc::new(page("vs0", &[&[1], &[]]))))
         .serve_with_incoming(bad_incoming);
 
     let directory = tempfile::tempdir().unwrap();
@@ -539,9 +383,11 @@ async fn test_refused_session_page_writes_nothing_to_stdout() {
             "{}",
             String::from_utf8_lossy(&control.stderr)
         );
-        assert!(
-            !control.stdout.is_empty(),
-            "the control page printed nothing, so the stand-in is not answering"
+        let report = String::from_utf8_lossy(&control.stdout);
+        assert_eq!(
+            Some("tcp\t10.0.0.1\t1000\t192.0.2.10\t80\t10.0.0.200\t42\t8080\tCQ==\tAQ==\tfront"),
+            report.lines().nth(1),
+            "{report}"
         );
 
         let refused = run_cli(&config, &bad_endpoint).await;
@@ -564,88 +410,111 @@ async fn test_refused_session_page_writes_nothing_to_stdout() {
     }
 }
 
-/// The page of a deleted incarnation: no accepted configuration left, so no
-/// token, with the retained work the page itself reports.
+struct Status<'a> {
+    incarnation: u8,
+    parent: u8,
+    token: Option<&'a [u8]>,
+    published: bool,
+    front: u32,
+    back: Option<u32>,
+    real: bool,
+    availability: Option<fb::Availability>,
+    phase: fb::CleanupPhase,
+    retained: Option<u64>,
+    cursor: &'a [u8],
+}
+
+impl Default for Status<'_> {
+    fn default() -> Self {
+        Self {
+            incarnation: 4,
+            parent: 5,
+            token: Some(&[5]),
+            published: false,
+            front: 5,
+            back: Some(0),
+            real: false,
+            availability: Some(fb::Availability::Available),
+            phase: fb::CleanupPhase::Expiry,
+            retained: None,
+            cursor: &[],
+        }
+    }
+}
+
+impl Status<'_> {
+    fn build(self) -> Vec<u8> {
+        let mut b = FlatBufferBuilder::new();
+        let cleanup = self.availability.map(|availability| {
+            let args = fb::CleanupStatusArgs {
+                availability,
+                phase: self.phase,
+                retained_bytes: self.retained,
+                provenance: self.retained.map(|_| b.create_vector(&[7u8])),
+            };
+            fb::CleanupStatus::create(&mut b, &args)
+        });
+        let args = fb::VsRuntimeArgs {
+            publication: self.published.then(|| b.create_vector(&[7u8])),
+            cleanup,
+            front_slots: self.front,
+            back_slots: self.back,
+            ..Default::default()
+        };
+        let state = fb::VsRuntime::create(&mut b, &args);
+        let reals = self.real.then(|| {
+            let args = fb::RealRuntimeArgs {
+                real: Some(real(&mut b, &[192, 0, 2, 1], None, &[255, 254])),
+                ..Default::default()
+            };
+            let item = fb::RealRuntime::create(&mut b, &args);
+            b.create_vector(&[item])
+        });
+        let args = fb::PageEndArgs {
+            complete: self.cursor.is_empty(),
+            next_cursor: Some(b.create_vector(self.cursor)),
+        };
+        let end = fb::PageEnd::create(&mut b, &args);
+        let args = fb::VsStatusPageArgs {
+            vs: Some(object(&mut b, "vs0", &[self.incarnation])),
+            accepted_token: self.token.map(|token| b.create_vector(token)),
+            parent: Some(object(&mut b, "parent", &[self.parent])),
+            vs_state: Some(state),
+            reals,
+            end: Some(end),
+            groups: None,
+        };
+        let page = fb::VsStatusPage::create(&mut b, &args);
+        let root = fb::GetVirtualServiceStatusResponse::create(
+            &mut b,
+            &fb::GetVirtualServiceStatusResponseArgs { page: Some(page) },
+        );
+        finish(b, root)
+    }
+}
+
 fn status_page() -> Vec<u8> {
-    status_page_of(true, Vec::new())
+    status_page_of(&[])
 }
 
-/// The same status page with its continuation stated explicitly.
-fn status_page_of(complete: bool, next_cursor: Vec<u8>) -> Vec<u8> {
-    use prost::Message as _;
-
-    GetVirtualServiceStatusResponse {
-        page: Some(VsStatusPage {
-            vs: Some(ObjectRef {
-                name: "vs0".to_owned(),
-                incarnation: vec![4],
-            }),
-            accepted_token: Vec::new(),
-            parent: Some(ObjectRef {
-                name: "parent".to_owned(),
-                incarnation: vec![5],
-            }),
-            vs_state: Some(VsRuntime {
-                publication: Vec::new(),
-                // AVAILABLE and EXPIRY: observed retained work.
-                cleanup: Some(CleanupStatus {
-                    availability: 1,
-                    phase: 1,
-                    ..Default::default()
-                }),
-                front_slots: 0,
-                back_slots: None,
-            }),
-            reals: Vec::new(),
-            end: Some(PageEnd { complete, next_cursor }),
-        }),
+fn status_page_of(cursor: &[u8]) -> Vec<u8> {
+    Status {
+        token: None,
+        front: 0,
+        back: None,
+        cursor,
+        ..Default::default()
     }
-    .encode_to_vec()
+    .build()
 }
 
-/// A status page of a live incarnation: a token, and a runtime the page really
-/// reports. Its cleanup group is observable but states no phase, so the page is
-/// not a retained-work page and its slot counts are observations.
 fn live_status_page() -> Vec<u8> {
-    use prost::Message as _;
-
-    GetVirtualServiceStatusResponse {
-        page: Some(VsStatusPage {
-            vs: Some(ObjectRef {
-                name: "vs0".to_owned(),
-                incarnation: vec![4],
-            }),
-            accepted_token: vec![5],
-            parent: Some(ObjectRef {
-                name: "parent".to_owned(),
-                incarnation: vec![5],
-            }),
-            vs_state: Some(VsRuntime {
-                publication: Vec::new(),
-                cleanup: Some(CleanupStatus {
-                    availability: 1,
-                    phase: 0,
-                    ..Default::default()
-                }),
-                front_slots: 5,
-                back_slots: Some(0),
-            }),
-            reals: vec![RealRuntime {
-                real: Some(RealRef {
-                    key: Some(RealKey {
-                        destination_address: vec![192, 0, 2, 1],
-                        port: None,
-                    }),
-                    incarnation: vec![255, 254],
-                }),
-            }],
-            end: Some(PageEnd {
-                complete: true,
-                next_cursor: Vec::new(),
-            }),
-        }),
+    Status {
+        phase: fb::CleanupPhase::Unspecified,
+        real: true,
+        ..Default::default()
     }
-    .encode_to_vec()
+    .build()
 }
 
 #[tokio::test]
@@ -685,106 +554,33 @@ async fn test_a_live_status_page_keeps_its_runtime_observations() {
 /// A page whose reported contexts all differ: the VS incarnation and the parent
 /// incarnation. Any substitution between them changes the line.
 fn distinct_contexts_status_page() -> Vec<u8> {
-    use prost::Message as _;
-
-    GetVirtualServiceStatusResponse {
-        page: Some(VsStatusPage {
-            vs: Some(ObjectRef {
-                name: "vs0".to_owned(),
-                incarnation: vec![1],
-            }),
-            accepted_token: vec![5],
-            parent: Some(ObjectRef {
-                name: "parent".to_owned(),
-                incarnation: vec![4],
-            }),
-            vs_state: Some(VsRuntime {
-                front_slots: 5,
-                back_slots: Some(0),
-                ..Default::default()
-            }),
-            reals: Vec::new(),
-            end: Some(PageEnd {
-                complete: true,
-                next_cursor: Vec::new(),
-            }),
-        }),
+    Status {
+        incarnation: 1,
+        parent: 4,
+        availability: None,
+        ..Default::default()
     }
-    .encode_to_vec()
+    .build()
 }
 
-/// A retained page that states the work it retains. `retained_bytes` is an
-/// explicit zero here: the wire distinguishes it from an absent value.
 fn phase_status_page(phase: u32) -> Vec<u8> {
-    use prost::Message as _;
-
-    GetVirtualServiceStatusResponse {
-        page: Some(VsStatusPage {
-            vs: Some(ObjectRef {
-                name: "vs0".to_owned(),
-                incarnation: vec![4],
-            }),
-            accepted_token: Vec::new(),
-            parent: Some(ObjectRef {
-                name: "parent".to_owned(),
-                incarnation: vec![5],
-            }),
-            vs_state: Some(VsRuntime {
-                publication: Vec::new(),
-                cleanup: Some(CleanupStatus {
-                    availability: 1,
-                    phase: phase as i32,
-                    retained_bytes: Some(0),
-                    provenance: vec![7],
-                }),
-                front_slots: 5,
-                back_slots: Some(0),
-            }),
-            reals: Vec::new(),
-            end: Some(PageEnd {
-                complete: true,
-                next_cursor: Vec::new(),
-            }),
-        }),
+    Status {
+        token: None,
+        phase: fb::CleanupPhase(phase as i32),
+        retained: Some(0),
+        ..Default::default()
     }
-    .encode_to_vec()
+    .build()
 }
 
-/// A page whose cleanup source cannot be observed, with the wire defaults the
-/// producer happened to fill: none of them is an observation.
 fn unavailable_cleanup_status_page(availability: i32) -> Vec<u8> {
-    use prost::Message as _;
-
-    GetVirtualServiceStatusResponse {
-        page: Some(VsStatusPage {
-            vs: Some(ObjectRef {
-                name: "vs0".to_owned(),
-                incarnation: vec![4],
-            }),
-            accepted_token: vec![5],
-            parent: Some(ObjectRef {
-                name: "parent".to_owned(),
-                incarnation: vec![5],
-            }),
-            vs_state: Some(VsRuntime {
-                publication: Vec::new(),
-                cleanup: Some(CleanupStatus {
-                    availability,
-                    phase: 1,
-                    retained_bytes: Some(4096),
-                    provenance: vec![7],
-                }),
-                front_slots: 3,
-                back_slots: Some(0),
-            }),
-            reals: Vec::new(),
-            end: Some(PageEnd {
-                complete: true,
-                next_cursor: Vec::new(),
-            }),
-        }),
+    Status {
+        availability: Some(fb::Availability(availability)),
+        retained: Some(4096),
+        front: 3,
+        ..Default::default()
     }
-    .encode_to_vec()
+    .build()
 }
 
 #[tokio::test]
@@ -889,37 +685,11 @@ async fn test_an_unobservable_cleanup_group_is_not_reported_through_the_binary()
 /// it, and its runtime is still blanked, because the page reports retained
 /// work.
 fn token_status_page(phase: u32) -> Vec<u8> {
-    use prost::Message as _;
-
-    GetVirtualServiceStatusResponse {
-        page: Some(VsStatusPage {
-            vs: Some(ObjectRef {
-                name: "vs0".to_owned(),
-                incarnation: vec![4],
-            }),
-            accepted_token: vec![5],
-            parent: Some(ObjectRef {
-                name: "parent".to_owned(),
-                incarnation: vec![5],
-            }),
-            vs_state: Some(VsRuntime {
-                publication: Vec::new(),
-                cleanup: Some(CleanupStatus {
-                    availability: 1,
-                    phase: phase as i32,
-                    ..Default::default()
-                }),
-                front_slots: 5,
-                back_slots: Some(0),
-            }),
-            reals: Vec::new(),
-            end: Some(PageEnd {
-                complete: true,
-                next_cursor: Vec::new(),
-            }),
-        }),
+    Status {
+        phase: fb::CleanupPhase(phase as i32),
+        ..Default::default()
     }
-    .encode_to_vec()
+    .build()
 }
 
 #[tokio::test]
@@ -954,21 +724,17 @@ async fn test_a_token_page_with_pending_cleanup_still_blanks_its_runtime() {
 
 #[tokio::test]
 async fn test_a_filtered_inventory_keeps_its_filter_in_the_hint() {
-    use prost::Message as _;
-
-    // The hint is the only place a script learns how to continue, so a dropped
-    // filter would silently continue a different inventory.
-    let page = ListVirtualServicesResponse {
-        page: Some(InventoryPage {
-            members: vec![ObjectRef {
-                name: "vs0".to_owned(),
-                incarnation: vec![4],
-            }],
-            complete: false,
-            next_cursor: vec![9],
-        }),
-    }
-    .encode_to_vec();
+    let mut b = FlatBufferBuilder::new();
+    let member = object(&mut b, "vs0", &[4]);
+    let args = fb::InventoryPageArgs {
+        members: Some(b.create_vector(&[member])),
+        complete: false,
+        next_cursor: Some(b.create_vector(&[9u8])),
+    };
+    let inventory = fb::InventoryPage::create(&mut b, &args);
+    let root =
+        fb::ListVirtualServicesResponse::create(&mut b, &fb::ListVirtualServicesResponseArgs { page: Some(inventory) });
+    let page = finish(b, root);
 
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
@@ -1099,7 +865,7 @@ async fn test_a_truncated_json_page_keeps_its_cursor() {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
     let truncated = Server::builder()
-        .add_service(Page(Arc::new(page_of("vs0", vec![record(vec![1])], false, vec![7, 7]))))
+        .add_service(Page(Arc::new(page_of("vs0", &[&[1]], false, &[7, 7]))))
         .serve_with_incoming(incoming);
 
     let directory = tempfile::tempdir().unwrap();
@@ -1130,7 +896,7 @@ async fn test_a_truncated_status_page_keeps_its_cursor() {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = format!("grpc://{}", incoming.local_addr().unwrap());
     let truncated = Server::builder()
-        .add_service(Page(Arc::new(status_page_of(false, vec![7, 7]))))
+        .add_service(Page(Arc::new(status_page_of(&[7, 7]))))
         .serve_with_incoming(incoming);
 
     let directory = tempfile::tempdir().unwrap();
@@ -1369,7 +1135,10 @@ async fn test_every_operation_reaches_its_own_rpc() {
             ],
             "ResizeVirtualServiceSessions",
         ),
-        (&["vs", "list-sessions", "--name", "vs0"], "ListSessions"),
+        (
+            &["vs", "list-sessions", "--name", "vs0", "--limit", "7"],
+            "ListSessions",
+        ),
         (
             &[
                 "vs",
@@ -1428,7 +1197,10 @@ async fn test_every_operation_reaches_its_own_rpc() {
         ),
         (&["module-config", "list"], "ListModuleConfigs"),
         (&["module-config", "get", "--name", "mc0"], "GetModuleConfig"),
-        (&["module-config", "status", "--name", "mc0"], "GetModuleConfigStatus"),
+        (
+            &["module-config", "status", "--name", "mc0", "--limit", "9"],
+            "GetModuleConfigStatus",
+        ),
         (
             &["service", "create", "--name", "svc0", "--permit", "AQ=="],
             "CreateService",
@@ -1439,7 +1211,10 @@ async fn test_every_operation_reaches_its_own_rpc() {
         ),
         (&["service", "list"], "ListServices"),
         (&["service", "get", "--name", "svc0"], "GetService"),
-        (&["service", "status", "--name", "svc0"], "GetServiceStatus"),
+        (
+            &["service", "status", "--name", "svc0", "--limit", "8"],
+            "GetServiceStatus",
+        ),
     ];
 
     let run = async {
@@ -1453,7 +1228,7 @@ async fn test_every_operation_reaches_its_own_rpc() {
                     "{method}"
                 );
             }
-            let expected = format!("/modules.l3b.controlplane.l3bpb.v2.L3bService/{method}");
+            let expected = format!("/modules.l3b.controlplane.l3bfb.v2.L3bService/{method}");
             let recorded = paths.lock().expect("the path recorder").last().cloned();
             assert_eq!(
                 Some(expected),
@@ -1462,6 +1237,19 @@ async fn test_every_operation_reaches_its_own_rpc() {
                 recorded,
                 String::from_utf8_lossy(&output.stderr)
             );
+        }
+        // A bad object name or incarnation must be rejected before the RPC.
+        let invalid: &[&[&str]] = &[
+            &["vs", "status", "--name", "bad name"],
+            &["module-config", "status", "--name", "bad name"],
+            &["service", "status", "--name", "bad name"],
+            &["vs", "list-sessions", "--name", "bad name"],
+            &["vs", "status", "--name", "vs0", "--incarnation", "invalid!"],
+        ];
+        for args in invalid {
+            let output = run_v2(&config, &endpoint, args, "human").await;
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
         }
         assert_eq!(22, paths.lock().expect("the path recorder").len());
     };

@@ -2905,7 +2905,6 @@ dependencies = [
  "http-body",
  "log",
  "netip",
- "prost",
  "serde",
  "serde_ignored",
  "serde_json",

@@ -15,7 +15,7 @@ new fields. You can also add messages, enums, RPCs and services.
   Go alias is the directory name immediately before the version:
 
   ```protobuf
-  option go_package = "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2;l3bpb";
+  option go_package = "github.com/yanet-platform/yanet2/common/commonpb/v2;commonpb";
   ```
 
 The gateway exposes `POST /api/<package>.<Service>/<Method>`. The same RPC
