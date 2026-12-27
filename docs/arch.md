@@ -18,6 +18,11 @@ The gateway applies the access policy and dispatches RPCs. It serves
 built-in APIs for functions, pipelines and counters, and routes calls to
 module and device services. [External services](../controlplane/ynfb/v1/gateway.fbs)
 renew their registration periodically. In-process services register once.
+External services and gRPC clients must use `application/grpc+flatbuffers`.
+The gateway forwards RPC payloads unchanged,
+although compression may change between hops. The service receiving a call
+verifies and decodes its FlatBuffer. HTTP clients continue to use
+`application/flatbuffers`.
 
 ## Upgrading the gateway registry
 

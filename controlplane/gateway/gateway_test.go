@@ -30,12 +30,10 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 	"gopkg.in/yaml.v3"
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
@@ -51,6 +49,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/sshcert"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
+	pipelinefb "github.com/yanet-platform/yanet2/operators/pipeline/operatorfb/v1"
 )
 
 // kindProbeService is a test Service with no endpoint and no gRPC services
@@ -333,7 +332,7 @@ func Test_Gateway_DedicatedTLS_ServesEveryBackendKindOnBothListeners(t *testing.
 
 	certFile, keyFile, pool := newTestServerTLS(t)
 	plaintextListener, tlsListener := startDedicatedTLSGateway(
-		t, gateway.DefaultConfig(), certFile, keyFile, gateway.WithService(&healthService{}),
+		t, gateway.DefaultConfig(), certFile, keyFile, gateway.WithService(&probeService{}),
 	)
 
 	backendListener := NewTestListener(t)
@@ -372,16 +371,16 @@ func Test_Gateway_DedicatedTLS_ServesEveryBackendKindOnBothListeners(t *testing.
 				// The runner registers the module after Run starts, so the
 				// check is retried while the service is still unknown, each
 				// attempt under a deadline of its own.
-				var response *grpc_health_v1.HealthCheckResponse
+				var response *messages.Response
 				require.Eventually(t, func() bool {
 					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 					defer cancel()
 
 					var checkErr error
-					response, checkErr = grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+					response, checkErr = messages.NewProbeClient(conn).Lookup(ctx, flatBuffersRequest("edge"))
 					return checkErr == nil
 				}, 5*time.Second, 50*time.Millisecond, "in-process service did not answer")
-				require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, response.GetStatus())
+				require.Equal(t, uint64(1), response.Total(nil).Value())
 			},
 		},
 		{
@@ -390,7 +389,7 @@ func Test_Gateway_DedicatedTLS_ServesEveryBackendKindOnBothListeners(t *testing.
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 
-				err := conn.Invoke(ctx, cancelProbeFullMethod, &emptypb.Empty{}, &emptypb.Empty{})
+				err := invokeCancelProbe(ctx, conn)
 				require.Equal(t, codes.FailedPrecondition, status.Code(err), "backend rejection must come back: %v", err)
 			},
 		},
@@ -428,30 +427,30 @@ func Test_Gateway_DedicatedTLS_TLSListenerRefusesPlaintextClient(t *testing.T) {
 	require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
 }
 
-// connectionAgeHealthService holds one unary call and a stream until released.
+// connectionAgeProbeService holds one unary call and a stream until released.
 //
 // Response headers identify the TCP connection serving each unary call.
-type connectionAgeHealthService struct {
-	grpc_health_v1.UnimplementedHealthServer
+type connectionAgeProbeService struct {
+	messages.UnimplementedProbeServer
 	Started chan string
 	Release chan struct{}
 }
 
-func (m *connectionAgeHealthService) Name() string     { return "connection-age-health" }
-func (m *connectionAgeHealthService) Endpoint() string { return "" }
+func (m *connectionAgeProbeService) Name() string     { return "connection-age-probe" }
+func (m *connectionAgeProbeService) Endpoint() string { return "" }
 
-func (m *connectionAgeHealthService) ServicesNames() []string {
-	return []string{grpc_health_v1.Health_ServiceDesc.ServiceName}
+func (m *connectionAgeProbeService) ServicesNames() []string {
+	return []string{messages.Probe_ServiceDesc.ServiceName}
 }
 
-func (m *connectionAgeHealthService) RegisterService(server *grpc.Server) {
-	grpc_health_v1.RegisterHealthServer(server, m)
+func (m *connectionAgeProbeService) RegisterService(server *grpc.Server) {
+	messages.RegisterProbeServer(server, m)
 }
 
-func (m *connectionAgeHealthService) Check(
+func (m *connectionAgeProbeService) Lookup(
 	ctx context.Context,
-	request *grpc_health_v1.HealthCheckRequest,
-) (*grpc_health_v1.HealthCheckResponse, error) {
+	request *messages.Request,
+) (*xgrpc.FlatBuffer[messages.Response], error) {
 	remote, ok := peer.FromContext(ctx)
 	if !ok || remote.Addr == nil {
 		return nil, status.Error(codes.Internal, "missing transport peer")
@@ -460,7 +459,7 @@ func (m *connectionAgeHealthService) Check(
 	if err := grpc.SendHeader(ctx, metadata.Pairs("test-peer", remote.Addr.String())); err != nil {
 		return nil, err
 	}
-	if request.GetService() == "hold" {
+	if string(request.Root(nil).Name()) == "hold" {
 		select {
 		case m.Started <- remote.Addr.String():
 		case <-ctx.Done():
@@ -472,14 +471,14 @@ func (m *connectionAgeHealthService) Check(
 			return nil, ctx.Err()
 		}
 	}
-	return &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}, nil
+	return flatBuffersResponse(1), nil
 }
 
-func (m *connectionAgeHealthService) Watch(
-	request *grpc_health_v1.HealthCheckRequest,
-	stream grpc.ServerStreamingServer[grpc_health_v1.HealthCheckResponse],
+func (m *connectionAgeProbeService) Watch(
+	request *messages.Request,
+	stream grpc.ServerStreamingServer[xgrpc.FlatBuffer[messages.Response]],
 ) error {
-	if err := stream.Send(&grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}); err != nil {
+	if err := stream.Send(flatBuffersResponse(1)); err != nil {
 		return err
 	}
 	select {
@@ -487,7 +486,7 @@ func (m *connectionAgeHealthService) Watch(
 	case <-stream.Context().Done():
 		return stream.Context().Err()
 	}
-	return stream.Send(&grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_NOT_SERVING})
+	return stream.Send(flatBuffersResponse(2))
 }
 
 // Test_Gateway_TLSConnectionAge_ReconnectsWithoutRPCFailures verifies that
@@ -508,7 +507,7 @@ func Test_Gateway_TLSConnectionAge_ReconnectsWithoutRPCFailures(t *testing.T) {
 		TLS: newTLSListenerConfig(t, listener.Addr().String(), server.CertFile, server.KeyFile),
 	}
 	config.Server.GRPC.TLS.MaxConnectionAge = time.Second
-	service := &connectionAgeHealthService{
+	service := &connectionAgeProbeService{
 		Started: make(chan string, 1),
 		Release: make(chan struct{}),
 	}
@@ -530,7 +529,7 @@ func Test_Gateway_TLSConnectionAge_ReconnectsWithoutRPCFailures(t *testing.T) {
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })
-	client := grpc_health_v1.NewHealthClient(connection)
+	client := messages.NewProbeClient(connection)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	var wg errgroup.Group
 	heldDone := make(chan struct{})
@@ -540,12 +539,12 @@ func Test_Gateway_TLSConnectionAge_ReconnectsWithoutRPCFailures(t *testing.T) {
 	}()
 	wg.Go(func() error {
 		defer close(heldDone)
-		response, err := client.Check(ctx, &grpc_health_v1.HealthCheckRequest{Service: "hold"})
+		response, err := client.Lookup(ctx, flatBuffersRequest("hold"))
 		if err != nil {
 			return err
 		}
-		if response.GetStatus() != grpc_health_v1.HealthCheckResponse_SERVING {
-			return fmt.Errorf("held call returned %s", response.GetStatus())
+		if response.Total(nil).Value() != 1 {
+			return fmt.Errorf("held call returned unexpected response")
 		}
 		return nil
 	})
@@ -559,11 +558,11 @@ func Test_Gateway_TLSConnectionAge_ReconnectsWithoutRPCFailures(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("held call did not reach the gateway:", ctx.Err())
 	}
-	stream, err := client.Watch(ctx, &grpc_health_v1.HealthCheckRequest{})
+	stream, err := client.Watch(ctx, flatBuffersRequest("edge"))
 	require.NoError(t, err)
 	response, err := stream.Recv()
 	require.NoError(t, err)
-	require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, response.GetStatus())
+	require.Equal(t, uint64(1), response.Total(nil).Value())
 
 	// Successful calls from four peers prove three usable replacement transports.
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -576,10 +575,10 @@ func Test_Gateway_TLSConnectionAge_ReconnectsWithoutRPCFailures(t *testing.T) {
 		}
 		callContext, cancelCall := context.WithTimeout(ctx, 2*time.Second)
 		var headers metadata.MD
-		response, err := client.Check(callContext, &grpc_health_v1.HealthCheckRequest{}, grpc.Header(&headers))
+		response, err := client.Lookup(callContext, flatBuffersRequest("edge"), grpc.Header(&headers))
 		cancelCall()
 		require.NoError(t, err, "unary call failed during TLS retirement")
-		require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, response.GetStatus())
+		require.Equal(t, uint64(1), response.Total(nil).Value())
 		addresses := headers.Get("test-peer")
 		require.Len(t, addresses, 1)
 		peers[addresses[0]] = struct{}{}
@@ -589,7 +588,7 @@ func Test_Gateway_TLSConnectionAge_ReconnectsWithoutRPCFailures(t *testing.T) {
 	require.NoError(t, wg.Wait(), "held unary call failed across TLS retirement")
 	response, err = stream.Recv()
 	require.NoError(t, err, "stream failed across TLS retirement")
-	require.Equal(t, grpc_health_v1.HealthCheckResponse_NOT_SERVING, response.GetStatus())
+	require.Equal(t, uint64(2), response.Total(nil).Value())
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
 }
@@ -1108,7 +1107,14 @@ func TestGateway_Director_RegistryMissCarriesReasonTrailer(t *testing.T) {
 	var trailer metadata.MD
 	require.Eventually(t, func() bool {
 		trailer = metadata.MD{}
-		invokeErr = conn.Invoke(t.Context(), "/some.unknown.Service/Method", &emptypb.Empty{}, &emptypb.Empty{}, grpc.Trailer(&trailer))
+		invokeErr = conn.Invoke(
+			t.Context(),
+			"/some.unknown.Service/Method",
+			flatBuffersRequest("edge"),
+			new(messages.Response),
+			grpc.Trailer(&trailer),
+			grpc.CallContentSubtype(xgrpc.FlatBuffersName),
+		)
 		// A fresh gRPC server is not immediately reachable after Run
 		// starts (see watchUntilOpen), so retry past a transient
 		// Unavailable from the listener not being up yet instead of
@@ -1185,7 +1191,7 @@ func TestGateway_RunRegistrySweeper_PreserveModeKeepsStaleExternal(t *testing.T)
 	invokeCtx, invokeCancel := context.WithTimeout(t.Context(), 5*time.Second)
 	invokeDone := make(chan error, 1)
 	go func() {
-		invokeDone <- conn.Invoke(invokeCtx, cancelProbeFullMethod, &emptypb.Empty{}, &emptypb.Empty{})
+		invokeDone <- invokeCancelProbe(invokeCtx, conn)
 	}()
 
 	select {
@@ -1491,7 +1497,7 @@ func (m *validateProbeGatewayService) ServicesNames() []string {
 }
 
 func (m *validateProbeGatewayService) RegisterService(server *grpc.Server) {
-	server.RegisterService(&validateProbeServiceDesc, m.probe)
+	pipelinefb.RegisterReadinessServiceServer(server, m.probe)
 }
 
 // startValidateProbeGateway starts a gateway hosting the probe service
@@ -1527,12 +1533,15 @@ func Test_Gateway_RejectsInvalidProbeUnary(t *testing.T) {
 	probe := &recordingValidateProbeServer{}
 	conn := startValidateProbeGateway(t, gateway.WithBuiltinService(&validateProbeGatewayService{probe: probe}))
 
-	invokeErr := conn.Invoke(t.Context(), "/"+validateProbeServiceName+"/Unary", &wrapperspb.StringValue{}, &emptypb.Empty{})
+	_, invokeErr := pipelinefb.NewReadinessServiceClient(conn).Ready(
+		t.Context(),
+		readinessfb.NewRequest("\xff"),
+	)
 
 	statusErr, ok := status.FromError(invokeErr)
 	require.True(t, ok)
 	require.Equal(t, codes.InvalidArgument, statusErr.Code())
-	require.Equal(t, "value is required", statusErr.Message())
+	require.Equal(t, "scope 0 must be valid UTF-8", statusErr.Message())
 	require.False(t, probe.unaryCalled.Load(), "handler must not run for an invalid probe request")
 }
 
@@ -1544,16 +1553,17 @@ func Test_Gateway_RejectsInvalidProbeStream(t *testing.T) {
 	probe := &recordingValidateProbeServer{}
 	conn := startValidateProbeGateway(t, gateway.WithBuiltinService(&validateProbeGatewayService{probe: probe}))
 
-	stream, err := conn.NewStream(t.Context(), &grpc.StreamDesc{StreamName: "Stream", ServerStreams: true}, "/"+validateProbeServiceName+"/Stream")
+	stream, err := pipelinefb.NewReadinessServiceClient(conn).Watch(
+		t.Context(),
+		readinessfb.NewRequest("\xff"),
+	)
 	require.NoError(t, err)
-	require.NoError(t, stream.SendMsg(&wrapperspb.StringValue{}))
-	require.NoError(t, stream.CloseSend())
 
-	recvErr := stream.RecvMsg(&emptypb.Empty{})
+	_, recvErr := stream.Recv()
 	statusErr, ok := status.FromError(recvErr)
 	require.True(t, ok)
 	require.Equal(t, codes.InvalidArgument, statusErr.Code())
-	require.Equal(t, "value is required", statusErr.Message())
+	require.Equal(t, "scope 0 must be valid UTF-8", statusErr.Message())
 	require.False(t, probe.streamCalled.Load(), "handler must not run for an invalid probe request")
 }
 
@@ -1574,14 +1584,17 @@ func Test_Gateway_ProxiedRPC_RejectsInvalidProbe(t *testing.T) {
 	// while the service is still unknown.
 	var invokeErr error
 	require.Eventually(t, func() bool {
-		invokeErr = conn.Invoke(t.Context(), "/"+validateProbeServiceName+"/Unary", &wrapperspb.StringValue{}, &emptypb.Empty{})
+		_, invokeErr = pipelinefb.NewReadinessServiceClient(conn).Ready(
+			t.Context(),
+			readinessfb.NewRequest("\xff"),
+		)
 		return status.Code(invokeErr) != codes.NotFound
 	}, 5*time.Second, 50*time.Millisecond, "probe request did not reach the module")
 
 	statusErr, ok := status.FromError(invokeErr)
 	require.True(t, ok)
 	require.Equal(t, codes.InvalidArgument, statusErr.Code())
-	require.Equal(t, "value is required", statusErr.Message())
+	require.Equal(t, "scope 0 must be valid UTF-8", statusErr.Message())
 	require.False(t, probe.unaryCalled.Load(), "handler must not run for an invalid probe request")
 
 	select {
@@ -1687,7 +1700,7 @@ func Test_Gateway_RejectsInvalidTokenUTF8(t *testing.T) {
 // auditProbeServer returns a backend failure so proxy logs must retain its status.
 type auditProbeServer struct{}
 
-func (m *auditProbeServer) Probe(ctx context.Context, request *emptypb.Empty) (*emptypb.Empty, error) {
+func (m *auditProbeServer) Probe(ctx context.Context, request *messages.Request) (*xgrpc.FlatBuffer[messages.Response], error) {
 	return nil, status.Error(codes.FailedPrecondition, "operation rejected")
 }
 
@@ -1784,7 +1797,7 @@ func Test_Gateway_Audit_LogsVerifiedAndAnonymousRPCOutcomes(t *testing.T) {
 				callContext := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("x-yanet-authentication", token))
 				logs.TakeAll()
 				if method == cancelProbeFullMethod {
-					err = connection.Invoke(callContext, method, &emptypb.Empty{}, &emptypb.Empty{})
+					err = invokeCancelProbe(callContext, connection)
 					require.Equal(t, codes.FailedPrecondition, status.Code(err))
 				} else {
 					_, err = client.ListServices(callContext, ynfb.NewListServicesRequest())
@@ -2200,19 +2213,20 @@ func Test_Gateway_HTTPProxy_CountsRefusedCall(t *testing.T) {
 	}), "no handled series %v counting the refusal", want)
 }
 
-// flatBuffersProbe hosts both formats on the same backend connection.
+// flatBuffersProbe hosts all probe RPC shapes on the same backend connection.
 type flatBuffersProbe struct {
-	healthService
 	received atomic.Int32
 	canceled chan error
 }
 
+func (m *flatBuffersProbe) Name() string     { return "flatbuffers-probe" }
+func (m *flatBuffersProbe) Endpoint() string { return "" }
+
 func (m *flatBuffersProbe) ServicesNames() []string {
-	return append(m.healthService.ServicesNames(), messages.Probe_ServiceDesc.ServiceName)
+	return []string{messages.Probe_ServiceDesc.ServiceName}
 }
 
 func (m *flatBuffersProbe) RegisterService(server *grpc.Server) {
-	m.healthService.RegisterService(server)
 	messages.RegisterProbeServer(server, m)
 }
 
@@ -2305,9 +2319,9 @@ func flatBuffersResponse(value uint64) *xgrpc.FlatBuffer[messages.Response] {
 	return xgrpc.TakeFlatBuffer[messages.Response](builder)
 }
 
-// Test_Gateway_FlatBuffers_MixedCalls verifies that one connection alternates
-// between both formats and checks access before dispatching a request.
-func Test_Gateway_FlatBuffers_MixedCalls(t *testing.T) {
+// Test_Gateway_FlatBuffers_AuthenticatedCalls verifies that FlatBuffers calls
+// check access before dispatching a request on both backend kinds.
+func Test_Gateway_FlatBuffers_AuthenticatedCalls(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		host func(gateway.Service) gateway.GatewayOption
@@ -2337,12 +2351,18 @@ func Test_Gateway_FlatBuffers_MixedCalls(t *testing.T) {
 
 			token := "basic " + base64.StdEncoding.EncodeToString([]byte("alice:s3cret"))
 			callContext := metadata.AppendToOutgoingContext(ctx, "x-yanet-authentication", token, "trace", "edge")
-			health := grpc_health_v1.NewHealthClient(connection)
-			for range 2 {
-				check, err := health.Check(callContext, &grpc_health_v1.HealthCheckRequest{})
-				require.NoError(t, err)
-				require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, check.GetStatus())
+			err = connection.Invoke(
+				callContext,
+				messages.Probe_Lookup_FullMethodName,
+				request,
+				new(messages.Response),
+				grpc.ForceCodecV2(encoding.GetCodecV2(xgrpc.FlatBuffersName)),
+				grpc.CallContentSubtype("unsupported"),
+			)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.Zero(t, service.received.Load())
 
+			for range 2 {
 				var header, trailer metadata.MD
 				response, err := client.Lookup(callContext, request,
 					grpc.Header(&header), grpc.Trailer(&trailer), grpc.UseCompressor(xgrpc.ZstdName),
