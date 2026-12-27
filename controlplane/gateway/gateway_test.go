@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -661,32 +660,6 @@ func Test_Gateway_TLSOnly_HTTPSReachesBuiltin(t *testing.T) {
 	requireHTTPListServices(t, client, "https://"+httpsAddress)
 }
 
-// countingHealthService is a Service whose health checker counts the checks
-// that reach it.
-type countingHealthService struct {
-	grpc_health_v1.UnimplementedHealthServer
-	checks atomic.Int32
-}
-
-func (m *countingHealthService) Name() string     { return "counting-health" }
-func (m *countingHealthService) Endpoint() string { return "" }
-
-func (m *countingHealthService) ServicesNames() []string {
-	return []string{grpc_health_v1.Health_ServiceDesc.ServiceName}
-}
-
-func (m *countingHealthService) RegisterService(server *grpc.Server) {
-	grpc_health_v1.RegisterHealthServer(server, m)
-}
-
-func (m *countingHealthService) Check(
-	ctx context.Context,
-	request *grpc_health_v1.HealthCheckRequest,
-) (*grpc_health_v1.HealthCheckResponse, error) {
-	m.checks.Add(1)
-	return &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}, nil
-}
-
 // Test_Gateway_HTTP_RejectsCrossOriginFromUntrustedOrigin verifies that a
 // cross-site browser POST that needs no preflight never reaches a backend,
 // while a same-origin page and a trusted origin are served.
@@ -696,7 +669,7 @@ func Test_Gateway_HTTP_RejectsCrossOriginFromUntrustedOrigin(t *testing.T) {
 	const trustedOrigin = "https://ui.example"
 	grpcListener, httpListener := NewTestListener(t), NewTestListener(t)
 	httpAddress := httpListener.Addr().String()
-	health := &countingHealthService{}
+	probe := &flatBuffersProbe{}
 
 	cfg := gateway.DefaultConfig()
 	cfg.Server.GRPC = &gateway.ListenerConfig{Endpoint: grpcListener.Addr().String()}
@@ -705,41 +678,58 @@ func Test_Gateway_HTTP_RejectsCrossOriginFromUntrustedOrigin(t *testing.T) {
 		TrustedOrigins: []string{trustedOrigin},
 	}
 	runGateway(t, cfg,
-		gateway.WithBuiltinService(health),
+		gateway.WithBuiltinService(probe),
 		gateway.WithListener(grpcListener),
 		gateway.WithHTTPListener(httpListener),
 	)
 
-	url := "http://" + httpAddress + "/api/" + grpc_health_v1.Health_Check_FullMethodName[1:]
+	url := "http://" + httpAddress + "/api" + messages.Probe_Lookup_FullMethodName
 	client := &http.Client{Timeout: 5 * time.Second}
-	post := func(site, origin string) (*http.Response, error) {
-		request, err := http.NewRequest(http.MethodPost, url, strings.NewReader("{}"))
-		require.NoError(t, err)
-		request.Header.Set("Content-Type", "text/plain")
-		request.Header.Set("Sec-Fetch-Site", site)
-		request.Header.Set("Origin", origin)
-		return client.Do(request)
-	}
-
-	cases := []struct {
-		name   string
-		site   string
-		origin string
-		status int
-		cors   string
+	payload := flatBuffersBody("edge")
+	for _, tc := range []struct {
+		name        string
+		site        string
+		origin      string
+		contentType string
+		status      int
+		cors        string
 	}{
-		{name: "cross-site", site: "cross-site", origin: "https://evil.example", status: http.StatusForbidden},
-		{name: "same-origin", site: "same-origin", origin: "http://" + httpAddress, status: http.StatusOK},
-		{name: "trusted", site: "cross-site", origin: trustedOrigin, status: http.StatusOK, cors: trustedOrigin},
-	}
-	for _, tc := range cases {
+		{
+			name:        "cross-site without preflight",
+			site:        "cross-site",
+			origin:      "https://evil.example",
+			contentType: "text/plain",
+			status:      http.StatusForbidden,
+		},
+		{
+			name:        "same-origin",
+			site:        "same-origin",
+			origin:      "http://" + httpAddress,
+			contentType: "application/flatbuffers",
+			status:      http.StatusOK,
+		},
+		{
+			name:        "trusted",
+			site:        "cross-site",
+			origin:      trustedOrigin,
+			contentType: "application/flatbuffers",
+			status:      http.StatusOK,
+			cors:        trustedOrigin,
+		},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			before := health.checks.Load()
+			before := probe.received.Load()
 
 			var response *http.Response
 			require.Eventually(t, func() bool {
-				var err error
-				response, err = post(tc.site, tc.origin)
+				request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, bytes.NewReader(payload))
+				if err != nil {
+					return false
+				}
+				request.Header.Set("Content-Type", tc.contentType)
+				request.Header.Set("Sec-Fetch-Site", tc.site)
+				request.Header.Set("Origin", tc.origin)
+				response, err = client.Do(request)
 				return err == nil
 			}, 5*time.Second, 50*time.Millisecond, "HTTP server did not answer")
 			defer func() { _ = response.Body.Close() }()
@@ -748,11 +738,11 @@ func Test_Gateway_HTTP_RejectsCrossOriginFromUntrustedOrigin(t *testing.T) {
 
 			require.Equal(t, tc.status, response.StatusCode, string(body))
 			require.Equal(t, tc.cors, response.Header.Get("Access-Control-Allow-Origin"))
-			wantChecks := before
+			wantCalls := before
 			if tc.status == http.StatusOK {
-				wantChecks++
+				wantCalls++
 			}
-			require.Equal(t, wantChecks, health.checks.Load())
+			require.Equal(t, wantCalls, probe.received.Load())
 		})
 	}
 }
@@ -1939,7 +1929,7 @@ func Test_Gateway_HTTPProxy_AuthorizesEveryBackendKind(t *testing.T) {
 				TLS:      newTLSListenerConfig(t, httpsAddress, server.CertFile, server.KeyFile),
 			}
 
-			health := &countingHealthService{}
+			probe := &flatBuffersProbe{}
 			listener := NewTestListener(t)
 			options := []gateway.GatewayOption{
 				gateway.WithListener(listener),
@@ -1948,16 +1938,16 @@ func Test_Gateway_HTTPProxy_AuthorizesEveryBackendKind(t *testing.T) {
 			}
 			switch kind.kind {
 			case gateway.BackendKindBuiltin:
-				options = append(options, gateway.WithBuiltinService(health))
+				options = append(options, gateway.WithBuiltinService(probe))
 			case gateway.BackendKindInProcess:
-				options = append(options, gateway.WithService(health))
+				options = append(options, gateway.WithService(probe))
 			}
 			runGateway(t, cfg, options...)
 
 			if kind.kind == gateway.BackendKindExternal {
 				backendListener := NewTestListener(t)
 				backend := grpc.NewServer()
-				grpc_health_v1.RegisterHealthServer(backend, health)
+				messages.RegisterProbeServer(backend, probe)
 				go func() { _ = backend.Serve(backendListener) }()
 				t.Cleanup(backend.Stop)
 
@@ -1965,12 +1955,13 @@ func Test_Gateway_HTTPProxy_AuthorizesEveryBackendKind(t *testing.T) {
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = connection.Close() })
 				registerContext := metadata.AppendToOutgoingContext(t.Context(), "x-yanet-authentication", operatorToken)
-				request := ynfb.NewRegisterRequest(grpc_health_v1.Health_ServiceDesc.ServiceName, backendListener.Addr().String())
+				request := ynfb.NewRegisterRequest(messages.Probe_ServiceDesc.ServiceName, backendListener.Addr().String())
 				_, err = ynfb.NewGatewayClient(connection).Register(registerContext, request, grpc.WaitForReady(true))
 				require.NoError(t, err)
 			}
 
-			method := "/api" + grpc_health_v1.Health_Check_FullMethodName
+			method := "/api" + messages.Probe_Lookup_FullMethodName
+			payload := flatBuffersBody("edge")
 			for _, tc := range []struct {
 				name         string
 				url          string
@@ -1999,16 +1990,18 @@ func Test_Gateway_HTTPProxy_AuthorizesEveryBackendKind(t *testing.T) {
 						},
 						Timeout: 5 * time.Second,
 					}
-					before := health.checks.Load()
+					before := probe.received.Load()
 
 					var body []byte
 					var statusCode int
 					require.Eventually(t, func() bool {
-						request, requestErr := http.NewRequest(http.MethodPost, tc.url, strings.NewReader("{}"))
+						request, requestErr := http.NewRequestWithContext(
+							t.Context(), http.MethodPost, tc.url, bytes.NewReader(payload),
+						)
 						if requestErr != nil {
 							return false
 						}
-						request.Header.Set("Content-Type", "application/json")
+						request.Header.Set("Content-Type", "application/flatbuffers")
 						if tc.token != "" {
 							request.Header.Set("X-Yanet-Authentication", tc.token)
 						}
@@ -2025,11 +2018,14 @@ func Test_Gateway_HTTPProxy_AuthorizesEveryBackendKind(t *testing.T) {
 					}, 5*time.Second, 50*time.Millisecond, "HTTP proxy did not reach the service")
 
 					require.Equal(t, tc.status, statusCode, string(body))
-					wantChecks := before
+					wantCalls := before
 					if tc.status == http.StatusOK {
-						wantChecks++
+						var result messages.Response
+						require.True(t, result.InitFlatBuffer(body))
+						require.Equal(t, uint64(len("edge")), result.Total(nil).Value())
+						wantCalls++
 					}
-					require.Equal(t, wantChecks, health.checks.Load())
+					require.Equal(t, wantCalls, probe.received.Load())
 				})
 			}
 		})
@@ -2279,8 +2275,8 @@ func (m *flatBuffersProbe) Exchange(
 	}
 }
 
-// flatBuffersRequest builds a request with one named node.
-func flatBuffersRequest(name string) *xgrpc.FlatBuffer[messages.Request] {
+// flatBuffersBody builds a complete request with one named node.
+func flatBuffersBody(name string) []byte {
 	builder := flatbuffers.NewBuilder(64)
 	label := builder.CreateString(name)
 	messages.NodeStart(builder)
@@ -2289,7 +2285,12 @@ func flatBuffersRequest(name string) *xgrpc.FlatBuffer[messages.Request] {
 	messages.RequestStart(builder)
 	messages.RequestAddRoot(builder, node)
 	messages.FinishRequestBuffer(builder, messages.RequestEnd(builder))
-	return xgrpc.TakeFlatBuffer[messages.Request](builder)
+	return builder.FinishedBytes()
+}
+
+// flatBuffersRequest wraps a locally built request for gRPC.
+func flatBuffersRequest(name string) *xgrpc.FlatBuffer[messages.Request] {
+	return xgrpc.WrapFlatBuffer[messages.Request](flatBuffersBody(name))
 }
 
 // flatBuffersResponse builds a response containing one total value.

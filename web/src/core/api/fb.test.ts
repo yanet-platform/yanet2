@@ -95,6 +95,7 @@ describe('FlatBuffers RPC', () => {
         expect(values).toEqual([11n, 22n]);
         expect(decode).toHaveBeenCalledTimes(2);
         expect(fetch).toHaveBeenCalledWith('/api/messages.v1.Probe/Watch', expect.objectContaining({
+            credentials: 'include',
             headers: { 'Content-Type': unaryType, Accept: streamType },
         }));
     });

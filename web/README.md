@@ -134,6 +134,10 @@ permission to send `Content-Encoding` for gzipped ACL saves.
 
 ## FlatBuffers RPC
 
+Upgrade the gateway, web UI and external HTTP clients together. The HTTP
+API accepts only FlatBuffers. Replace JSON requests and server-sent events
+with the binary calls below. Use gRPC for third-party protobuf services.
+
 Pass a generated method and a finished builder's byte view to `call` or
 `stream` from `src/core/api/fb.ts`. Each method binds the RPC path to a
 response decoder. The decoder verifies the complete message before returning

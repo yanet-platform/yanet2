@@ -27,7 +27,7 @@ const send = async <T>(method: Method<T, boolean>, request: Uint8Array, options?
     const bytes = request.buffer instanceof ArrayBuffer
         ? new Uint8Array(request.buffer, request.byteOffset, request.length)
         : request.slice();
-    const response = await post(method.path, bytes, options, accept);
+    const response = await post(method.path, bytes, accept, options);
     if (response.headers.get('Content-Type') !== accept || !response.body) {
         await response.body?.cancel();
         throw new Error('Expected a binary RPC response');
