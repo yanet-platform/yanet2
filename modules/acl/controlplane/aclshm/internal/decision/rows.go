@@ -73,6 +73,39 @@ func (m *pageTable) BeginSources(fallback uint32) error {
 	return nil
 }
 
+// CoverSources paints a dense group a page at a time. Its exceptions
+// and the unused tail of the final page keep the wildcard winner.
+func (m *pageTable) CoverSources(rule uint32, count int, holes []uint32) {
+	fallback := m.scratch[sourceLow][0]
+	var filled [pageSize]uint32
+	for idx := range filled {
+		filled[idx] = rule
+	}
+	for page := range m.leaves {
+		m.leaves[page] = filled
+		m.scratch[sourceHigh][page] = pendingPage
+	}
+	if tail := count % pageSize; tail != 0 {
+		copy(m.leaves[count/pageSize][tail:], m.scratch[sourceLow])
+	}
+	for _, source := range holes {
+		m.leaves[int(source)/pageSize][int(source)%pageSize] = fallback
+	}
+}
+
+// FillHoles applies a later dense rule only where the first one missed.
+// Both exception lists are sorted by class when the groups are prepared.
+func (m *pageTable) FillHoles(holes, excluded []uint32, rule uint32) {
+	for _, source := range holes {
+		for len(excluded) != 0 && excluded[0] < source {
+			excluded = excluded[1:]
+		}
+		if len(excluded) == 0 || excluded[0] != source {
+			m.UpdateSource(source, rule)
+		}
+	}
+}
+
 // A private page has no offset until all its winners are known.
 const pendingPage = math.MaxUint32
 

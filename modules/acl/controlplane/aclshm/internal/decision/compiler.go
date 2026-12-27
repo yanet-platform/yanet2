@@ -23,7 +23,10 @@ func (m Classes) CompileWithBudget(alternatives []Alternative, buildBytes uint64
 		return Graph{}, err
 	}
 	root := make([]uint32, rootSize)
-	builder := newCompiler(m, alternatives, pages)
+	builder, err := newCompiler(m, alternatives, pages)
+	if err != nil {
+		return Graph{}, err
+	}
 	if err := builder.BuildRoot(root); err != nil {
 		return Graph{}, err
 	}
@@ -42,17 +45,20 @@ type compiler struct {
 	sources          rowBuilder
 }
 
-func newCompiler(classes Classes, alternatives []Alternative, pages *pageTable) *compiler {
+func newCompiler(classes Classes, alternatives []Alternative, pages *pageTable) (*compiler, error) {
 	m := &compiler{pages: pages, alternatives: alternatives}
 	m.destinationPorts = pages.Rows(portLevel, m.buildPorts)
 	m.destinations = pages.Rows(destinationHigh, m.buildDestinations)
 	m.sources = pages.Rows(sourceHigh, m.buildSources)
 	for axis, count := range classes {
+		if err := m.columns[axis].Init(axis, count, alternatives, &pages.Budget); err != nil {
+			return nil, err
+		}
 		if axis != Source {
 			m.columns[axis].Offsets = make([]int, int(count)+1)
 		}
 	}
-	return m
+	return m, nil
 }
 
 // BuildRoot lays out device, protocol and source port in row-major order.
@@ -61,30 +67,36 @@ func (m *compiler) BuildRoot(root []uint32) error {
 	for idx := range active {
 		active[idx] = uint32(idx)
 	}
-	devices, err := m.partition(Device, active)
+	return m.fillRoot(root, []int{Device, Protocol, SourcePort}, active)
+}
+
+// Each class selects one contiguous block of the remaining root fields.
+// Adjacent classes with identical changes share the entire block.
+func (m *compiler) fillRoot(words []uint32, fields []int, active []uint32) error {
+	lists, err := m.partition(fields[0], active)
 	if err != nil {
 		return err
 	}
-	var idx int
-	for device := range devices.Count() {
-		protocols, err := m.partition(Protocol, devices.Candidates(device))
+	width := len(words) / lists.Count
+	for column := range lists.Count {
+		start := column * width
+		block := words[start : start+width]
+		if lists.SameAsPrevious(column) {
+			copy(block, words[start-width:start])
+			continue
+		}
+		candidates := lists.Candidates(column, lists.Wildcards())
+		if len(fields) > 1 {
+			if err := m.fillRoot(block, fields[1:], candidates); err != nil {
+				return err
+			}
+			continue
+		}
+		offset, err := m.destinationPorts.Offset(candidates)
 		if err != nil {
 			return err
 		}
-		for protocol := range protocols.Count() {
-			sourcePorts, err := m.partition(SourcePort, protocols.Candidates(protocol))
-			if err != nil {
-				return err
-			}
-			for port := range sourcePorts.Count() {
-				offset, err := m.destinationPorts.Offset(sourcePorts.Candidates(port))
-				if err != nil {
-					return err
-				}
-				root[idx] = offset
-				idx++
-			}
-		}
+		block[0] = offset
 	}
 	return nil
 }
@@ -114,12 +126,16 @@ func (m *compiler) buildDestinations(active []uint32) (uint32, error) {
 // fillRow builds the wildcard answer once. Each class takes the earlier
 // of that answer and its own for every combination of remaining fields.
 func (m *compiler) fillRow(words []uint32, lists *columns, next *rowBuilder) error {
-	common, err := next.Offset(lists.Common)
+	common, err := next.Offset(lists.Wildcards())
 	if err != nil {
 		return err
 	}
-	for column := range lists.Count() {
-		specific := lists.Specific(column)
+	for column := range lists.Count {
+		if lists.SameAsPrevious(column) {
+			words[column] = words[column-1]
+			continue
+		}
+		specific := lists.Candidates(column, nil)
 		words[column] = common
 		if len(specific) == 0 {
 			continue
@@ -137,25 +153,46 @@ func (m *compiler) fillRow(words []uint32, lists *columns, next *rowBuilder) err
 }
 
 // buildSources resolves the final field directly to original rule indices.
+// Each source group only needs the earliest of its active rules.
 func (m *compiler) buildSources(active []uint32) (uint32, error) {
-	fallback := classify.InvalidRule
-	for _, idx := range active {
-		alternative := &m.alternatives[idx]
-		if alternative.Match[Source].IsAny() {
-			fallback = min(fallback, alternative.RuleIndex)
-		}
-	}
+	sources := &m.columns[Source]
+	sources.Select(active)
+	fallback := m.firstRule(sources.Wildcards())
 	if err := m.pages.BeginSources(fallback); err != nil {
 		return 0, err
 	}
-	for _, idx := range active {
-		alternative := &m.alternatives[idx]
-		if alternative.RuleIndex >= fallback {
+
+	// The earliest dense group wins everywhere except its holes and
+	// any classes claimed by a higher-priority sparse rule.
+	cover := &group{FirstRule: fallback}
+	for _, side := range sources.Active {
+		side.FirstRule = m.firstRule(side.Members)
+		if side.Flipped && side.FirstRule < cover.FirstRule {
+			cover = side
+		}
+	}
+	if cover.Flipped {
+		m.pages.CoverSources(cover.FirstRule, sources.Count, cover.Values)
+	}
+	for _, side := range sources.Active {
+		if side.FirstRule >= fallback || side == cover {
 			continue
 		}
-		for _, source := range alternative.Match[Source] {
-			m.pages.UpdateSource(source, alternative.RuleIndex)
+		if side.Flipped {
+			m.pages.FillHoles(cover.Values, side.Values, side.FirstRule)
+			continue
+		}
+		for _, source := range side.Values {
+			m.pages.UpdateSource(source, side.FirstRule)
 		}
 	}
 	return m.pages.StoreSources()
+}
+
+func (m *compiler) firstRule(members []uint32) uint32 {
+	first := classify.InvalidRule
+	for _, idx := range members {
+		first = min(first, m.alternatives[idx].RuleIndex)
+	}
+	return first
 }

@@ -14,6 +14,11 @@
 // rule 7 matches any port and rule 3 matches port 80 from one source,
 // the row for port 80 keeps rule 7 for all other matching sources.
 //
+// Alternatives sharing a class set form a group. A sparse group adds
+// itself to its classes. A group covering more than half the field starts
+// in every class and removes itself only from the classes it misses.
+// Neighbouring classes with identical changes share the same answer.
+//
 // Candidates flow down from the root. Completed rows flow back up and
 // share identical pages, even when different candidates produced them.
 package decision

@@ -137,10 +137,12 @@ func xorInto(out, left, right []uint32) int {
 	return count + copy(out[count:], right[rightIdx:])
 }
 
-// xorRuns returns the values held by exactly one of two ascending runs,
-// ascending: one run as it is when the other is empty, else written into
-// out, which has room for them.
-func xorRuns(out, left, right []uint32) []uint32 {
+// SymmetricDifference returns the values present in exactly one of two
+// sorted sets, in ascending order.
+//
+// The result borrows the nonempty input when the other is empty. Otherwise
+// out must have room for the result and must not overlap either input.
+func SymmetricDifference(out, left, right []uint32) []uint32 {
 	switch {
 	case len(right) == 0:
 		return left
@@ -500,8 +502,8 @@ func (m *joiner) CellClass(row, column uint32) (uint32, error) {
 		m.CellPaint[start] = m.Nodes[node-1].Pair
 		hash ^= pairHash(m.CellPaint[start])
 	}
-	terms := xorRuns(m.Terms, m.RowTerms, m.ColumnTerms.Get(column))
-	key := xorRuns(m.Key, terms, m.CellPaint[start:])
+	terms := SymmetricDifference(m.Terms, m.RowTerms, m.ColumnTerms.Get(column))
+	key := SymmetricDifference(m.Key, terms, m.CellPaint[start:])
 	class := m.Classes.Find(hash, func(class uint32) bool {
 		return slices.Equal(*m.Keys.Get(class), key)
 	})
