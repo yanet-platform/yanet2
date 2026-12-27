@@ -11,7 +11,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
@@ -33,16 +32,14 @@ type DumpOptions struct {
 // function, pipeline and device; each is then read through the service of
 // its type. The maps and the rings are listed by the services that own
 // them, and a traffic generator is read for its frames beside its
-// configuration. A read that fails, or a message no document holds, is
-// recorded in the manifest in place of the file and the capture goes on:
-// one object a control plane lost to a restart must not cost the rest. The
-// manifest is written at the end, and the returned error lists every
-// object that was missed.
+// configuration. If an object cannot be read or stored, the capture
+// continues and the manifest records the error in place of the file.
+// The returned error lists every object that was missed.
 func Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writer, options DumpOptions) error {
 	return moduleKinds.Dump(ctx, connection, writer, options)
 }
 
-// Dump captures each config using the module's registered format.
+// Dump captures each configuration through its registered module.
 func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writer, options DumpOptions) error {
 	progress := options.Progress
 	if progress == nil {
@@ -327,10 +324,7 @@ func (m *Writer) ReadFlatBuffer(
 	return err
 }
 
-// ReadConfig records one module response in its registered format.
-//
-// The binary response goes to disk unchanged after verification by gRPC.
-// Only JSON needs a round trip through an encoder.
+// ReadConfig records a module response or marks the configuration as missed.
 func (m *Writer) ReadConfig(
 	ctx context.Context,
 	connection grpc.ClientConnInterface,
@@ -338,25 +332,19 @@ func (m *Writer) ReadConfig(
 	config ynfb.CPConfigInfo,
 ) error {
 	entry := Entry{Kind: KindConfig, Type: string(config.Type()), Name: string(config.Name())}
-	entry.Path = modules.ObjectPath(entry.Kind, entry.Type, entry.Name)
+	entry.Path = ObjectPath(entry.Kind, entry.Type, entry.Name)
 	kind, known := modules[entry.Type]
 	var err error
 	switch {
 	case !known:
 		err = fmt.Errorf("this tool captures no module type %q", entry.Type)
-	case kind.FlatBuffers != nil:
+	case kind.FlatBuffers == nil:
+		err = fmt.Errorf("module type %s returns its configuration by no read", entry.Type)
+	default:
 		entry.Service, entry.Method = kind.Service, kind.ReadMethod()
 		return m.ReadFlatBuffer(ctx, entry, func(ctx context.Context) ([]byte, error) {
 			return kind.FlatBuffers.Show(ctx, connection, entry.Name)
 		})
-	case kind.NewRead == nil || kind.Read == nil:
-		err = fmt.Errorf("module type %s returns its configuration by no read", entry.Type)
-	default:
-		entry.Service, entry.Method = kind.Service, readMethod(kind.NewRead)
-		_, err = m.Read(ctx, entry, func(ctx context.Context) (proto.Message, error) {
-			return kind.Read(ctx, connection, entry.Name)
-		})
-		return err
 	}
 	err = fmt.Errorf("%s %s: %s", entry.Kind, describe(entry), describeError(err))
 	m.Fail(entry, err)
@@ -371,24 +359,6 @@ type CaptureProblem struct {
 
 func (m *CaptureProblem) Error() string {
 	return fmt.Sprintf("%d objects were not captured:\n\t%s", len(m.Problems), strings.Join(m.Problems, "\n\t"))
-}
-
-// capture reads one message through the writer and tells the progress
-// what became of the object.
-func capture(
-	ctx context.Context,
-	writer *Writer,
-	progress func(string),
-	entry Entry,
-	read func(context.Context) (proto.Message, error),
-) (proto.Message, error) {
-	message, err := writer.Read(ctx, entry, read)
-	if err != nil {
-		progress("missed " + err.Error())
-		return nil, err
-	}
-	progress(fmt.Sprintf("captured %s %s", entry.Kind, describe(entry)))
-	return message, nil
 }
 
 // listingMissed records that a class of objects could not be listed, under
@@ -438,11 +408,4 @@ func describeError(err error) string {
 		return fmt.Sprintf("%s: %s", status.Code(err), status.Convert(err).Message())
 	}
 	return err.Error()
-}
-
-// readMethod is the RPC a response type belongs to: the read of a config
-// is named after the response it returns.
-func readMethod(newRead func() proto.Message) string {
-	name := string(newRead().ProtoReflect().Descriptor().Name())
-	return strings.TrimSuffix(name, "Response")
 }

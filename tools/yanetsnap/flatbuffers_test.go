@@ -176,7 +176,6 @@ func Test_FlatBuffers_MixedSnapshot(t *testing.T) {
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "source")
 	require.NoError(t, err)
-	writer.Compact = true
 	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
 	path := filepath.Join(directory, "configs/acl/edge.fb")
 	stored, err := os.ReadFile(path)

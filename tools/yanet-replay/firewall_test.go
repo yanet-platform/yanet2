@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
@@ -378,9 +377,8 @@ func Test_Replay_Restore_FailsForAPipelineOverAHeldOutConfig(t *testing.T) {
 // snapshotEntry is one message a test writes into a snapshot, beside the
 // entry it is stored under.
 type snapshotEntry struct {
-	entry   yanetsnap.Entry
-	message proto.Message
-	binary  []byte
+	entry  yanetsnap.Entry
+	binary []byte
 }
 
 // portSnapshot binds a port name to its captured pipeline assignments.
@@ -406,13 +404,9 @@ func writeSnapshot(t *testing.T, instance *ynfb.InspectResponseT, entries ...sna
 	require.NoError(t, err)
 	snaptest.CaptureInstance(t, writer, instance)
 	for _, captured := range entries {
-		if captured.binary != nil {
-			require.NoError(t, writer.ReadFlatBuffer(t.Context(), captured.entry, func(ctx context.Context) ([]byte, error) {
-				return captured.binary, nil
-			}))
-			continue
-		}
-		require.NoError(t, writer.Capture(captured.entry, captured.message))
+		require.NoError(t, writer.ReadFlatBuffer(t.Context(), captured.entry, func(ctx context.Context) ([]byte, error) {
+			return captured.binary, nil
+		}))
 	}
 	_, err = writer.Finish()
 	require.NoError(t, err)

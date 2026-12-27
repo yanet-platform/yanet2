@@ -84,8 +84,6 @@ func usage(output io.Writer) {
   verify  DIR         capture the gateway again and report how it differs from the snapshot
   show    DIR         describe a snapshot
 
-dump also takes --compact, which writes each JSON document as one line.
-
 The endpoint flags apply to dump, restore and verify:
   --endpoint grpc://[::1]:8080   also read from YANET_ENDPOINT
   --auth-token TOKEN             also read from YANET_SNAPSHOT_TOKEN
@@ -223,10 +221,8 @@ func progressFor(output io.Writer, quiet bool) func(string) {
 func runDump(args []string, output io.Writer) error {
 	var settings endpointFlags
 	var out string
-	var compact bool
 	flags := newFlags("dump", &settings, "")
 	flags.StringVar(&out, "out", "", "snapshot directory to create")
-	flags.BoolVar(&compact, "compact", false, "write each JSON document as one line")
 	if err := flags.Parse(args); err != nil {
 		return errUsage
 	}
@@ -251,7 +247,6 @@ func runDump(args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	writer.Compact = compact
 	ctx, cancel := endpoint.CallContext(context.Background())
 	defer cancel()
 	err = yanetsnap.Dump(ctx, connection, writer, yanetsnap.DumpOptions{
@@ -364,7 +359,6 @@ func runVerify(args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	writer.Compact = true
 	ctx, cancel := endpoint.CallContext(context.Background())
 	defer cancel()
 	// A read the target refuses is a difference like any other: the
