@@ -232,6 +232,11 @@ func Test_ModulePublisher_ServiceStatus(t *testing.T) {
 	installed = last.ConfigGenEctx.Load()
 	last.ConfigGenEctx.Store(nil)
 	resume = func() { last.ConfigGenEctx.Store(installed) }
+	listed, err := publisher.ListServices(ctx, &pb.ListServicesRequestT{})
+	require.NoError(t, err)
+	require.Len(t, listed.Page.Members, 1)
+	require.True(t, pb.Equal(page.Object, listed.Page.Members[0].Ref))
+	require.Equal(t, page.AcceptedToken, listed.Page.Members[0].Token)
 	_, err = publisher.ApplyServicePolicy(ctx, apply)
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	apply.Policy.Revision = "missing:1"

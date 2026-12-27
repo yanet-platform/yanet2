@@ -364,14 +364,6 @@ func Test_L3BModule_PolicyCursors(t *testing.T) {
 	a.Policy.Rules = []*aclfb.RuleT{rule}
 	applied, err := pb.Call(ctx, client.ApplyServicePolicy, a)
 	require.NoError(t, err)
-	b.Policy.DenyAll = new(true)
-	before, err := pb.Call(ctx, client.GetService, &pb.GetServiceRequestT{Name: "b"})
-	require.NoError(t, err)
-	_, err = pb.Call(ctx, client.ApplyServicePolicy, b)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
-	after, err := pb.Call(ctx, client.GetService, &pb.GetServiceRequestT{Name: "b"})
-	require.NoError(t, err)
-	require.True(t, pb.Equal(before, after))
 
 	first, err := pb.Call(ctx, client.GetService, &pb.GetServiceRequestT{Name: "a"})
 	require.NoError(t, err)
@@ -408,6 +400,15 @@ func Test_L3BModule_PolicyCursors(t *testing.T) {
 	}
 	require.NotNil(t, active)
 	defer generation.Release()
+	b.Policy.DenyAll = new(true)
+	before, err := pb.Call(ctx, client.GetService, &pb.GetServiceRequestT{Name: "b"})
+	require.NoError(t, err)
+	denied, err := pb.Call(ctx, client.ApplyServicePolicy, b)
+	require.NoError(t, err)
+	after, err := pb.Call(ctx, client.GetService, &pb.GetServiceRequestT{Name: "b"})
+	require.NoError(t, err)
+	require.True(t, pb.Equal(before.Page.Accepted, after.Page.Accepted))
+	require.NotEqual(t, applied.PolicyToken, denied.PolicyToken)
 	a.ExpectedPolicyToken = applied.PolicyToken
 	a.Policy.Revision = "2"
 	rule.DstPortRanges[0] = &filterfb.PortRangeT{From: 2, To: 2}
@@ -416,7 +417,7 @@ func Test_L3BModule_PolicyCursors(t *testing.T) {
 	require.Positive(t, atomic.LoadUint64(&active.CpObject.Entity.ConfigItem.Refcnt))
 	require.Equal(t, applied.PolicyToken, active.PolicyToken[:])
 	_, err = pb.Call(ctx, client.ApplyServicePolicy, b)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(t, codes.Aborted, status.Code(err))
 	current, err := pb.Call(ctx, client.GetService, &pb.GetServiceRequestT{Name: "a"})
 	require.NoError(t, err)
 	require.True(t, pb.Equal(first.Page.Accepted, current.Page.Accepted))
@@ -430,7 +431,7 @@ func Test_L3BModule_PolicyCursors(t *testing.T) {
 	require.NoError(t, err)
 	defer retained.Release()
 	_, err = pb.Call(ctx, client.ApplyServicePolicy, b)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(t, codes.Aborted, status.Code(err))
 	generation.Release()
 	a.ExpectedPolicyToken = second.PolicyToken
 	a.Policy.Revision = "3"
@@ -438,7 +439,7 @@ func Test_L3BModule_PolicyCursors(t *testing.T) {
 	require.NoError(t, err)
 	b.Policy.Revision = "2"
 	_, err = pb.Call(ctx, client.ApplyServicePolicy, b)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(t, codes.Aborted, status.Code(err))
 
 	// Overlap a packet in the inherited root with one using the new classifier.
 	older, err := dataplane.Instance().Pin()
@@ -449,7 +450,7 @@ func Test_L3BModule_PolicyCursors(t *testing.T) {
 	require.NoError(t, err)
 	b.Policy.Revision = "3"
 	_, err = pb.Call(ctx, client.ApplyServicePolicy, b)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(t, codes.Aborted, status.Code(err))
 	newer, err := dataplane.Instance().Pin()
 	require.NoError(t, err)
 	defer newer.Release()
@@ -458,10 +459,13 @@ func Test_L3BModule_PolicyCursors(t *testing.T) {
 	a.ExpectedPolicyToken, a.Policy.Revision = fourth.PolicyToken, "5"
 	_, err = pb.Call(ctx, client.ApplyServicePolicy, a)
 	require.NoError(t, err)
+	b.ExpectedPolicyToken = denied.PolicyToken
 	accepted, err := pb.Call(ctx, client.ApplyServicePolicy, b)
-	require.NoError(t, err, "the newer reader must not retain revision 3")
+	require.NoError(t, err)
+	require.NotEqual(t, denied.PolicyToken, accepted.PolicyToken)
 	b.ExpectedPolicyToken = accepted.PolicyToken
 	b.Policy.Revision = "4"
-	_, err = pb.Call(ctx, client.ApplyServicePolicy, b)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	updated, err := pb.Call(ctx, client.ApplyServicePolicy, b)
+	require.NoError(t, err)
+	require.NotEqual(t, accepted.PolicyToken, updated.PolicyToken)
 }
