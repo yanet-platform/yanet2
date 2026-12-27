@@ -36,6 +36,8 @@ func Test_Lab_RPC(t *testing.T) {
 		labCall(t, client.CreateService, new(fb.CreateServiceRequestT))
 	case "ApplyServicePolicy":
 		labCall(t, client.ApplyServicePolicy, new(fb.ApplyServicePolicyRequestT))
+	case "ListSessions":
+		labCall(t, client.ListSessions, new(fb.ListSessionsRequestT))
 	default:
 		t.Fatalf("unexpected lab method %q", method)
 	}
