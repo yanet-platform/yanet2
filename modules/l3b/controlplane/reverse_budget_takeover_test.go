@@ -4,7 +4,6 @@ package l3b_test
 
 import (
 	"context"
-	flatbuffers "github.com/google/flatbuffers/go"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -14,12 +13,10 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/require"
 	"github.com/yanet-platform/xnetip"
-	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	fb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v2"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -61,7 +58,7 @@ func checkLateBudget(t *testing.T, phase string) {
 		return unrdup.NewUnrdupService(unrdup.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 	}
 	previous := attach(dataplane.Deliver)
-	config := pb.ConfigObject(&unrdupconfig.Config{
+	settings := &unrdupconfig.Config{
 		SourceV4: xnetip.MustParseNetwork4("203.0.113.2/32"),
 		Services: []unrdupconfig.Service{{
 			Incarnation:       [32]byte{7},
@@ -74,8 +71,16 @@ func checkLateBudget(t *testing.T, phase string) {
 			FanoutBurst:       3,
 			Endpoints:         []unrdupconfig.Endpoint{{Port: 443, Proto: uint8(protocol), VSIncarnation: [32]byte{5}}},
 		}},
-	})
-	created, err := budgetRPC(t.Context(), previous.UpdateConfig, pb.GetRootAsUpdateConfigRequest, (*pb.UpdateConfigResponse).UnPack, &pb.UpdateConfigRequestT{Name: name, Config: config})
+	}
+	config := pb.ConfigObject(settings)
+	update := func(ctx context.Context, service *unrdup.UnrdupService, request *pb.UpdateConfigRequest) (*pb.UpdateConfigResponseT, error) {
+		reply, err := service.UpdateConfig(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		return fbtest.Receive(reply).UnPack(), nil
+	}
+	created, err := update(t.Context(), previous, fbtest.Receive(pb.NewUpdateConfigRequest(name, config, nil)))
 	require.NoError(t, err)
 	// Reuse the published VS and sink, replacing only the distributor position.
 	require.NoError(t, dataplane.UpdateFunction(cpconfig.FunctionConfig{
@@ -107,14 +112,15 @@ func checkLateBudget(t *testing.T, phase string) {
 	}
 	read := func(service *unrdup.UnrdupService, revision []byte, policy *pb.ConfigT) *pb.BudgetT {
 		t.Helper()
-		response, err := budgetRPC(t.Context(), service.ShowConfig, pb.GetRootAsShowConfigRequest, (*pb.ShowConfigResponse).UnPack, &pb.ShowConfigRequestT{Name: name})
+		reply, err := service.ShowConfig(t.Context(), fbtest.Receive(pb.NewShowConfigRequest(name, false)))
 		require.NoError(t, err)
+		response := fbtest.Receive(reply).UnPack()
 		require.Equal(t, revision, response.Revision)
-		require.True(t, fb.Equal(policy, response.Config))
+		require.Equal(t, policy, response.Config)
 		require.True(t, response.Observed.Adopted)
 		require.Len(t, response.Observed.Budgets, 1)
 		budget := response.Observed.Budgets[0]
-		require.True(t, fb.Equal(policy.Services[0].Vip, budget.Vip))
+		require.Equal(t, policy.Services[0].Vip, budget.Vip)
 		require.True(t, budget.Available)
 		require.True(t, budget.FanoutReady)
 		require.NotNil(t, budget.CreditMilli)
@@ -131,12 +137,12 @@ func checkLateBudget(t *testing.T, phase string) {
 			deliveries++
 			fenced = bucket.Active == 0 && bucket.Locked == 0
 		}))
-		require.True(t, fb.Equal(before, read(current, created.Revision, config)))
-		updated := fb.Clone(config, pb.GetRootAsConfig)
+		require.Equal(t, before, read(current, created.Revision, config))
+		updated := pb.ConfigObject(settings)
 		updated.Services[0].FanoutRate = 5
 		updated.Services[0].FanoutBurst = 8
-		request := &pb.UpdateConfigRequestT{Name: name, Config: updated, ExpectedRevision: created.Revision}
-		_, err = budgetRPC(t.Context(), previous.UpdateConfig, pb.GetRootAsUpdateConfigRequest, (*pb.UpdateConfigResponse).UnPack, request)
+		request := fbtest.Receive(pb.NewUpdateConfigRequest(name, updated, created.Revision))
+		_, err = update(t.Context(), previous, request)
 		require.Equal(t, codes.Unavailable, status.Code(err))
 		require.Same(t, reader.Gen, instance.Cp.CpConfigGen.Load())
 
@@ -144,7 +150,7 @@ func checkLateBudget(t *testing.T, phase string) {
 		spend(start)
 		require.EqualValues(t, 1000, bucket.Credit)
 		require.Equal(t, start, bucket.LastMs)
-		accepted, err := budgetRPC(t.Context(), current.UpdateConfig, pb.GetRootAsUpdateConfigRequest, (*pb.UpdateConfigResponse).UnPack, request)
+		accepted, err := update(t.Context(), current, request)
 		require.NoError(t, err)
 		require.Equal(t, 1, deliveries)
 		require.True(t, fenced, "old reservations must stop before worker delivery")
@@ -154,22 +160,16 @@ func checkLateBudget(t *testing.T, phase string) {
 		require.GreaterOrEqual(t, transition, start)
 		// The old rate earns one thousandth per millisecond, capped at three.
 		credit := min(uint64(3000), 1000+(transition-start))
-		if credit == 3000 {
-			credit = 8000
-		}
 		require.Equal(t, credit, *carried.CreditMilli)
 		installed := instance.Cp.CpConfigGen.Load()
 		require.NotSame(t, reader.Gen, installed)
-		_, err = budgetRPC(t.Context(), current.UpdateConfig, pb.GetRootAsUpdateConfigRequest, (*pb.UpdateConfigResponse).UnPack, request)
+		_, err = update(t.Context(), current, request)
 		require.Equal(t, codes.Aborted, status.Code(err))
-		_, err = budgetRPC(t.Context(), current.DeleteConfig, pb.GetRootAsDeleteConfigRequest, (*pb.DeleteConfigResponse).UnPack, &pb.DeleteConfigRequestT{
-			Name:             name,
-			ExpectedRevision: created.Revision,
-		})
+		_, err = current.DeleteConfig(t.Context(), fbtest.Receive(pb.NewDeleteConfigRequest(name, created.Revision)))
 		require.Equal(t, codes.Aborted, status.Code(err))
 		require.Equal(t, 1, deliveries)
 		require.Same(t, installed, instance.Cp.CpConfigGen.Load())
-		require.True(t, fb.Equal(carried, read(current, accepted.Revision, updated)))
+		require.Equal(t, carried, read(current, accepted.Revision, updated))
 		spend(transition)
 		after := read(current, accepted.Revision, updated)
 		require.Equal(t, credit-1000, *after.CreditMilli)
@@ -180,7 +180,7 @@ func checkLateBudget(t *testing.T, phase string) {
 		require.EqualValues(t, 1000, bucket.Credit)
 		require.Equal(t, start, bucket.LastMs)
 		reader.Release()
-		require.True(t, fb.Equal(after, read(current, accepted.Revision, updated)))
+		require.Equal(t, after, read(current, accepted.Revision, updated))
 		// A further 200 ms at the new rate funds exactly one more attempt.
 		spend(transition + 200)
 		latest, err := instance.Pin()
@@ -267,15 +267,15 @@ func checkLateBudget(t *testing.T, phase string) {
 			return deliver(dp, generation)
 		}),
 	))
-	updated := fb.Clone(config, pb.GetRootAsConfig)
+	updated := pb.ConfigObject(settings)
 	updated.Services[0].FanoutRate, updated.Services[0].FanoutBurst = 5, 8
-	request := &pb.UpdateConfigRequestT{Name: name, Config: updated, ExpectedRevision: created.Revision}
+	request := fbtest.Receive(pb.NewUpdateConfigRequest(name, updated, created.Revision))
 	var result *pb.UpdateConfigResponseT
 	var failure error
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		result, failure = budgetRPC(ctx, current.UpdateConfig, pb.GetRootAsUpdateConfigRequest, (*pb.UpdateConfigResponse).UnPack, request)
+		result, failure = update(ctx, current, request)
 	}()
 	defer func() {
 		stop()
@@ -356,28 +356,7 @@ func checkLateBudget(t *testing.T, phase string) {
 	transition := *carried.LastMs
 	require.Greater(t, transition, debit)
 	credit := min(uint64(3000), balance+(transition-debit))
-	if credit == 3000 {
-		credit = 8000
-	}
 	require.Equal(t, credit, *carried.CreditMilli)
 	spend(transition)
 	require.Equal(t, credit-1000, *read(current, result.Revision, updated).CreditMilli)
-}
-
-func budgetRPC[Req, Resp, T any](ctx context.Context, call func(context.Context, *Req) (*xgrpc.FlatBuffer[Resp], error), root func([]byte, flatbuffers.UOffsetT) *Req, unpack func(*Resp) *T, request fb.Packable) (*T, error) {
-	response, err := call(ctx, root(fb.Pack(request), 0))
-	if err != nil {
-		return nil, err
-	}
-	codec := encoding.GetCodecV2(xgrpc.FlatBuffersName)
-	body, err := codec.Marshal(response)
-	if err != nil {
-		return nil, err
-	}
-	defer body.Free()
-	view := new(Resp)
-	if err := codec.Unmarshal(body, view); err != nil {
-		return nil, err
-	}
-	return unpack(view), nil
 }
