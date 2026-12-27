@@ -12,8 +12,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
@@ -25,6 +26,17 @@ const cancelProbeServiceName = "yanet.test.CancelProbe"
 // cancelProbeFullMethod is the full method name a client dials to reach the
 // fake module backend's Probe handler.
 const cancelProbeFullMethod = "/" + cancelProbeServiceName + "/Probe"
+
+// invokeCancelProbe sends one FlatBuffers call to the cancellation probe.
+func invokeCancelProbe(ctx context.Context, connection grpc.ClientConnInterface) error {
+	return connection.Invoke(
+		ctx,
+		cancelProbeFullMethod,
+		flatBuffersRequest("edge"),
+		new(messages.Response),
+		grpc.CallContentSubtype(xgrpc.FlatBuffersName),
+	)
+}
 
 // ctxObservation is what a cancelProbeServer handler saw: the metadata it
 // was called with and the state its request context terminated in.
@@ -38,7 +50,7 @@ type ctxObservation struct {
 // cancelProbeServer is the interface the registered handler is dispatched
 // through.
 type cancelProbeServer interface {
-	Probe(ctx context.Context, in *emptypb.Empty) (*emptypb.Empty, error)
+	Probe(ctx context.Context, in *messages.Request) (*xgrpc.FlatBuffer[messages.Response], error)
 }
 
 // probeServer blocks its Probe handler on the request context, signaling
@@ -49,7 +61,7 @@ type probeServer struct {
 	results chan ctxObservation
 }
 
-func (m *probeServer) Probe(ctx context.Context, _ *emptypb.Empty) (*emptypb.Empty, error) {
+func (m *probeServer) Probe(ctx context.Context, _ *messages.Request) (*xgrpc.FlatBuffer[messages.Response], error) {
 	deadline, hasDeadline := ctx.Deadline()
 	incoming, _ := metadata.FromIncomingContext(ctx)
 	m.entered <- struct{}{}
@@ -68,7 +80,7 @@ var cancelProbeServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Probe",
 			Handler: func(srv any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-				in := new(emptypb.Empty)
+				in := new(messages.Request)
 				if err := dec(in); err != nil {
 					return nil, err
 				}
@@ -159,7 +171,7 @@ func TestGateway_ProxiedRPC_ClientCancelPropagatesToBackendCtx(t *testing.T) {
 	defer cancel()
 
 	go func() {
-		_ = conn.Invoke(ctx, cancelProbeFullMethod, &emptypb.Empty{}, &emptypb.Empty{})
+		_ = invokeCancelProbe(ctx, conn)
 	}()
 
 	select {
@@ -198,7 +210,7 @@ func TestGateway_ProxiedRPC_ClientDisconnectPropagatesToBackendCtx(t *testing.T)
 	t.Cleanup(func() { _ = conn.Close() })
 
 	go func() {
-		_ = conn.Invoke(t.Context(), cancelProbeFullMethod, &emptypb.Empty{}, &emptypb.Empty{})
+		_ = invokeCancelProbe(t.Context(), conn)
 	}()
 
 	select {
@@ -244,7 +256,7 @@ func TestGateway_ProxiedRPC_ClientDeadlinePropagatesToBackendCtx(t *testing.T) {
 	require.True(t, ok)
 
 	go func() {
-		_ = conn.Invoke(ctx, cancelProbeFullMethod, &emptypb.Empty{}, &emptypb.Empty{})
+		_ = invokeCancelProbe(ctx, conn)
 	}()
 
 	select {
@@ -290,7 +302,7 @@ func Test_Gateway_ProxiedRPC_WithholdsTokenFromBackend(t *testing.T) {
 	defer cancel()
 
 	go func() {
-		_ = conn.Invoke(ctx, cancelProbeFullMethod, &emptypb.Empty{}, &emptypb.Empty{})
+		_ = invokeCancelProbe(ctx, conn)
 	}()
 
 	select {
@@ -302,7 +314,7 @@ func Test_Gateway_ProxiedRPC_WithholdsTokenFromBackend(t *testing.T) {
 
 	select {
 	case observation := <-results:
-		require.Equal(t, []string{"application/grpc+proto"}, observation.incoming.Get("content-type"))
+		require.Equal(t, []string{"application/grpc+flatbuffers"}, observation.incoming.Get("content-type"))
 		require.Equal(t, []string{"forwarded"}, observation.incoming.Get("x-yanet-test"))
 		require.Empty(t, observation.incoming.Get("x-yanet-authentication"))
 	case <-time.After(5 * time.Second):

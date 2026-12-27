@@ -2,7 +2,6 @@ package gateway_test
 
 import (
 	"context"
-	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,30 +11,38 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/encoding"
-	"google.golang.org/grpc/health"
-	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/yanet-platform/yanet2/common/go/xflatbuffers/testdata/messages"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
+	pipelinefb "github.com/yanet-platform/yanet2/operators/pipeline/operatorfb/v1"
 )
 
-// healthService is a Service exposing the standard gRPC health checker
-// under a module name, with an endpoint of its own the runner must ignore.
-type healthService struct{}
-
-func (m *healthService) Name() string     { return "health-module" }
-func (m *healthService) Endpoint() string { return "127.0.0.1:0" }
-
-func (m *healthService) ServicesNames() []string {
-	return []string{grpc_health_v1.Health_ServiceDesc.ServiceName}
+// probeService exposes a FlatBuffers probe under a module name, with an
+// endpoint of its own the runner must ignore.
+type probeService struct {
+	messages.UnimplementedProbeServer
 }
 
-func (m *healthService) RegisterService(server *grpc.Server) {
-	grpc_health_v1.RegisterHealthServer(server, health.NewServer())
+func (m *probeService) Name() string     { return "probe-module" }
+func (m *probeService) Endpoint() string { return "127.0.0.1:0" }
+
+func (m *probeService) ServicesNames() []string {
+	return []string{messages.Probe_ServiceDesc.ServiceName}
+}
+
+func (m *probeService) RegisterService(server *grpc.Server) {
+	messages.RegisterProbeServer(server, m)
+}
+
+func (m *probeService) Lookup(
+	context.Context,
+	*messages.Request,
+) (*xgrpc.FlatBuffer[messages.Response], error) {
+	return flatBuffersResponse(1), nil
 }
 
 // startServiceRunner runs runner until the test ends, failing the test if
@@ -67,12 +74,12 @@ func Test_InProcessServiceRunner_Run_ServesThroughRegistry(t *testing.T) {
 	t.Parallel()
 
 	const gatewayEndpoint = "gateway.test:8080"
-	serviceName := grpc_health_v1.Health_ServiceDesc.ServiceName
+	serviceName := messages.Probe_ServiceDesc.ServiceName
 
 	registry := gateway.NewBackendRegistry()
 	t.Cleanup(func() { _ = registry.Close() })
 
-	startServiceRunner(t, gateway.NewInProcessServiceRunner(&healthService{}, registry, gatewayEndpoint))
+	startServiceRunner(t, gateway.NewInProcessServiceRunner(&probeService{}, registry, gatewayEndpoint))
 
 	entry := getBackendEntry(t, registry, serviceName)
 	require.Equal(t, gateway.BackendKindInProcess, entry.Kind())
@@ -82,12 +89,12 @@ func Test_InProcessServiceRunner_Run_ServesThroughRegistry(t *testing.T) {
 	require.True(t, ok)
 	defer release()
 
-	ctx, conn, err := backend.GetConnection(t.Context(), "/"+serviceName+"/Check")
+	ctx, conn, err := backend.GetConnection(t.Context(), messages.Probe_Lookup_FullMethodName)
 	require.NoError(t, err)
 
-	response, err := grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	response, err := messages.NewProbeClient(conn).Lookup(ctx, flatBuffersRequest("edge"))
 	require.NoError(t, err)
-	require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, response.GetStatus())
+	require.Equal(t, uint64(1), response.Total(nil).Value())
 }
 
 // Test_InProcessServiceRunner_Run_ShutsDownWithOpenStream verifies that the
@@ -140,24 +147,6 @@ func Test_InProcessServiceRunner_Run_ShutsDownWithOpenStream(t *testing.T) {
 	}
 }
 
-// validateProbeRequest decodes through an embedded well-known proto type, so
-// this package's probe service needs no generated message of its own.
-type validateProbeRequest struct {
-	*wrapperspb.StringValue
-}
-
-func (m *validateProbeRequest) Validate() error {
-	if m.GetValue() == "" {
-		return errors.New("value is required")
-	}
-	return nil
-}
-
-type validateProbeServer interface {
-	Unary(ctx context.Context, req *validateProbeRequest) (*emptypb.Empty, error)
-	Stream(req *validateProbeRequest, stream grpc.ServerStreamingServer[emptypb.Empty]) error
-}
-
 // recordingValidateProbeServer records whether its handlers ran, so a
 // wiring test can assert an invalid probe request never reaches them.
 type recordingValidateProbeServer struct {
@@ -165,60 +154,23 @@ type recordingValidateProbeServer struct {
 	streamCalled atomic.Bool
 }
 
-func (m *recordingValidateProbeServer) Unary(ctx context.Context, req *validateProbeRequest) (*emptypb.Empty, error) {
+func (m *recordingValidateProbeServer) Ready(
+	context.Context,
+	*readinessfb.ReadyRequest,
+) (*xgrpc.FlatBuffer[readinessfb.ReadyResponse], error) {
 	m.unaryCalled.Store(true)
-	return &emptypb.Empty{}, nil
+	return (&readinessfb.ReadyResponseT{}).Encode()
 }
 
-func (m *recordingValidateProbeServer) Stream(req *validateProbeRequest, stream grpc.ServerStreamingServer[emptypb.Empty]) error {
+func (m *recordingValidateProbeServer) Watch(
+	request *readinessfb.ReadyRequest,
+	stream grpc.ServerStreamingServer[xgrpc.FlatBuffer[readinessfb.ReadyResponse]],
+) error {
 	m.streamCalled.Store(true)
-	return stream.Send(&emptypb.Empty{})
+	return nil
 }
 
-const validateProbeServiceName = "yanet.test.ValidateProbe"
-
-// validateProbeServiceDesc is a hand-written grpc.ServiceDesc mirroring the
-// shape protoc-gen-go-grpc emits.
-//
-// It lets this package drive a real unary and a real server-streaming RPC
-// without a compiled proto package of its own.
-var validateProbeServiceDesc = grpc.ServiceDesc{
-	ServiceName: validateProbeServiceName,
-	HandlerType: (*validateProbeServer)(nil),
-	Methods: []grpc.MethodDesc{
-		{
-			MethodName: "Unary",
-			Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-				req := &validateProbeRequest{StringValue: &wrapperspb.StringValue{}}
-				if err := dec(req); err != nil {
-					return nil, err
-				}
-				if interceptor == nil {
-					return srv.(validateProbeServer).Unary(ctx, req)
-				}
-				info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/" + validateProbeServiceName + "/Unary"}
-				handler := func(ctx context.Context, req any) (any, error) {
-					return srv.(validateProbeServer).Unary(ctx, req.(*validateProbeRequest))
-				}
-				return interceptor(ctx, req, info, handler)
-			},
-		},
-	},
-	Streams: []grpc.StreamDesc{
-		{
-			StreamName:    "Stream",
-			ServerStreams: true,
-			Handler: func(srv any, stream grpc.ServerStream) error {
-				req := &validateProbeRequest{StringValue: &wrapperspb.StringValue{}}
-				if err := stream.RecvMsg(req); err != nil {
-					return err
-				}
-				return srv.(validateProbeServer).Stream(req, &grpc.GenericServerStream[validateProbeRequest, emptypb.Empty]{ServerStream: stream})
-			},
-		},
-	},
-	Metadata: "validate_probe_test",
-}
+var validateProbeServiceName = pipelinefb.ReadinessService_ServiceDesc.ServiceName
 
 // validateProbeModuleService is a Service that registers the probe service
 // and contributes its own unary interceptor.
@@ -239,7 +191,7 @@ func (m *validateProbeModuleService) ServicesNames() []string {
 }
 
 func (m *validateProbeModuleService) RegisterService(server *grpc.Server) {
-	server.RegisterService(&validateProbeServiceDesc, m.probe)
+	pipelinefb.RegisterReadinessServiceServer(server, m.probe)
 }
 
 func (m *validateProbeModuleService) UnaryServerInterceptors() []grpc.UnaryServerInterceptor {
@@ -274,10 +226,10 @@ func Test_InProcessServiceRunner_Run_RejectsInvalidProbeUnary(t *testing.T) {
 	require.True(t, ok)
 	defer release()
 
-	ctx, conn, err := backend.GetConnection(t.Context(), "/"+validateProbeServiceName+"/Unary")
+	ctx, conn, err := backend.GetConnection(t.Context(), pipelinefb.ReadinessService_Ready_FullMethodName)
 	require.NoError(t, err)
 
-	invokeErr := conn.Invoke(ctx, "/"+validateProbeServiceName+"/Unary", &wrapperspb.StringValue{}, &emptypb.Empty{})
+	_, invokeErr := pipelinefb.NewReadinessServiceClient(conn).Ready(ctx, readinessfb.NewRequest("\xff"))
 	require.Equal(t, codes.InvalidArgument, status.Code(invokeErr))
 	require.False(t, probe.unaryCalled.Load(), "handler must not run for an invalid probe request")
 
@@ -306,15 +258,12 @@ func Test_InProcessServiceRunner_Run_RejectsInvalidProbeStream(t *testing.T) {
 	require.True(t, ok)
 	defer release()
 
-	ctx, conn, err := backend.GetConnection(t.Context(), "/"+validateProbeServiceName+"/Stream")
+	ctx, conn, err := backend.GetConnection(t.Context(), pipelinefb.ReadinessService_Watch_FullMethodName)
 	require.NoError(t, err)
 
-	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{StreamName: "Stream", ServerStreams: true}, "/"+validateProbeServiceName+"/Stream")
+	stream, err := pipelinefb.NewReadinessServiceClient(conn).Watch(ctx, readinessfb.NewRequest("\xff"))
 	require.NoError(t, err)
-	require.NoError(t, stream.SendMsg(&wrapperspb.StringValue{}))
-	require.NoError(t, stream.CloseSend())
-
-	recvErr := stream.RecvMsg(&emptypb.Empty{})
+	_, recvErr := stream.Recv()
 	require.Equal(t, codes.InvalidArgument, status.Code(recvErr))
 	require.False(t, probe.streamCalled.Load(), "handler must not run for an invalid probe request")
 }

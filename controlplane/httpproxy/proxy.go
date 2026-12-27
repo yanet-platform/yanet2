@@ -15,11 +15,10 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
 
 	commonxgrpc "github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/internal/xgrpc"
@@ -199,16 +198,6 @@ func (m *TransparentWebGRPCProxy) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// A built-in protobuf handler selects its decoder by request type.
-	// Keep such methods off the FlatBuffers HTTP endpoint.
-	name := protoreflect.FullName(service + "." + method)
-	descriptor, _ := protoregistry.GlobalFiles.FindDescriptorByName(name)
-	if _, ok := descriptor.(protoreflect.MethodDescriptor); ok {
-		closeUnreadBody(w, r)
-		http.Error(w, "Method requires gRPC", http.StatusUnsupportedMediaType)
-		return
-	}
-
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, admission.MaxBodySize))
 	if tooLarge, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		closeUnreadBody(w, r)
@@ -234,7 +223,7 @@ func (m *TransparentWebGRPCProxy) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	}
 
 	options := []grpc.CallOption{
-		grpc.ForceCodecV2(proxy.Codec()),
+		grpc.ForceCodecV2(proxy.CodecWithParent(encoding.GetCodecV2(commonxgrpc.FlatBuffersName))),
 		grpc.CallContentSubtype(commonxgrpc.FlatBuffersName),
 	}
 	if r.Header.Get("Accept") == flatBuffersStreamType {

@@ -20,7 +20,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
@@ -523,7 +522,7 @@ func Test_TransparentWebGRPCProxy_FlatBuffers(t *testing.T) {
 }
 
 // Test_TransparentWebGRPCProxy_UnsupportedMediaType verifies that unsupported
-// media types and known protobuf methods are rejected before the body is read.
+// media types are rejected before the body is read.
 func Test_TransparentWebGRPCProxy_UnsupportedMediaType(t *testing.T) {
 	t.Parallel()
 
@@ -533,10 +532,8 @@ func Test_TransparentWebGRPCProxy_UnsupportedMediaType(t *testing.T) {
 		contentType string
 	}{
 		{name: "JSON for a FlatBuffers method", method: messages.Probe_Lookup_FullMethodName, contentType: "application/json"},
-		{name: "JSON for a protobuf method", method: healthpb.Health_Check_FullMethodName, contentType: "application/json"},
 		{name: "missing content type", method: messages.Probe_Lookup_FullMethodName},
 		{name: "invalid media type", method: messages.Probe_Lookup_FullMethodName, contentType: "application/flatbuffers; ="},
-		{name: "protobuf method", method: healthpb.Health_Check_FullMethodName, contentType: "application/flatbuffers"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
