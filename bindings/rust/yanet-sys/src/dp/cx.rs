@@ -249,7 +249,6 @@ unsafe impl<T: CounterLayout> Open for CounterRef<'_, T> {
     ///     }
     /// }
     /// ```
-    #[inline(always)]
     unsafe fn open<'a>(&'a mut self) -> BoundCounter<'a, T> {
         // SAFETY: TCB counter binding. The prepared pointer retains the mapping
         // provenance and names initialized, aligned values of this worker,
@@ -264,7 +263,6 @@ unsafe impl<T: CounterLayout> Open for CounterRef<'_, T> {
         }
     }
 
-    #[inline(always)]
     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
 }
 
@@ -470,7 +468,6 @@ impl<'id, T: CounterLayout> BoundCounter<'id, T> {
     /// sizes.at::<1>().add(Traffic::packet(64));
     /// assert_eq!([Traffic::default(), Traffic::packet(64)], sizes.get());
     /// ```
-    #[inline(always)]
     pub fn new(cells: &'id T::Storage) -> Self {
         Self {
             cells,
@@ -484,13 +481,11 @@ impl<'id, T: CounterLayout> BoundCounter<'id, T> {
     ///
     /// A plain add, as the `+=` of a C module: only this worker writes its
     /// copy.
-    #[inline(always)]
     pub fn add(&self, value: T::Value) {
         T::add(self.cells, value);
     }
 
     /// The worker's copy of the counter, which only this worker writes.
-    #[inline(always)]
     pub fn get(&self) -> T::Value {
         T::read(self.cells)
     }
@@ -500,7 +495,6 @@ impl<T> AddAssign<T::Value> for BoundCounter<'_, T>
 where
     T: CounterLayout,
 {
-    #[inline(always)]
     fn add_assign(&mut self, value: T::Value) {
         self.add(value);
     }
@@ -521,14 +515,12 @@ impl BoundCounter<'_, Gauge> {
     ///     hits.sub(1);
     /// }
     /// ```
-    #[inline(always)]
     pub fn sub(&self, value: u64) {
         self.cells.set(self.cells.get().wrapping_sub(value));
     }
 }
 
 impl SubAssign<u64> for BoundCounter<'_, Gauge> {
-    #[inline(always)]
     fn sub_assign(&mut self, value: u64) {
         self.sub(value);
     }
@@ -584,7 +576,6 @@ where
     ///     }
     /// }
     /// ```
-    #[inline(always)]
     pub fn at<const I: usize>(&self) -> BoundCounter<'id, T> {
         const { assert!(I < N, "an index past the counter's values") };
         BoundCounter::new(&self.cells[I])
@@ -680,7 +671,6 @@ unsafe impl<T> Open for TaggedCountersRef<'_, T> {
     where
         Self: 'a;
 
-    #[inline(always)]
     unsafe fn open<'a>(&'a mut self) -> BoundTaggedCounters<'a, T> {
         BoundTaggedCounters {
             table: self.table,
@@ -691,7 +681,6 @@ unsafe impl<T> Open for TaggedCountersRef<'_, T> {
         }
     }
 
-    #[inline(always)]
     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
 }
 
@@ -739,7 +728,6 @@ where
     ///
     /// A plain add, as the `+=` of a C module: only this worker writes its
     /// copy.
-    #[inline(always)]
     pub fn add(&self, id: u64, value: T::Value) {
         if id >= self.len {
             return;
@@ -773,7 +761,6 @@ impl<'id, M: Module> Cx<'id, M> {
     }
 
     /// Assembles the context from a type-bound attachment of one call.
-    #[inline(always)]
     pub(super) fn new(call: &ModuleCall<'id, M>) -> Self {
         Self {
             graph: call.graph,
@@ -786,7 +773,6 @@ impl<'id, M: Module> Cx<'id, M> {
     }
 
     /// The module's configuration for this generation.
-    #[inline(always)]
     pub fn config(&self) -> &'id M::Config {
         self.config
     }
@@ -864,7 +850,6 @@ impl<'id, M: Module> Cx<'id, M> {
     ///     *seen = cx.now();
     /// }
     /// ```
-    #[inline(always)]
     pub fn split(&mut self) -> (&'id M::Config, <M::Prepared<'id> as Open>::Opened<'_>, &Self) {
         // SAFETY: the buffer is this context's prepared value, which its commit
         // wrote, finding no two of its claims overlapping, frozen since
@@ -879,14 +864,12 @@ impl<'id, M: Module> Cx<'id, M> {
     }
 
     /// Index of the worker running the call.
-    #[inline(always)]
     pub fn worker(&self) -> u64 {
         self.worker.idx()
     }
 
     /// Time of the worker's current round, in nanoseconds; the only time
     /// source of a module.
-    #[inline(always)]
     pub fn now(&self) -> u64 {
         self.worker.now()
     }
@@ -908,7 +891,6 @@ impl<'id, M: Module> Cx<'id, M> {
 }
 
 impl<'id, M: Module> Resolve<'id> for Cx<'id, M> {
-    #[inline(always)]
     fn graph(&self) -> Graph<'id> {
         self.graph
     }
@@ -930,7 +912,6 @@ pub struct CommitCx<'c, M: Module> {
 
 impl<'c, M: Module> CommitCx<'c, M> {
     /// Assembles the context from this module's attached commit pass.
-    #[inline(always)]
     pub(super) fn new(call: &ModuleCommit<'c, M>) -> Self {
         Self {
             graph: call.graph,
@@ -941,14 +922,12 @@ impl<'c, M: Module> CommitCx<'c, M> {
     }
 
     /// The module's configuration for the generation being committed.
-    #[inline(always)]
     pub fn config(&self) -> &'c M::Config {
         self.config
     }
 
     /// The context's table of the objects it links, for a handle that finds
     /// a linked object at the call.
-    #[inline(always)]
     pub(super) fn object_links(&self) -> ObjectLinks {
         self.ectx.object_links(self.graph)
     }
@@ -960,7 +939,6 @@ impl<'c, M: Module> CommitCx<'c, M> {
     /// module's context appears, as C modules find it. C commits only its
     /// generation's worker contexts (attach: per-worker), so the context is
     /// one of them.
-    #[inline(always)]
     fn worker(&self) -> u64 {
         // SAFETY: the context is the one being committed, frozen with its
         // absolute fields derived, and its generation's contexts with it
@@ -976,7 +954,6 @@ impl<'c, M: Module> CommitCx<'c, M> {
 }
 
 impl<'c, M: Module> Resolve<'c> for CommitCx<'c, M> {
-    #[inline(always)]
     fn graph(&self) -> Graph<'c> {
         self.graph
     }
@@ -997,7 +974,6 @@ pub struct ObjectCommitCx<'c, O: Object> {
 
 impl<'c, O: Object> ObjectCommitCx<'c, O> {
     /// Assembles the context from this object's attached commit pass.
-    #[inline(always)]
     pub(super) fn new(call: &ObjectCommit<'c, O>) -> Self {
         Self {
             graph: call.graph,
@@ -1008,7 +984,6 @@ impl<'c, O: Object> ObjectCommitCx<'c, O> {
     }
 
     /// The object's configuration in the generation being committed.
-    #[inline(always)]
     pub fn config(&self) -> &'c O::Config {
         self.config
     }
@@ -1016,14 +991,12 @@ impl<'c, O: Object> ObjectCommitCx<'c, O> {
     /// Index of the worker whose context is being committed, which C records
     /// in the object's context when it builds it, one of the dataplane's
     /// workers (attach: per-worker).
-    #[inline(always)]
     fn worker(&self) -> u64 {
         self.ectx.worker()
     }
 }
 
 impl<'c, O: Object> Resolve<'c> for ObjectCommitCx<'c, O> {
-    #[inline(always)]
     fn graph(&self) -> Graph<'c> {
         self.graph
     }
@@ -1068,14 +1041,12 @@ mod sealed {
     }
 
     impl<'id, M: Module> Sealed<'id> for super::Cx<'id, M> {
-        #[inline(always)]
         fn linked_config<O: Object>(&self, link: &'id ObjectLink<O>) -> &'id O::Config {
             self.ectx.linked(self.graph, link).config()
         }
     }
 
     impl<'id, M: Module> Sealed<'id> for super::CommitCx<'id, M> {
-        #[inline(always)]
         fn linked_config<O: Object>(&self, link: &'id ObjectLink<O>) -> &'id O::Config {
             self.ectx.linked(self.graph, link).config()
         }
@@ -1089,14 +1060,12 @@ mod sealed {
     }
 
     impl<M: Module> Prepare for super::CommitCx<'_, M> {
-        #[inline(always)]
         fn prepare_worker(&self) -> u64 {
             self.worker()
         }
     }
 
     impl<O: Object> Prepare for super::ObjectCommitCx<'_, O> {
-        #[inline(always)]
         fn prepare_worker(&self) -> u64 {
             self.worker()
         }
@@ -1109,7 +1078,6 @@ impl<T: CounterLayout> Counter<T> {
     /// single field is added to through a handle in the prepared value.
     ///
     /// The same plain add as the handle's.
-    #[inline(always)]
     pub fn add<'id, M: Module>(&'id self, cx: &Cx<'id, M>, value: T::Value) {
         let cells = cx.ectx.counter(cx.graph, self);
         T::add(cells, value);
@@ -1137,7 +1105,6 @@ impl<T: CounterLayout> Counter<T> {
     /// }
     /// ```
     #[doc(alias = "counter_get_address")]
-    #[inline(always)]
     pub fn resolve<'c, M: Module>(&'c self, cx: &CommitCx<'c, M>) -> CounterRef<'c, T> {
         let cells = cx.ectx.counter(cx.graph, self);
         CounterRef {
@@ -1157,7 +1124,6 @@ where
     ///
     /// The same plain add as the handle's.
     #[doc(alias = "module_ectx_counter_storage")]
-    #[inline(always)]
     pub fn add<'id, M>(&'id self, cx: &Cx<'id, M>, value: T::Value)
     where
         M: Module,
@@ -1172,7 +1138,6 @@ where
     /// The handle holds the address C's `counter_get_address` returns in the
     /// storage `module_ectx_counter_storage` finds.
     #[doc(alias = "module_ectx_counter_storage")]
-    #[inline(always)]
     pub fn resolve<'c, M>(&'c self, cx: &CommitCx<'c, M>) -> CounterRef<'c, T>
     where
         M: Module,
@@ -1200,7 +1165,6 @@ where
     /// lookup refuses too, gives an empty handle, through which every add
     /// counts nowhere.
     #[doc(alias = "module_ectx_counter_storage")]
-    #[inline(always)]
     pub fn resolve<'c, M>(&'c self, cx: &CommitCx<'c, M>) -> TaggedCountersRef<'c, T>
     where
         M: Module,
@@ -1249,7 +1213,6 @@ where
     /// }
     /// ```
     #[doc(alias = "counter_get_address")]
-    #[inline(always)]
     pub fn resolve<'c, O>(&'c self, cx: &ObjectCommitCx<'c, O>) -> CounterRef<'c, T>
     where
         O: Object,
@@ -1269,7 +1232,6 @@ impl Device {
     ///
     /// The target is the one C's `module_ectx_device_target` finds.
     #[doc(alias = "module_ectx_device_target")]
-    #[inline(always)]
     pub fn resolve<'id, M: Module>(&'id self, cx: &Cx<'id, M>) -> Option<DeviceRef<'id>> {
         device_target(cx, self, false)
     }
@@ -1279,7 +1241,6 @@ impl Device {
     ///
     /// The target is the one C's `module_ectx_device_target` finds.
     #[doc(alias = "module_ectx_device_target")]
-    #[inline(always)]
     pub fn resolve_input<'id, M: Module>(&'id self, cx: &Cx<'id, M>) -> Option<DeviceRef<'id>> {
         device_target(cx, self, true)
     }
@@ -1287,7 +1248,6 @@ impl Device {
 
 /// The routing target of a device, as C's `module_ectx_device_target`
 /// (`lib/dataplane/pipeline/econtext.h`) finds it.
-#[inline(always)]
 fn device_target<'id, M: Module>(cx: &Cx<'id, M>, device: &'id Device, input: bool) -> Option<DeviceRef<'id>> {
     let target: &DeviceTarget = cx.ectx.device_targets(cx.graph).get(device.index() as usize)?;
     DeviceRef::new(target, input)
@@ -1312,7 +1272,6 @@ impl<O: Object> ObjectLink<O> {
     /// }
     /// ```
     #[doc(alias = "object_link_get_address")]
-    #[inline(always)]
     pub fn resolve<'id>(&'id self, cx: &impl ModuleCx<'id>) -> &'id O::Config {
         cx.linked_config(self)
     }
@@ -1391,7 +1350,6 @@ impl<O: Object> ObjectLink<O> {
     ///     let _ = cx.config().prepared(cx);
     /// }
     /// ```
-    #[inline(always)]
     pub fn prepared<'a, 'p, M: Module>(&'p self, cx: &'a CommitCx<'p, M>) -> &'a O::Prepared<'p> {
         // SAFETY: attach: binding, call, publish, align. The linked object's
         // commit wrote the value before this module's, and no worker reaches it
@@ -1489,7 +1447,6 @@ impl<O: Object> ObjectLink<O> {
     ///     }
     /// }
     /// ```
-    #[inline(always)]
     pub fn handle<'p, M: Module>(&'p self, cx: &CommitCx<'p, M>) -> ObjectRef<'p, O> {
         ObjectRef {
             prepared: cx.ectx.linked(cx.graph, self).prepared_ptr(),
@@ -1536,7 +1493,6 @@ unsafe impl<'p, O: Object> Open for ObjectRef<'p, O> {
     where
         Self: 'a;
 
-    #[inline(always)]
     unsafe fn open<'a>(&'a mut self) -> Self::Opened<'a> {
         // SAFETY: the object's prepared value of the call's worker, committed
         // before the module's (attach: call, publish) and frozen since. The
@@ -1549,7 +1505,6 @@ unsafe impl<'p, O: Object> Open for ObjectRef<'p, O> {
         unsafe { (&mut *self.prepared.as_ptr()).open() }
     }
 
-    #[inline(always)]
     fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
         claim(self.prepared.addr().get(), size_of::<O::Prepared<'p>>());
         // SAFETY: the module's prepare step made the handle, and its commit

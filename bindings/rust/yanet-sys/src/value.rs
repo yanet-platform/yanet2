@@ -39,7 +39,6 @@ impl Line {
     ///
     /// # Safety
     /// The line must have storage and the index must be below its length.
-    #[inline(always)]
     pub unsafe fn get_unchecked<'g>(&'g self, cx: &impl Resolve<'g>, index: u32) -> u32 {
         let values: *const u32 = cx
             .graph()

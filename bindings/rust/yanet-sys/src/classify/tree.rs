@@ -75,7 +75,6 @@ pub trait NodeRef<'p>: sealed::SealedRef {
 
     /// The class of the key of each item of a burst of at most [`BURST`].
     #[doc(hidden)]
-    #[inline(always)]
     fn classes<T>(&self, cx: &impl Resolve<'p>, items: &[T], key: impl Fn(&T) -> Self::Key, classes: &mut [u32]) {
         for (class, item) in classes.iter_mut().zip(items) {
             *class = self.class(cx, key(item));
@@ -99,7 +98,6 @@ impl Node for Net4Attr {
 impl<'p> NodeRef<'p> for Net4Ref<'p> {
     type Key = [u8; 4];
 
-    #[inline(always)]
     fn class(&self, _: &impl Resolve<'p>, addr: [u8; 4]) -> u32 {
         lpm_value(&self.lpm, &addr)
     }
@@ -159,7 +157,6 @@ impl Node for PortAttr {
 impl<'p> NodeRef<'p> for &'p PortAttr {
     type Key = u16;
 
-    #[inline(always)]
     fn class(&self, cx: &impl Resolve<'p>, port: u16) -> u32 {
         let attr: &'p PortAttr = self;
         attr.line.get(cx, u32::from(port))
@@ -178,7 +175,6 @@ impl Node for LineAttr {
 impl<'p> NodeRef<'p> for &'p LineAttr {
     type Key = u8;
 
-    #[inline(always)]
     fn class(&self, cx: &impl Resolve<'p>, value: u8) -> u32 {
         let attr: &'p LineAttr = self;
         attr.line.get(cx, u32::from(value))
@@ -224,7 +220,6 @@ pub struct JoinRef<'p, L, R> {
 
 impl<L, R> JoinRef<'_, L, R> {
     /// The class of a pair of classes of the inputs.
-    #[inline(always)]
     fn pair(&self, left: u32, right: u32) -> u32 {
         self.table.get(left, right)
     }
@@ -237,13 +232,11 @@ where
 {
     type Key = (L::Key, R::Key);
 
-    #[inline(always)]
     fn class(&self, cx: &impl Resolve<'p>, (left, right): Self::Key) -> u32 {
         let (left, right) = (self.left.class(cx, left), self.right.class(cx, right));
         self.pair(left, right)
     }
 
-    #[inline(always)]
     fn classes<T>(&self, cx: &impl Resolve<'p>, items: &[T], key: impl Fn(&T) -> Self::Key, classes: &mut [u32]) {
         let (mut left, mut right) = ([0; BURST], [0; BURST]);
         sides(&self.left, &self.right, cx, items, &key, &mut left, &mut right);
@@ -301,7 +294,7 @@ where
     R: NodeRef<'p>,
 {
     /// The first rule a key matches, [`Rule::NONE`] for none.
-    #[inline(always)]
+    #[inline]
     pub fn lookup(&self, cx: &impl Resolve<'p>, (left, right): (L::Key, R::Key)) -> Rule {
         let (left, right) = (self.left.class(cx, left), self.right.class(cx, right));
         self.pair(left, right)
@@ -340,7 +333,6 @@ where
 
 impl<L, R> RulesRef<'_, L, R> {
     /// The first rule of a pair of classes of the inputs.
-    #[inline(always)]
     fn pair(&self, left: u32, right: u32) -> Rule {
         self.table.rule(left, right)
     }
@@ -360,7 +352,7 @@ where
     /// the left pair so independent table reads can overlap. The second
     /// takes the right pair and combines the results. Each pair is read
     /// once per item, without buffering full keys or rules.
-    #[inline(always)]
+    #[inline]
     pub fn lookup_pairs<T>(
         &self,
         cx: &impl Resolve<'p>,
@@ -387,7 +379,6 @@ where
 }
 
 impl RuleMap {
-    #[inline(always)]
     fn rule<'g>(&'g self, cx: &impl Resolve<'g>, class: u32) -> Rule {
         Rule(self.line.get(cx, class))
     }
@@ -431,7 +422,6 @@ where
     N: NodeRef<'p>,
 {
     /// The first rule a key matches, [`Rule::NONE`] for none.
-    #[inline(always)]
     pub fn lookup(&self, cx: &impl Resolve<'p>, key: N::Key) -> Rule {
         let class = self.input.class(cx, key);
         self.rule(cx, class)
@@ -460,7 +450,6 @@ where
 
 impl<'p, N> DecodeRef<'p, N> {
     /// The first rule of a class of the input.
-    #[inline(always)]
     fn rule(&self, cx: &impl Resolve<'p>, class: u32) -> Rule {
         self.map.rule(cx, class)
     }
@@ -471,7 +460,6 @@ impl<'p, N> DecodeRef<'p, N> {
 ///
 /// Each slot is written once: a slot past the items gets the default key, a
 /// slot of an item only its key.
-#[inline(always)]
 fn burst_keys<T, K>(items: &[T], key: impl Fn(&T) -> K) -> [K; BURST]
 where
     K: Copy + Default,
@@ -483,7 +471,6 @@ where
 ///
 /// Written into the caller's array of each side, the whole burst through the
 /// left input, then through the right.
-#[inline(always)]
 fn sides<'p, L, R, T>(
     left: &L,
     right: &R,

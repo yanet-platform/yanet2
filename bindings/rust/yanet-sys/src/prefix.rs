@@ -76,7 +76,6 @@ impl<'p, const K: usize> LpmRef<'p, K> {
     /// plane builds a tree only when it has ranges to insert can skip its
     /// lookups. A built tree holds at least its root page, even with no
     /// range inserted.
-    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
     }
@@ -91,7 +90,7 @@ impl<'p, const K: usize> LpmRef<'p, K> {
     /// of a table of no pages and a key that reaches a child past the pages,
     /// which the control plane never builds.
     #[doc(alias = "lpm_lookup")]
-    #[inline(always)]
+    #[inline]
     pub fn lookup(&self, key: impl LpmKey<K>) -> Option<u32> {
         let page = self.pages.first()?;
         self.walk(page, key)
@@ -106,7 +105,6 @@ impl<'p, const K: usize> LpmRef<'p, K> {
     /// the walk differs. A root past the pages finds `None`, as does every
     /// root of a table of no pages.
     #[doc(alias = "lpm_lookup_from")]
-    #[inline(always)]
     pub fn lookup_from(&self, root: u32, key: impl LpmKey<K>) -> Option<u32> {
         let Some(page) = self.pages.get(root as usize) else {
             core::hint::cold_path();
@@ -116,7 +114,7 @@ impl<'p, const K: usize> LpmRef<'p, K> {
     }
 
     /// Walks the key from the page, its root, to the value of its leaf.
-    #[inline(always)]
+    #[inline]
     fn walk(&self, mut page: &'p Page, key: impl LpmKey<K>) -> Option<u32> {
         const { assert!(K >= 1 && K <= 16, "LPM keys are 1 to 16 bytes") };
         let mut slot = u32::MAX;

@@ -39,19 +39,16 @@ pub(super) struct WorkerRef<'id> {
 }
 
 impl WorkerRef<'_> {
-    #[inline(always)]
     pub fn as_ptr(self) -> *mut bindings::dp_worker {
         self.raw.as_ptr()
     }
 
-    #[inline(always)]
     pub fn idx(self) -> u64 {
         // SAFETY: attach: call. The brand bounds the live worker's lifetime,
         // and C does not change its index during a synchronous callback.
         unsafe { (*self.as_ptr()).idx }
     }
 
-    #[inline(always)]
     pub fn now(self) -> u64 {
         // SAFETY: attach: call. The round time is stable for the branded call.
         // Never create a reference covering the worker's mutable fields.
@@ -75,7 +72,6 @@ impl<'id, M: Module> ModuleCall<'id, M> {
     /// mapping-wide provenance, never derived from a Rust reference. The
     /// front and its packets are exclusive to this call. No reassignment or
     /// reclamation overlaps the callback. The lifetime is bounded by it.
-    #[inline(always)]
     pub unsafe fn attach(
         worker: *mut bindings::dp_worker,
         ectx: *mut bindings::module_ectx,
@@ -135,7 +131,6 @@ impl<'id, M: Module> ModuleCommit<'id, M> {
     /// frozen, align). Absolute fields are derived before the callback, the
     /// output allocation is exclusive, and no reassignment overlaps the pass.
     /// The raw root covers the mapping and the lifetime is bounded by the pass.
-    #[inline(always)]
     pub unsafe fn attach(ectx: *mut bindings::module_ectx, config: *mut bindings::cp_module) -> Self {
         // SAFETY: attach: mapping, call. Preserve incoming raw provenance
         // first.
@@ -169,7 +164,6 @@ impl<'id, O: Object> ObjectCommit<'id, O> {
     /// As for `ModuleCommit`, for an allocated-buffer commit of O. The
     /// context's counter storage and worker index are set before this
     /// callback.
-    #[inline(always)]
     pub unsafe fn attach(ectx: *mut bindings::object_ectx, config: *mut bindings::cp_object) -> Self {
         // SAFETY: attach: mapping, call. Preserve incoming raw provenance
         // first.
@@ -237,13 +231,11 @@ impl<'id> PhysicalPort<'id> {
 }
 
 impl ModuleEctx {
-    #[inline(always)]
     pub fn as_ptr(&self) -> *mut bindings::module_ectx {
         let Self(ectx) = self;
         (&raw const *ectx).cast_mut()
     }
 
-    #[inline(always)]
     pub fn recirc_limit(&self) -> u16 {
         let Self(ectx) = self;
         ectx.packet_recirc_limit
@@ -314,7 +306,6 @@ impl ModuleEctx {
         unsafe { bindings::yanet_sys_dp_arm(self.as_ptr(), deadline) }
     }
 
-    #[inline(always)]
     pub fn device_targets<'id>(&'id self, graph: Graph<'id>) -> &'id [DeviceTarget] {
         let Self(ectx) = self;
         if ectx.device_target_count == 0 {
@@ -330,7 +321,6 @@ impl ModuleEctx {
         }
     }
 
-    #[inline(always)]
     pub fn linked<'id, O: Object>(&'id self, graph: Graph<'id>, link: &'id ObjectLink<O>) -> LinkedObject<'id, O> {
         LinkedObject {
             links: self.object_links(graph),
@@ -340,7 +330,6 @@ impl ModuleEctx {
     }
 
     /// The context's table of object links, with the root's provenance.
-    #[inline(always)]
     pub fn object_links(&self, graph: Graph<'_>) -> ObjectLinks {
         let Self(ectx) = self;
         let root = graph.root();
@@ -351,7 +340,6 @@ impl ModuleEctx {
         }
     }
 
-    #[inline(always)]
     pub fn counters<'id>(&'id self, graph: Graph<'id>) -> CounterStorage<'id> {
         let Self(ectx) = self;
         CounterStorage {
@@ -360,7 +348,6 @@ impl ModuleEctx {
         }
     }
 
-    #[inline(always)]
     pub fn counter<'id, T: CounterLayout>(&'id self, graph: Graph<'id>, counter: &'id Counter<T>) -> &'id T::Storage {
         let id = counter.id();
         // SAFETY: attach: counters. This typed built field supplies the
@@ -368,7 +355,6 @@ impl ModuleEctx {
         unsafe { self.counters(graph).cells::<T>(id) }
     }
 
-    #[inline(always)]
     pub fn tagged_counter<'id, T: CounterLayout>(
         &'id self,
         graph: Graph<'id>,
@@ -393,7 +379,6 @@ impl ModuleEctx {
         unsafe { storage.cells::<T>(id) }
     }
 
-    #[inline(always)]
     pub fn tagged<'id>(&'id self, graph: Graph<'id>, registry: u64) -> Option<CounterStorage<'id>> {
         let Self(ectx) = self;
         if registry >= ectx.runtime_counter_storage_count {
@@ -413,7 +398,6 @@ impl ModuleEctx {
 }
 
 impl ObjectEctx {
-    #[inline(always)]
     pub fn worker(&self) -> u64 {
         let Self(ectx) = self;
         ectx.worker_idx
@@ -426,7 +410,6 @@ impl ObjectEctx {
     /// The context is that of an object of type `O`, linked by a module
     /// whose generation stays frozen and unreclaimed for `'a` (attach:
     /// binding, frozen, reclaim), and the root covers the mapping.
-    #[inline(always)]
     pub unsafe fn config<'a, O: Object>(&self, root: ShmRoot) -> &'a O::Config {
         let Self(ectx) = self;
         // SAFETY: the caller's contract; the config header stays opaque.
@@ -439,7 +422,6 @@ impl ObjectEctx {
     ///
     /// The object's type declares a prepared value of `P`, of some bytes, so
     /// C allocated its buffer.
-    #[inline(always)]
     pub unsafe fn prepared<P>(&self, root: ShmRoot) -> NonNull<P> {
         let Self(ectx) = self;
         let raw = ectx.abs_object_prepared;
@@ -450,7 +432,6 @@ impl ObjectEctx {
         unsafe { NonNull::new_unchecked(prepared) }
     }
 
-    #[inline(always)]
     pub fn counters<'id>(&'id self, graph: Graph<'id>) -> CounterStorage<'id> {
         let Self(ectx) = self;
         let slot = &raw const ectx.counter_storage;
@@ -463,7 +444,6 @@ impl ObjectEctx {
         }
     }
 
-    #[inline(always)]
     pub fn counter<'id, T: CounterLayout>(
         &'id self,
         graph: Graph<'id>,
@@ -483,7 +463,6 @@ pub(super) struct LinkedObject<'id, O: Object> {
 }
 
 impl<'id, O: Object> LinkedObject<'id, O> {
-    #[inline(always)]
     fn ectx(&self) -> &'id ObjectEctx {
         // SAFETY: attach: binding, frozen. C installs the typed built link
         // within the table of the context the brand's call or commit
@@ -491,7 +470,6 @@ impl<'id, O: Object> LinkedObject<'id, O> {
         unsafe { self.links.object(self.link.index()) }
     }
 
-    #[inline(always)]
     pub fn config(&self) -> &'id O::Config {
         // SAFETY: attach: binding, frozen, reclaim. The typed link established
         // O.
@@ -500,7 +478,6 @@ impl<'id, O: Object> LinkedObject<'id, O> {
 
     /// The address of the linked object's prepared value, dangling for a
     /// zero-sized one.
-    #[inline(always)]
     pub fn prepared_ptr(&self) -> NonNull<O::Prepared<'id>> {
         if size_of::<O::Prepared<'id>>() == 0 {
             return NonNull::dangling();
@@ -532,7 +509,6 @@ impl ObjectLinks {
     /// and unreclaimed for `'a` (attach: binding, frozen, reclaim), and the
     /// index is that of a link its configuration holds, which C installs
     /// within the table.
-    #[inline(always)]
     pub unsafe fn object<'a>(self, index: u64) -> &'a ObjectEctx {
         debug_assert!(index < self.count, "C installs only resolvable links");
         // SAFETY: the caller's contract; the debug check stays as on C's
@@ -544,20 +520,17 @@ impl ObjectLinks {
     }
 
     /// The root the table's addresses resolve through.
-    #[inline(always)]
     pub fn root(self) -> ShmRoot {
         self.root
     }
 }
 
 impl DeviceTarget {
-    #[inline(always)]
     pub fn id(&self) -> u16 {
         let Self(target) = self;
         target.device_id
     }
 
-    #[inline(always)]
     pub fn as_ptr(&self) -> *mut bindings::module_device_target {
         let Self(target) = self;
         (&raw const *target).cast_mut()
@@ -574,7 +547,6 @@ impl<'id> CounterStorage<'id> {
     /// # Safety
     /// The id indexes this storage's registry and names `T::VALUES` initialized
     /// words of layout T, live on this worker for the branded call or pass.
-    #[inline(always)]
     pub unsafe fn cells<T: CounterLayout>(self, id: u64) -> &'id T::Storage {
         // SAFETY: attach: counters, frozen. The attached storage is live, the
         // caller supplies a registered id and its layout.
@@ -583,7 +555,6 @@ impl<'id> CounterStorage<'id> {
         unsafe { counter_cells::<T>(slot) }
     }
 
-    #[inline(always)]
     pub fn handles(self) -> NonNull<isize> {
         // SAFETY: attach: counters, frozen. A nonempty registry's table is
         // live.
@@ -599,7 +570,6 @@ impl<'id> CounterStorage<'id> {
 /// The pointer retains storage provenance and is non-null and aligned, even
 /// for an empty layout. Its initialized words stay live for the returned
 /// lifetime. Only this worker writes them, with compatible cell/raw aliases.
-#[inline(always)]
 pub(super) unsafe fn counter_cells<'a, T: CounterLayout>(slot: *mut u64) -> &'a T::Storage {
     const {
         assert!(size_of::<T::Storage>() == T::VALUES * size_of::<u64>());

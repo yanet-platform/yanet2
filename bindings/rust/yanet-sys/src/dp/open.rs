@@ -70,10 +70,8 @@ pub unsafe trait Open {
 unsafe impl Open for () {
     type Opened<'a> = ();
 
-    #[inline(always)]
     unsafe fn open<'a>(&'a mut self) -> Self::Opened<'a> {}
 
-    #[inline(always)]
     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
 }
 
@@ -84,13 +82,11 @@ unsafe impl<T: Open> Open for Option<T> {
     where
         T: 'a;
 
-    #[inline(always)]
     unsafe fn open<'a>(&'a mut self) -> Self::Opened<'a> {
         // SAFETY: the caller's contract, for the held value.
         self.as_mut().map(|value| unsafe { value.open() })
     }
 
-    #[inline(always)]
     fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
         if let Some(value) = self {
             value.claims(claim);
@@ -106,13 +102,11 @@ unsafe impl<T: Open, const N: usize> Open for [T; N] {
     where
         T: 'a;
 
-    #[inline(always)]
     unsafe fn open<'a>(&'a mut self) -> Self::Opened<'a> {
         // SAFETY: the caller's contract, for each element.
         self.each_mut().map(|value| unsafe { value.open() })
     }
 
-    #[inline(always)]
     fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
         self.iter().for_each(|value| value.claims(claim));
     }
@@ -125,12 +119,10 @@ unsafe impl<T: ?Sized> Open for PhantomData<T> {
     where
         Self: 'a;
 
-    #[inline(always)]
     unsafe fn open<'a>(&'a mut self) -> Self::Opened<'a> {
         PhantomData
     }
 
-    #[inline(always)]
     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
 }
 
@@ -141,12 +133,10 @@ unsafe impl<T: ?Sized> Open for &T {
     where
         Self: 'a;
 
-    #[inline(always)]
     unsafe fn open(&mut self) -> &T {
         self
     }
 
-    #[inline(always)]
     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
 }
 
@@ -216,7 +206,6 @@ pub struct Lend<T>(pub T);
 impl<T> Deref for Lend<&T> {
     type Target = T;
 
-    #[inline(always)]
     fn deref(&self) -> &T {
         let Self(value) = self;
         value
@@ -240,13 +229,11 @@ unsafe impl<T> Open for Lend<T> {
     where
         Self: 'a;
 
-    #[inline(always)]
     unsafe fn open(&mut self) -> Lend<&T> {
         let Self(value) = self;
         Lend(value)
     }
 
-    #[inline(always)]
     fn claims(&self, _: &mut dyn FnMut(usize, usize)) {}
 }
 
@@ -341,7 +328,6 @@ macro_rules! open_tuple {
             where
                 Self: 'a;
 
-            #[inline(always)]
             #[allow(non_snake_case)]
             unsafe fn open<'a>(&'a mut self) -> Self::Opened<'a> {
                 let ($($name,)+) = self;
@@ -349,7 +335,6 @@ macro_rules! open_tuple {
                 unsafe { ($($name.open(),)+) }
             }
 
-            #[inline(always)]
             #[allow(non_snake_case)]
             fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
                 let ($($name,)+) = self;

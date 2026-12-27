@@ -26,7 +26,6 @@ pub const COUNTER_INVALID: u64 = u64::MAX;
 /// live counter storage whose handle table the control plane does not change
 /// while the result is used, and the id an index of the registry the storage
 /// was spawned from.
-#[inline(always)]
 pub(crate) unsafe fn counter_get_address(root: ShmRoot, storage: *mut bindings::counter_storage, id: u64) -> *mut u64 {
     // SAFETY: the storage is live and frozen and the id indexes its handle
     // table (caller contract).
@@ -42,7 +41,6 @@ pub(crate) unsafe fn counter_get_address(root: ShmRoot, storage: *mut bindings::
 /// The root must cover the mapping the storage lies in, and the storage must
 /// be a live counter storage whose handle table the control plane does not
 /// change while the result is used.
-#[inline(always)]
 pub(crate) unsafe fn counter_value_handles(root: ShmRoot, storage: *mut bindings::counter_storage) -> *mut isize {
     // SAFETY: the storage is live and frozen (caller contract); the handle
     // table slot is a field of it. The offset is read as an integer, never as
@@ -63,7 +61,6 @@ pub(crate) unsafe fn counter_value_handles(root: ShmRoot, storage: *mut bindings
 /// control plane does not change while the result is used, with the provenance
 /// of a root covering the storage's mapping, and the id an index of the
 /// registry the storage was spawned from.
-#[inline(always)]
 pub(crate) unsafe fn counter_handle_value(table: *mut isize, id: u64) -> *mut u64 {
     // SAFETY: the table holds one self-relative offset per registered counter
     // and the id is below them (caller contract). The offset is read as an

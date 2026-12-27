@@ -51,7 +51,6 @@ pub struct Counter<T = u64> {
 
 impl<T> Counter<T> {
     /// Index in the module's counter registry.
-    #[inline(always)]
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -76,13 +75,11 @@ pub struct TaggedCounter<T = u64> {
 
 impl<T> TaggedCounter<T> {
     /// Index of the counter's registry among the module's tagged registries.
-    #[inline(always)]
     pub fn registry(&self) -> u64 {
         self.registry
     }
 
     /// Index in the counter's registry.
-    #[inline(always)]
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -121,20 +118,17 @@ impl<T> TaggedCounters<T> {
     /// Index of the registry among the module's tagged registries, zero when
     /// the configuration registered no counter in it: the first counter makes
     /// the registry.
-    #[inline(always)]
     pub fn registry(&self) -> u64 {
         self.registry
     }
 
     /// Number of counters the configuration registered, the bound of the ids
     /// it counts under.
-    #[inline(always)]
     pub fn len(&self) -> u64 {
         self.len
     }
 
     /// Whether the configuration registered no counter.
-    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -173,7 +167,6 @@ pub struct ObjectCounter<T = u64> {
 
 impl<T> ObjectCounter<T> {
     /// Index in the object's counter registry.
-    #[inline(always)]
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -245,7 +238,6 @@ pub struct Traffic {
 
 impl Traffic {
     /// One packet of the given length in bytes.
-    #[inline(always)]
     pub fn packet(bytes: u64) -> Self {
         Self { packets: 1, bytes }
     }
@@ -256,12 +248,10 @@ impl CounterLayout for u64 {
     type Value = u64;
     type Storage = Cell<u64>;
 
-    #[inline(always)]
     fn add(cells: &Self::Storage, value: u64) {
         cells.set(cells.get().wrapping_add(value));
     }
 
-    #[inline(always)]
     fn read(cells: &Self::Storage) -> u64 {
         cells.get()
     }
@@ -272,13 +262,11 @@ impl CounterLayout for Traffic {
     type Value = Traffic;
     type Storage = [Cell<u64>; 2];
 
-    #[inline(always)]
     fn add([packets, bytes]: &Self::Storage, value: Traffic) {
         u64::add(packets, value.packets);
         u64::add(bytes, value.bytes);
     }
 
-    #[inline(always)]
     fn read([packets, bytes]: &Self::Storage) -> Traffic {
         Traffic {
             packets: packets.get(),
@@ -331,12 +319,10 @@ impl CounterLayout for Gauge {
     type Value = u64;
     type Storage = Cell<u64>;
 
-    #[inline(always)]
     fn add(cells: &Self::Storage, value: u64) {
         u64::add(cells, value);
     }
 
-    #[inline(always)]
     fn read(cells: &Self::Storage) -> u64 {
         cells.get()
     }
@@ -350,14 +336,12 @@ where
     type Value = [T::Value; N];
     type Storage = [T::Storage; N];
 
-    #[inline(always)]
     fn add(cells: &Self::Storage, value: [T::Value; N]) {
         for (cells, value) in cells.iter().zip(value) {
             T::add(cells, value);
         }
     }
 
-    #[inline(always)]
     fn read(cells: &Self::Storage) -> [T::Value; N] {
         core::array::from_fn(|idx| T::read(&cells[idx]))
     }
@@ -393,7 +377,6 @@ pub struct Device {
 
 impl Device {
     /// Index in the module's device list.
-    #[inline(always)]
     pub fn index(&self) -> u64 {
         self.index
     }
@@ -414,7 +397,6 @@ pub struct ObjectLink<O> {
 
 impl<O> ObjectLink<O> {
     /// Index in the module's object links.
-    #[inline(always)]
     pub fn index(&self) -> u64 {
         self.index
     }
@@ -459,7 +441,6 @@ const SLOT_LINE: usize = 128;
 /// starts on a line since the block holds whole lines.
 ///
 /// A zero-sized `T` takes no block, so its address need not be on a line.
-#[inline(always)]
 const fn line_start<T>(block: usize) -> usize {
     debug_assert!(
         size_of::<T>() == 0 || block.is_multiple_of(SLOT_LINE),
@@ -492,21 +473,18 @@ where
     /// Address of the first slot of the slot block at the given address:
     /// the block's start.
     #[doc(hidden)]
-    #[inline(always)]
     pub const fn first_slot(block: usize) -> usize {
         line_start::<R>(block)
     }
 
     /// Number of slots, one per worker.
     #[doc(hidden)]
-    #[inline(always)]
     pub fn worker_count(&self) -> u64 {
         self.layout.workers
     }
 
     /// Stored offset of the slot block, zero when there is none.
     #[doc(hidden)]
-    #[inline(always)]
     pub fn offset(&self) -> isize {
         self.layout.slots.offset()
     }
@@ -574,7 +552,6 @@ where
     ///     let _ = cx.config().handle(cx);
     /// }
     /// ```
-    #[inline(always)]
     pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> Result<R::Prepared<'p>, Refusal> {
         let slot = self.slot_at(cx.graph().root(), cx.prepare_worker());
         // SAFETY: attach: per-worker, frozen, reclaim. The slot is the
@@ -588,7 +565,6 @@ where
 
     /// The slot of the worker of the given index, one of the dataplane's
     /// workers.
-    #[inline(always)]
     fn slot_at(&self, root: ShmRoot, worker: u64) -> NonNull<R> {
         debug_assert!(
             worker < self.layout.workers,
@@ -617,7 +593,6 @@ where
 {
     type Prepared<'p> = WorkerSlot<'p, T>;
 
-    #[inline(always)]
     unsafe fn prepare<'p>(record: *const T, _: &impl PrepareCx<'p>) -> Result<WorkerSlot<'p, T>, Refusal> {
         Ok(WorkerSlot {
             // SAFETY: a record in the mapping, not at address zero (caller
@@ -746,7 +721,6 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerSlot<'_, T> {
     where
         Self: 'a;
 
-    #[inline(always)]
     unsafe fn open(&mut self) -> &mut T {
         // SAFETY: a prepare step made the handle for its context's worker, so
         // the slot is the call's worker's: aligned, written whole by the
@@ -759,7 +733,6 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerSlot<'_, T> {
         unsafe { &mut *self.slot.as_ptr() }
     }
 
-    #[inline(always)]
     fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
         claim(self.slot.addr().get(), size_of::<T>());
     }
@@ -790,34 +763,29 @@ where
     /// Address of the first value of the region block at the given address:
     /// the block's start.
     #[doc(hidden)]
-    #[inline(always)]
     pub const fn first_element(block: usize) -> usize {
         line_start::<T>(block)
     }
 
     /// Number of regions, one per worker.
     #[doc(hidden)]
-    #[inline(always)]
     pub fn worker_count(&self) -> u64 {
         self.layout.workers
     }
 
     /// Stored offset of the region table, zero when there is none.
     #[doc(hidden)]
-    #[inline(always)]
     pub fn offset(&self) -> isize {
         self.layout.regions.offset()
     }
 
     /// Number of values in each worker's region; zero when the field holds no
     /// table, as for an owner without workers.
-    #[inline(always)]
     pub fn len(&self) -> usize {
         self.layout.len as usize
     }
 
     /// Whether each worker's region is empty.
-    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.layout.len == 0
     }
@@ -857,7 +825,6 @@ where
     ///     let _ = cx.config().handle(cx);
     /// }
     /// ```
-    #[inline(always)]
     pub fn handle<'p>(&'p self, cx: &impl PrepareCx<'p>) -> WorkerSlice<'p, T> {
         let region = self.region_at(cx.graph().root(), cx.prepare_worker());
         // SAFETY: attach: per-worker, frozen, reclaim. The region is the
@@ -870,7 +837,6 @@ where
 
     /// The first value of the region of the worker of the given index, one
     /// of the dataplane's workers, dangling when the field holds no table.
-    #[inline(always)]
     fn region_at(&self, root: ShmRoot, worker: u64) -> NonNull<T> {
         debug_assert!(
             worker < self.layout.workers,

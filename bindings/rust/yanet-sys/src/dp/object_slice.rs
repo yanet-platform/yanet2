@@ -32,7 +32,6 @@ pub trait AsObjectLink<O: Object> {
 }
 
 impl<O: Object> AsObjectLink<O> for ObjectLink<O> {
-    #[inline(always)]
     fn object_link(&self) -> &ObjectLink<O> {
         self
     }
@@ -234,7 +233,6 @@ fn link_offset<O: Object, E: AsObjectLink<O>>(entry: &E) -> usize {
 /// The entry is one of an [`ObjectSlice`]'s, whose prepare step found the
 /// entry's link at `link` bytes into it, and the table and the generation
 /// are the slice's, frozen and unreclaimed for `'a`.
-#[inline(always)]
 unsafe fn object<'a, O: Object, E: AsObjectLink<O>>(links: ObjectLinks, link: usize, entry: &E) -> &'a ObjectEctx {
     // SAFETY: the prepare step found a link of `O` there, inside the entry,
     // whose frozen bytes the reference covers (caller contract).
@@ -250,7 +248,6 @@ unsafe fn object<'a, O: Object, E: AsObjectLink<O>>(links: ObjectLinks, link: us
 /// # Safety
 ///
 /// The object's type declares a prepared value of `P`.
-#[inline(always)]
 unsafe fn prepared<P>(object: &ObjectEctx, links: ObjectLinks) -> NonNull<P> {
     if size_of::<P>() == 0 {
         return NonNull::dangling();
@@ -270,7 +267,6 @@ unsafe impl<'p, O: Object, E: AsObjectLink<O>> Open for ObjectSlice<'p, O, E> {
     where
         Self: 'a;
 
-    #[inline(always)]
     unsafe fn open<'a>(&'a mut self) -> ObjectsMut<'a, O, E> {
         ObjectsMut {
             entries: self.entries,
@@ -348,13 +344,11 @@ pub struct ObjectsMut<'cx, O: Object, E: AsObjectLink<O> = ObjectLink<O>> {
 
 impl<'cx, O: Object, E: AsObjectLink<O>> ObjectsMut<'cx, O, E> {
     /// The number of objects, one per entry.
-    #[inline(always)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Whether the slice links no object.
-    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -364,7 +358,6 @@ impl<'cx, O: Object, E: AsObjectLink<O>> ObjectsMut<'cx, O, E> {
     ///
     /// Resolves the object at the call: the entry's link, the module's table
     /// of links, the object's context and its prepared value.
-    #[inline(always)]
     pub fn get_mut(&mut self, index: usize) -> Option<(&'cx O::Config, <O::Prepared<'cx> as Open>::Opened<'_>)> {
         let entry = self.entries.get(index)?;
         // SAFETY: an entry of the view, opened under its mutable borrow.
@@ -412,7 +405,6 @@ impl<'cx, O: Object, E: AsObjectLink<O>> ObjectsMut<'cx, O, E> {
 /// The entry is one of an [`ObjectsMut`]'s, opened from its committed
 /// [`ObjectSlice`] by the call of the slice's worker, and for `'a` nothing
 /// else reaches the object's prepared value or a block it claims.
-#[inline(always)]
 unsafe fn open<'cx: 'a, 'a, O: Object, E: AsObjectLink<O>>(
     links: ObjectLinks,
     link: usize,

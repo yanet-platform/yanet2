@@ -18,7 +18,6 @@ pub struct Opaque<T> {
 
 impl<T> Opaque<T> {
     /// Raw pointer to the bytes, for handing to C.
-    #[inline(always)]
     pub fn as_ptr(&self) -> *mut T {
         self.value.get().cast()
     }

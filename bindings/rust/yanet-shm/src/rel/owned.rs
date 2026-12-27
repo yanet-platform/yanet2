@@ -40,7 +40,6 @@ impl<S: ?Sized + BoxShape> ShmBox<S> {
     ///     edge.resolve(cx)
     /// }
     /// ```
-    #[inline(always)]
     pub fn resolve<'g>(&'g self, cx: &impl Resolve<'g>) -> &'g S {
         S::borrow(&self.layout, cx)
     }
@@ -51,19 +50,16 @@ impl<T> ShmBox<[T]> {
     pub const LEN_OFFSET: usize = core::mem::offset_of!(Self, layout.len);
 
     /// Element count.
-    #[inline(always)]
     pub fn len(&self) -> usize {
         self.layout.len as usize
     }
 
     /// Reports whether the slice is empty.
-    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.layout.len == 0
     }
 
     /// Stored offset of the first element.
-    #[inline(always)]
     pub fn offset(&self) -> isize {
         self.layout.ptr.offset
     }
@@ -84,7 +80,6 @@ pub struct Single<T> {
 impl<T> BoxShape for T {
     type Layout = Single<T>;
 
-    #[inline(always)]
     fn borrow<'g>(layout: &'g Single<T>, cx: &impl Resolve<'g>) -> &'g T {
         // SAFETY: a published single block points to one aligned, live
         // T, frozen for 'g. The root supplies the mapping provenance.
@@ -101,7 +96,6 @@ pub struct Slice<T> {
 impl<T> BoxShape for [T] {
     type Layout = Slice<T>;
 
-    #[inline(always)]
     fn borrow<'g>(layout: &'g Slice<T>, cx: &impl Resolve<'g>) -> &'g [T] {
         if layout.ptr.offset == 0 {
             return &[];
