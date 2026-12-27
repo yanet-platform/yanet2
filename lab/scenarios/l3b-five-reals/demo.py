@@ -1,5 +1,6 @@
 """Publish the lab VIPs and submit real HTTP observations through the guest gateway."""
 import base64
+import errno
 import json
 import secrets
 import socket
@@ -148,6 +149,41 @@ def policy(name='l3b-demo'):
         expected_token=accepted['token'], policy=dict(policy_ref=ref, revision='1', rules=[rule]))
 
 
+def recovery_port(name):
+    used = set()
+    cursors = set()
+    cursor = ''
+    while True:
+        page = rpc('ListSessions', name=name, cursor=cursor)['page']
+        if page['vs']['name'] != name:
+            raise ValueError('unexpected session owner')
+        for record in page.get('records', []):
+            port = record['key']['client_port']
+            if type(port) is not int or not 0 <= port <= 65535:
+                raise ValueError('invalid session port')
+            used.add(port)
+        cursor = page.get('next_cursor')
+        if page.get('complete') is True and not cursor:
+            break
+        if not cursor or cursor in cursors or page.get('complete'):
+            raise ValueError('invalid session continuation')
+        cursors.add(cursor)
+
+    # The guest allocates ephemeral ports starting at 10240.
+    for port in range(9085, 10240):
+        if port in used:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(('', port))
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE:
+                    continue
+                raise
+            return port
+    raise RuntimeError('no free port outside the session table')
+
+
 def snapshot(name):
     page = status(name)
     vs, *groups = page['groups']
@@ -177,6 +213,8 @@ if __name__ == '__main__':
         publish()
     elif command == 'snapshot':
         snapshot(*args)
+    elif command == 'recovery-port':
+        print(recovery_port(*args))
     elif command == 'health':
         health(*args)
     elif command in ('enable', 'disable'):
@@ -184,4 +222,4 @@ if __name__ == '__main__':
     elif command == 'weights':
         weights(*args)
     else:
-        raise SystemExit('expected policy, publish, snapshot, health, enable, disable or weights')
+        raise SystemExit('expected policy, publish, snapshot, recovery-port, health, enable, disable or weights')

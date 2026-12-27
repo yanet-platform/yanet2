@@ -140,6 +140,16 @@ source "$1"
 
 
 class Walkthrough(unittest.TestCase):
+    def test_recovery_port_skips_session_on_second_page(self):
+        vs = {"name": "l3b-demo"}
+        pages = [
+            {"page": {"vs": vs, "next_cursor": "YQ=="}},
+            {"page": {"vs": vs, "records": [{"key": {"client_port": 9085}}], "complete": True}},
+        ]
+        with patch.object(demo, "rpc", side_effect=pages) as rpc, patch.object(socket, "socket"):
+            self.assertEqual(demo.recovery_port("l3b-demo"), 9086)
+        rpc.assert_called_with("ListSessions", name="l3b-demo", cursor="YQ==")
+
     def test_short_cycle_and_failure_cleanup(self):
         for fault in ("short", "cycle", "initial", "total", "elapsed", "drain", "recovery", "reset"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:

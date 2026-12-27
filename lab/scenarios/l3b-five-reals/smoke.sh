@@ -82,7 +82,36 @@ jq -en --argjson before "$before" --argjson after "$after" --arg name "192.0.2.$
     or error("expected the answering real counter to advance, not the disabled real counter")
 ' >/dev/null
 printf 'With real-5 disabled, new connection -> %s (counters verified)\n' "$response"
+
+restore_reals() {
+    local status=$? index
+    for index in {0..3}; do
+        if ! change_state "$index" --enabled; then
+            printf 'Failed to restore real-%d.\n' "$((index + 1))" >&2
+            if (( status == 0 )); then status=1; fi
+        fi
+    done
+    exit "$status"
+}
+
+# Isolate real-5 so the new connection cannot hash to another real.
 change_state 4 --enabled
+(
+    trap restore_reals EXIT
+    for index in {0..3}; do
+        change_state "$index"
+    done
+    show_service | jq -e '.enabled == [false, false, false, false, true]' >/dev/null
+    before=$(counters | jq -er '.["192.0.2.15"] | numbers')
+    port=$(python3 "$demo" recovery-port "$service")
+    response=$(request --local-port "$port")
+    after=$(counters | jq -er '.["192.0.2.15"] | numbers')
+    if [[ "$response" != 'real-5 (127.0.0.1:18085)' ]] || (( after <= before )); then
+        printf 'Expected restored real-5, got %q, packets %d -> %d.\n' "$response" "$before" "$after" >&2
+        exit 1
+    fi
+    printf 'Restored real-5 -> %s (counter verified)\n' "$response"
+)
 response=$(checked_request 'after re-enabling real-5')
 if ! matches_real "$response" 5; then
     printf 'Unexpected response with all reals enabled: %q\n' "$response" >&2
