@@ -24,10 +24,7 @@
 //! A rule is known by its index in the ruleset. The first match is the rule
 //! of the lowest index, so the order of the ruleset is the precedence.
 
-use core::{
-    hint::cold_path,
-    mem::{align_of, offset_of, size_of},
-};
+use core::mem::{align_of, offset_of, size_of};
 
 use yanet_shm::{
     resolve::Resolve,
@@ -149,7 +146,7 @@ impl<'p> TableRef<'p> {
         debug_assert!(column < self.h_dim, "index {column} outside a table of {}", self.h_dim);
         let index = row as usize * self.h_dim as usize + column as usize;
         let Some(&cell) = self.cells.get(index) else {
-            cold_path();
+            core::hint::cold_path();
             return u32::MAX;
         };
         cell
@@ -319,7 +316,7 @@ impl<'p> RuleTableRef<'p> {
             self.class_map.len()
         );
         let Some(&row) = self.class_map.get(index) else {
-            cold_path();
+            core::hint::cold_path();
             return Rule::NONE;
         };
         Rule(self.rows.get(row, right))

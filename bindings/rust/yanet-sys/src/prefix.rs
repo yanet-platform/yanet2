@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use core::{borrow::Borrow, hint::cold_path};
+use core::borrow::Borrow;
 
 use crate::{bindings, common::lpm::LpmKey};
 
@@ -109,7 +109,7 @@ impl<'p, const K: usize> LpmRef<'p, K> {
     #[inline(always)]
     pub fn lookup_from(&self, root: u32, key: impl LpmKey<K>) -> Option<u32> {
         let Some(page) = self.pages.get(root as usize) else {
-            cold_path();
+            core::hint::cold_path();
             return None;
         };
         self.walk(page, key)
@@ -135,7 +135,7 @@ impl<'p, const K: usize> LpmRef<'p, K> {
                 .get(start..start + PAGE_LEN)
                 .and_then(|words| words.try_into().ok())
             else {
-                cold_path();
+                core::hint::cold_path();
                 return None;
             };
             page = child;
