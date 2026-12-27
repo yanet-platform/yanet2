@@ -24,9 +24,10 @@ import (
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	birdadapter "github.com/yanet-platform/yanet2/operators/bird-adapter"
-	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
+	adapterfb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
@@ -1159,16 +1160,11 @@ func Test_RouteService_FeedRIB_IdleBirdImportReplaysAfterTransportRestart(t *tes
 			defer cancel()
 			require.NoError(t, adapter.Close(ctx))
 		})
-		sourceV4, err := commonpb.NewIPv4AddressFromAddr(netip.MustParseAddr("192.0.2.1"))
-		require.NoError(t, err)
-		sourceV6, err := commonpb.NewIPv6AddressFromAddr(netip.MustParseAddr("2001:db8::1"))
-		require.NoError(t, err)
-		_, err = adapter.SetupConfig(t.Context(), &adapterpb.SetupConfigRequest{
-			Name:     "route0",
-			Config:   &adapterpb.ImportConfig{Sockets: []string{"bird.sock"}, DumpThreshold: 1},
-			SourceV4: sourceV4,
-			SourceV6: sourceV6,
+		request := adapterfb.NewSetupConfigRequest("route0", &adapterfb.ImportConfigT{
+			Sockets:       []string{"bird.sock"},
+			DumpThreshold: 1,
 		})
+		_, err := adapter.SetupConfig(t.Context(), fbtest.Receive(request))
 		require.NoError(t, err)
 
 		birdSessionState := func() readinessfb.State {

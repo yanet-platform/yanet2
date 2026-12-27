@@ -21,7 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xcmd"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	birdAdapter "github.com/yanet-platform/yanet2/operators/bird-adapter"
-	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
+	adapterfb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterfb/v1"
 	"github.com/yanet-platform/yanet2/operators/bird-adapter/internal/bird"
 )
 
@@ -130,13 +130,13 @@ func (m *BIRDConfig) Validate() error {
 	return nil
 }
 
-// newGRPCServer constructs the adapter's gRPC server with its validate-only
-// interceptor chains.
-func newGRPCServer() *grpc.Server {
-	return grpc.NewServer(
+func newGRPCServer(service *birdAdapter.AdapterService) *grpc.Server {
+	server := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(xgrpc.ResponseCompressionUnaryInterceptor(), xgrpc.ValidateUnaryInterceptor()),
 		grpc.ChainStreamInterceptor(xgrpc.ResponseCompressionStreamInterceptor(), xgrpc.ValidateStreamInterceptor()),
 	)
+	adapterfb.RegisterAdapterServiceServer(server, service)
+	return server
 }
 
 func runServer() error {
@@ -168,9 +168,7 @@ func runServer() error {
 		birdAdapter.WithRouteOperatorCredentials(routeOperatorCreds),
 	)
 
-	// Create gRPC server
-	grpcServer := newGRPCServer()
-	adapterpb.RegisterAdapterServiceServer(grpcServer, adapterService)
+	grpcServer := newGRPCServer(adapterService)
 
 	// Listen on the configured address
 	listener, err := net.Listen("tcp", cfg.ListenAddr)

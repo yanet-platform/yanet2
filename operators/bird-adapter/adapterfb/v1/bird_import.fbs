@@ -1,0 +1,53 @@
+namespace operators.bird_adapter.adapterfb.v1;
+
+rpc_service AdapterService {
+  /// Replace an import only once its successor is ready.
+  SetupConfig(SetupConfigRequest):SetupConfigResponse;
+  /// Return the newest import of each name, including pending replacements.
+  ListSessions(ListSessionsRequest):ListSessionsResponse;
+}
+
+table SetupConfigRequest {
+  name:string;
+  config:ImportConfig;
+}
+
+table SetupConfigResponse {}
+
+/// Zero selects the adapter default for each numeric setting.
+table ImportConfig {
+  /// Paths to the BIRD export sockets.
+  sockets:[string];
+  /// Parser buffer size in bytes per socket.
+  parser_buf_size:ulong;
+  /// Flush the batch after this many nanoseconds.
+  dump_timeout:long;
+  /// Flush the batch once it reaches this many routes.
+  dump_threshold:int;
+  /// Empty or invalid disables route logging for this import only.
+  log_level:string;
+}
+
+table ListSessionsRequest {}
+
+table ListSessionsResponse { sessions:[SessionInfo]; }
+
+enum ConnectionState:int {
+  UNKNOWN,
+  IDLE,
+  CONNECTING,
+  READY,
+  TRANSIENT_FAILURE,
+  SHUTDOWN
+}
+
+table SessionInfo {
+  name:string;
+  sockets:[string];
+  /// Unix nanoseconds.
+  created_at:long;
+  connection_state:ConnectionState;
+  /// The import that still holds this name while its successor waits.
+  /// Absent on the holder itself and when no replacement is pending.
+  replacing:SessionInfo;
+}

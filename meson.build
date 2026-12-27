@@ -412,7 +412,6 @@ if not dataplane_only
   # Meson resolves variables in subdir traversal order, so the control-plane
   # and operator binaries below can only depend on these targets if the
   # directories that define them are entered first.
-  subdir('operators/bird-adapter/adapterpb')
   subdir('operators/route/operatorpb')
   subdir('controlplane')
   subdir('operators')

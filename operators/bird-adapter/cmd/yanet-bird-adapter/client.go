@@ -14,7 +14,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
-	adapterpb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterpb/v1"
+	adapterfb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterfb/v1"
 )
 
 // logLevelFlag wraps zapcore.Level to implement pflag.Value interface.
@@ -97,7 +97,7 @@ func runClient() error {
 	}
 	defer conn.Close()
 
-	client := adapterpb.NewAdapterServiceClient(conn)
+	client := adapterfb.NewAdapterServiceClient(conn)
 
 	fmt.Printf("Configuring with config '%s'...\n", clientCmdArgs.ConfigName)
 
@@ -106,15 +106,11 @@ func runClient() error {
 		logLevel = clientCmdArgs.LogLevel.String()
 	}
 
-	req := &adapterpb.SetupConfigRequest{
-		Name: clientCmdArgs.ConfigName,
-		Config: &adapterpb.ImportConfig{
-			Sockets:  clientCmdArgs.Sockets,
-			LogLevel: logLevel,
-		},
-	}
-
-	_, err = client.SetupConfig(ctx, req)
+	request := adapterfb.NewSetupConfigRequest(clientCmdArgs.ConfigName, &adapterfb.ImportConfigT{
+		Sockets:  clientCmdArgs.Sockets,
+		LogLevel: logLevel,
+	})
+	_, err = client.SetupConfig(ctx, request)
 	if err != nil {
 		return fmt.Errorf("failed to setup config: %w", err)
 	}
@@ -165,39 +161,42 @@ func runListSessions() error {
 	}
 	defer conn.Close()
 
-	client := adapterpb.NewAdapterServiceClient(conn)
+	client := adapterfb.NewAdapterServiceClient(conn)
 
-	resp, err := client.ListSessions(ctx, &adapterpb.ListSessionsRequest{})
+	response, err := client.ListSessions(ctx, adapterfb.NewListSessionsRequest())
 	if err != nil {
 		return fmt.Errorf("failed to list sessions: %w", err)
 	}
 
-	if len(resp.Sessions) == 0 {
+	count := response.SessionsLength()
+	if count == 0 {
 		fmt.Println("No active sessions")
 		return nil
 	}
 
-	fmt.Printf("Active sessions (%d):\n", len(resp.Sessions))
+	fmt.Printf("Active sessions (%d):\n", count)
 	fmt.Println(strings.Repeat("-", 80))
 
-	for _, session := range resp.Sessions {
-		createdAt := time.Unix(0, session.CreatedAt)
+	for idx := range count {
+		var session adapterfb.SessionInfo
+		response.Sessions(&session, idx)
+		createdAt := time.Unix(0, session.CreatedAt())
 		uptime := time.Since(createdAt).Round(time.Second)
 
-		connStateStr := connectionStateToString(session.ConnectionState)
+		connStateStr := connectionStateToString(session.ConnectionState())
 
-		fmt.Printf("Name:       %s\n", session.Name)
-		fmt.Printf("Sockets:    %s\n", strings.Join(session.Sockets, ", "))
+		fmt.Printf("Name:       %s\n", session.Name())
+		fmt.Printf("Sockets:    %s\n", socketPaths(&session))
 		fmt.Printf("Created:    %s (uptime: %s)\n", createdAt.Format(time.RFC3339), uptime)
 		fmt.Printf("Connection: %s\n", connStateStr)
-		if holding := session.GetReplacing(); holding != nil {
-			holdingCreatedAt := time.Unix(0, holding.GetCreatedAt())
+		if holding := session.Replacing(nil); holding != nil {
+			holdingCreatedAt := time.Unix(0, holding.CreatedAt())
 			fmt.Println("Status:     pending, takes over once the holder below stops")
 			fmt.Printf("Holding:    sockets %s, created %s (uptime: %s), connection %s\n",
-				strings.Join(holding.GetSockets(), ", "),
+				socketPaths(holding),
 				holdingCreatedAt.Format(time.RFC3339),
 				time.Since(holdingCreatedAt).Round(time.Second),
-				connectionStateToString(holding.GetConnectionState()),
+				connectionStateToString(holding.ConnectionState()),
 			)
 		}
 		fmt.Println(strings.Repeat("-", 80))
@@ -206,19 +205,20 @@ func runListSessions() error {
 	return nil
 }
 
-func connectionStateToString(state adapterpb.ConnectionState) string {
-	switch state {
-	case adapterpb.ConnectionState_CONNECTION_STATE_IDLE:
-		return "IDLE"
-	case adapterpb.ConnectionState_CONNECTION_STATE_CONNECTING:
-		return "CONNECTING"
-	case adapterpb.ConnectionState_CONNECTION_STATE_READY:
-		return "READY"
-	case adapterpb.ConnectionState_CONNECTION_STATE_TRANSIENT_FAILURE:
-		return "TRANSIENT_FAILURE"
-	case adapterpb.ConnectionState_CONNECTION_STATE_SHUTDOWN:
-		return "SHUTDOWN"
-	default:
-		return "UNKNOWN"
+func socketPaths(session *adapterfb.SessionInfo) string {
+	var paths strings.Builder
+	for idx := range session.SocketsLength() {
+		if idx != 0 {
+			paths.WriteString(", ")
+		}
+		paths.Write(session.Sockets(idx))
 	}
+	return paths.String()
+}
+
+func connectionStateToString(state adapterfb.ConnectionState) string {
+	if name, ok := adapterfb.EnumNamesConnectionState[state]; ok {
+		return name
+	}
+	return "UNKNOWN"
 }
