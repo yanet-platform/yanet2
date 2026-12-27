@@ -570,6 +570,8 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	synOnly.Transports = []*aclfb.TransportT{{Protocol: &aclfb.ProtocolT{Type: aclfb.ProtocolTcp, Value: &aclfb.TcpT{Syn: new(true), Ack: new(false)}}}}
 	synOnly.Actions = []*aclfb.ActionT{{Kind: aclfb.ActionKindDeny}}
 	synOnly.Counter = ""
+	rule.Sources4 = []*commonfb.IPv4NetworkT{commonfb.NewIPv4Network(xnetip.MustParseNetwork4("10.0.0.0/24"))}
+	rule.Sources6 = []*commonfb.IPv6NetworkT{commonfb.NewIPv6Network(xnetip.MustParseNetwork6("2001:db8::/64"))}
 	policyRequest.Policy.Rules = []*aclfb.RuleT{rule, synOnly, pass}
 	deny, err := pb.Call(ctx, client.ApplyServicePolicy, policyRequest)
 	require.NoError(t, err)
@@ -598,16 +600,41 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 			require.Equal(t, !ack, len(result.Drop) == 1)
 		}
 		frame := nativeFrame(t, idx != 0, layers.IPProtocolUDP, family.client, family.vip, 12345, 80)
-		before, err := pb.Call(ctx, client.ListSessions, &pb.ListSessionsRequestT{Name: family.name})
-		require.NoError(t, err)
-		require.NotEmpty(t, before.Page.Records)
+		key := &pb.SessionKeyT{
+			Protocol:   pb.TransportUdp,
+			Client:     netip.MustParseAddr(family.client).AsSlice(),
+			Vip:        netip.MustParseAddr(family.vip).AsSlice(),
+			ClientPort: new(uint32(12345)),
+			VipPort:    new(uint32(80)),
+		}
+		frontUDP := func() *pb.SessionRecordT {
+			t.Helper()
+			sessions, err := pb.Call(ctx, client.ListSessions, &pb.ListSessionsRequestT{Name: family.name, Limit: 10})
+			require.NoError(t, err)
+			require.True(t, sessions.Page.Complete)
+			var pin *pb.SessionRecordT
+			for _, record := range sessions.Page.Records {
+				if record.LayerRole == pb.LayerRoleFront && pb.Equal(record.Key, key) {
+					require.Nil(t, pin, "duplicate FRONT pin for %v", key)
+					pin = record
+				}
+			}
+			require.NotNil(t, pin, "missing FRONT pin for %v", key)
+			return pin
+		}
+		before := frontUDP()
 		result, err := dataplane.Round(0, 0, frame)
 		require.NoError(t, err)
 		require.Len(t, result.Drop, 1)
 		require.Empty(t, result.Output)
-		after, err := pb.Call(ctx, client.ListSessions, &pb.ListSessionsRequestT{Name: family.name})
+		require.True(t, pb.Equal(before, frontUDP()), "ACL drop changed FRONT pin for %v", key)
+		outside := nativeFrame(t, idx != 0, layers.IPProtocolUDP, family.outside, family.vip, 12345, 80)
+		result, err = dataplane.Round(0, 0, outside)
 		require.NoError(t, err)
-		require.True(t, pb.Equal(before.Page.Records[0], after.Page.Records[0]))
+		require.Empty(t, result.Drop)
+		require.Len(t, result.Output, 1)
+		packet := gopacket.NewPacket(result.Output[0], layers.LayerTypeEthernet, gopacket.Default)
+		require.Equal(t, family.real, packet.NetworkLayer().NetworkFlow().Dst().String())
 	}
 	observed, err := pb.Call(ctx, client.GetServiceStatus, &pb.GetServiceStatusRequestT{Name: "parent"})
 	require.NoError(t, err)
@@ -700,6 +727,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	require.True(t, pb.Equal(moduleBefore, moduleAfter))
 	t.Log("explicit deny_all at the previously rejected empty revision accepted and enforced on a live pin")
 
+	rule.Sources4, rule.Sources6 = any4, any6
 	rule.DstPortRanges = []*filterfb.PortRangeT{{From: 80, To: 80}}
 	rule.Counter = "wildcard"
 	rule.Actions[1].Kind = aclfb.ActionKindPass
