@@ -121,6 +121,55 @@ func Test_Classes_FirstMatch(t *testing.T) {
 	}
 }
 
+// Test_Classes_DenseGroups verifies that exclusions can expose another
+// dense rule, a sparse override, a wildcard or a miss across page edges.
+func Test_Classes_DenseGroups(t *testing.T) {
+	classes := decision.Classes{3, 3, 4, 4, 6, 513}
+	// The two destination sets share their first element and differ in length.
+	destinations := decision.ClassSet{5, 2, 0, 4, 1}
+	sources := make(decision.ClassSet, 0, classes[decision.Source])
+	for source := range classes[decision.Source] {
+		sources = append(sources, classes[decision.Source]-1-source)
+	}
+	wide := slices.DeleteFunc(slices.Clone(sources), func(source uint32) bool {
+		return source == 0 || source == 255 || source == 256 || source == 512
+	})
+	fields := match{
+		decision.Device: {2, 0}, decision.Protocol: {1, 0},
+		decision.SourcePort: {3, 0, 1}, decision.DestinationPort: {2, 1, 0},
+		decision.Destination: destinations, decision.Source: wide,
+	}
+	later := fields
+	later[decision.Source] = sources[1:]
+	override := fields
+	override[decision.Source] = decision.ClassSet{0, 256, 300}
+	rules := []decision.Alternative{
+		{RuleIndex: 12, Match: fields},
+		{RuleIndex: 9, Match: later},
+		{RuleIndex: 11, Match: match{decision.Destination: destinations[:4]}},
+		{RuleIndex: 2, Match: override},
+		{RuleIndex: 8, Match: match{decision.Source: sources[1:257]}},
+		{RuleIndex: 6, Match: fields},
+		{RuleIndex: 0, Match: match{decision.Source: {}}},
+	}
+	graph, err := classes.Compile(rules)
+	require.NoError(t, err)
+	for _, key := range []decision.Classes{
+		{0, 0, 0}, {2, 1, 1}, {2, 1, 3}, {1, 0, 0}, {0, 2, 0}, {0, 0, 2},
+	} {
+		for port := range classes[decision.DestinationPort] {
+			key[decision.DestinationPort] = port
+			for destination := range classes[decision.Destination] {
+				key[decision.Destination] = destination
+				for _, source := range []uint32{0, 1, 254, 255, 256, 257, 300, 511, 512} {
+					key[decision.Source] = source
+					require.Equal(t, firstMatch(rules, key), lookup(graph, key), "classes %v", key)
+				}
+			}
+		}
+	}
+}
+
 // Test_Classes_WideAddresses verifies that a wildcard merged with a port
 // exception preserves the upper address bits at both levels of the merge.
 func Test_Classes_WideAddresses(t *testing.T) {
@@ -266,17 +315,17 @@ func Test_Classes_PageSharing(t *testing.T) {
 // Test_Classes_RetainedColumnBudget verifies that sibling device branches
 // can reuse one port buffer but must pay for two distinct buffers.
 func Test_Classes_RetainedColumnBudget(t *testing.T) {
-	// Each device expands 256 rules across 64 classes into a 64 KiB list.
-	// The budget leaves room for one list and the rest of the graph.
+	// Each device expands 64 distinct groups of 256 ports into a 64 KiB
+	// list. The budget leaves room for one list and the rest of the graph.
 	const (
-		rulesPerDevice = 256
-		portCount      = 64
+		rulesPerDevice = 64
+		portCount      = 256
 		budget         = 96 << 10
 	)
-	classes := decision.Classes{2, 1, portCount + 1, portCount + 1, 1, 1}
+	classes := decision.Classes{2, 1, 2 * portCount, 2 * portCount, 1, 1}
 	ports := make([]uint32, portCount)
 	for idx := range ports {
-		ports[idx] = uint32(idx + 1)
+		ports[idx] = uint32(idx)
 	}
 	for _, tc := range []struct {
 		name string
@@ -292,9 +341,11 @@ func Test_Classes_RetainedColumnBudget(t *testing.T) {
 			rules := make([]decision.Alternative, 0, len(tc.axes)*rulesPerDevice)
 			for device, axis := range tc.axes {
 				fields := match{decision.Device: {uint32(device)}}
-				fields[axis] = ports
-				for range rulesPerDevice {
-					rules = append(rules, decision.Alternative{RuleIndex: uint32(len(rules)), Match: fields})
+				for idx := range rulesPerDevice {
+					fields[axis] = slices.Clone(ports)
+					fields[axis][portCount-1] += uint32(idx)
+					// All alternatives share one winner to isolate the column buffers.
+					rules = append(rules, decision.Alternative{Match: fields})
 				}
 			}
 			graph, err := classes.CompileWithBudget(rules, budget)
@@ -308,21 +359,58 @@ func Test_Classes_RetainedColumnBudget(t *testing.T) {
 	}
 }
 
-// Test_Classes_RefusesOversizedLists verifies that repeated references
-// to a wide class set count toward the budget before expansion.
+// Test_Classes_RefusesOversizedLists verifies that distinct groups are
+// charged before their column lists would expand to 4 GiB.
 func Test_Classes_RefusesOversizedLists(t *testing.T) {
-	classes := decision.Classes{65536, 1, 1, 1, 1, 1}
-	devices := make([]uint32, classes[decision.Device])
+	const count = 65536
+	classes := decision.Classes{count, 1, 1, 1, 1, 1}
+	devices := make([]uint32, count)
 	for idx := range devices {
 		devices[idx] = uint32(idx)
 	}
-	rules := make([]decision.Alternative, 4096)
+	// Half the domain in each of 32,768 groups gives 2^30 word indices.
+	rules := make([]decision.Alternative, count/2)
 	for idx := range rules {
-		rules[idx].Match[decision.Device] = devices
+		rules[idx].Match[decision.Device] = devices[idx : idx+count/2]
 	}
 	graph, err := classes.Compile(rules)
 	require.Error(t, err)
 	require.Equal(t, decision.Graph{}, graph)
+}
+
+// Test_Classes_SharedColumnBudget verifies that a group paints once
+// and that dense groups only need list entries for their exceptions.
+func Test_Classes_SharedColumnBudget(t *testing.T) {
+	const count = 512
+	classes := decision.Classes{1, 1, 1, count, 1, 1}
+	ports := make([]uint32, 2*count)
+	for idx := range ports {
+		ports[idx] = uint32(idx % count)
+	}
+	for _, tc := range []struct {
+		name  string
+		group func(int) []uint32
+	}{
+		{"many rules share half the ports", func(int) []uint32 { return ports[:count/2] }},
+		{"each group excludes a different port", func(idx int) []uint32 { return ports[idx : idx+count-1] }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := make([]decision.Alternative, 64)
+			for idx := range rules {
+				rules[idx] = decision.Alternative{
+					RuleIndex: uint32(idx),
+					Match:     match{decision.DestinationPort: tc.group(idx)},
+				}
+			}
+			// Expanding even half the ports for each rule would use 64 KiB alone.
+			graph, err := classes.CompileWithBudget(rules, 64<<10)
+			require.NoError(t, err)
+			for port := range classes[decision.DestinationPort] {
+				key := decision.Classes{decision.DestinationPort: port}
+				require.Equal(t, firstMatch(rules, key), lookup(graph, key), "port %d", port)
+			}
+		})
+	}
 }
 
 // Test_Classes_RefusesInvalidDimensions verifies that an invalid size

@@ -95,11 +95,11 @@ Address classes use 32-bit indices. Each address lookup selects a page
 with the upper bits and a slot with the low byte. Device, protocol and
 port fields support up to 65,536 classes each.
 
-Each family has a 1 GiB build budget for graph words, cache keys and
-values, the initial alternative indices, per-class candidate lists and
-workspace proportional to the address class counts. Input rules and
-their class sets, leaf classifiers, fixed-size scratch buffers, wildcard
-lists and allocator overhead use additional memory.
+Each family has a 4 GiB build budget for graph words, cache entries,
+group indices, class set complements, candidate lists and workspace
+proportional to the address class counts. Input rules and their class
+sets, leaf classifiers, fixed-size scratch buffers and allocator overhead
+use additional memory.
 
 A failed graph build rejects the update and leaves the previous
 generation active. There is no automatic switch to RFC.

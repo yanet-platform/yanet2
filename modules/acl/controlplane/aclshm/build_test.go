@@ -291,9 +291,9 @@ func Test_NewConfig_RefusesInvalidRequest(t *testing.T) {
 // Test_NewConfig_RefusesOversizedGraph verifies that a policy exceeding
 // the graph build limit is reported as an invalid rule and leaves no state.
 func Test_NewConfig_RefusesOversizedGraph(t *testing.T) {
-	// With 1024 devices and 1024 source ports, 256 ICMP types and TCP
-	// push the root past 1 GiB before any graph pages are allocated.
-	rules := make([]aclshm.ACLRule, 1024)
+	// With 2048 devices and 2048 source ports, 256 ICMP types and TCP
+	// push the root past 4 GiB before any graph pages are allocated.
+	rules := make([]aclshm.ACLRule, 2048)
 	for idx := range rules {
 		port := uint16(idx)
 		rules[idx] = aclshm.ACLRule{

@@ -7,11 +7,13 @@ import (
 	"unsafe"
 )
 
-const maxBuildBytes = 1 << 30
+// Offsets count 32-bit words. Even a single level taking the whole
+// 4 GiB budget would use at most 2^30 words.
+const maxBuildBytes = 4 << 30
 
-// The budget covers graph words, cache entries, candidate indices and
-// workspace proportional to the address domains. Input sets, wildcard
-// lists, fixed-size scratch buffers and allocator overhead are extra.
+// The budget covers graph words, cache entries, group indices, complements,
+// candidate lists and workspace proportional to the address domains.
+// Input sets, fixed-size scratch buffers and allocator overhead are extra.
 type buildBudget struct {
 	limit     int
 	remaining int
