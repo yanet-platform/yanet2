@@ -319,6 +319,10 @@ cargo bench -p yanet-sys --bench dp --profile plugin --no-run                   
 taskset -c 2 cargo bench -p yanet-sys --bench dp --profile plugin -- --save-baseline main-plugin   # a baseline of its own, -- --baseline main-plugin on the change
 ```
 
+The `dp` handler benchmarks time calls on 32 packets, excluding allocation
+and input-list setup. Record fresh baselines for both builds before comparing
+with a change: older figures included linking the packets.
+
 The `lookup` benchmark times classifier lookups, one key and a burst at a
 time, over trees the native Go builder of the `assign` fixture lays out in
 one block: a Go test writes the block, with the keys and the first rule each

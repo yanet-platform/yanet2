@@ -468,22 +468,50 @@ impl<M: Module> Ectx<M> {
     /// The packets are borrowed mutably because the call rewrites their
     /// `next` links.
     pub fn run(&mut self, packets: &mut [Packet]) {
+        self.handle(&mut Input::new(packets));
+    }
+
+    /// Invokes the registered handler on a prepared input list.
+    pub fn handle(&mut self, input: &mut Input<'_>) {
+        let handler = self.handler.expect("a module registers its handler");
+        // SAFETY: the context was committed in the arena at construction.
+        // The input holds the exclusive borrow of all packets in its front.
+        unsafe {
+            handler(
+                &raw mut self.worker,
+                self.arena.root().ptr(self.ectx),
+                &raw mut input.front,
+            )
+        };
+    }
+}
+
+/// A front whose intrusive list borrows the packets until the call returns.
+pub struct Input<'a> {
+    front: bindings::packet_front,
+    _packets: PhantomData<&'a mut [Packet]>,
+}
+
+impl<'a> Input<'a> {
+    /// Links the packets in slice order for one handler call.
+    pub fn new(packets: &'a mut [Packet]) -> Self {
         let mut front = bindings::packet_front::default();
         if let (Some(first), Some(last)) = (packets.first(), packets.last()) {
             for pair in packets.windows(2) {
                 // SAFETY: live buffers of the caller, read by nothing else now.
                 unsafe { (*pair[0].packet()).next = pair[1].packet() };
             }
-            // SAFETY: as above.
-            let end = unsafe { &raw mut (*last.packet()).next };
+            // SAFETY: the last packet is equally live and exclusive. A
+            // previous verdict may have linked another packet after it.
+            let end = unsafe {
+                (*last.packet()).next = core::ptr::null_mut();
+                &raw mut (*last.packet()).next
+            };
             front.input = bindings::packet_list { first: first.packet(), last: end };
             front.input_count = packets.len() as u64;
             front.input_bytes = u64::from(FRAME) * packets.len() as u64;
         }
-        let handler = self.handler.expect("a module registers its handler");
-        // SAFETY: the context lies in the arena, whose root it is, committed
-        // at construction; the worker, front and packets are live and ours.
-        unsafe { handler(&raw mut self.worker, self.arena.root().ptr(self.ectx), &raw mut front) };
+        Self { front, _packets: PhantomData }
     }
 }
 

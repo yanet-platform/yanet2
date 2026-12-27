@@ -3,14 +3,11 @@
 //! and of an object of a slice of links opened by index per packet; and the
 //! cost of the commit's check of a prepared value's claims.
 //!
-//! A figure is a handler's call over 32 packets through the runtime's entry,
-//! over a context laid out as for the runtime's Miri tests, so it includes
-//! that harness, whose floor the harness group gives. Code placement alone
-//! moves small handlers by tens of percent: comparisons take medians of
-//! repeated interleaved runs, in the default build and with `--profile plugin`,
-//! which adds the plugins' thin LTO and keeps unwinding. The module-shaped
-//! figures are the stable ones. The worker's slot and region come from a
-//! linked object.
+//! A figure is one handler call over 32 packets through the runtime's entry.
+//! Packet allocation and linking are outside the timed interval. The harness
+//! group gives the cost of the entry and packet traversal. Code placement can
+//! still move small handlers: compare repeated interleaved runs in the default
+//! build and with `--profile plugin`, which adds the plugins' thin LTO.
 //!
 //! A split opens the whole prepared value: the per-packet figures build every
 //! opened handle of [`Handles`] and copy its plain field at each packet, not
@@ -25,10 +22,10 @@ extern crate alloc;
 mod common;
 
 use core::{
-    hint::black_box,
     mem::{offset_of, size_of, size_of_val},
     time::Duration,
 };
+use std::time::Instant;
 
 use criterion::{BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main, measurement::WallTime};
 use yanet_sdk_testing::BlockArena;
@@ -46,7 +43,7 @@ use yanet_sys::{
     },
 };
 
-use crate::common::{Ectx, commit_object, numbered, write};
+use crate::common::{Ectx, Input, commit_object, numbered, write};
 
 /// Packets of the batch each call handles.
 const BATCH: usize = 32;
@@ -372,7 +369,7 @@ impl Module for WorkerRead {
 
     fn handle<'id>(cx: &mut Cx<'id, Self>, batch: &mut Batch<'id>) {
         batch.dispatch(|_| {
-            black_box((cx.worker(), cx.now()));
+            core::hint::black_box((cx.worker(), cx.now()));
             Verdict::Pass
         });
     }
@@ -932,19 +929,38 @@ fn per_packet<'c>(c: &'c mut Criterion, name: &str) -> BenchmarkGroup<'c, WallTi
     group
 }
 
-/// Measures the calls of a module's handler over the batch, as the figure of
-/// the module's name.
+/// Times only the handler calls, sharing one clock interval across several
+/// independent input lists.
 ///
-/// The context passes an opaque barrier on every call, so the handler is
-/// called through its entry's pointer, as the dataplane calls it, and never
-/// inlined into the measuring loop.
+/// Each call consumes its list. Rebuild the links before starting the clock
+/// and keep the context opaque so the entry stays an indirect call.
+fn measure<M: Module>(group: &mut BenchmarkGroup<'_, WallTime>, mut ectx: Ectx<M>) {
+    const CALLS: usize = 8;
+    let mut packets = [(); CALLS].map(|_| numbered(BATCH));
+    group.bench_function(M::NAME, |b| {
+        b.iter_custom(|mut remaining| {
+            let mut elapsed = Duration::ZERO;
+            while remaining != 0 {
+                let count = remaining.min(CALLS as u64);
+                let mut inputs = packets.each_mut().map(|batch| Input::new(batch));
+                let inputs = core::hint::black_box(&mut inputs[..count as usize]);
+                let start = Instant::now();
+                for input in inputs {
+                    core::hint::black_box(&mut ectx).handle(input);
+                }
+                elapsed += start.elapsed();
+                remaining -= count;
+            }
+            elapsed
+        })
+    });
+}
+
 fn handler<M>(group: &mut BenchmarkGroup<'_, WallTime>)
 where
     M: Module<Config = Config, Prepared<'static> = Handles<'static>>,
 {
-    let mut ectx = committed::<M>();
-    let mut packets = numbered(BATCH);
-    group.bench_function(M::NAME, |b| b.iter(|| black_box(&mut ectx).run(&mut packets)));
+    measure(group, committed::<M>());
 }
 
 fn harness(c: &mut Criterion) {
@@ -984,8 +1000,7 @@ fn modules(c: &mut Criterion) {
 fn objects(c: &mut Criterion) {
     let mut group = per_packet(c, "objects");
     let (mut ectx, blocks) = sliced::<GetMutPerPacket>(STATES);
-    let mut packets = numbered(BATCH);
-    ectx.run(&mut packets);
+    ectx.run(&mut numbered(BATCH));
     // SAFETY: each slot lies in its object's block, written by a handler
     // that has returned.
     let counted = blocks.iter().map(|&block| unsafe {
@@ -998,9 +1013,7 @@ fn objects(c: &mut Criterion) {
         counted.into_iter().all(|seen| seen == 1),
         "a packet of the batch counted in no object or in another's"
     );
-    group.bench_function(GetMutPerPacket::NAME, |b| {
-        b.iter(|| black_box(&mut ectx).run(&mut packets))
-    });
+    measure(&mut group, ectx);
     group.finish();
 }
 
@@ -1046,10 +1059,10 @@ fn commit(c: &mut Criterion) {
         "the check refuses disjoint claims"
     );
     group.bench_function("check_claims_vec_8192_k512", |b| {
-        b.iter(|| check_claims_with::<512>(black_box(&claims)))
+        b.iter(|| check_claims_with::<512>(core::hint::black_box(&claims)))
     });
     group.bench_function("check_claims_vec_8192_k1024", |b| {
-        b.iter(|| check_claims_with::<1024>(black_box(&claims)))
+        b.iter(|| check_claims_with::<1024>(core::hint::black_box(&claims)))
     });
 
     let (ectx, _) = sliced::<GetMutPerPacket>(SLICED);
@@ -1060,7 +1073,7 @@ fn commit(c: &mut Criterion) {
     assert!(check_claims_with::<512>(slice).is_ok(), "the check refuses the slice");
     group.throughput(Throughput::Elements(count as u64));
     group.bench_function("check_claims_slice_256_states_k512", |b| {
-        b.iter(|| check_claims_with::<512>(black_box(slice)))
+        b.iter(|| check_claims_with::<512>(core::hint::black_box(slice)))
     });
     group.finish();
 }
