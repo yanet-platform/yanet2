@@ -5,19 +5,23 @@ namespace modules.l3b.controlplane.l3bfb.v1;
 
 attribute "yaml_network_string";
 
-/// The tunnel destination has four or sixteen octets in network order.
-/// Its family must match the source network.
+/// Each IP-in-IP tunnel has a unique destination within the service.
 table RealServer {
+  /// Four octets select IPv4 and sixteen select IPv6, in network order.
   destination_address:[ubyte];
+  /// The outer source address comes from a network of the same family.
   source_network:common.commonfb.v1.IPNetwork;
 }
 
+/// Match the client network and destination service port.
+/// An empty list of port ranges admits all ports.
 table SourceFilterRule {
   net6s:[common.commonfb.v1.IPv6Network] (yaml_network_string);
   net4s:[common.commonfb.v1.IPv4Network] (yaml_network_string);
   port_ranges:[common.filterfb.v1.PortRange];
 }
 
+/// Direct matching destinations and protocols to a named virtual service.
 table DestinationFilterRule {
   net6s:[common.commonfb.v1.IPv6Network] (yaml_network_string);
   net4s:[common.commonfb.v1.IPv4Network] (yaml_network_string);
@@ -25,7 +29,11 @@ table DestinationFilterRule {
   service:string;
 }
 
-/// Each omitted or zero timeout selects 60000 milliseconds.
+/// Lifetimes are in milliseconds. Each omitted or zero value selects 60000 ms.
+///
+/// The last packet to touch a session sets its deadline. TCP flags select
+/// the TCP lifetime, UDP has its own lifetime and all other protocols share
+/// the remaining one.
 table SessionTimeouts {
   tcp:uint;
   tcp_syn:uint;
@@ -35,25 +43,35 @@ table SessionTimeouts {
   other:uint;
 }
 
+/// The scheduler reserves room for every real server at maximum weight.
 table VirtualService {
   name:string;
   source_filter_rules:[SourceFilterRule];
+  /// Position determines the zero-based index used for state and weight changes.
   real_servers:[RealServer];
+  /// Selects packet hash bits in hash-based scheduling.
   hash_mask:uint;
+  /// Applies to both the masked hash and the per-worker packet counter.
   index_mask:uint;
-  /// Only creation sets the session table size. Zero selects the default.
+  /// Only creation sets the session table's hash index size. Zero selects the default.
   session_index_size:uint;
-  /// Bit 0 selects one-packet scheduling by the per-worker packet counter.
+  /// Bit 0 selects one-packet scheduling. The module link's per-worker
+  /// packet counter then supplies the ring index in place of the packet hash.
   scheduler_flags:uint;
-  /// Bit 0 clamps TCP MSS on SYN. Bit 1 selects pure L3 balancing.
+  /// Bit 0 clamps TCP MSS on SYN packets. Bit 1 enables pure L3 balancing.
+  ///
+  /// Pure L3 leaves the client port out of the session key. Flows from the
+  /// same client address share a session. Destination port filters still apply.
   flags:uint;
   session_timeouts:SessionTimeouts;
-  /// The low two bits select inheritance (0), marking only a zero DSCP (1)
-  /// or unconditional marking (2). The upper six bits hold the DSCP value.
+  /// Bits 2 through 7 hold the outer header DSCP. Bits 0 and 1 select the mode.
+  ///
+  /// Mode 0 inherits the inner DSCP, mode 1 marks only an inherited zero
+  /// and mode 2 always applies the configured value.
   dscp_flags:uint;
 }
 
-/// Each rule names the virtual service to receive matching packets.
+/// The configuration links exactly the services named by its destination rules.
 table ModuleConfig {
   name:string;
   destination_filter_rules:[DestinationFilterRule];
@@ -94,40 +112,49 @@ table UpdateRealServerStateResponse {}
 table UpdateRealServerWeightRequest {
   service:string;
   real_server_index:uint;
+  /// Each enabled server occupies this many slots, from 0 to 1000.
   weight:uint;
 }
 
 table UpdateRealServerWeightResponse {}
 
-/// Both addresses use four or sixteen octets in network order.
+/// A session pins a client flow to one real server.
 table SessionRecord {
+  /// Client address in network order, four or sixteen octets.
   source_address:[ubyte];
+  /// Pure L3 sessions use zero for the client port.
   source_port:uint;
+  /// Pinned tunnel destination in network order, four or sixteen octets.
   real_address:[ubyte];
-  /// Absolute record deadline in nanoseconds.
+  /// Absolute deadline in nanoseconds since the Unix epoch.
   expires_at:ulong;
 }
 
 table ListSessionsRequest {
   service:string;
-  /// Zero starts a new listing.
+  /// Pass the previous page's continuation token. Zero starts a new listing.
   cursor:ulong;
-  /// Zero selects the server default.
+  /// Maximum records per page. Zero selects the server default.
   limit:uint;
 }
 
 table ListSessionsResponse {
   sessions:[SessionRecord];
-  /// Zero ends the listing.
+  /// Pass this token to continue. Zero ends the listing.
   next_cursor:ulong;
   /// Dataplane time in nanoseconds, the reference for session deadlines.
   now_ns:ulong;
 }
 
+/// Live tunnel settings and scheduler state for one real server.
 table RealServerState {
+  /// Four or sixteen octets in network order.
   destination_address:[ubyte];
+  /// The tunnel derives its outer source address from this network.
   source_network:common.commonfb.v1.IPNetwork (yaml_network_string);
+  /// The configured weight survives disabling and re-enabling the server.
   weight:uint;
+  /// A disabled server is ineligible for traffic.
   enabled:bool;
 }
 
@@ -140,15 +167,28 @@ table GetServiceResponse {
   real_servers:[RealServerState];
 }
 
+/// Manage virtual services and the module configurations that route to them.
+/// Both use the same naming rules.
 rpc_service L3bService {
+  /// Allocate a new session table. All real servers start disabled at weight one.
   CreateService(CreateServiceRequest):CreateServiceResponse;
+  /// Replace an existing service while retaining its session table.
+  /// Matching tunnel destinations keep their weights and enabled states.
   UpdateService(UpdateServiceRequest):UpdateServiceResponse;
+  /// A service must be unlinked from module configurations before deletion.
   DeleteService(DeleteServiceRequest):DeleteServiceResponse;
+  /// Return all virtual service names in sorted order.
   ListServices(ListServicesRequest):ListServicesResponse;
+  /// Install destination rules after resolving every referenced service.
   UpdateModuleConfig(UpdateModuleConfigRequest):UpdateModuleConfigResponse;
+  /// Return all module configuration names in sorted order.
   ListModuleConfigs(ListModuleConfigsRequest):ListModuleConfigsResponse;
+  /// Enable or disable one server before rebuilding the scheduler ring.
   UpdateRealServerState(UpdateRealServerStateRequest):UpdateRealServerStateResponse;
+  /// Rebuild the ring with the new weight. An empty ring drops new flows.
   UpdateRealServerWeight(UpdateRealServerWeightRequest):UpdateRealServerWeightResponse;
+  /// Page through the client flows pinned by one virtual service.
   ListSessions(ListSessionsRequest):ListSessionsResponse;
+  /// Inspect the scheduler masks and live server states in service index order.
   GetService(GetServiceRequest):GetServiceResponse;
 }
