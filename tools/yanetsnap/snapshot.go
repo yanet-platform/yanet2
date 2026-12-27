@@ -1,13 +1,11 @@
 // Package yanetsnap captures the runtime configuration a YANET gateway
 // serves and replays it onto another gateway.
 //
-// A manifest names each object's file. Protobuf responses are stored as
-// JSON and FlatBuffers responses keep their original wire image. Replay
-// derives each write from the captured read.
+// The JSON manifest names each object's FlatBuffer file. Replay derives
+// each write from the verified bytes of the captured response.
 package yanetsnap
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,8 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"google.golang.org/protobuf/proto"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
@@ -100,7 +96,7 @@ type Entry struct {
 	// Attributes carry facts no read returns as a message, such as the
 	// kind of tables a map holds.
 	Attributes map[string]string `json:"attributes,omitempty"`
-	// Error says why the message is missing; the file does not exist then.
+	// Error says why this object was skipped.
 	Error string `json:"error,omitempty"`
 }
 
@@ -118,12 +114,9 @@ type Manifest struct {
 
 // Config holds a captured module or device configuration.
 type Config struct {
-	Type string
-	Name string
-	// Exactly one of the protobuf response and the verified binary
-	// configuration is present.
-	Response proto.Message
-	Binary   BinaryConfig
+	Type   string
+	Name   string
+	Binary BinaryConfig
 }
 
 // Map is one fwstate-map object.
@@ -201,9 +194,6 @@ func NewWriter(path, endpoint string) (*Writer, error) {
 
 // Writer captures messages into a snapshot directory.
 type Writer struct {
-	// Compact writes each JSON document as one line.
-	Compact bool
-
 	dir      string
 	manifest Manifest
 	// written are the paths of the files captured so far: no two objects
@@ -211,54 +201,11 @@ type Writer struct {
 	written map[string]bool
 }
 
-// Capture stores a protobuf response only when its JSON representation
-// reads back as the same message.
-func (m *Writer) Capture(entry Entry, message proto.Message) error {
-	encode := Encode
-	if m.Compact {
-		encode = EncodeCompact
-	}
-	encoded, err := encode(message)
-	if err == nil {
-		err = checkEncoded(encoded, message)
-	}
-	if err != nil {
-		return fmt.Errorf("%s %s: encode: %w", entry.Kind, describe(entry), err)
-	}
-	if err := m.store(entry, append(encoded, '\n')); err != nil {
-		return fmt.Errorf("%s %s: %w", entry.Kind, describe(entry), err)
-	}
-	return nil
-}
-
 // Fail records that the object of an entry was not captured and why, in
 // place of its file.
 func (m *Writer) Fail(entry Entry, err error) {
 	entry.Error = err.Error()
 	m.manifest.Files = append(m.manifest.Files, entry)
-}
-
-// Read reads one message and stores it, or records why it could not.
-//
-// Whatever keeps the object out of the snapshot, a read that failed or a
-// message no document holds, the manifest names the object and the reason,
-// so a replay never takes the snapshot for complete.
-func (m *Writer) Read(
-	ctx context.Context,
-	entry Entry,
-	read func(context.Context) (proto.Message, error),
-) (proto.Message, error) {
-	message, err := read(ctx)
-	if err != nil {
-		err = fmt.Errorf("%s %s: %s", entry.Kind, describe(entry), describeError(err))
-		m.Fail(entry, err)
-		return nil, err
-	}
-	if err := m.Capture(entry, message); err != nil {
-		m.Fail(entry, err)
-		return nil, err
-	}
-	return message, nil
 }
 
 // store records an entry only after the complete file is in place.
@@ -311,24 +258,13 @@ func (m *Writer) Finish() (*Manifest, error) {
 	return &m.manifest, nil
 }
 
-// ObjectPath locates a named object in a snapshot of the built-in modules.
+// ObjectPath locates a named object's FlatBuffer in the snapshot.
 func ObjectPath(kind, objectType, name string) string {
-	return moduleKinds.ObjectPath(kind, objectType, name)
-}
-
-// ObjectPath chooses the file extension from the registered module type.
-func (m Modules) ObjectPath(kind, objectType, name string) string {
-	extension := ".json"
-	if kind == KindFunction || kind == KindPipeline ||
-		kind == KindDevice || kind == KindFrames || kind == KindMap || kind == KindRing ||
-		kind == KindConfig && m[objectType].FlatBuffers != nil {
-		extension = ".fb"
-	}
 	directory := sectionDirectory(kind)
 	if objectType != "" {
 		directory = filepath.Join(directory, escapeName(objectType))
 	}
-	return filepath.ToSlash(filepath.Join(directory, escapeName(name)+extension))
+	return filepath.ToSlash(filepath.Join(directory, escapeName(name)+".fb"))
 }
 
 func sectionDirectory(kind string) string {
@@ -409,7 +345,7 @@ func Load(path string) (*Snapshot, error) {
 	return load(path, moduleKinds)
 }
 
-// Load decodes each config with the module's registered format.
+// Load verifies each configuration with its registered module.
 func (m Modules) Load(path string) (*Snapshot, error) {
 	return load(path, maps.Clone(m))
 }
@@ -438,6 +374,9 @@ func load(path string, modules Modules) (*Snapshot, error) {
 				})
 			}
 			continue
+		}
+		if filepath.Ext(entry.Path) != ".fb" {
+			return nil, fmt.Errorf("%s: expected a .fb snapshot file", entry.Path)
 		}
 		if recordView(entry.Kind) {
 			continue
@@ -612,16 +551,7 @@ func (m *Snapshot) load(entry Entry) error {
 		m.Rings = append(m.Rings, info)
 		return nil
 	}
-	var target proto.Message
-	if kind := m.modules[entry.Type]; entry.Kind == KindConfig && kind.NewRead != nil {
-		target = kind.NewRead()
-	}
-	message, err := readMessage(filepath.Join(m.Dir, entry.Path), target)
-	if err != nil {
-		return err
-	}
-	m.Configs = append(m.Configs, Config{Type: entry.Type, Name: entry.Name, Response: message})
-	return nil
+	return fmt.Errorf("%s: unsupported snapshot entry %s %q", entry.Path, entry.Kind, entry.Type)
 }
 
 func (m *Snapshot) loadConfig(
@@ -644,26 +574,6 @@ func (m *Snapshot) loadConfig(
 	return nil
 }
 
-// readMessage decodes the message stored at path into target and returns
-// it.
-//
-// A field this build does not know fails the read: the snapshot came from
-// a newer gateway, and replaying it silently without that field would
-// publish something else than what was captured.
-func readMessage(path string, target proto.Message) (proto.Message, error) {
-	if target == nil {
-		return nil, fmt.Errorf("%s: a message this tool has no type for", path)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read snapshot file: %w", err)
-	}
-	if err := Decode(raw, target); err != nil {
-		return nil, fmt.Errorf("decode %s: %w", path, err)
-	}
-	return target, nil
-}
-
 func describe(entry Entry) string {
 	switch {
 	case entry.Type != "" && entry.Name != "":
@@ -674,16 +584,6 @@ func describe(entry Entry) string {
 		return entry.Type
 	}
 	return entry.Path
-}
-
-// ConfigResponse returns the protobuf response of one module configuration.
-func (m *Snapshot) ConfigResponse(moduleType, name string) proto.Message {
-	for _, config := range m.Configs {
-		if config.Type == moduleType && config.Name == name {
-			return config.Response
-		}
-	}
-	return nil
 }
 
 // FramesMissed reports why the capture holds no frames of a generator.

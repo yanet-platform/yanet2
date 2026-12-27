@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
@@ -181,12 +180,12 @@ func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 		}
 	}
 
-	compareObjects("config", indexConfigs(expected), indexConfigs(actual), equalConfig, options, note)
+	compareObjects("config", indexConfigs(expected), indexConfigs(actual), BinaryConfig.Equal, options, note)
 	compareObjects("function", indexFunctions(expected), indexFunctions(actual), (*ynfb.Function).Equal, options, note)
 	compareObjects("pipeline", indexPipelines(expected), indexPipelines(actual), (*ynfb.Pipeline).Equal, options, note)
 	// A device one instance lacks is reported once, by its bindings.
 	both := devicesInBoth(expected, actual)
-	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), equalConfig, options, note)
+	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), BinaryConfig.Equal, options, note)
 	compareObjects("frames", indexFrames(expected, both), indexFrames(actual, both), equalFrames, options, note)
 
 	compareRead("fwstate map", indexMaps(expected, options.Messages), indexMaps(actual, options.Messages), note)
@@ -294,8 +293,8 @@ func sortedKeys[Value any](objects map[string]Value) []string {
 
 // indexConfigs includes every published config and leaves a nil entry
 // for each one the capture missed.
-func indexConfigs(snapshot *Snapshot) map[string]*Config {
-	configs := map[string]*Config{}
+func indexConfigs(snapshot *Snapshot) map[string]BinaryConfig {
+	configs := map[string]BinaryConfig{}
 	for info := range snapshot.Instance.AllCpConfigs() {
 		configs[string(info.Type())+"/"+string(info.Name())] = nil
 	}
@@ -304,22 +303,14 @@ func indexConfigs(snapshot *Snapshot) map[string]*Config {
 
 // indexCaptured pairs registry entries with successful reads, leaving
 // missing captures visible to both verification and replay.
-func indexCaptured(configs map[string]*Config, captured []Config) map[string]*Config {
-	for idx := range captured {
-		config := &captured[idx]
+func indexCaptured(configs map[string]BinaryConfig, captured []Config) map[string]BinaryConfig {
+	for _, config := range captured {
 		key := config.Type + "/" + config.Name
-		if _, ok := configs[key]; ok && (config.Response != nil || config.Binary != nil) {
-			configs[key] = config
+		if _, ok := configs[key]; ok && config.Binary != nil {
+			configs[key] = config.Binary
 		}
 	}
 	return configs
-}
-
-func equalConfig(left, right *Config) bool {
-	if left.Binary != nil {
-		return right.Binary != nil && left.Binary.Equal(right.Binary)
-	}
-	return right.Binary == nil && proto.Equal(left.Response, right.Response)
 }
 
 // indexFunctions names every function the registry holds, beside the
@@ -374,8 +365,8 @@ func devicesInBoth(expected, actual *Snapshot) map[string]bool {
 
 // indexDeviceMessages optionally limits comparison to devices present in
 // both registries. A missing device is reported by its bindings.
-func indexDeviceMessages(snapshot *Snapshot, devices map[string]bool) map[string]*Config {
-	messages := map[string]*Config{}
+func indexDeviceMessages(snapshot *Snapshot, devices map[string]bool) map[string]BinaryConfig {
+	messages := map[string]BinaryConfig{}
 	for info := range snapshot.Instance.AllDevices() {
 		deviceType, name := string(info.Type()), string(info.Name())
 		key := deviceType + "/" + name

@@ -204,22 +204,8 @@ func (m *Snapshot) restoreConfigs(
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("config %s: the capture holds no configuration", object))
 			continue
 		}
-		kind := modules[moduleType]
-		if config.Binary == nil && (kind.NewWrite == nil || kind.Write == nil) {
-			report.Unsupported = append(report.Unsupported, fmt.Sprintf(
-				"config %s: this tool replays no configuration of module type %q", object, moduleType,
-			))
-			continue
-		}
 		if err := m.apply(ctx, report, progress, SectionConfigs, object, func(ctx context.Context) error {
-			if config.Binary != nil {
-				return config.Binary.Restore(ctx, connection)
-			}
-			request, err := WriteRequest(config.Response, kind.NewWrite(), kind.NameField, name)
-			if err != nil {
-				return err
-			}
-			return kind.Write(ctx, connection, request)
+			return config.Restore(ctx, connection)
 		}); err != nil && !options.KeepGoing {
 			return err
 		}
@@ -259,7 +245,7 @@ func (m *Snapshot) restoreDevices(
 			continue
 		}
 		config := captured[object]
-		if config == nil || config.Binary == nil {
+		if config == nil {
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: the capture holds no configuration", object))
 			continue
 		}
@@ -278,7 +264,7 @@ func (m *Snapshot) restoreDevices(
 					return err
 				}
 			}
-			return config.Binary.Restore(ctx, connection)
+			return config.Restore(ctx, connection)
 		}); err != nil && !options.KeepGoing {
 			return err
 		}

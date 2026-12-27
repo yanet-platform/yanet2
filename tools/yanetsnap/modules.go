@@ -1,13 +1,6 @@
 package yanetsnap
 
 import (
-	"context"
-	"fmt"
-
-	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
-
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
@@ -53,24 +46,15 @@ type Modules map[string]Module
 type Module struct {
 	// Service is the fully-qualified name of the control plane service.
 	Service string
-	// Method overrides the default ShowConfig read for a binary module.
+	// Method overrides the default ShowConfig read.
 	Method string
 	// Order places the type at replay.
 	Order int
-	// FlatBuffers handles binary snapshots. The remaining fields describe
-	// the protobuf contract for modules that use JSON.
+	// FlatBuffers is nil when the service cannot return a replayable config.
 	FlatBuffers FlatBuffersModule
-	// NewRead returns an empty response of the read of one config, or nil
-	// for a type whose read returns less than its configuration.
-	NewRead  func() proto.Message
-	Read     func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error)
-	NewWrite func() proto.Message
-	Write    func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error
-	// NameField is the field of the write request that carries the config name.
-	NameField string
 }
 
-// ReadMethod returns the RPC used to capture a binary module config.
+// ReadMethod returns the RPC used to capture a module config.
 func (m Module) ReadMethod() string {
 	if m.Method != "" {
 		return m.Method
@@ -78,9 +62,7 @@ func (m Module) ReadMethod() string {
 	return "ShowConfig"
 }
 
-// moduleKinds maps the module type of the dataplane registry to its kind.
-// Every type the bundle ships is listed; a type absent here cannot be
-// captured or replayed.
+// moduleKinds lists the module types recognized by the snapshot tools.
 var moduleKinds = Modules{
 	"acl": {
 		Service:     aclfb.ACLService_ServiceDesc.ServiceName,
@@ -143,8 +125,7 @@ var moduleKinds = Modules{
 		Order:       orderRoute,
 		FlatBuffers: routeModule{},
 	},
-	// The load balancer returns neither its module configs nor the filters
-	// of its services; what it does return is too little to replay.
+	// The load balancer does not expose a complete configuration for replay.
 	"l3b": {
 		Service: l3bfb.L3bService_ServiceDesc.ServiceName,
 		Order:   orderLast,
@@ -183,73 +164,4 @@ var deviceKinds = map[string]deviceKind{
 		Method:      "ShowConfig",
 		FlatBuffers: generatorDevice{},
 	},
-}
-
-// WriteRequest derives the write that recreates a named object from the
-// response its read returned.
-//
-// Each protobuf module writes what its read returns under the same
-// field names, so the request is the response with its name bound. A
-// default returned without presence becomes an explicit value on an
-// incremental write. Fields absent from the read schema stay unset.
-// Incompatible field types prevent replay.
-func WriteRequest(response proto.Message, request proto.Message, nameField, name string) (proto.Message, error) {
-	source := response.ProtoReflect()
-	target := request.ProtoReflect()
-	fields := target.Descriptor().Fields()
-	bound := nameField == ""
-	for idx := 0; idx < fields.Len(); idx++ {
-		field := fields.Get(idx)
-		if nameField != "" && field.Name() == protoreflect.Name(nameField) {
-			target.Set(field, protoreflect.ValueOfString(name))
-			bound = true
-			continue
-		}
-		origin := source.Descriptor().Fields().ByName(field.Name())
-		if origin == nil {
-			continue
-		}
-		if !sameShape(field, origin) {
-			return nil, fmt.Errorf(
-				"the read returns %s as %s and the write takes %s",
-				field.Name(), shape(origin), shape(field),
-			)
-		}
-		switch {
-		case source.Has(origin):
-			target.Set(field, source.Get(origin))
-		case field.HasPresence() && !origin.HasPresence():
-			target.Set(field, field.Default())
-		}
-	}
-	if !bound {
-		return nil, fmt.Errorf("the write has no %q field to bind the name to", nameField)
-	}
-	return request, nil
-}
-
-// sameShape reports whether a value of the read's field fits the write's.
-func sameShape(write, read protoreflect.FieldDescriptor) bool {
-	if write.Kind() != read.Kind() {
-		return false
-	}
-	switch write.Kind() {
-	case protoreflect.MessageKind:
-		return write.Message().FullName() == read.Message().FullName()
-	case protoreflect.EnumKind:
-		return write.Enum().FullName() == read.Enum().FullName()
-	case protoreflect.GroupKind:
-		return false
-	}
-	return true
-}
-
-func shape(field protoreflect.FieldDescriptor) string {
-	switch field.Kind() {
-	case protoreflect.MessageKind:
-		return "message " + string(field.Message().FullName())
-	case protoreflect.EnumKind:
-		return "enum " + string(field.Enum().FullName())
-	}
-	return field.Kind().String()
 }

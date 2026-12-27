@@ -331,6 +331,30 @@ func Test_Dump_RecordsWhatItCouldNotRead(t *testing.T) {
 	require.Len(t, snapshot.Devices, 1)
 }
 
+// Test_Dump_RecordsUnsupportedConfigs verifies that unknown modules and
+// modules without a complete read leave explicit gaps in the snapshot.
+func Test_Dump_RecordsUnsupportedConfigs(t *testing.T) {
+	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{
+			{Type: "unknown", Name: "edge"},
+			{Type: "l3b", Name: "vip"},
+		},
+	}}
+	snapshot, problems := captureFrom(t, inspected)
+	require.False(t, snapshot.Manifest.Complete)
+	require.Empty(t, snapshot.Configs)
+	require.Len(t, problems, 2)
+	require.Equal(t, problems, snapshot.Missed())
+	var paths []string
+	for _, entry := range snapshot.Manifest.Files {
+		if entry.Error != "" {
+			paths = append(paths, entry.Path)
+			require.NoFileExists(t, filepath.Join(snapshot.Dir, entry.Path))
+		}
+	}
+	require.ElementsMatch(t, []string{"configs/unknown/edge.fb", "configs/l3b/vip.fb"}, paths)
+}
+
 // Test_Dump_CapturesPipeline verifies that capture and load preserve the
 // complete response, including the order of repeated functions.
 func Test_Dump_CapturesPipeline(t *testing.T) {

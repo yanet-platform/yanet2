@@ -51,7 +51,7 @@ pipelines, devices, the frames and the rate of a traffic generator, fwstate
 maps and rings.
 
 ```bash
-tools/yanet-snapshot.sh dump --endpoint grpc://[::1]:8080 --out DIR [--compact] [--timeout 5m]
+tools/yanet-snapshot.sh dump --endpoint grpc://[::1]:8080 --out DIR [--timeout 5m]
 ```
 
 The endpoint takes `grpc://host:port`, `grpcs://host:port`, `unix:///path`
@@ -71,27 +71,30 @@ and the services are a record of the capture beside the instance
 description: a missed one is listed and replayed past. The view of the
 workers names the port a replay enters by, so a missed one counts.
 
-Each module type uses the same contract for capture and replay. The
-manifest records the source RPC and the path of each object. Protobuf
-responses are saved as JSON after a round-trip check. For a FlatBuffers
-module, the capture writes the verified response directly to a `.fb`
-file. Loading verifies that file before replay starts. The `--compact`
-option affects JSON only.
+The capture writes each verified FlatBuffers response directly to a
+`.fb` file. The only JSON file is `manifest.json`, which records the
+source RPC and path of each object. Loading verifies each response
+needed for replay before applying any changes.
+
+Upgrade the gateway and tools together. If a snapshot contains JSON
+responses, capture it again with `dump` in a new directory. Remove
+`--compact` from existing commands. The tools no longer accept this flag.
+
+A configuration for an unknown module type or for L3B makes a capture
+incomplete. L3B does not expose a full configuration for replay.
 
 The full Inspect and Workers responses are stored as `instance.fb` and
 `workers.fb`. Replay verifies each file on load. It uses the instance
 registry, device bindings and memory limits, and reads the worker queue
-assignments to select the ingress port. Recapture older snapshots that
-contain `instance.json` or `workers.json`.
+assignments to select the ingress port.
 
 Function files store the complete binary read response. Replay checks
 the name against the manifest and reuses the bytes for the update.
-Recapture snapshots that contain JSON function files. Verification compares
-chain order, weights and module references.
+Verification compares chain order, weights and module references.
 
 Replay verifies each pipeline Get response on load and sends it unchanged
 as an Update request. Verification compares function references in order,
-including duplicates. Recapture snapshots that contain `pipelines/*.json`.
+including duplicates.
 
 The device and gateway registries are stored as `devices.fb` and `services.fb`
 for inspection only. Replay uses `instance.fb` for registry order and
@@ -104,54 +107,45 @@ and sends the verified bytes unchanged. Capture VXLAN devices before
 restarting the control plane, which keeps tunnel settings in memory.
 For Trafgen, capture both the `ShowConfig` and `ShowPackets` responses.
 Replay reads the bindings from `instance.fb`, uploads the captured
-frames in order and sets the rate last. Recapture snapshots containing
-device or generator frame JSON files.
+frames in order and sets the rate last.
 
 ACL, Blackhole, Forward, Mirror and UNRDUP store the binary `ShowConfig`
 response. Replay checks the configuration name against the manifest and
 sends the captured bytes unchanged to `UpdateConfig`. For UNRDUP, loading
 also checks the source networks, peer addresses and endpoint ownership.
 Verification compares the bytes exactly.
-Recapture snapshots containing JSON files for these modules after
-upgrading the gateway and tools together.
 
 Decap, DSCP and NAT64 store binary `ShowConfig` responses. On load, replay
 checks the prefix lengths, the DSCP marking mode and value, and the NAT64
 mappings, prefix indices and MTUs. It builds one `UpdateConfig` request
 per configuration using the name from the manifest. Repeated restores
-reuse that request. Recapture snapshots containing `configs/decap/*.json`,
-`configs/dscp/*.json` or `configs/nat64/*.json`.
+reuse that request.
 
 For fwstate, replay checks the name, both map links, all timeouts, the
 MTU and the sync destinations in each binary `ShowConfig` response.
 It sends the captured bytes to `UpdateConfig` unchanged. An empty map
-name explicitly removes any previous link for that family. Recapture
-snapshots containing `configs/fwstate/*.json`.
+name explicitly removes any previous link for that family.
 
 Each fwstate map file stores the binary `GetMapStats` response. Replay
 uses the name and kind from the manifest and the index size and extra
 bucket count from the captured statistics. Live entries and NAT64 sessions
-stay out of the snapshot. Recapture snapshots containing
-`objects/fwstatemap/*.json` after upgrading the gateway and tools together.
+stay out of the snapshot.
 
 Each ring file stores the binary `ShowRing` response. Replay checks the
 name against the manifest and sends the capacity and publish batch to
 `CreateRing` with `allow_existing` enabled. Captured packets and reader
-positions stay out of the snapshot. Recapture snapshots containing
-`objects/ring/*.json` with the upgraded gateway and tools.
+positions stay out of the snapshot.
 
 For pdump, the binary `ShowConfig` response contains all capture settings.
 Loading checks that every field is present and builds a single `SetConfig`
 request using the name from the manifest. Restoring to a gateway applies
 the ring binding, filter, mode, snapshot length and rate, including an
-empty filter and a zero rate. Recapture snapshots containing
-`configs/pdump/*.json`.
+empty filter and a zero rate.
 
 For route-mpls, the binary `ShowConfig` response is also a complete
 `CreateConfig` request. Replay replaces the table, including an empty
 one. Verification sorts by prefix and preserves the order of next hops
-within each ECMP group. Recapture snapshots containing
-`configs/route-mpls/*.json`.
+within each ECMP group.
 
 For route, replay sends the full binary `ShowFIB` response as `UpdateFIB`.
 The dump lists visible ranges in address order. As before, replay assigns
@@ -160,8 +154,7 @@ the original update, ECMP members can change position and some flows can
 move to another nexthop. Verification reports changes in range or ECMP
 member order and compares direct hosts by address. A direct host that
 shares a counter solely with a fully covered range loses that counter on
-replay. Recapture snapshots containing
-`configs/route/*.json`.
+replay.
 
 A snapshot has this layout:
 
@@ -173,18 +166,12 @@ configs/forward/<name>.fb           configs/fwstate/<name>.fb
 configs/mirror/<name>.fb            configs/nat64/<name>.fb
 configs/pdump/<name>.fb             configs/route-mpls/<name>.fb
 configs/route/<name>.fb             configs/unrdup/<name>.fb
-configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb
 devices/vxlan/<name>.fb             devices/trafgen/<name>.fb
 frames/trafgen/<name>.fb
 objects/fwstatemap/<name>.fb        objects/ring/<name>.fb
 ```
-
-JSON documents use the field names declared in the proto, text for
-addresses and networks, and names for enums. Default values are omitted.
-You can edit these documents to create replay scenarios. Unknown members
-fail the read.
 
 A name with a byte a file name does not take, such as a slash, becomes an
 underscore and carries a digest of itself; a name that already reads that

@@ -11,13 +11,11 @@ import (
 	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
+	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -277,66 +275,81 @@ func Test_Load_RefusesUndeclaredMapKind(t *testing.T) {
 	require.ErrorContains(t, err, "the manifest names no kind of table")
 }
 
-// Test_Writer_Read_RecordsAMiss verifies that an object the capture could
-// not hold, because its read failed or because its message has no
-// document, leaves no file behind, is named with the reason in the
-// manifest, marks the capture incomplete and loads as an issue: a replay
-// never takes the snapshot for whole.
-func Test_Writer_Read_RecordsAMiss(t *testing.T) {
-	cases := []struct {
-		name   string
-		entry  yanetsnap.Entry
-		read   func(context.Context) (proto.Message, error)
-		missed string
-		// reason is the tail of the line the message of the encoder
-		// carries, which is not this package's to spell.
-		reason string
+// Test_Load_RejectsUnsupportedConfig verifies that an unknown module or
+// a legacy JSON file prevents replay of the entire snapshot.
+func Test_Load_RejectsUnsupportedConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		moduleType string
+		path       string
+		data       []byte
+		reason     string
 	}{
 		{
-			name:  "the read failed",
-			entry: yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "vlan", Name: "vlan0", Path: "configs/vlan/vlan0.json"},
-			read: func(context.Context) (proto.Message, error) {
-				return nil, errors.New("the control plane restarted")
-			},
-			missed: "config vlan/vlan0: ",
-			reason: "the control plane restarted",
+			name:       "unknown module with a valid ACL response",
+			moduleType: "unknown",
+			path:       "configs/unknown/edge.fb",
+			data:       aclImage("edge", aclfb.ActionKindPass),
+			reason:     "unsupported snapshot entry",
 		},
 		{
-			name:  "the message has no document",
-			entry: yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "rib", Name: "main", Path: "configs/rib/main.json"},
-			read: func(context.Context) (proto.Message, error) {
-				return &commonpb.IPPrefix{}, nil
-			},
-			missed: "config rib/main: encode: json:",
-			reason: "missing network prefix",
+			name:       "legacy JSON file",
+			moduleType: "acl",
+			path:       "configs/acl/edge.json",
+			data:       []byte(`{"name":"edge","rules":[]}`),
+			reason:     "expected a .fb snapshot file",
 		},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			directory := filepath.Join(t.TempDir(), "snapshot")
+			directory := t.TempDir()
 			writer, err := yanetsnap.NewWriter(directory, "test")
 			require.NoError(t, err)
-			instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}}
-			snaptest.CaptureInstance(t, writer, instance)
-
-			_, missed := writer.Read(t.Context(), tc.entry, tc.read)
-
-			require.ErrorContains(t, missed, tc.missed)
-			require.ErrorContains(t, missed, tc.reason)
-			manifest, err := writer.Finish()
+			snaptest.CaptureInstance(t, writer, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+				CpConfigs: []*ynfb.CPConfigInfoT{{Type: tc.moduleType, Name: "edge"}},
+			}})
+			entry := yanetsnap.Entry{
+				Kind: yanetsnap.KindConfig, Type: tc.moduleType, Name: "edge", Path: tc.path,
+				Service: aclfb.ACLService_ServiceDesc.ServiceName, Method: "ShowConfig",
+			}
+			require.NoError(t, writer.ReadFlatBuffer(t.Context(), entry, func(context.Context) ([]byte, error) {
+				return tc.data, nil
+			}))
+			_, err = writer.Finish()
 			require.NoError(t, err)
-			require.False(t, manifest.Complete)
-			require.Len(t, manifest.Files, 2)
-			require.Equal(t, tc.entry.Path, manifest.Files[1].Path)
-			require.Equal(t, missed.Error(), manifest.Files[1].Error)
-			_, err = os.Stat(filepath.Join(directory, tc.entry.Path))
-			require.ErrorIs(t, err, os.ErrNotExist)
 
 			snapshot, err := yanetsnap.Load(directory)
-			require.NoError(t, err)
-			require.Equal(t, []string{missed.Error()}, snapshot.Issues)
+			require.ErrorContains(t, err, tc.path)
+			require.ErrorContains(t, err, tc.reason)
+			require.Nil(t, snapshot)
 		})
 	}
+}
+
+// Test_Writer_ReadFlatBuffer_RecordsAMiss verifies that a read failure
+// leaves no file and remains visible when the incomplete snapshot loads.
+func Test_Writer_ReadFlatBuffer_RecordsAMiss(t *testing.T) {
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "test")
+	require.NoError(t, err)
+	snaptest.CaptureInstance(t, writer, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{}})
+	entry := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "acl", Name: "edge", Path: "configs/acl/edge.fb"}
+	missed := writer.ReadFlatBuffer(t.Context(), entry, func(context.Context) ([]byte, error) {
+		return nil, errors.New("the control plane restarted")
+	})
+	require.ErrorContains(t, missed, "config acl/edge")
+	require.ErrorContains(t, missed, "the control plane restarted")
+	manifest, err := writer.Finish()
+	require.NoError(t, err)
+	require.False(t, manifest.Complete)
+	require.Len(t, manifest.Files, 2)
+	entry.Error = missed.Error()
+	require.Equal(t, entry, manifest.Files[1])
+	_, err = os.Stat(filepath.Join(directory, entry.Path))
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	snapshot, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+	require.Equal(t, []string{missed.Error()}, snapshot.Issues)
 }
 
 // Test_ObjectPath_KeepsEveryNameAFileOfItsOwn verifies that names a file
@@ -382,29 +395,28 @@ func Test_ObjectPath_KeepsTheEscapeOfANameFromThatName(t *testing.T) {
 	}
 }
 
-// Test_Writer_RefusesTwoObjectsUnderOneFile verifies that a second object
-// whose entry names the file of one captured before is refused before its
-// document is written: written and then refused, it would replace the
-// first, and the manifest would read it under both names.
-func Test_Writer_RefusesTwoObjectsUnderOneFile(t *testing.T) {
+// Test_Writer_ReadFlatBuffer_RejectsDuplicatePath verifies that a conflict
+// marks the second object as missed and preserves the first object's bytes.
+func Test_Writer_ReadFlatBuffer_RejectsDuplicatePath(t *testing.T) {
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "test")
 	require.NoError(t, err)
-	first := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "rib", Name: "one", Path: "configs/rib/one.json"}
-	second := yanetsnap.Entry{Kind: yanetsnap.KindConfig, Type: "rib", Name: "two", Path: "configs/rib/one.json"}
+	captureRing(t, writer, "one")
+	second := yanetsnap.Entry{Kind: yanetsnap.KindRing, Name: "two", Path: "objects/ring/one.fb"}
+	missed := writer.ReadFlatBuffer(t.Context(), second, func(context.Context) ([]byte, error) {
+		return snaptest.Ring("two", 1024, 8).Table().Bytes, nil
+	})
 
-	require.NoError(t, writer.Capture(first, &filterpb.Device{Name: "one"}))
-	err = writer.Capture(second, &filterpb.Device{Name: "two"})
-
-	require.ErrorContains(t, err, "configs/rib/one.json is the file of an object captured before")
+	require.ErrorContains(t, missed, second.Path)
 	manifest, err := writer.Finish()
 	require.NoError(t, err)
-	require.Equal(t, []yanetsnap.Entry{first}, manifest.Files)
-
-	// The file still holds the first object alone.
-	stored := &filterpb.Device{}
-	document, err := os.ReadFile(filepath.Join(directory, first.Path))
+	require.False(t, manifest.Complete)
+	require.Len(t, manifest.Files, 2)
+	require.Equal(t, "one", manifest.Files[0].Name)
+	require.Empty(t, manifest.Files[0].Error)
+	second.Error = missed.Error()
+	require.Equal(t, second, manifest.Files[1])
+	stored, err := os.ReadFile(filepath.Join(directory, second.Path))
 	require.NoError(t, err)
-	require.NoError(t, yanetsnap.Decode(document, stored))
-	require.Equal(t, "one", stored.GetName())
+	require.Equal(t, snaptest.Ring("one", 1024, 8).Table().Bytes, stored)
 }
