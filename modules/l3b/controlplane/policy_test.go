@@ -464,8 +464,27 @@ func Test_L3BModule_PolicyCursors(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, denied.PolicyToken, accepted.PolicyToken)
 	b.ExpectedPolicyToken = accepted.PolicyToken
-	b.Policy.Revision = "4"
-	updated, err := pb.Call(ctx, client.ApplyServicePolicy, b)
-	require.NoError(t, err)
-	require.NotEqual(t, accepted.PolicyToken, updated.PolicyToken)
+	for _, tc := range []struct {
+		revision string
+		kind     pb.PolicyKind
+	}{
+		{"4", pb.PolicyKindDenyAll},
+		{"missing:1", pb.PolicyKindProtective},
+	} {
+		b.Policy.Revision = tc.revision
+		updated, err := pb.Call(ctx, client.ApplyServicePolicy, b)
+		require.NoError(t, err)
+		require.NotEqual(t, b.ExpectedPolicyToken, updated.PolicyToken)
+		statusBatch, err := pb.Call(ctx, client.BatchGetServicePolicies, &pb.BatchGetServicePoliciesRequestT{Names: []string{"b"}})
+		require.NoError(t, err)
+		require.Len(t, statusBatch.Services, 1)
+		denial := statusBatch.Services[0]
+		require.Equal(t, tc.kind, denial.Kind)
+		require.Equal(t, tc.revision, denial.Revision)
+		require.Equal(t, updated.PolicyToken, denial.PolicyToken)
+		digest, err := b.Policy.Digest()
+		require.NoError(t, err)
+		require.Equal(t, digest[:], denial.PolicyDigest)
+		b.ExpectedPolicyToken = updated.PolicyToken
+	}
 }
