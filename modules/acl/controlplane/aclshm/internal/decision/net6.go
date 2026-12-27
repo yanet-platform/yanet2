@@ -24,6 +24,7 @@ type addressBuilder struct {
 	slots  []addressEdge
 	bases  []bool
 	index  map[string]uint32
+	single map[uint32]addressEdge
 }
 
 // WithNet6 compiles both IPv6 projections into the graph. Destination
@@ -60,6 +61,7 @@ func addressTree(runs *classify.Net6Runs, label func(uint32) uint64, budget *bui
 	builder := addressBuilder{
 		budget: budget, slots: make([]addressEdge, 1),
 		bases: make([]bool, 1), index: map[string]uint32{},
+		single: map[uint32]addressEdge{},
 	}
 	lower := make([]addressEdge, len(runs.Lower))
 	for idx, row := range runs.Lower {
@@ -78,13 +80,55 @@ func addressTree(runs *classify.Net6Runs, label func(uint32) uint64, budget *bui
 	if err != nil {
 		return nil, err
 	}
-	return builder.Words(root), nil
+	return builder.Words(root)
 }
 
-func (m *addressBuilder) Words(root addressEdge) []uint32 {
+// Words replaces a chain of single exceptions by one masked comparison.
+//
+// The chain may skip bytes. All intermediate XOR differences must be
+// zero so that failing any comparison returns the same default.
+func (m *addressBuilder) Words(root addressEdge) ([]uint32, error) {
 	m.slots[0] = root
 	const words = int(unsafe.Sizeof(addressEdge{})) / wordBytes
-	return unsafe.Slice((*uint32)(unsafe.Pointer(unsafe.SliceData(m.slots))), len(m.slots)*words)
+	for idx, edge := range m.slots {
+		if _, ok := m.single[edge.Base]; !ok {
+			continue
+		}
+		// Only start a guard at the root or a branching row.
+		if idx != 0 {
+			parent := uint32(idx) + 1 - (edge.Selector >> 8)
+			if _, ok := m.single[parent]; ok {
+				continue
+			}
+		}
+		var guard [2][16]byte
+		count := 0
+		for {
+			next, ok := m.single[edge.Base]
+			if !ok {
+				break
+			}
+			pos := edge.Selector & 15
+			guard[0][pos] = 0xff
+			guard[1][pos] = byte((next.Selector >> 8) - 1)
+			count++
+			edge = next
+			if edge.Value != 0 {
+				break
+			}
+		}
+		if count < 2 {
+			continue
+		}
+		if err := m.budget.Reserve(3 * words * wordBytes); err != nil {
+			return nil, err
+		}
+		base := len(m.slots)
+		m.slots[idx].Base = uint32(base) | 1<<31
+		m.slots = append(m.slots, addressEdge{}, addressEdge{}, edge)
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&m.slots[base])), 32), unsafe.Slice(&guard[0][0], 32))
+	}
+	return unsafe.Slice((*uint32)(unsafe.Pointer(unsafe.SliceData(m.slots))), len(m.slots)*words), nil
 }
 
 // Build descends only into byte intervals containing a change. The first
@@ -122,24 +166,32 @@ func (m *addressBuilder) Build(runs []classify.Net6Run, pos int, leaf func(uint3
 // exception carries the XOR needed to recover its original value. Rows
 // with equal differences share storage even if their defaults differ.
 func (m *addressBuilder) intern(row *[256]addressEdge, pos uint32) (addressEdge, error) {
-	histogram := map[uint64]int{}
-	var base uint64
-	peak := 0
-	uniform := true
+	// Sparse rows usually repeat the first terminal. A strict majority
+	// cannot lose, so only the other rows need a histogram.
+	repeats := 0
 	for _, edge := range row {
-		if edge != row[0] {
-			uniform = false
+		if edge == row[0] {
+			repeats++
 		}
-		if edge.Base == 0 {
+	}
+	if repeats == len(row) {
+		return row[0], nil
+	}
+	base := row[0].Value
+	if row[0].Base != 0 || repeats <= len(row)/2 {
+		base = 0
+		histogram := map[uint64]int{}
+		peak := 0
+		for _, edge := range row {
+			if edge.Base != 0 {
+				continue
+			}
 			histogram[edge.Value]++
 			if histogram[edge.Value] > peak {
 				peak = histogram[edge.Value]
 				base = edge.Value
 			}
 		}
-	}
-	if uniform {
-		return row[0], nil
 	}
 	var changes []addressEdge
 	for key, edge := range row {
@@ -163,6 +215,9 @@ func (m *addressBuilder) intern(row *[256]addressEdge, pos uint32) (addressEdge,
 			return addressEdge{}, err
 		}
 		m.index[string(key)] = offset
+		if len(changes) == 1 {
+			m.single[offset] = changes[0]
+		}
 	}
 	return addressEdge{Value: base, Base: offset, Selector: pos}, nil
 }

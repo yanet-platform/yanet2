@@ -42,11 +42,27 @@ acl_fieldmark_net6(const uint32_t *tree, const uint8_t *addr) {
 		uint64_t delta;
 		memcpy(&delta, edge, sizeof(delta));
 		value ^= delta;
-		if (edge[2] == 0) {
+		uint32_t base = edge[2];
+		if (base == 0) {
 			return value;
 		}
+		if (base >> 31) {
+			// A single comparison covers all bytes with the same
+			// default. The matching edge follows the mask and key.
+			const uint32_t *guard =
+				tree + 4ULL * (base & 0x7fffffff);
+			__uint128_t address, mask, key;
+			memcpy(&address, addr, sizeof(address));
+			memcpy(&mask, guard, sizeof(mask));
+			memcpy(&key, guard + 4, sizeof(key));
+			if ((address & mask) != key) {
+				return value;
+			}
+			edge = guard + 8;
+			continue;
+		}
 		uint32_t key = addr[edge[3] & 15];
-		edge = tree + 4ULL * (edge[2] + key);
+		edge = tree + 4ULL * (base + key);
 		if ((edge[3] >> 8) != key + 1) {
 			return value;
 		}
@@ -79,7 +95,7 @@ acl_classify_graph(
 	bool fieldmark
 ) {
 	const uint32_t *const *level = graph->level;
-	const uint32_t *src = batch->left;
+	uint32_t *src = batch->left;
 	const uint32_t *dst = batch->right;
 	uint32_t dst_port[ACL_HANDLE_MAX_BATCH];
 	uint32_t *offset = batch->core;
@@ -103,31 +119,39 @@ acl_classify_graph(
 		offset[idx] = level[ACL_GRAPH_ROOT][root];
 	}
 	if (fieldmark && graph->net6_source != NULL) {
+		uint64_t tags[ACL_HANDLE_MAX_BATCH];
 		for (uint32_t idx = 0; idx < count; ++idx) {
-			uint64_t tag = acl_fieldmark_net6(
+			tags[idx] = acl_fieldmark_net6(
 				level[ACL_GRAPH_DST_HIGH],
 				acl_packet_net6_dst(batch->packets, idx)
 			);
-			offset[idx] = acl_fieldmark_lookup(
-				level, offset[idx] + dst_port[idx], tag
+		}
+		uint8_t active[ACL_HANDLE_MAX_BATCH];
+		uint32_t needed = 0;
+		for (uint32_t idx = 0; idx < count; ++idx) {
+			uint32_t row = acl_fieldmark_lookup(
+				level, offset[idx] + dst_port[idx], tags[idx]
+			);
+			rules[batch->at[idx]] = (~row) - 1;
+			active[needed] = idx;
+			offset[needed] = row;
+			needed += row < graph->source_words;
+		}
+		for (uint32_t idx = 0; idx < needed; ++idx) {
+			src[idx] = acl_fieldmark_net6(
+				graph->net6_source,
+				acl_packet_net6_src(batch->packets, active[idx])
 			);
 		}
-		for (uint32_t idx = 0; idx < count; ++idx) {
-			uint32_t row = offset[idx];
-			if (row >= graph->source_words) {
-				rules[batch->at[idx]] = (~row) - 1;
-				continue;
-			}
-			uint32_t source = acl_fieldmark_net6(
-				graph->net6_source,
-				acl_packet_net6_src(batch->packets, idx)
-			);
-			uint32_t page =
-				level[ACL_GRAPH_SRC_HIGH]
-				     [row + source / ACL_FIELDMARK_PAGE_SIZE];
-			rules[batch->at[idx]] =
-				level[ACL_GRAPH_SRC_LOW]
-				     [page + source % ACL_FIELDMARK_PAGE_SIZE];
+		for (uint32_t idx = 0; idx < needed; ++idx) {
+			uint32_t page = src[idx] / ACL_FIELDMARK_PAGE_SIZE;
+			offset[idx] =
+				level[ACL_GRAPH_SRC_HIGH][offset[idx] + page];
+		}
+		for (uint32_t idx = 0; idx < needed; ++idx) {
+			uint32_t slot = src[idx] % ACL_FIELDMARK_PAGE_SIZE;
+			rules[batch->at[active[idx]]] =
+				level[ACL_GRAPH_SRC_LOW][offset[idx] + slot];
 		}
 		return;
 	}

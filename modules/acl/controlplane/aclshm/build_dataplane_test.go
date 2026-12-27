@@ -292,6 +292,41 @@ func Test_NewConfig_FieldmarkIPv6(t *testing.T) {
 	}
 }
 
+// Test_NewConfig_FieldmarkBatch verifies the counts for a mixed batch
+// of exact matches and misses at each byte of a masked path.
+func Test_NewConfig_FieldmarkBatch(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	const host = "2001:db8:1234:5678:9abc:def0:1234:5678"
+	exact := []xnetip.BiContiguous{xnetip.MustParseBiContiguous(host + "/128")}
+	rules := []aclshm.ACLRule{
+		{
+			Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Src6s: exact, Dst6s: exact,
+			Actions: counted(aclshm.ActionAllow), Counter: "both",
+		},
+		{
+			Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Src6s: any6, Dst6s: exact,
+			Actions: counted(aclshm.ActionDeny), Counter: "destination",
+		},
+	}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierFieldmark))
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	var frames [][]byte
+	for idx := range 16 {
+		other := net.ParseIP(host)
+		other[idx] ^= 1
+		for _, pair := range [][2]string{{host, other.String()}, {host, host}, {other.String(), host}} {
+			frames = append(frames, udpFrame(t, ipv6(pair[0], pair[1], layers.IPProtocolUDP), 100, 200))
+		}
+	}
+	_, err = dataplane.Round(0, 0, frames...)
+	require.NoError(t, err)
+	for _, counter := range []string{"both", "destination", "acl_no_match"} {
+		require.EqualValues(t, 16, dataplane.ruleCount(t, counter), counter)
+	}
+}
+
 // Test_NewConfig_WideGraphAddresses verifies that the worker distinguishes
 // address classes with identical low 16 bits on both sides of a packet.
 func Test_NewConfig_WideGraphAddresses(t *testing.T) {
