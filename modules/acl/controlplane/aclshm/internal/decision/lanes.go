@@ -77,33 +77,22 @@ type laneGroup struct {
 }
 
 type laneBuilder struct {
-	Source  addressRows
-	Columns []uint32
-	Row     []uint32
-	Local   partition
-	Prefix  []int
-	Suffix  []int
-}
-
-func (m *laneBuilder) Refine(idx int) int {
-	if len(m.Local.First) < len(m.Columns) {
-		m.Source.Project(idx, m.Columns, m.Row)
-		m.Local.Refine(m.Row)
-	}
-	return len(m.Local.First)
+	Widths laneWidths
+	Prefix []int
+	Suffix []int
 }
 
 func (m *laneBuilder) prefixes(rows []int) {
-	m.Local.Reset()
+	m.Widths.Reset()
 	for _, idx := range rows {
-		m.Prefix[idx] = m.Refine(idx)
+		m.Prefix[idx] = m.Widths.Refine(idx)
 	}
 }
 
 func (m *laneBuilder) suffixes(rows []int) {
-	m.Local.Reset()
+	m.Widths.Reset()
 	for _, idx := range slices.Backward(rows) {
-		m.Suffix[idx] = m.Refine(idx)
+		m.Suffix[idx] = m.Widths.Refine(idx)
 	}
 }
 
@@ -148,49 +137,60 @@ func (m *laneBuilder) Groups(rows []int) []laneGroup {
 	return groups
 }
 
-// BuildAnswers first removes source distinctions that never affect
-// a winner. Grouping rows with similar winner counts brings narrow
-// rows together before the search for profitable cuts.
-func (m addressRows) BuildAnswers(width int, out *laneTables) ([]uint32, error) {
-	global := newPartition(width)
-	row := make([]uint32, width)
+// Find globally interchangeable sources and group rows with similar
+// winner counts before scoring cuts.
+func (m addressRows) groupRows(row []uint32) (partition, []laneGroup) {
+	global := newPartition(len(row))
 	rows := make([]int, m.Count())
 	rank := make([]int, len(rows))
-	seen := map[uint32]struct{}{}
+	common := make([]uint32, len(rows))
+	counts := map[uint32]int{}
 	for idx := range rows {
 		m.Read(idx, row)
 		global.Refine(row)
-		clear(seen)
-		for pos, rule := range row {
-			if pos == 0 || rule != row[pos-1] {
-				seen[rule] = struct{}{}
-			}
-		}
+		common[idx] = mostFrequent(row, counts)
 		rows[idx] = idx
-		rank[idx] = bits.Len(uint(len(seen) - 1))
+		rank[idx] = bits.Len(uint(len(counts) - 1))
+	}
+	if len(rows) == 1 || len(global.First) == 1 {
+		return global, []laneGroup{{Rows: rows, Width: len(global.First)}}
 	}
 	slices.SortStableFunc(rows, func(a, b int) int { return rank[a] - rank[b] })
-	out.Maps[Source] = global.Class
 	builder := laneBuilder{
-		Source: m, Columns: global.First, Row: row[:len(global.First)],
-		Local:  newPartition(len(global.First)),
+		Widths: newLaneWidths(m, common, len(row), len(global.First)),
 		Prefix: make([]int, len(rows)), Suffix: make([]int, len(rows)),
 	}
-	groups := builder.Groups(rows)
+	return global, builder.Groups(rows)
+}
+
+// BuildAnswers assigns stable source codes only for the chosen groups.
+func (m addressRows) BuildAnswers(width int, out *laneTables) ([]uint32, error) {
+	row := make([]uint32, width)
+	global, groups := m.groupRows(row)
+	out.Maps[Source] = global.Class
 	if err := out.Allocate(len(global.First), groups); err != nil {
 		return nil, err
 	}
 
-	descriptors := make([]uint32, len(rows))
+	local := newPartition(len(global.First))
+	row = row[:len(global.First)]
+	descriptors := make([]uint32, m.Count())
 	base := 0
 	for lane, group := range groups {
-		builder.Local.Reset()
+		local.Reset()
 		for _, idx := range group.Rows {
-			builder.Refine(idx)
+			if len(local.First) == len(row) {
+				break
+			}
+			m.Project(idx, global.First, row)
+			local.Refine(row)
 		}
-		out.WriteCodes(lane, builder.Local.Class)
-		columns := builder.Row[:group.Width]
-		for column, representative := range builder.Local.First {
+		if len(local.First) != group.Width {
+			return nil, fmt.Errorf("lane %d has %d columns, expected %d", lane, len(local.First), group.Width)
+		}
+		out.WriteCodes(lane, local.Class)
+		columns := row[:group.Width]
+		for column, representative := range local.First {
 			columns[column] = global.First[representative]
 		}
 		for _, idx := range group.Rows {

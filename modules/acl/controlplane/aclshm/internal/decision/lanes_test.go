@@ -71,6 +71,65 @@ func Test_Graph_LaneFirstMatch(t *testing.T) {
 	visit(0)
 }
 
+// Test_Graph_LaneSplits verifies that scoring cuts preserves every answer
+// when a class empties or its last source has a distinct winner.
+func Test_Graph_LaneSplits(t *testing.T) {
+	const page = uint32(layout.AclGraphPageSize)
+	const sources = 2*page + 3
+	// The first page is shared. On the second row, the following pages
+	// change the most frequent answer from a miss to a matching rule.
+	var tail decision.ClassSet
+	for source := page; source < sources; source++ {
+		tail = append(tail, source)
+	}
+	for _, tc := range []struct {
+		name    string
+		classes decision.Classes
+		rules   []decision.Alternative
+	}{
+		{
+			name:    "last source keeps the only remaining class number",
+			classes: decision.Classes{1, 1, 1, 1, 2, 3},
+			rules: []decision.Alternative{
+				{RuleIndex: 0, Match: match{decision.Source: {0}}},
+				{RuleIndex: 1, Match: match{decision.Destination: {1}, decision.Source: {1}}},
+			},
+		},
+		{
+			name:    "shared page with different defaults and a partial last page",
+			classes: decision.Classes{1, 1, 1, 1, 4, sources},
+			rules: []decision.Alternative{
+				{RuleIndex: 0, Match: match{
+					decision.Destination: {0, 1, 2},
+					decision.Source:      {0, 63, 64, 127, 128, 191, 192, page - 1},
+				}},
+				{RuleIndex: 1, Match: match{decision.Destination: {1}, decision.Source: tail}},
+				{RuleIndex: 2, Match: match{
+					decision.Destination: {0, 1},
+					decision.Source:      {1, 62, 65, 129, page - 2},
+				}},
+				{RuleIndex: 3, Match: match{
+					decision.Destination: {2},
+					decision.Source:      {page, page + 1, 2*page - 1, 2 * page, sources - 1},
+				}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			graph, err := tc.classes.Compile(tc.rules)
+			require.NoError(t, err)
+			lanes, err := graph.CompileLanes(nil, math.MaxUint64)
+			require.NoError(t, err)
+			for destination := range tc.classes[decision.Destination] {
+				for source := range tc.classes[decision.Source] {
+					key := decision.Classes{decision.Destination: destination, decision.Source: source}
+					require.Equal(t, lookup(graph, key), laneLookup(lanes, key), "classes %v", key)
+				}
+			}
+		})
+	}
+}
+
 // Test_Graph_LaneCodeWidth verifies that the largest local class number
 // selects the code width, including the last code that fits in 16 bits.
 func Test_Graph_LaneCodeWidth(t *testing.T) {
