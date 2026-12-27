@@ -7,10 +7,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -201,10 +200,7 @@ func Test_Compare_NamesWhatTheRegistriesHold(t *testing.T) {
 			name:   "config",
 			object: "config route-mpls/mpls0",
 			holds: func() *yanetsnap.Snapshot {
-				return &yanetsnap.Snapshot{
-					Instance: snaptest.Instance(&ynfb.InstanceInfoT{CpConfigs: []*ynfb.CPConfigInfoT{{Type: "route-mpls", Name: "mpls0"}}}),
-					Configs:  []yanetsnap.Config{{Type: "route-mpls", Name: "mpls0", Response: &routemplspb.ShowConfigResponse{}}},
-				}
+				return mplsSnapshot(t, "mpls0")
 			},
 			unread: func() *yanetsnap.Snapshot {
 				return &yanetsnap.Snapshot{
@@ -341,37 +337,49 @@ func Test_Compare_ReportsAnObjectOneSideCouldNotRead(t *testing.T) {
 	}
 }
 
-// Test_Compare_IgnoresTheOrderOfRulesThatHaveNone verifies that the
-// prefixes of a config of multipoint labels are compared whatever their
-// order, as the module expands them out of a map, that the nexthops of one
-// prefix keep theirs, as the dataplane selects among them by it, and that a
-// rule that differs is still reported.
-func Test_Compare_IgnoresTheOrderOfRulesThatHaveNone(t *testing.T) {
-	rule := func(network string, label uint32) *routemplspb.Rule {
-		prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix(network))
-		require.NoError(t, err)
-		return &routemplspb.Rule{Prefix: prefix, Nexthop: &routemplspb.NextHop{Label: label}}
+// mplsSnapshot loads the ordered rules from a binary capture.
+func mplsSnapshot(t *testing.T, name string, rules ...*routemplsfb.RuleT) *yanetsnap.Snapshot {
+	t.Helper()
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "route-mpls", Name: name}},
+	}}
+	return writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
+		captureMPLS(t, writer, name, rules...)
+	})
+}
+
+// mplsRule sends an IPv4 prefix through a fixed IPv4 tunnel.
+func mplsRule(network string, label uint32) *routemplsfb.RuleT {
+	prefix := netip.MustParsePrefix(network)
+	return &routemplsfb.RuleT{
+		Prefix: &commonfb.IPPrefixT{V4: &commonfb.IPv4PrefixT{
+			Addr: commonfb.NewIPv4Address(prefix.Addr().As4()), PrefixLen: uint32(prefix.Bits()),
+		}},
+		Nexthop: &routemplsfb.NextHopT{
+			Kind: routemplsfb.ActionKindACTION_KIND_TUNNEL, Label: label, Weight: 1, Counter: "edge",
+			SourceIp:      commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+			DestinationIp: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+		},
 	}
-	config := func(rules ...*routemplspb.Rule) *yanetsnap.Snapshot {
-		return &yanetsnap.Snapshot{
-			Instance: snaptest.Instance(&ynfb.InstanceInfoT{CpConfigs: []*ynfb.CPConfigInfoT{{Type: "route-mpls", Name: "m0"}}}),
-			Configs: []yanetsnap.Config{{
-				Type: "route-mpls", Name: "m0",
-				Response: &routemplspb.ShowConfigResponse{Name: "m0", Rules: rules},
-			}},
-		}
+}
+
+// Test_Compare_MPLSOrder verifies that interleaving prefixes preserves
+// equality while reordering paths of the same prefix changes forwarding.
+func Test_Compare_MPLSOrder(t *testing.T) {
+	config := func(rules ...*routemplsfb.RuleT) *yanetsnap.Snapshot {
+		return mplsSnapshot(t, "m0", rules...)
 	}
-	first, second := rule("10.0.0.0/24", 100), rule("10.0.1.0/24", 200)
+	first, second := mplsRule("10.0.0.0/24", 100), mplsRule("10.0.1.0/24", 200)
 
 	require.Empty(t, compare(config(first, second), config(second, first), true))
 	require.Equal(t, []string{"config route-mpls/m0 differs"},
-		compare(config(first, second), config(second, rule("10.0.0.0/24", 300)), true))
+		compare(config(first, second), config(second, mplsRule("10.0.0.0/24", 300)), true))
 
 	// The prefixes may change places around their nexthops; the nexthops of
 	// one prefix may not, as two reads that spell one through another
 	// nexthop first hold another configuration.
-	third, fourth := rule("10.0.2.0/24", 300), rule("10.0.2.0/24", 400)
-	require.Empty(t, compare(config(first, third, fourth), config(third, fourth, first), true),
+	third, fourth := mplsRule("10.0.2.0/24", 300), mplsRule("10.0.2.0/24", 400)
+	require.Empty(t, compare(config(first, third, fourth), config(third, first, fourth), true),
 		"the prefixes change places, their nexthops with them")
 	require.Equal(t, []string{"config route-mpls/m0 differs"},
 		compare(config(first, third, fourth), config(first, fourth, third), true))

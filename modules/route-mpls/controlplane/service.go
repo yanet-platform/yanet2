@@ -2,22 +2,23 @@ package route_mpls
 
 import (
 	"context"
-	"fmt"
 	"math/bits"
 	"net/netip"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 
 	"github.com/yanet-platform/xnetip"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/common/go/maptrie"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/classify"
-	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsshm"
 )
 
@@ -44,70 +45,48 @@ func WithRouteMPLSServiceLog(log *zap.Logger) RouteMPLSServiceOption {
 // RouteMPLSService is the gRPC service implementation for the route-mpls
 // module.
 type RouteMPLSService struct {
-	routemplspb.UnimplementedRouteMPLSServiceServer
+	routemplsfb.UnimplementedRouteMPLSServiceServer
 
 	core *crud.Core[*routeMPLSConfig]
 
 	log *zap.Logger
 }
 
-// NextHop holds a single MPLS forwarding nexthop in the service's domain
-// model.
-type NextHop struct {
-	// Source is the tunnel source IP address.
-	Source netip.Addr
-	// Destination is the tunnel destination IP address.
-	Destination netip.Addr
-	// MPLSLabel is the outgoing MPLS label.
-	MPLSLabel uint32
-	// Weight is the ECMP load-balancing weight.
-	Weight uint64
-	// Counter is the counter name for traffic accounting.
-	Counter string
-}
+type nextHopList []routemplsshm.Nexthop
 
-// NextHopList is a mutable list of nexthops associated with a single prefix.
-type NextHopList struct {
-	NextHops []NextHop
-}
-
-func (m *NextHopList) lookup(destination netip.Addr, mplsLabel uint32) int {
-	for idx, known := range m.NextHops {
-		if known.MPLSLabel == mplsLabel &&
-			known.Destination == destination {
-			return idx
+// Insert retains a replacement's ECMP position even when its weight changes.
+func (m nextHopList) Insert(nextHop routemplsshm.Nexthop) nextHopList {
+	for idx, known := range m {
+		if known.MPLSLabel == nextHop.MPLSLabel && known.Destination == nextHop.Destination {
+			m[idx] = nextHop
+			return m
 		}
 	}
-	return -1
-}
-
-// Insert adds or replaces a nexthop in the list.
-func (m *NextHopList) Insert(nextHop NextHop) {
-	if idx := m.lookup(nextHop.Destination, nextHop.MPLSLabel); idx != -1 {
-		m.NextHops[idx] = nextHop
-	} else {
-		m.NextHops = append(m.NextHops, nextHop)
-	}
+	return append(m, nextHop)
 }
 
 // routeMPLSConfig is the published payload: the prefix trie of the
 // module's forwarding state.
 type routeMPLSConfig struct {
-	Prefixes maptrie.MapTrie[netip.Prefix, netip.Addr, NextHopList]
+	Prefixes maptrie.MapTrie[netip.Prefix, netip.Addr, nextHopList]
+	// Count ECMP paths by prefix family for filtered reads.
+	Paths4, Paths6 int
 }
 
 // BuildRules iterates the maptrie from longest to shortest prefix and
 // assembles the rules, appending default rules without a tunnel for both
 // IPv4 and IPv6 at the end.
 func (m *routeMPLSConfig) BuildRules() []routemplsshm.Rule {
-	rules := make([]routemplsshm.Rule, 0)
+	rules := make([]routemplsshm.Rule, 0, m.Prefixes.Len()+2)
+	storage := make([]routemplsshm.Nexthop, 0, m.Paths4+m.Paths6)
 
-	for prefixLen := 128; prefixLen >= 0; prefixLen-- {
-		for prefix, nextHopList := range m.Prefixes[prefixLen] {
-			nexthops := make([]routemplsshm.Nexthop, 0, len(nextHopList.NextHops))
-			for _, nh := range nextHopList.NextHops {
-				nexthops = append(nexthops, nh.ToTunnel())
-			}
+	for prefixLen := len(m.Prefixes) - 1; prefixLen >= 0; prefixLen-- {
+		for prefix, paths := range m.Prefixes[prefixLen] {
+			// Reads report the original weights even when the selection
+			// map needs smaller values.
+			start := len(storage)
+			storage = append(storage, paths...)
+			nexthops := storage[start:len(storage):len(storage)]
 			normalizeWeights(nexthops)
 
 			rule := routemplsshm.Rule{Nexthops: nexthops}
@@ -222,19 +201,6 @@ func greatestCommonDivisor(first uint64, second uint64) uint64 {
 	return first
 }
 
-// ToTunnel converts the nexthop into the tunnel nexthop a route-mpls
-// configuration is built of.
-func (m *NextHop) ToTunnel() routemplsshm.Nexthop {
-	return routemplsshm.Nexthop{
-		Kind:        routemplsshm.KindTun,
-		Source:      m.Source,
-		Destination: m.Destination,
-		MPLSLabel:   m.MPLSLabel,
-		Weight:      m.Weight,
-		Counter:     m.Counter,
-	}
-}
-
 // NewRouteMPLSService builds a RouteMPLSService bound to the supplied backend.
 func NewRouteMPLSService(backend Backend, options ...RouteMPLSServiceOption) *RouteMPLSService {
 	opts := newRouteMPLSServiceOptions()
@@ -248,142 +214,118 @@ func NewRouteMPLSService(backend Backend, options ...RouteMPLSServiceOption) *Ro
 	}
 }
 
-// ListConfigs returns the names of all route-mpls module configurations
-// currently known to the service.
 func (m *RouteMPLSService) ListConfigs(
 	ctx context.Context,
-	request *routemplspb.ListConfigsRequest,
-) (*routemplspb.ListConfigsResponse, error) {
-	return &routemplspb.ListConfigsResponse{Configs: m.core.List()}, nil
+	request *routemplsfb.ListConfigsRequest,
+) (*xgrpc.FlatBuffer[routemplsfb.ListConfigsResponse], error) {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routemplsfb.ListConfigsResponseT{Configs: m.core.List()}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routemplsfb.ListConfigsResponse](builder), nil
 }
 
-// ShowConfig returns the rules currently stored for the requested
-// configuration, optionally only those of one address family.
 func (m *RouteMPLSService) ShowConfig(
 	ctx context.Context,
-	req *routemplspb.ShowConfigRequest,
-) (*routemplspb.ShowConfigResponse, error) {
-	name := req.GetName()
+	request *routemplsfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[routemplsfb.ShowConfigResponse], error) {
+	name := string(request.Name())
 	config, ok := m.core.Get(name)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 
-	rules := make([]*routemplspb.Rule, 0)
+	ipv4Only, ipv6Only := request.Ipv4Only(), request.Ipv6Only()
+	count := config.Paths4 + config.Paths6
+	if ipv4Only {
+		count = config.Paths4
+	} else if ipv6Only {
+		count = config.Paths6
+	}
+	builder := routemplsfb.NewRulesBuilder(count)
+	offsets := make([]flatbuffers.UOffsetT, 0, count)
 	for _, prefixes := range config.Prefixes {
-		for prefix, nexthops := range prefixes {
-			if req.GetIpv4Only() && !prefix.Addr().Is4() {
+		for prefix, paths := range prefixes {
+			if ipv4Only && !prefix.Addr().Is4() || ipv6Only && !prefix.Addr().Is6() {
 				continue
 			}
-			if req.GetIpv6Only() && !prefix.Addr().Is6() {
-				continue
-			}
-
-			network, err := commonpb.NewIPPrefixFromPrefix(prefix)
+			network, err := commonfb.PutIPPrefix(builder, prefix)
 			if err != nil {
 				return nil, status.Errorf(codes.Internal, "failed to encode prefix %q: %v", prefix, err)
 			}
-			for _, nexthop := range nexthops.NextHops {
-				rules = append(rules, &routemplspb.Rule{
-					Prefix: network,
-					Nexthop: &routemplspb.NextHop{
-						Kind:          routemplspb.ActionKind_ACTION_KIND_TUNNEL,
-						Label:         nexthop.MPLSLabel,
-						SourceIp:      commonpb.NewIPAddressFromAddr(nexthop.Source),
-						DestinationIp: commonpb.NewIPAddressFromAddr(nexthop.Destination),
-						Weight:        nexthop.Weight,
-						Counter:       nexthop.Counter,
-					},
-				})
+			for _, path := range paths {
+				source := commonfb.PutIPAddress(builder, path.Source)
+				offsets = append(offsets, routemplsfb.PutTunnelRule(
+					builder, network, source, path.Destination, path.MPLSLabel, path.Weight, path.Counter,
+				))
 			}
 		}
 	}
-
-	return &routemplspb.ShowConfigResponse{
-		Name:  name,
-		Rules: rules,
-	}, nil
+	target := builder.CreateString(name)
+	rules := builder.CreateVectorOfTables(offsets)
+	routemplsfb.ShowConfigResponseStart(builder)
+	routemplsfb.ShowConfigResponseAddName(builder, target)
+	routemplsfb.ShowConfigResponseAddRules(builder, rules)
+	builder.Finish(routemplsfb.ShowConfigResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[routemplsfb.ShowConfigResponse](builder), nil
 }
 
-// DeleteConfig removes a route-mpls module configuration from the service and
-// the dataplane.
 func (m *RouteMPLSService) DeleteConfig(
 	ctx context.Context,
-	req *routemplspb.DeleteConfigRequest,
-) (*routemplspb.DeleteConfigResponse, error) {
-	name := req.GetName()
+	request *routemplsfb.DeleteConfigRequest,
+) (*xgrpc.FlatBuffer[routemplsfb.DeleteConfigResponse], error) {
+	name := string(request.Name())
 	if err := m.core.Delete(name); err != nil {
 		return nil, crud.DeleteError(name, err)
 	}
-
-	return &routemplspb.DeleteConfigResponse{}, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routemplsfb.DeleteConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routemplsfb.DeleteConfigResponse](builder), nil
 }
 
-// CreateConfig creates a new route-mpls module configuration and publishes it
-// to the dataplane.
 func (m *RouteMPLSService) CreateConfig(
 	ctx context.Context,
-	req *routemplspb.CreateConfigRequest,
-) (*routemplspb.CreateConfigResponse, error) {
-	name := req.Name
-	prefixes := maptrie.NewMapTrie[netip.Prefix, netip.Addr, NextHopList](0)
-
-	for _, rule := range req.Rules {
-		prefix, err := rule.GetPrefix().ToPrefix()
+	request *routemplsfb.CreateConfigRequest,
+) (*xgrpc.FlatBuffer[routemplsfb.CreateConfigResponse], error) {
+	name := string(request.Name())
+	config := &routeMPLSConfig{Prefixes: maptrie.NewMapTrie[netip.Prefix, netip.Addr, nextHopList](0)}
+	var rule routemplsfb.Rule
+	var network commonfb.IPPrefix
+	var nexthop routemplsfb.NextHop
+	for idx := range request.RulesLength() {
+		request.Rules(&rule, idx)
+		prefix, err := rule.Prefix(&network).ToPrefix()
 		if err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "failed to parse prefix: %v", err)
+			return nil, status.Errorf(codes.InvalidArgument, "rules[%d]: prefix: %v", idx, err)
 		}
-
-		nextHop, err := makeNextHop(rule.Nexthop)
+		rule.Nexthop(&nexthop)
+		source, destination, err := nexthop.TunnelEndpoints()
 		if err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "failed to parse nexthop: %v", err)
+			return nil, status.Errorf(codes.InvalidArgument, "rules[%d]: nexthop: %v", idx, err)
 		}
-
-		prefixes.InsertOrUpdate(
+		path := routemplsshm.Nexthop{
+			Kind: routemplsshm.KindTun, Source: source, Destination: destination,
+			MPLSLabel: nexthop.Label(), Weight: nexthop.Weight(), Counter: string(nexthop.Counter()),
+		}
+		added := 1
+		config.Prefixes.InsertOrUpdate(
 			prefix,
-			func() NextHopList {
-				return NextHopList{
-					NextHops: append(make([]NextHop, 0, 1), nextHop),
-				}
-			},
-			func(list NextHopList) NextHopList {
-				list.Insert(nextHop)
-				return list
+			func() nextHopList { return nextHopList{path} },
+			func(paths nextHopList) nextHopList {
+				updated := paths.Insert(path)
+				added = len(updated) - len(paths)
+				return updated
 			},
 		)
-	}
-
-	config := &routeMPLSConfig{
-		Prefixes: prefixes,
+		if prefix.Addr().Is4() {
+			config.Paths4 += added
+		} else {
+			config.Paths6 += added
+		}
 	}
 
 	if err := m.core.Replace(name, config); err != nil {
 		return nil, crud.PublishError(name, err, routemplsshm.ErrInvalidRule, classify.ErrInvalidRule)
 	}
-
-	return &routemplspb.CreateConfigResponse{}, nil
-}
-
-func makeNextHop(nexthop *routemplspb.NextHop) (NextHop, error) {
-	src, err := nexthop.GetSourceIp().ToAddr()
-	if err != nil {
-		return NextHop{}, fmt.Errorf("invalid source_ip (bytes=%x): %w", nexthop.GetSourceIp().GetAddr(), err)
-	}
-	dst, err := nexthop.GetDestinationIp().ToAddr()
-	if err != nil {
-		return NextHop{}, fmt.Errorf("invalid destination_ip (bytes=%x): %w", nexthop.GetDestinationIp().GetAddr(), err)
-	}
-	// The tunnel's outer header takes the destination's family, which the
-	// source must share.
-	if src.BitLen() != dst.BitLen() {
-		return NextHop{}, fmt.Errorf("source_ip %s and destination_ip %s belong to different address families", src, dst)
-	}
-
-	return NextHop{
-		Source:      src,
-		Destination: dst,
-		MPLSLabel:   nexthop.Label,
-		Weight:      nexthop.Weight,
-		Counter:     nexthop.Counter,
-	}, nil
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routemplsfb.CreateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routemplsfb.CreateConfigResponse](builder), nil
 }

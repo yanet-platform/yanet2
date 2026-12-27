@@ -1,0 +1,11 @@
+include "ipv4prefix.fbs";
+include "ipv6prefix.fbs";
+
+namespace common.commonfb.v1;
+
+/// Exactly one address family must be present. IPv4-mapped addresses
+/// remain IPv6 prefixes.
+table IPPrefix {
+  v4:IPv4Prefix;
+  v6:IPv6Prefix;
+}

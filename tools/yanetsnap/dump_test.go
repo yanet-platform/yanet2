@@ -21,7 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -70,14 +70,29 @@ func (m *fakePipelines) Get(
 
 // fakeRouteMPLS echoes the requested name so each file identifies its owner.
 type fakeRouteMPLS struct {
-	routemplspb.UnimplementedRouteMPLSServiceServer
+	routemplsfb.UnimplementedRouteMPLSServiceServer
+	rules  []*routemplsfb.RuleT
+	writes chan *routemplsfb.CreateConfigRequest
 }
 
 func (m *fakeRouteMPLS) ShowConfig(
 	ctx context.Context,
-	request *routemplspb.ShowConfigRequest,
-) (*routemplspb.ShowConfigResponse, error) {
-	return &routemplspb.ShowConfigResponse{Name: request.GetName()}, nil
+	request *routemplsfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[routemplsfb.ShowConfigResponse], error) {
+	builder := flatbuffers.NewBuilder(0)
+	response := routemplsfb.ShowConfigResponseT{Name: string(request.Name()), Rules: m.rules}
+	builder.Finish(response.Pack(builder))
+	return xgrpc.TakeFlatBuffer[routemplsfb.ShowConfigResponse](builder), nil
+}
+
+func (m *fakeRouteMPLS) CreateConfig(
+	ctx context.Context,
+	request *routemplsfb.CreateConfigRequest,
+) (*xgrpc.FlatBuffer[routemplsfb.CreateConfigResponse], error) {
+	m.writes <- request
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routemplsfb.CreateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[routemplsfb.CreateConfigResponse](builder), nil
 }
 
 // fakePorts returns a port that binds no pipeline, whatever port is asked.
@@ -480,13 +495,13 @@ func Test_Dump_RecordsAClassItCouldNotList(t *testing.T) {
 // both would replay one under the name of the other.
 func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
 	escaped := yanetsnap.ObjectPath(yanetsnap.KindConfig, "route-mpls", "a/b")
-	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/route-mpls/"), ".json")
+	literal := strings.TrimSuffix(strings.TrimPrefix(escaped, "configs/route-mpls/"), ".fb")
 	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
 		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "route-mpls", Name: "a/b"}, {Type: "route-mpls", Name: literal}},
 	}}
 
 	snapshot, problems := captureFrom(t, inspected, func(server *grpc.Server) {
-		routemplspb.RegisterRouteMPLSServiceServer(server, &fakeRouteMPLS{})
+		routemplsfb.RegisterRouteMPLSServiceServer(server, &fakeRouteMPLS{})
 	})
 
 	require.Empty(t, problems)
@@ -495,9 +510,7 @@ func Test_Dump_KeepsTwoObjectsWhoseNamesEscapeAlike(t *testing.T) {
 	var names []string
 	for _, config := range snapshot.Configs {
 		names = append(names, config.Name)
-		response, ok := config.Response.(*routemplspb.ShowConfigResponse)
-		require.True(t, ok)
-		require.Equal(t, config.Name, response.GetName(), "each configuration reads back under its own name")
+		require.NotNil(t, config.Binary)
 	}
 	require.ElementsMatch(t, []string{"a/b", literal}, names)
 	paths := map[string]bool{}

@@ -29,7 +29,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64config"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -406,7 +406,7 @@ func Test_FlatBuffers_RejectsInvalidConfig(t *testing.T) {
 }
 
 // Test_FlatBuffers_FailedRead verifies that misnamed responses are recorded
-// as missing while a later protobuf config is still captured.
+// as missing while a later route-mpls config is still captured.
 func Test_FlatBuffers_FailedRead(t *testing.T) {
 	inspected := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
 		CpConfigs: []*ynfb.CPConfigInfoT{
@@ -416,7 +416,7 @@ func Test_FlatBuffers_FailedRead(t *testing.T) {
 	connection := dialFake(t, inspected, func(server *grpc.Server) {
 		aclfb.RegisterACLServiceServer(server, &binaryACL{data: aclImage("other", aclfb.ActionKindPass)})
 		blackholefb.RegisterBlackholeServiceServer(server, &binaryBlackhole{name: "other"})
-		routemplspb.RegisterRouteMPLSServiceServer(server, &fakeRouteMPLS{})
+		routemplsfb.RegisterRouteMPLSServiceServer(server, &fakeRouteMPLS{})
 	})
 	directory := t.TempDir()
 	writer, err := yanetsnap.NewWriter(directory, "source")
@@ -430,7 +430,9 @@ func Test_FlatBuffers_FailedRead(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, snapshot.Manifest.Complete)
 	require.Len(t, snapshot.Missed(), 2)
-	require.NotNil(t, snapshot.ConfigResponse("route-mpls", "mpls"))
+	require.Len(t, snapshot.Configs, 1)
+	require.Equal(t, "mpls", snapshot.Configs[0].Name)
+	require.NotNil(t, snapshot.Configs[0].Binary)
 }
 
 // binaryBlackhole serves a fixed name and records the updates sent on replay.
@@ -1056,6 +1058,57 @@ func Test_FlatBuffers_VXLAN(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, builder.FinishedBytes(), 0o600))
 			_, err := yanetsnap.Load(directory)
 			require.ErrorContains(t, err, "devices/vxlan/tun0.fb")
+		})
+	}
+}
+
+// Test_FlatBuffers_RouteMPLS verifies that replay submits the complete
+// captured table unchanged and refuses malformed or misnamed files.
+func Test_FlatBuffers_RouteMPLS(t *testing.T) {
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "route-mpls", Name: "edge"}},
+	}}
+	service := &fakeRouteMPLS{
+		rules:  []*routemplsfb.RuleT{mplsRule("10.0.0.0/8", 200), mplsRule("10.0.0.0/8", 100)},
+		writes: make(chan *routemplsfb.CreateConfigRequest, 1),
+	}
+	connection := dialFake(t, instance, func(server *grpc.Server) {
+		routemplsfb.RegisterRouteMPLSServiceServer(server, service)
+	})
+	directory := t.TempDir()
+	writer, err := yanetsnap.NewWriter(directory, "source")
+	require.NoError(t, err)
+	require.NoError(t, yanetsnap.Dump(t.Context(), connection, writer, yanetsnap.DumpOptions{}))
+	snapshot, err := yanetsnap.Load(directory)
+	require.NoError(t, err)
+
+	path := filepath.Join(directory, "configs/route-mpls/edge.fb")
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	for range 2 {
+		report, err := snapshot.Restore(t.Context(), connection, yanetsnap.RestoreOptions{})
+		require.NoError(t, err)
+		require.Equal(t, 1, report.Applied)
+		require.Len(t, service.writes, 1)
+		request := <-service.writes
+		require.Equal(t, stored, request.Table().Bytes)
+		require.Equal(t, service.rules, request.UnPack().Rules)
+	}
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routemplsfb.ShowConfigResponseT{Name: "other"}).Pack(builder))
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated response", stored[:len(stored)/2]},
+		{"different name", builder.FinishedBytes()},
+		{"obsolete JSON", []byte(`{"name":"edge","rules":[]}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, tc.data, 0o600))
+			snapshot, err := yanetsnap.Load(directory)
+			require.ErrorContains(t, err, "configs/route-mpls/edge.fb")
+			require.Nil(t, snapshot)
 		})
 	}
 }

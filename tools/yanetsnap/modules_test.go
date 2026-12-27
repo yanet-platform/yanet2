@@ -1,6 +1,7 @@
 package yanetsnap_test
 
 import (
+	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -8,7 +9,8 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	filterpb "github.com/yanet-platform/yanet2/common/filterpb/v1"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v2"
+	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
 
@@ -16,11 +18,12 @@ import (
 // every member its read returned and the name of the object, so what the
 // dataplane compiles is what the gateway was captured holding.
 func Test_WriteRequest_CopiesWhatTheReadHolds(t *testing.T) {
-	rules := []*routemplspb.Rule{{Nexthop: &routemplspb.NextHop{Label: 100}}}
-	response := &routemplspb.ShowConfigResponse{Rules: rules}
-	request, err := yanetsnap.WriteRequest(response, &routemplspb.CreateConfigRequest{}, "name", "mpls0")
+	prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix("192.0.2.0/24"))
 	require.NoError(t, err)
-	expected := &routemplspb.CreateConfigRequest{Name: "mpls0", Rules: rules}
+	response := &operatorpb.LookupRouteResponse{Prefix: prefix}
+	request, err := yanetsnap.WriteRequest(response, &operatorpb.InsertRouteRequest{}, "name", "main")
+	require.NoError(t, err)
+	expected := &operatorpb.InsertRouteRequest{Name: "main", Prefix: prefix}
 	require.True(t, proto.Equal(expected, request))
 }
 
@@ -45,9 +48,9 @@ func Test_WriteRequest_RefusesAFieldOfAnotherShape(t *testing.T) {
 		{
 			name:     "enum of another type",
 			response: &filterpb.Fragment{},
-			request:  &routemplspb.NextHop{},
+			request:  &l3bpb.PrepareCreateRequest{},
 			wantError: "the read returns kind as enum common.filterpb.v1.FragmentKind " +
-				"and the write takes enum modules.route_mpls.controlplane.routemplspb.v1.ActionKind",
+				"and the write takes enum modules.l3b.controlplane.l3bpb.v2.Kind",
 		},
 	}
 	for _, tc := range cases {

@@ -7,16 +7,18 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/maptrie"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
+	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsshm"
 )
 
 var errInjectedBackend = errors.New("injected backend failure")
@@ -55,153 +57,144 @@ func (m *flakyBackend) Delete(name string) error {
 	return nil
 }
 
-func newTestService(t *testing.T) *RouteMPLSService {
+// makeRule builds a tunnel with an IPv4 source regardless of the inner family.
+func makeRule(t *testing.T, cidr, destination string, label uint32) *routemplsfb.RuleT {
 	t.Helper()
-	return NewRouteMPLSService(&mockBackend{})
-}
-
-// makeRule builds a proto Rule for use in test requests.
-func makeRule(t *testing.T, cidr string, dst string, label uint32) *routemplspb.Rule {
-	t.Helper()
-
-	prefix, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix(cidr))
+	builder := flatbuffers.NewBuilder(0)
+	prefix, err := commonfb.PutIPPrefix(builder, netip.MustParsePrefix(cidr))
 	require.NoError(t, err)
-
-	return &routemplspb.Rule{
-		Prefix: prefix,
-		Nexthop: &routemplspb.NextHop{
+	builder.Finish(prefix)
+	return &routemplsfb.RuleT{
+		Prefix: commonfb.GetRootAsIPPrefix(builder.FinishedBytes(), 0).UnPack(),
+		Nexthop: &routemplsfb.NextHopT{
 			Label:         label,
-			SourceIp:      commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-			DestinationIp: commonpb.NewIPAddressFromAddr(netip.MustParseAddr(dst)),
-			Weight:        1,
-			Counter:       "test-counter",
+			SourceIp:      commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+			DestinationIp: commonfb.NewIPAddressFromAddr(netip.MustParseAddr(destination)),
+			Weight:        1, Counter: "test-counter",
 		},
 	}
 }
 
-func Test_RouteMPLSService_CreateConfig_HappyPath(t *testing.T) {
-	svc := newTestService(t)
-
-	resp, err := svc.CreateConfig(t.Context(), &routemplspb.CreateConfigRequest{
-		Name:  "mpls0",
-		Rules: []*routemplspb.Rule{makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)},
-	})
-	require.NoError(t, err)
-	require.NotNil(t, resp)
-
-	list, err := svc.ListConfigs(t.Context(), &routemplspb.ListConfigsRequest{})
-	require.NoError(t, err)
-	assert.Equal(t, []string{"mpls0"}, list.Configs)
+// createRequest builds a full replacement for the shared test name.
+func createRequest(rules ...*routemplsfb.RuleT) *routemplsfb.CreateConfigRequest {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routemplsfb.CreateConfigRequestT{Name: "mpls0", Rules: rules}).Pack(builder))
+	return routemplsfb.GetRootAsCreateConfigRequest(builder.FinishedBytes(), 0)
 }
 
-// Test_RouteMPLSService_CreateConfig_InvalidPrefix verifies that a rule whose
-// prefix length exceeds the address family's bit width is rejected.
-func Test_RouteMPLSService_CreateConfig_InvalidPrefix(t *testing.T) {
-	service := newTestService(t)
-
-	rule := makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)
-	rule.Prefix.GetV4().PrefixLen = 33
-
-	response, err := service.CreateConfig(t.Context(), &routemplspb.CreateConfigRequest{
-		Name:  "mpls0",
-		Rules: []*routemplspb.Rule{rule},
-	})
-	require.Nil(t, response)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
-}
-
-// Test_RouteMPLSService_CreateConfig_MixedFamilyTunnel verifies that a
-// nexthop tunnelled from an IPv4 source to an IPv6 destination is invalid.
-func Test_RouteMPLSService_CreateConfig_MixedFamilyTunnel(t *testing.T) {
-	service := newTestService(t)
-
-	response, err := service.CreateConfig(t.Context(), &routemplspb.CreateConfigRequest{
-		Name:  "mpls0",
-		Rules: []*routemplspb.Rule{makeRule(t, "10.0.0.0/24", "2001:db8::1", 100)},
-	})
-	require.Nil(t, response)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
-}
-
-// Test_RouteMPLSService_UpdateConfig_Unimplemented verifies that the
-// deprecated UpdateConfig is refused and changes nothing.
-func Test_RouteMPLSService_UpdateConfig_Unimplemented(t *testing.T) {
-	svc := newTestService(t)
+// Test_RouteMPLSService_CreateConfig_Replace verifies that a second
+// publication can clear every path without deleting the configuration.
+func Test_RouteMPLSService_CreateConfig_Replace(t *testing.T) {
+	service := NewRouteMPLSService(&mockBackend{})
 	ctx := t.Context()
-
-	_, err := svc.CreateConfig(ctx, &routemplspb.CreateConfigRequest{
-		Name:  "mpls0",
-		Rules: []*routemplspb.Rule{makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)},
-	})
+	_, err := service.CreateConfig(ctx, createRequest(makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)))
 	require.NoError(t, err)
-
-	response, err := svc.UpdateConfig(ctx, &routemplspb.UpdateConfigRequest{
-		Name: "mpls0",
-		Updates: []*routemplspb.UpdateEvent{
-			{Event: &routemplspb.UpdateEvent_Withdraw{
-				Withdraw: makeRule(t, "10.0.0.0/24", "203.0.113.1", 100),
-			}},
-		},
-	})
-	require.Nil(t, response)
-	require.Equal(t, codes.Unimplemented, status.Code(err))
-
-	show, err := svc.ShowConfig(ctx, &routemplspb.ShowConfigRequest{Name: "mpls0"})
+	response, err := service.CreateConfig(ctx, createRequest())
 	require.NoError(t, err)
-	require.Len(t, show.Rules, 1)
+	require.NotNil(t, fbtest.Receive(response))
+	list, err := service.ListConfigs(ctx, &routemplsfb.ListConfigsRequest{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"mpls0"}, fbtest.Receive(list).UnPack().Configs)
+	shown, err := service.ShowConfig(ctx, fbtest.Receive(routemplsfb.NewShowConfigRequest("mpls0")))
+	require.NoError(t, err)
+	require.Zero(t, fbtest.Receive(shown).RulesLength())
 }
 
-// Test_RouteMPLSService_ShowConfig_FamilyFilter verifies the family filters
-// and that shown rules carry the tunnel kind.
-func Test_RouteMPLSService_ShowConfig_FamilyFilter(t *testing.T) {
-	svc := newTestService(t)
-	_, err := svc.CreateConfig(t.Context(), &routemplspb.CreateConfigRequest{
-		Name: "mpls0",
-		Rules: []*routemplspb.Rule{
-			makeRule(t, "10.0.0.0/24", "203.0.113.1", 100),
-			makeRule(t, "2001:db8:1::/48", "203.0.113.2", 200),
-		},
-	})
-	require.NoError(t, err)
-
-	cases := []struct {
-		name     string
-		request  *routemplspb.ShowConfigRequest
-		expected []uint32
+// Test_RouteMPLSService_CreateConfig_InvalidRule verifies that malformed
+// networks and tunnel endpoints cannot reach publication.
+func Test_RouteMPLSService_CreateConfig_InvalidRule(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*routemplsfb.RuleT)
 	}{
-		{name: "no filter", request: &routemplspb.ShowConfigRequest{Name: "mpls0"}, expected: []uint32{100, 200}},
-		{name: "IPv4 only", request: &routemplspb.ShowConfigRequest{Name: "mpls0", Ipv4Only: true}, expected: []uint32{100}},
-		{name: "IPv6 only", request: &routemplspb.ShowConfigRequest{Name: "mpls0", Ipv6Only: true}, expected: []uint32{200}},
-	}
-
-	for _, tc := range cases {
+		{"prefix length above 32", func(rule *routemplsfb.RuleT) { rule.Prefix.V4.PrefixLen = 33 }},
+		{"missing family", func(rule *routemplsfb.RuleT) { rule.Prefix.V4 = nil }},
+		{"two families", func(rule *routemplsfb.RuleT) {
+			rule.Prefix.V6 = &commonfb.IPv6PrefixT{Addr: &commonfb.IPv6AddressT{}}
+		}},
+		{"missing source", func(rule *routemplsfb.RuleT) { rule.Nexthop.SourceIp = nil }},
+		{"short destination", func(rule *routemplsfb.RuleT) { rule.Nexthop.DestinationIp.Addr = []byte{1} }},
+		{"mixed tunnel families", func(rule *routemplsfb.RuleT) {
+			rule.Nexthop.DestinationIp = commonfb.NewIPAddressFromAddr(netip.MustParseAddr("2001:db8::1"))
+		}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			show, err := svc.ShowConfig(t.Context(), tc.request)
-			require.NoError(t, err)
+			service := NewRouteMPLSService(&mockBackend{})
+			rule := makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)
+			tc.change(rule)
+			response, err := service.CreateConfig(t.Context(), createRequest(rule))
+			require.Nil(t, response)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+		})
+	}
+}
 
-			labels := []uint32{}
-			for _, rule := range show.GetRules() {
-				require.Equal(t, routemplspb.ActionKind_ACTION_KIND_TUNNEL, rule.GetNexthop().GetKind())
-				labels = append(labels, rule.GetNexthop().GetLabel())
+// Test_RouteMPLSService_ShowConfig_ECMP verifies that replacing a path
+// keeps its position and a failed replacement leaves every path visible.
+func Test_RouteMPLSService_ShowConfig_ECMP(t *testing.T) {
+	service := NewRouteMPLSService(&flakyBackend{})
+	first := makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)
+	second := makeRule(t, "10.0.0.0/24", "203.0.113.2", 100)
+	third := makeRule(t, "10.0.0.0/24", "203.0.113.1", 200)
+	replacement := makeRule(t, "10.0.0.0/24", "203.0.113.1", 100)
+	replacement.Nexthop.Weight = math.MaxUint64
+	replacement.Nexthop.Counter = "changed"
+	ctx := t.Context()
+	_, err := service.CreateConfig(ctx, createRequest(first, second, third, replacement))
+	require.NoError(t, err)
+	_, err = service.CreateConfig(ctx, createRequest())
+	require.Error(t, err)
+	shown, err := service.ShowConfig(ctx, fbtest.Receive(routemplsfb.NewShowConfigRequest("mpls0")))
+	require.NoError(t, err)
+	expected := []*routemplsfb.RuleT{replacement, second, third}
+	for _, rule := range expected {
+		rule.Nexthop.Kind = routemplsfb.ActionKindACTION_KIND_TUNNEL
+	}
+	require.Equal(t, expected, fbtest.Receive(shown).UnPack().Rules)
+}
+
+// Test_RouteMPLSService_ShowConfig_FamilyFilter verifies that filtering
+// uses the prefix family independently of the tunnel family.
+func Test_RouteMPLSService_ShowConfig_FamilyFilter(t *testing.T) {
+	service := NewRouteMPLSService(&mockBackend{})
+	_, err := service.CreateConfig(t.Context(), createRequest(
+		makeRule(t, "10.0.0.0/24", "203.0.113.1", 100),
+		makeRule(t, "2001:db8:1::/48", "203.0.113.2", 200),
+	))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name       string
+		ipv4, ipv6 bool
+		expected   []uint32
+	}{
+		{"no filter", false, false, []uint32{100, 200}},
+		{"IPv4 only", true, false, []uint32{100}},
+		{"IPv6 only", false, true, []uint32{200}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := flatbuffers.NewBuilder(0)
+			request := routemplsfb.ShowConfigRequestT{Name: "mpls0", Ipv4Only: tc.ipv4, Ipv6Only: tc.ipv6}
+			builder.Finish(request.Pack(builder))
+			shown, err := service.ShowConfig(t.Context(), routemplsfb.GetRootAsShowConfigRequest(builder.FinishedBytes(), 0))
+			require.NoError(t, err)
+			var labels []uint32
+			for _, rule := range fbtest.Receive(shown).UnPack().Rules {
+				labels = append(labels, rule.Nexthop.Label)
 			}
 			require.ElementsMatch(t, tc.expected, labels)
 		})
 	}
 }
 
-func Test_RouteMPLSService_ShowConfig_NotFound(t *testing.T) {
-	svc := newTestService(t)
-
-	resp, err := svc.ShowConfig(t.Context(), &routemplspb.ShowConfigRequest{Name: "nonexistent"})
-	require.Nil(t, resp)
+// Test_RouteMPLSService_UnknownConfig verifies that reads and deletions
+// return NotFound for an unpublished name.
+func Test_RouteMPLSService_UnknownConfig(t *testing.T) {
+	service := NewRouteMPLSService(&mockBackend{})
+	_, err := service.ShowConfig(t.Context(), fbtest.Receive(routemplsfb.NewShowConfigRequest("missing")))
 	require.Equal(t, codes.NotFound, status.Code(err))
-}
-
-func Test_RouteMPLSService_DeleteConfig_NotFound(t *testing.T) {
-	svc := newTestService(t)
-
-	resp, err := svc.DeleteConfig(t.Context(), &routemplspb.DeleteConfigRequest{Name: "nonexistent"})
-	require.Nil(t, resp)
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routemplsfb.DeleteConfigRequestT{Name: "missing"}).Pack(builder))
+	_, err = service.DeleteConfig(t.Context(), routemplsfb.GetRootAsDeleteConfigRequest(builder.FinishedBytes(), 0))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -224,20 +217,20 @@ func Test_RouteMPLSConfig_BuildRules_NormalizesWeights(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			list := NextHopList{}
+			list := nextHopList{}
 			for idx, weight := range tc.weights {
-				list.Insert(NextHop{
+				list = list.Insert(routemplsshm.Nexthop{
 					Source:      netip.MustParseAddr("192.0.2.1"),
 					Destination: netip.AddrFrom4([4]byte{203, 0, 113, byte(idx + 1)}),
 					MPLSLabel:   100,
 					Weight:      weight,
 				})
 			}
-			prefixes := maptrie.NewMapTrie[netip.Prefix, netip.Addr, NextHopList](0)
+			prefixes := maptrie.NewMapTrie[netip.Prefix, netip.Addr, nextHopList](0)
 			prefixes.InsertOrUpdate(
 				netip.MustParsePrefix("10.0.0.0/8"),
-				func() NextHopList { return list },
-				func(NextHopList) NextHopList { return list },
+				func() nextHopList { return list },
+				func(nextHopList) nextHopList { return list },
 			)
 
 			rules := (&routeMPLSConfig{Prefixes: prefixes}).BuildRules()

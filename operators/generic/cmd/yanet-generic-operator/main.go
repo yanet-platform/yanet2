@@ -20,6 +20,7 @@ import (
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	op "github.com/yanet-platform/yanet2/operators/generic/operator"
@@ -48,6 +49,7 @@ func factory(cfg *op.Config, log *zap.Logger) (operator.Runnable, error) {
 			mirrorfb.MirrorService_BinarySchema,
 			nat64fb.NAT64Service_BinarySchema,
 			pdumpfb.PdumpService_BinarySchema,
+			routemplsfb.RouteMPLSService_BinarySchema,
 			unrdupfb.UnrdupService_BinarySchema,
 			ringfb.RingService_BinarySchema,
 			plainfb.DevicePlainService_BinarySchema,

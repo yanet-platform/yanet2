@@ -15,12 +15,12 @@ import (
 
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
 	commonoperator "github.com/yanet-platform/yanet2/common/go/operator"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
+	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
 const (
-	routeMPLSCreateMethod = "modules.route_mpls.controlplane.routemplspb.v1.RouteMPLSService/CreateConfig"
+	insertRouteMethod = operatorpb.RouteService_InsertRoute_FullMethodName
 	// unlinkedUpdateMethod is the method of a module that only its
 	// descriptor set describes.
 	unlinkedUpdateMethod = "operators.generic.operator.unlinkedpb.UnlinkedService/UpdateConfig"
@@ -114,39 +114,57 @@ func writeModuleConfig(t *testing.T, data string) string {
 func Test_LoadRequest_DecodesSpelledMethodRequest(t *testing.T) {
 	path := writeModuleConfig(t, `
 name: tunnel0
-rules:
-  - prefix: 10.0.0.0/8
+prefix: 10.0.0.0/8
 `)
 
-	request, err := operator.LoadRequest(routeMPLSCreateMethod, path, nil)
+	request, err := operator.LoadRequest(insertRouteMethod, path, nil)
 	require.NoError(t, err)
 
-	tunnel, ok := request.(*routemplspb.CreateConfigRequest)
+	route, ok := request.(*operatorpb.InsertRouteRequest)
 	require.True(t, ok)
-	require.Equal(t, "tunnel0", tunnel.GetName())
-	require.Len(t, tunnel.GetRules(), 1)
-	require.Equal(t, "10.0.0.0/8", tunnel.GetRules()[0].GetPrefix().AsLogValue())
+	require.Equal(t, "tunnel0", route.GetName())
+	require.Equal(t, "10.0.0.0/8", route.GetPrefix().AsLogValue())
 }
 
 // Test_LoadRequest_DescriptorSetMatchesLinkedTypes verifies that both
-// decoders preserve CIDR strings and ignore unknown keys at each depth.
+// decoders preserve CIDR strings and address lists and ignore unknown keys.
 func Test_LoadRequest_DescriptorSetMatchesLinkedTypes(t *testing.T) {
 	path := writeModuleConfig(t, `
 name: tunnel0
 future: true
-rules:
-  - prefix: 10.0.0.0/8
-    future: 1
-  - prefix: 2001:db8::/32
-    nexthop: {weight: 1, future: null}
+prefix: 10.0.0.0/8
+nexthop_addrs: [192.0.2.1, "2001:db8::1"]
 `)
-	module := protodesc.ToFileDescriptorProto((&routemplspb.CreateConfigRequest{}).ProtoReflect().Descriptor().ParentFile())
-	linked, err := operator.LoadRequest(routeMPLSCreateMethod, path, nil)
+	module := protodesc.ToFileDescriptorProto((&operatorpb.InsertRouteRequest{}).ProtoReflect().Descriptor().ParentFile())
+	linked, err := operator.LoadRequest(insertRouteMethod, path, nil)
 	require.NoError(t, err)
-	described, err := operator.LoadRequest(routeMPLSCreateMethod, path, loadDescriptorSet(t, module))
+	described, err := operator.LoadRequest(insertRouteMethod, path, loadDescriptorSet(t, module))
 	require.NoError(t, err)
 
 	require.IsType(t, &dynamicpb.Message{}, described)
+	require.Equal(t, deterministic(t, linked), deterministic(t, described))
+}
+
+// Test_LoadRequest_NestedUnknownKeys verifies that linked and descriptor
+// decoders ignore an unknown key without dropping its neighbouring fields.
+func Test_LoadRequest_NestedUnknownKeys(t *testing.T) {
+	path := writeModuleConfig(t, `
+table: local
+entries:
+  - next_hop: 192.0.2.1
+    future: true
+    priority: 17
+`)
+	const method = operatorpb.NeighbourService_UpdateNeighbours_FullMethodName
+	module := protodesc.ToFileDescriptorProto((&operatorpb.UpdateNeighboursRequest{}).ProtoReflect().Descriptor().ParentFile())
+	linked, err := operator.LoadRequest(method, path, nil)
+	require.NoError(t, err)
+	described, err := operator.LoadRequest(method, path, loadDescriptorSet(t, module))
+	require.NoError(t, err)
+
+	entries := linked.(*operatorpb.UpdateNeighboursRequest).GetEntries()
+	require.Len(t, entries, 1)
+	require.Equal(t, uint32(17), entries[0].GetPriority())
 	require.Equal(t, deterministic(t, linked), deterministic(t, described))
 }
 

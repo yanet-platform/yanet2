@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	op "github.com/yanet-platform/yanet2/operators/route/internal/operator"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 )
@@ -42,43 +44,47 @@ func testMPLSRoute(prefix string, nexthop string, label uint32, weight uint32) *
 	return &route
 }
 
-// Test_BuildMPLSRules_TunnelFamilyFollowsNexthop verifies that each rule
+// Test_BuildMPLSTable_TunnelFamilyFollowsNexthop verifies that each rule
 // takes the source of its nexthop's family, an IPv4-mapped nexthop counting
 // as IPv4, carries the outermost label and the route's weight and no counter
 // name, and that the rules keep the order of the routes.
-func Test_BuildMPLSRules_TunnelFamilyFollowsNexthop(t *testing.T) {
-	rules, skipped := op.BuildMPLSRules([]*rib.Route{
+func Test_BuildMPLSTable_TunnelFamilyFollowsNexthop(t *testing.T) {
+	mapped := testMPLSRoute("10.0.0.0/24", "::ffff:198.51.100.1", 100, 5)
+	mapped.MplsLabelStack = append(mapped.MplsLabelStack, 300)
+	request, count, skipped := op.BuildMPLSTable("mpls0", []*rib.Route{
 		testMPLSRoute("2001:db8:1::/48", "2001:db8::1", 200, 0),
-		testMPLSRoute("10.0.0.0/24", "::ffff:198.51.100.1", 100, 5),
+		mapped,
 	}, testMPLSSources)
 
 	require.Empty(t, skipped)
-	require.Len(t, rules, 2)
+	require.Equal(t, 2, count)
 
-	v6 := rules[0]
-	v4 := rules[1]
-	prefix, err := v4.GetPrefix().ToPrefix()
+	table := fbtest.Receive(request)
+	var v6, v4 routemplsfb.Rule
+	require.True(t, table.Rules(&v6, 0))
+	require.True(t, table.Rules(&v4, 1))
+	prefix, err := v4.Prefix(nil).ToPrefix()
 	require.NoError(t, err)
 	require.Equal(t, netip.MustParsePrefix("10.0.0.0/24"), prefix)
-	require.Empty(t, v4.GetNexthop().GetCounter(), "MPLS rules carry no counter name")
-	destination, err := v4.GetNexthop().GetDestinationIp().ToAddr()
+	require.Empty(t, v4.Nexthop(nil).Counter(), "MPLS rules carry no counter name")
+	destination, err := v4.Nexthop(nil).DestinationIp(nil).ToAddr()
 	require.NoError(t, err)
 	require.Equal(t, netip.MustParseAddr("198.51.100.1"), destination)
-	source, err := v4.GetNexthop().GetSourceIp().ToAddr()
+	source, err := v4.Nexthop(nil).SourceIp(nil).ToAddr()
 	require.NoError(t, err)
 	require.Equal(t, testMPLSSources.SourceV4, source)
-	require.Equal(t, uint32(100), v4.GetNexthop().GetLabel())
-	require.Equal(t, uint64(5), v4.GetNexthop().GetWeight())
+	require.Equal(t, uint32(100), v4.Nexthop(nil).Label())
+	require.Equal(t, uint64(5), v4.Nexthop(nil).Weight())
 
-	source, err = v6.GetNexthop().GetSourceIp().ToAddr()
+	source, err = v6.Nexthop(nil).SourceIp(nil).ToAddr()
 	require.NoError(t, err)
 	require.Equal(t, testMPLSSources.SourceV6, source)
-	require.Equal(t, uint64(1), v6.GetNexthop().GetWeight(), "a route without a weight community weighs 1")
+	require.Equal(t, uint64(1), v6.Nexthop(nil).Weight(), "a route without a weight community weighs 1")
 }
 
-// Test_BuildMPLSRules_TunnelFamily verifies that a tunnel's destination and
+// Test_BuildMPLSTable_TunnelFamily verifies that a tunnel's destination and
 // source take the nexthop's family, whatever the prefix's family.
-func Test_BuildMPLSRules_TunnelFamily(t *testing.T) {
+func Test_BuildMPLSTable_TunnelFamily(t *testing.T) {
 	cases := []struct {
 		name        string
 		prefix      string
@@ -118,16 +124,18 @@ func Test_BuildMPLSRules_TunnelFamily(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rules, skipped := op.BuildMPLSRules(
-				[]*rib.Route{testMPLSRoute(tc.prefix, tc.nexthop, 100, 0)},
+			request, count, skipped := op.BuildMPLSTable(
+				"mpls0", []*rib.Route{testMPLSRoute(tc.prefix, tc.nexthop, 100, 0)},
 				testMPLSSources,
 			)
 			require.Empty(t, skipped)
-			require.Len(t, rules, 1)
+			require.Equal(t, 1, count)
+			var rule routemplsfb.Rule
+			require.True(t, fbtest.Receive(request).Rules(&rule, 0))
 
-			destination, err := rules[0].GetNexthop().GetDestinationIp().ToAddr()
+			destination, err := rule.Nexthop(nil).DestinationIp(nil).ToAddr()
 			require.NoError(t, err)
-			source, err := rules[0].GetNexthop().GetSourceIp().ToAddr()
+			source, err := rule.Nexthop(nil).SourceIp(nil).ToAddr()
 			require.NoError(t, err)
 			require.Equal(t, netip.MustParseAddr(tc.destination), destination)
 			require.Equal(t, tc.source, source)

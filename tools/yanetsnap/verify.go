@@ -12,7 +12,6 @@ import (
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 )
 
 // ReadInstance reads the registries a gateway serves now: the modules,
@@ -320,25 +319,7 @@ func equalConfig(left, right *Config) bool {
 	if left.Binary != nil {
 		return right.Binary != nil && left.Binary.Equal(right.Binary)
 	}
-	return right.Binary == nil && proto.Equal(canonicalConfig(left.Response), canonicalConfig(right.Response))
-}
-
-// canonicalConfig returns the read of a config of multipoint labels with
-// its rules grouped by prefix: the module expands the prefixes out of a
-// map, so two reads of one configuration may spell them in another order.
-// The nexthops of a prefix keep the order of the read among themselves,
-// which the dataplane selects by. A read the capture missed is returned as
-// it is.
-func canonicalConfig(message proto.Message) proto.Message {
-	response, ok := message.(*routemplspb.ShowConfigResponse)
-	if !ok {
-		return message
-	}
-	sorted := proto.Clone(response).(*routemplspb.ShowConfigResponse)
-	slices.SortStableFunc(sorted.Rules, func(left, right *routemplspb.Rule) int {
-		return strings.Compare(left.GetPrefix().String(), right.GetPrefix().String())
-	})
-	return sorted
+	return right.Binary == nil && proto.Equal(left.Response, right.Response)
 }
 
 // indexFunctions names every function the registry holds, beside the

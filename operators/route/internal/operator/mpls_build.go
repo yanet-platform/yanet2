@@ -3,51 +3,53 @@ package operator
 import (
 	"fmt"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
-	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	flatbuffers "github.com/google/flatbuffers/go"
+
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 )
 
-// BuildMPLSRules turns the routes MPLSRIB.Best returns into route-mpls
-// rules, one per route, and returns why each skipped route was left out.
-//
-// A tunnel starts at the source of its nexthop's family, not the prefix's.
-// BIRD hands over an IPv4 nexthop as an IPv4-mapped address. The rules carry
-// no counter name.
-func BuildMPLSRules(routes []*rib.Route, sources MPLSConfig) ([]*routemplspb.Rule, []error) {
-	rules := make([]*routemplspb.Rule, 0, len(routes))
+// BuildMPLSTable preserves the order of the best routes, skipping invalid
+// prefixes. The tunnel family follows the nexthop even for a cross-family VPN.
+func BuildMPLSTable(
+	name string, routes []*rib.Route, sources MPLSConfig,
+) (*xgrpc.FlatBuffer[routemplsfb.CreateConfigRequest], int, []error) {
+	builder := routemplsfb.NewRulesBuilder(len(routes))
+	offsets := make([]flatbuffers.UOffsetT, 0, len(routes))
+	var source4, source6 flatbuffers.UOffsetT
 	var skipped []error
-	for idx := range routes {
-		rule, err := mplsRule(routes[idx], sources)
+	community := sources.WeightCommunity.Community()
+	for _, route := range routes {
+		prefix, err := commonfb.PutIPPrefix(builder, route.Prefix)
 		if err != nil {
-			skipped = append(skipped, err)
+			skipped = append(skipped, fmt.Errorf("invalid prefix %q: %w", route.Prefix, err))
 			continue
 		}
-		rules = append(rules, rule)
-	}
-	return rules, skipped
-}
 
-func mplsRule(route *rib.Route, sources MPLSConfig) (*routemplspb.Rule, error) {
-	destination := route.NextHop.Unmap()
-	source := sources.SourceV6
-	if destination.Is4() {
-		source = sources.SourceV4
+		// BIRD reports IPv4 nexthops as IPv4-mapped addresses.
+		destination := route.NextHop.Unmap()
+		source, address := &source6, sources.SourceV6
+		if destination.Is4() {
+			source, address = &source4, sources.SourceV4
+		}
+		if *source == 0 {
+			*source = commonfb.PutIPAddress(builder, address)
+		}
+		offsets = append(offsets, routemplsfb.PutTunnelRule(
+			builder, prefix, *source, destination, route.Label(), route.Weight(community), "",
+		))
+	}
+	if len(offsets) == 0 {
+		return nil, 0, skipped
 	}
 
-	prefix, err := commonpb.NewIPPrefixFromPrefix(route.Prefix)
-	if err != nil {
-		return nil, fmt.Errorf("invalid prefix %q: %w", route.Prefix, err)
-	}
-
-	return &routemplspb.Rule{
-		Prefix: prefix,
-		Nexthop: &routemplspb.NextHop{
-			Kind:          routemplspb.ActionKind_ACTION_KIND_TUNNEL,
-			Label:         route.Label(),
-			DestinationIp: commonpb.NewIPAddressFromAddr(destination),
-			SourceIp:      commonpb.NewIPAddressFromAddr(source),
-			Weight:        route.Weight(sources.WeightCommunity.Community()),
-		},
-	}, nil
+	target := builder.CreateString(name)
+	rules := builder.CreateVectorOfTables(offsets)
+	routemplsfb.CreateConfigRequestStart(builder)
+	routemplsfb.CreateConfigRequestAddName(builder, target)
+	routemplsfb.CreateConfigRequestAddRules(builder, rules)
+	builder.Finish(routemplsfb.CreateConfigRequestEnd(builder))
+	return xgrpc.TakeFlatBuffer[routemplsfb.CreateConfigRequest](builder), len(offsets), skipped
 }

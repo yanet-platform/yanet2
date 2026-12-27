@@ -1,0 +1,62 @@
+include "common/commonfb/v1/ipprefix.fbs";
+include "common/commonfb/v1/ipaddr.fbs";
+
+namespace modules.route_mpls.controlplane.routemplsfb.v1;
+
+attribute "yaml_address_string";
+attribute "yaml_network_string";
+
+enum ActionKind:int { ACTION_KIND_NONE, ACTION_KIND_TUNNEL }
+
+table NextHop {
+  kind:ActionKind;
+  /// The MPLS label occupies 20 bits.
+  label:uint;
+  /// Both endpoints must have the same address family.
+  source_ip:common.commonfb.v1.IPAddress (yaml_address_string);
+  destination_ip:common.commonfb.v1.IPAddress (yaml_address_string);
+  weight:ulong;
+  counter:string;
+}
+
+table Rule {
+  prefix:common.commonfb.v1.IPPrefix (yaml_network_string);
+  nexthop:NextHop;
+}
+
+/// Each prefix keeps its ECMP order. Repeating a destination and label
+/// replaces that next hop in place.
+table CreateConfigRequest {
+  name:string;
+  rules:[Rule];
+}
+
+table CreateConfigResponse {}
+
+table ShowConfigRequest {
+  name:string;
+  ipv4_only:bool;
+  ipv6_only:bool;
+}
+
+/// The slots match a complete replacement so replay can reuse the bytes.
+table ShowConfigResponse {
+  name:string;
+  rules:[Rule];
+}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+rpc_service RouteMPLSService {
+  /// Replace the entire table, creating the configuration if needed.
+  CreateConfig(CreateConfigRequest):CreateConfigResponse;
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+}

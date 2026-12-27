@@ -50,3 +50,41 @@ func (m *IPv6Prefix) ToPrefix() (netip.Prefix, error) {
 	}
 	return netip.PrefixFrom(m.Addr(nil).ToAddr(), int(length)).Masked(), nil
 }
+
+// PutIPPrefix writes the family selected by the address, clearing host bits.
+func PutIPPrefix(builder *flatbuffers.Builder, prefix netip.Prefix) (flatbuffers.UOffsetT, error) {
+	if !prefix.IsValid() {
+		return 0, fmt.Errorf("invalid IP prefix: %s", prefix)
+	}
+	IPPrefixStart(builder)
+	if prefix.Addr().Is4() {
+		if err := PutIPv4Prefix(builder, prefix); err != nil {
+			return 0, err
+		}
+		IPPrefixAddV4(builder, builder.Offset())
+	} else {
+		if err := PutIPv6Prefix(builder, prefix); err != nil {
+			return 0, err
+		}
+		IPPrefixAddV6(builder, builder.Offset())
+	}
+	return IPPrefixEnd(builder), nil
+}
+
+// ToPrefix requires exactly one family and clears host bits.
+func (m *IPPrefix) ToPrefix() (netip.Prefix, error) {
+	if m == nil {
+		return netip.Prefix{}, fmt.Errorf("prefix is required")
+	}
+	var prefix4 IPv4Prefix
+	var prefix6 IPv6Prefix
+	ipv4, ipv6 := m.V4(&prefix4), m.V6(&prefix6)
+	switch {
+	case ipv4 != nil && ipv6 == nil:
+		return ipv4.ToPrefix()
+	case ipv6 != nil && ipv4 == nil:
+		return ipv6.ToPrefix()
+	default:
+		return netip.Prefix{}, fmt.Errorf("expected exactly one IP prefix family")
+	}
+}

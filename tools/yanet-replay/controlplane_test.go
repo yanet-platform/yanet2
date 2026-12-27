@@ -47,7 +47,7 @@ import (
 	"github.com/yanet-platform/yanet2/modules/nat64/controlplane"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	"github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane"
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
@@ -253,8 +253,8 @@ var moduleBuilders = map[string]moduleBuilder{
 	"route-mpls": func(owner *agent.Agent, deliver cpconfig.Deliver, options buildOptions) *moduleService {
 		service := route_mpls.NewRouteMPLSService(route_mpls.NewBackend(owner, cpconfig.WithDelivery(deliver)), route_mpls.WithRouteMPLSServiceLog(options.Log))
 		return newModuleService("route-mpls",
-			registration{routemplspb.RouteMPLSService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				routemplspb.RegisterRouteMPLSServiceServer(server, service)
+			registration{routemplsfb.RouteMPLSService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				routemplsfb.RegisterRouteMPLSServiceServer(server, service)
 			}},
 		)
 	},

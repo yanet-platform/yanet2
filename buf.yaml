@@ -17,7 +17,6 @@ lint:
     - SERVICE_SUFFIX
   ignore_only:
     PACKAGE_DIRECTORY_MATCH:
-      - modules/route-mpls
       - operators/bird-adapter
     ENUM_VALUE_UPPER_SNAKE_CASE:
       - common/filterpb
@@ -25,13 +24,13 @@ breaking:
   use:
     - PACKAGE
   ignore_only:
-    # Remove these exceptions once the pdump migration reaches the base.
+    # Remove these exceptions once the route-mpls migration reaches the base.
     PACKAGE_NO_DELETE:
-      - modules/pdump/controlplane/pdumppb/v1/pdump.proto
+      - modules/route-mpls/controlplane/routemplspb/v1/routempls.proto
     PACKAGE_SERVICE_NO_DELETE:
-      - modules/pdump/controlplane/pdumppb/v1/pdump.proto
+      - modules/route-mpls/controlplane/routemplspb/v1/routempls.proto
     PACKAGE_MESSAGE_NO_DELETE:
-      - modules/pdump/controlplane/pdumppb/v1/pdump.proto
+      - modules/route-mpls/controlplane/routemplspb/v1/routempls.proto
       # FeedRIB replaces single-route updates with batches.
       - operators/route/operatorpb/v1/route.proto
     RPC_SAME_REQUEST_TYPE:

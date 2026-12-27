@@ -3,7 +3,6 @@ package yanetsnap
 import (
 	"context"
 	"fmt"
-	"reflect"
 
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -23,7 +22,7 @@ import (
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
-	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
+	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 )
@@ -123,18 +122,11 @@ var moduleKinds = Modules{
 		Order:       orderPdump,
 		FlatBuffers: pdumpModule{},
 	},
-	// Multipoint labels are created as a whole; the incremental update is
-	// not a shape a read returns.
-	"route-mpls": showUpdate(
-		routemplspb.RouteMPLSService_ServiceDesc.ServiceName, orderRouteMPLS, "name",
-		func(name string) *routemplspb.ShowConfigRequest { return &routemplspb.ShowConfigRequest{Name: name} },
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *routemplspb.ShowConfigRequest) (*routemplspb.ShowConfigResponse, error) {
-			return routemplspb.NewRouteMPLSServiceClient(connection).ShowConfig(ctx, request)
-		},
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *routemplspb.CreateConfigRequest) (*routemplspb.CreateConfigResponse, error) {
-			return routemplspb.NewRouteMPLSServiceClient(connection).CreateConfig(ctx, request)
-		},
-	),
+	"route-mpls": {
+		Service:     routemplsfb.RouteMPLSService_ServiceDesc.ServiceName,
+		Order:       orderRouteMPLS,
+		FlatBuffers: routeMPLSModule{},
+	},
 	// The route module keeps a forwarding table rather than a config: the
 	// read lists its entries and the write replaces the whole table. The
 	// order of the entries is part of the table, as a later entry wins an
@@ -159,48 +151,6 @@ var moduleKinds = Modules{
 		Service: l3bpb.L3BService_ServiceDesc.ServiceName,
 		Order:   orderLast,
 	},
-}
-
-// showUpdate builds the kind of a module whose read takes a name and whose
-// write replaces the whole config under that name.
-func showUpdate[
-	ShowRequest any,
-	ShowResponse proto.Message,
-	WriteRequest proto.Message,
-	WriteResponse proto.Message,
-](
-	service string,
-	order int,
-	nameField string,
-	showRequest func(name string) *ShowRequest,
-	show func(grpc.ClientConnInterface, context.Context, *ShowRequest) (ShowResponse, error),
-	update func(grpc.ClientConnInterface, context.Context, WriteRequest) (WriteResponse, error),
-) Module {
-	return Module{
-		Service:   service,
-		Order:     order,
-		NameField: nameField,
-		NewRead:   func() proto.Message { return newMessageOf[ShowResponse]() },
-		Read: func(ctx context.Context, connection grpc.ClientConnInterface, name string) (proto.Message, error) {
-			return show(connection, ctx, showRequest(name))
-		},
-		NewWrite: func() proto.Message { return newMessageOf[WriteRequest]() },
-		Write: func(ctx context.Context, connection grpc.ClientConnInterface, request proto.Message) error {
-			_, err := update(connection, ctx, any(request).(WriteRequest))
-			return err
-		},
-	}
-}
-
-// newMessageOf returns a new message of a type that a read or a document
-// fills in.
-//
-// The type is a pointer to the message, as the clients return messages,
-// so the type of the message is the element of the element of a pointer
-// to it.
-func newMessageOf[Message proto.Message]() Message {
-	pointer := reflect.TypeFor[Message]()
-	return reflect.New(pointer.Elem()).Interface().(Message)
 }
 
 // deviceKind is how one device type is read back and rewritten.
