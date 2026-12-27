@@ -40,15 +40,15 @@ case and trailing dots distinguish names.
 
 ## Component ownership
 
-One instance reconciles one complete adapter snapshot through one Gateway.
-The snapshot names each Service, its policy reference, VSes, reals and
-checks. There is one L3B operator. Its topology writer and Service ACL
-publisher consume the same snapshot. They do not exchange files.
+One L3B operator reconciles the topology of one instance through its Gateway.
+The topology snapshot names each Service, its policy reference, VSes, reals
+and checks. The ACL operator reads an independent rules snapshot and matches
+policies to published Services by reference.
 
 | Owner | Responsibility |
 | --- | --- |
 | Topology writer | Create and retire objects, bind Service references, assign checks and configure session capacity. |
-| Service ACL publisher | Read the independent rules source, apply each policy and verify worker adoption. |
+| ACL operator | Apply each Service policy and verify worker adoption. |
 | Checker | Report ordered probe results and sampled weights to the operator. |
 | Operator | Compute Monalive quorum, send real state to the Gateway and announce eligible groups to BIRD. |
 | L3B CP | Validate mutations, publish accepted state and adjust WLC selection. |

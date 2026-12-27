@@ -12,7 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	filterfb "github.com/yanet-platform/yanet2/common/filterfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 )
@@ -43,8 +43,8 @@ func ValidateObjectName(name string) error {
 
 // ValidateModuleName checks F01 syntax and reserves the native trailing NUL.
 func ValidateModuleName(name string) error {
-	if len(name) >= commonpb.MaxModuleNameLen {
-		return fmt.Errorf("name must be at most %d bytes", commonpb.MaxModuleNameLen-1)
+	if len(name) >= commonfb.MaxModuleNameLen {
+		return fmt.Errorf("name must be at most %d bytes", commonfb.MaxModuleNameLen-1)
 	}
 	return ValidateObjectName(name)
 }
