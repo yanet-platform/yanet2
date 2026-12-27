@@ -39,6 +39,7 @@ import (
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
@@ -238,6 +239,7 @@ type pollingGateway struct {
 	nat64        nat64Server
 	unrdup       unrdupServer
 	fwstate      fwstateServer
+	pdump        pdumpServer
 	mu           sync.Mutex
 	requests     []proto.Message
 	aclUpdates   []aclUpdate
@@ -450,6 +452,21 @@ func (m *fwstateServer) UpdateConfig(
 	return xgrpc.TakeFlatBuffer[fwstatefb.UpdateConfigResponse](builder), nil
 }
 
+// pdumpServer keeps the received patch so the caller can check presence.
+type pdumpServer struct {
+	pdumpfb.UnimplementedPdumpServiceServer
+	update atomic.Pointer[pdumpfb.SetConfigRequest]
+}
+
+func (m *pdumpServer) SetConfig(
+	ctx context.Context, request *pdumpfb.SetConfigRequest,
+) (*xgrpc.FlatBuffer[pdumpfb.SetConfigResponse], error) {
+	m.update.Store(request)
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&pdumpfb.SetConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[pdumpfb.SetConfigResponse](builder), nil
+}
+
 // startPollingGateway serves linked modules and an optional unlinked schema.
 func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGateway, string) {
 	t.Helper()
@@ -482,6 +499,7 @@ func startPollingGateway(t *testing.T, files *protoregistry.Files) (*pollingGate
 	nat64fb.RegisterNAT64ServiceServer(server, &gateway.nat64)
 	unrdupfb.RegisterUnrdupServiceServer(server, &gateway.unrdup)
 	fwstatefb.RegisterFWStateServiceServer(server, &gateway.fwstate)
+	pdumpfb.RegisterPdumpServiceServer(server, &gateway.pdump)
 	aclfb.RegisterACLServiceServer(server, aclServer{Gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -988,6 +1006,31 @@ func Test_NewOperator_NAT64InvalidAddress(t *testing.T) {
 			require.ErrorContains(t, err, "mappings: [0]: "+tc.field)
 		})
 	}
+}
+
+// Test_NewOperator_PdumpPartialUpdate verifies that a patch clears the
+// filter and rate while keeping the ring binding and packet length.
+func Test_NewOperator_PdumpPartialUpdate(t *testing.T) {
+	path := writeModuleConfig(t, `config: {filter: "", mode: 0, rate_pps: 0}`)
+	gateway, endpoint := startPollingGateway(t, nil)
+	config := decodeConfig(t, moduleInstance("pdump", pdumpfb.PdumpService_SetConfig_FullMethodName, path))
+	runnable, err := operator.NewOperator(pollConfig(config, endpoint), operator.WithFlatBuffers(pdumpfb.PdumpService_BinarySchema))
+	require.NoError(t, err)
+	runPollingOperator(t, runnable)
+	require.Eventually(t, func() bool {
+		return gateway.pdump.update.Load() != nil
+	}, 5*time.Second, 5*time.Millisecond)
+
+	request := gateway.pdump.update.Load()
+	require.NoError(t, request.Validate())
+	require.Equal(t, "pdump0", string(request.Name()))
+	patch := request.Config(nil)
+	require.NotNil(t, patch.Filter())
+	require.Empty(t, patch.Filter())
+	require.Equal(t, new(uint32(0)), patch.Mode())
+	require.Nil(t, patch.Snaplen())
+	require.Nil(t, patch.RingName())
+	require.Equal(t, new(uint64(0)), patch.RatePps())
 }
 
 // Test_NewOperator_FWStatePartialUpdate verifies that explicit zeroes

@@ -1,7 +1,11 @@
-import { createService, type CallOptions, type StreamCallbacks } from './client';
+import { Builder, Encoding } from 'flatbuffers';
+import * as fb from '@yanet/flatbuffers/modules/pdump/controlplane/pdumpfb/v1';
+import { PdumpService } from '@yanet/flatbuffers/pdump';
+import type { CallOptions, StreamCallbacks } from './client';
+import { call, decodeString } from './fb';
 import { ring, type RingRecord } from './ring';
 
-export const PDUMP_RATE_PPS_MAX = 1_000_000;
+export const PDUMP_RATE_PPS_MAX = 1_000_000n;
 
 // Pdump configuration modes (bitmap) - matches dataplane/mode.h
 export const PDUMP_MODE = {
@@ -18,7 +22,7 @@ export interface PdumpConfig {
     // Required on create; absent on an update keeps the bound ring, an
     // explicit empty string is rejected.
     ring_name?: string;
-    rate_pps?: number;
+    rate_pps?: bigint;
 }
 
 export interface ListConfigsResponse {
@@ -35,30 +39,61 @@ export interface CaptureCallbacks extends StreamCallbacks<RingRecord> {
     onRing?: (ring: string) => void;
 }
 
-const pdumpService = createService('modules.pdump.controlplane.pdumppb.v1.PdumpService');
+const getConfig = async (name: string, options?: CallOptions): Promise<fb.Config> => {
+    const builder = new Builder();
+    builder.finish(fb.ShowConfigRequest.createShowConfigRequest(builder, builder.createString(name)));
+    const response = await call(PdumpService.ShowConfig, builder.asUint8Array(), options);
+    const config = response.config();
+    if (!config) throw new Error('Missing capture configuration');
+    return config;
+};
+
+const uint32 = (value?: number): number | null => {
+    if (value === undefined) return null;
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new RangeError('Invalid mode or snapshot length');
+    return value;
+};
 
 export const pdumpApi = {
-    listConfigs: (options?: CallOptions): Promise<ListConfigsResponse> => {
-        return pdumpService.call<ListConfigsResponse>('ListConfigs', options);
+    listConfigs: async (options?: CallOptions): Promise<ListConfigsResponse> => {
+        const builder = new Builder();
+        builder.finish(fb.ListConfigsRequest.createListConfigsRequest(builder));
+        const response = await call(PdumpService.ListConfigs, builder.asUint8Array(), options);
+        const configs = Array.from({ length: response.configsLength() }, (_, idx) =>
+            decodeString(response.configs(idx, Encoding.UTF8_BYTES)));
+        return { configs };
     },
 
-    showConfig: (name: string, options?: CallOptions): Promise<ShowConfigResponse> => {
-        return pdumpService.callWithBody<ShowConfigResponse>('ShowConfig', { name }, options);
+    showConfig: async (name: string, options?: CallOptions): Promise<ShowConfigResponse> => {
+        const config = await getConfig(name, options);
+        return {
+            config: {
+                filter: decodeString(config.filter(Encoding.UTF8_BYTES)),
+                mode: config.mode() ?? undefined,
+                snaplen: config.snaplen() ?? undefined,
+                ring_name: decodeString(config.ringName(Encoding.UTF8_BYTES)),
+                rate_pps: config.ratePps() ?? undefined,
+            },
+        };
     },
 
-    setConfig: (
-        name: string,
-        config: PdumpConfig,
-        options?: CallOptions
-    ): Promise<void> => {
-        if (config.rate_pps !== undefined && (!Number.isInteger(config.rate_pps) || config.rate_pps < 0 || config.rate_pps > PDUMP_RATE_PPS_MAX)) {
-            return Promise.reject(new Error(`Rate must be an integer between 0 and ${PDUMP_RATE_PPS_MAX}`));
+    setConfig: async (name: string, config: PdumpConfig, options?: CallOptions): Promise<void> => {
+        const { filter, mode, snaplen, ring_name: ringName, rate_pps: rate } = config;
+        if (rate !== undefined && (rate < 0n || rate > PDUMP_RATE_PPS_MAX)) {
+            throw new RangeError(`Rate must be an integer between 0 and ${PDUMP_RATE_PPS_MAX}`);
         }
-        return pdumpService.callWithBody<void>(
-            'SetConfig',
-            { name, config },
-            options
-        );
+        const builder = new Builder();
+        const target = builder.createString(name);
+        const settings = fb.Config.createConfig(builder,
+            filter === undefined ? 0 : builder.createString(filter),
+            uint32(mode), uint32(snaplen),
+            ringName === undefined ? 0 : builder.createString(ringName),
+            rate ?? null);
+        fb.SetConfigRequest.startSetConfigRequest(builder);
+        fb.SetConfigRequest.addName(builder, target);
+        fb.SetConfigRequest.addConfig(builder, settings);
+        builder.finish(fb.SetConfigRequest.endSetConfigRequest(builder));
+        await call(PdumpService.SetConfig, builder.asUint8Array(), options);
     },
 
     // Streams the packets a config captures into its ring.
@@ -73,11 +108,11 @@ export const pdumpApi = {
         callbacks: CaptureCallbacks,
         signal?: AbortSignal
     ): void => {
-        pdumpService
-            .callWithBody<ShowConfigResponse>('ShowConfig', { name }, { signal })
-            .then(async (response) => {
+        getConfig(name, { signal })
+            .then(async (config) => {
                 if (signal?.aborted) return;
-                const ringName = response.config?.ring_name ?? '';
+                const ringName = decodeString(config.ringName(Encoding.UTF8_BYTES));
+                if (!ringName) throw new Error('Missing capture ring');
                 callbacks.onRing?.(ringName);
                 for await (const batch of ring.readRecords(ringName, { signal })) {
                     const count = batch.recordsLength();
@@ -94,8 +129,10 @@ export const pdumpApi = {
             });
     },
 
-    deleteConfig: (name: string, options?: CallOptions): Promise<void> => {
-        return pdumpService.callWithBody<void>('DeleteConfig', { name }, options);
+    deleteConfig: async (name: string, options?: CallOptions): Promise<void> => {
+        const builder = new Builder();
+        builder.finish(fb.DeleteConfigRequest.createDeleteConfigRequest(builder, builder.createString(name)));
+        await call(PdumpService.DeleteConfig, builder.asUint8Array(), options);
     },
 };
 

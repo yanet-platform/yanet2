@@ -13,7 +13,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpf"
-	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 )
 
@@ -134,8 +134,8 @@ func newModule(
 		newRingOwner(ringService),
 		WithPdumpServiceLog(base.Log()),
 	)
-	base.AddService(pdumppb.PdumpService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-		pdumppb.RegisterPdumpServiceServer(server, service)
+	base.AddService(pdumpfb.PdumpService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+		pdumpfb.RegisterPdumpServiceServer(server, service)
 	},
 	)
 	base.AddService(ring.ServiceName, func(server *grpc.Server) {

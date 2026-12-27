@@ -22,7 +22,7 @@ import (
 	l3bpb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bpb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
-	pdumppb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	routemplspb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplspb/v1"
 	routepb "github.com/yanet-platform/yanet2/modules/route/controlplane/routepb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
@@ -118,18 +118,11 @@ var moduleKinds = Modules{
 		Order:       orderFWState,
 		FlatBuffers: fwstateModule{},
 	},
-	// The packet dump changes only the fields a request carries, so the
-	// replay sends every field the capture holds.
-	"pdump": showUpdate(
-		pdumppb.PdumpService_ServiceDesc.ServiceName, orderPdump, "name",
-		func(name string) *pdumppb.ShowConfigRequest { return &pdumppb.ShowConfigRequest{Name: name} },
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *pdumppb.ShowConfigRequest) (*pdumppb.ShowConfigResponse, error) {
-			return pdumppb.NewPdumpServiceClient(connection).ShowConfig(ctx, request)
-		},
-		func(connection grpc.ClientConnInterface, ctx context.Context, request *pdumppb.SetConfigRequest) (*pdumppb.SetConfigResponse, error) {
-			return pdumppb.NewPdumpServiceClient(connection).SetConfig(ctx, request)
-		},
-	),
+	"pdump": {
+		Service:     pdumpfb.PdumpService_ServiceDesc.ServiceName,
+		Order:       orderPdump,
+		FlatBuffers: pdumpModule{},
+	},
 	// Multipoint labels are created as a whole; the incremental update is
 	// not a shape a read returns.
 	"route-mpls": showUpdate(

@@ -21,6 +21,7 @@ import (
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	mirrorfb "github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorfb/v1"
 	nat64fb "github.com/yanet-platform/yanet2/modules/nat64/controlplane/nat64fb/v1"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
 )
 
@@ -125,6 +126,47 @@ func (m fwstateConfig) Restore(ctx context.Context, connection grpc.ClientConnIn
 
 func (m fwstateConfig) Equal(other BinaryConfig) bool {
 	config, ok := other.(fwstateConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+type pdumpModule struct{}
+
+func (m pdumpModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := pdumpfb.NewPdumpServiceClient(connection).ShowConfig(ctx, pdumpfb.NewShowConfigRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	if response.Config(nil) == nil {
+		return nil, fmt.Errorf("pdump module %q has no configuration", name)
+	}
+	return response.Table().Bytes, nil
+}
+
+// Reads omit the name. Bind it once so repeated restores send a complete
+// replacement and comparisons ignore wire layout differences.
+func (m pdumpModule) Load(name string, data []byte) (BinaryConfig, error) {
+	var response pdumpfb.ShowConfigResponse
+	if !response.InitFlatBuffer(data) {
+		return nil, fmt.Errorf("invalid pdump FlatBuffer")
+	}
+	request, err := response.ReplayRequest(name)
+	if err != nil {
+		return nil, err
+	}
+	return pdumpConfig(request), nil
+}
+
+type pdumpConfig []byte
+
+func (m pdumpConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := pdumpfb.NewPdumpServiceClient(connection).SetConfig(
+		ctx, xgrpc.WrapFlatBuffer[pdumpfb.SetConfigRequest](m),
+	)
+	return err
+}
+
+func (m pdumpConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(pdumpConfig)
 	return ok && bytes.Equal(m, config)
 }
 

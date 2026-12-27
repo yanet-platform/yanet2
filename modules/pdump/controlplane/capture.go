@@ -1,9 +1,15 @@
 package pdump
 
+import (
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
+)
+
 // capture is the configuration published under one name, together with the
 // ring object it captures into.
 type capture struct {
 	settings Settings
+	snapshot *xgrpc.FlatBuffer[pdumpfb.ShowConfigResponse]
 	module   Module
 	// ring identifies the ring object the configuration links, from the
 	// ring's create to its delete.
@@ -18,13 +24,21 @@ type capture struct {
 func newCapture(settings Settings, ringHandle RingHandle) *capture {
 	return &capture{
 		settings: settings,
-		ring:     ringHandle,
+		snapshot: pdumpfb.NewShowConfigResponse(
+			settings.Filter, settings.Mode, settings.Snaplen, settings.RingName, settings.RatePPS,
+		),
+		ring: ringHandle,
 	}
 }
 
 // Settings returns the capture parameters the config was published with.
 func (m *capture) Settings() Settings {
 	return m.settings
+}
+
+// Snapshot stays readable after the native module is freed.
+func (m *capture) Snapshot() *xgrpc.FlatBuffer[pdumpfb.ShowConfigResponse] {
+	return m.snapshot
 }
 
 // Ring returns the handle of the ring object the config links.

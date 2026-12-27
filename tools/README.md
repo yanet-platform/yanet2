@@ -140,6 +140,13 @@ name against the manifest and sends the capacity and publish batch to
 positions stay out of the snapshot. Recapture snapshots containing
 `objects/ring/*.json` with the upgraded gateway and tools.
 
+For pdump, the binary `ShowConfig` response contains all capture settings.
+Loading checks that every field is present and builds a single `SetConfig`
+request using the name from the manifest. Restoring to a gateway applies
+the ring binding, filter, mode, snapshot length and rate, including an
+empty filter and a zero rate. Recapture snapshots containing
+`configs/pdump/*.json`.
+
 A snapshot has this layout:
 
 ```
@@ -148,7 +155,7 @@ configs/acl/<name>.fb               configs/blackhole/<name>.fb
 configs/decap/<name>.fb             configs/dscp/<name>.fb
 configs/forward/<name>.fb           configs/fwstate/<name>.fb
 configs/mirror/<name>.fb            configs/nat64/<name>.fb
-configs/unrdup/<name>.fb
+configs/pdump/<name>.fb             configs/unrdup/<name>.fb
 configs/<other module type>/<name>.json
 functions/<name>.fb                 pipelines/<name>.fb
 devices/plain/<name>.fb             devices/vlan/<name>.fb

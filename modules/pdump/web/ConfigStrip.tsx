@@ -68,11 +68,11 @@ const ConfigStrip: React.FC<ConfigStripProps> = ({
                         <span className="pdump-strip__param-value">{ringName}</span>
                     </span>
                 )}
-                {ratePps !== undefined && ratePps > 0 && (
+                {ratePps !== undefined && ratePps > 0n && (
                     <span className="pdump-strip__param">
                         <span className="pdump-strip__param-label">Limit</span>
                         <span className="pdump-strip__param-value">
-                            {ratePps} pps
+                            {ratePps.toString()} pps
                         </span>
                     </span>
                 )}

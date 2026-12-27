@@ -10,13 +10,15 @@ import (
 	"context"
 	"errors"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/internal/cbpf"
-	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumppb/v1"
+	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
 	ring "github.com/yanet-platform/yanet2/objects/ring/controlplane"
 )
@@ -71,7 +73,7 @@ func (m *publishBackend) Delete(name string) error {
 // PdumpService provides packet capture functionality through a gRPC interface.
 // It manages packet capture configurations.
 type PdumpService struct {
-	pdumppb.UnimplementedPdumpServiceServer
+	pdumpfb.UnimplementedPdumpServiceServer
 
 	ringOwner RingOwner
 	core      *crud.Core[*capture]
@@ -118,24 +120,26 @@ func NewPdumpService(backend Backend, ringOwner RingOwner, options ...PdumpServi
 // ListConfigs retrieves all configured packet capture modules.
 func (m *PdumpService) ListConfigs(
 	ctx context.Context,
-	request *pdumppb.ListConfigsRequest,
-) (*pdumppb.ListConfigsResponse, error) {
-	return &pdumppb.ListConfigsResponse{Configs: m.core.List()}, nil
+	request *pdumpfb.ListConfigsRequest,
+) (*xgrpc.FlatBuffer[pdumpfb.ListConfigsResponse], error) {
+	builder := flatbuffers.NewBuilder(128)
+	builder.Finish((&pdumpfb.ListConfigsResponseT{Configs: m.core.List()}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[pdumpfb.ListConfigsResponse](builder), nil
 }
 
 // ShowConfig retrieves the current configuration for a specific packet capture module.
 func (m *PdumpService) ShowConfig(
 	ctx context.Context,
-	request *pdumppb.ShowConfigRequest,
-) (*pdumppb.ShowConfigResponse, error) {
-	name := request.GetName()
+	request *pdumpfb.ShowConfigRequest,
+) (*xgrpc.FlatBuffer[pdumpfb.ShowConfigResponse], error) {
+	name := string(request.Name())
 
 	current, ok := m.core.Get(name)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 
-	return &pdumppb.ShowConfigResponse{Config: settingsProto(current.Settings())}, nil
+	return current.Snapshot(), nil
 }
 
 // SetConfig updates or creates packet capture configuration.
@@ -151,9 +155,9 @@ func (m *PdumpService) ShowConfig(
 // preserves the published config and capture budget.
 func (m *PdumpService) SetConfig(
 	ctx context.Context,
-	request *pdumppb.SetConfigRequest,
-) (*pdumppb.SetConfigResponse, error) {
-	name := request.GetName()
+	request *pdumpfb.SetConfigRequest,
+) (*xgrpc.FlatBuffer[pdumpfb.SetConfigResponse], error) {
+	name := string(request.Name())
 
 	// Rings live in this agent's memory too: releasing the drained deleted
 	// ones first leaves their memory to the capture's config.
@@ -167,7 +171,7 @@ func (m *PdumpService) SetConfig(
 		if ok {
 			settings = current.Settings()
 		}
-		settings = mergeSettings(settings, request.GetConfig())
+		settings = mergeSettings(settings, request.Config(nil))
 
 		if settings.RingName == "" {
 			if !ok {
@@ -235,7 +239,9 @@ func (m *PdumpService) SetConfig(
 		pending.Release()
 	}
 	if err == nil {
-		return &pdumppb.SetConfigResponse{}, nil
+		builder := flatbuffers.NewBuilder(32)
+		builder.Finish((&pdumpfb.SetConfigResponseT{}).Pack(builder))
+		return xgrpc.TakeFlatBuffer[pdumpfb.SetConfigResponse](builder), nil
 	}
 
 	// A status the mutation itself produced passes through; a backend
@@ -252,16 +258,18 @@ func (m *PdumpService) SetConfig(
 // The ring the config was linked to is never deleted.
 func (m *PdumpService) DeleteConfig(
 	ctx context.Context,
-	request *pdumppb.DeleteConfigRequest,
-) (*pdumppb.DeleteConfigResponse, error) {
-	name := request.GetName()
+	request *pdumpfb.DeleteConfigRequest,
+) (*xgrpc.FlatBuffer[pdumpfb.DeleteConfigResponse], error) {
+	name := string(request.Name())
 
 	if err := m.core.Delete(name); err != nil {
 		return nil, crud.DeleteError(name, err)
 	}
 	m.log.Info("deleted pdump config", zap.String("name", name))
 
-	return &pdumppb.DeleteConfigResponse{}, nil
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&pdumpfb.DeleteConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[pdumpfb.DeleteConfigResponse](builder), nil
 }
 
 // defaultSettings are the capture parameters of a config that was never
@@ -276,45 +284,28 @@ func defaultSettings() Settings {
 }
 
 // mergeSettings applies the fields the config carries to the settings.
-func mergeSettings(settings Settings, config *pdumppb.Config) Settings {
+func mergeSettings(settings Settings, config *pdumpfb.Config) Settings {
 	if config == nil {
 		return settings
 	}
 
-	if config.Filter != nil {
-		settings.Filter = config.GetFilter()
+	if filter := config.Filter(); filter != nil && string(filter) != settings.Filter {
+		settings.Filter = string(filter)
 	}
-	if config.Mode != nil {
-		mode := config.GetMode()
-		if mode == 0 {
-			mode = pdumpshm.DefaultMode
+	if mode := config.Mode(); mode != nil {
+		settings.Mode = *mode
+		if settings.Mode == 0 {
+			settings.Mode = pdumpshm.DefaultMode
 		}
-		settings.Mode = mode
 	}
-	if config.Snaplen != nil {
-		settings.Snaplen = config.GetSnaplen()
+	if snaplen := config.Snaplen(); snaplen != nil {
+		settings.Snaplen = *snaplen
 	}
-	if config.RingName != nil {
-		// An explicitly empty ring name is carried through as-is, so
-		// the config update's required-ring-name check reports it
-		// rather than silently keeping the old binding.
-		settings.RingName = config.GetRingName()
+	if name := config.RingName(); name != nil && string(name) != settings.RingName {
+		settings.RingName = string(name)
 	}
-	if config.RatePps != nil {
-		settings.RatePPS = config.GetRatePps()
+	if rate := config.RatePps(); rate != nil {
+		settings.RatePPS = *rate
 	}
-
 	return settings
-}
-
-// settingsProto renders the settings as the configuration a client reads
-// back.
-func settingsProto(settings Settings) *pdumppb.Config {
-	return &pdumppb.Config{
-		Filter:   new(settings.Filter),
-		Mode:     new(settings.Mode),
-		Snaplen:  new(settings.Snaplen),
-		RingName: new(settings.RingName),
-		RatePps:  new(settings.RatePPS),
-	}
 }
