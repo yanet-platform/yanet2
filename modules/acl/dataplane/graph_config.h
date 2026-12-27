@@ -30,7 +30,7 @@ acl_graph_valid_classes(enum acl_graph_axis axis, uint32_t count) {
 // The control plane supplies valid class numbers, page offsets and rule
 // indices, just as it does for the lookup tables.
 static inline int
-acl_graph_check(const struct shm_vmap_desc *slice) {
+acl_graph_check(const struct shm_vmap_desc *slice, bool ipv6) {
 	int rc = dp_vmap_check(slice, sizeof(uint32_t));
 	if (rc != 0) {
 		return rc;
@@ -60,13 +60,27 @@ acl_graph_check(const struct shm_vmap_desc *slice) {
 			acl_graph_page_count(classes[ACL_GRAPH_AXIS_SRC]),
 		[ACL_GRAPH_SRC_LOW] = ACL_GRAPH_PAGE_SIZE,
 	};
-	if (header->format == ACL_GRAPH_FIELDMARK) {
-		widths[ACL_GRAPH_DST_PORT] *= 4;
-		if (lengths[ACL_GRAPH_DST_HIGH] !=
-		    2ULL * classes[ACL_GRAPH_AXIS_DST]) {
+	if (header->format == ACL_GRAPH_FIELDMARK && ipv6) {
+		widths[ACL_GRAPH_SRC_HIGH] =
+			((uint64_t)classes[ACL_GRAPH_AXIS_SRC] +
+			 ACL_FIELDMARK_PAGE_SIZE - 1) /
+			ACL_FIELDMARK_PAGE_SIZE;
+		widths[ACL_GRAPH_SRC_LOW] = ACL_FIELDMARK_PAGE_SIZE;
+		if (header->net6_source_words == 0 ||
+		    header->net6_source_words % 4 != 0) {
 			return -EINVAL;
 		}
-		widths[ACL_GRAPH_DST_HIGH] = 2;
+		total += header->net6_source_words;
+	} else if (header->net6_source_words != 0) {
+		return -EINVAL;
+	}
+	if (header->format == ACL_GRAPH_FIELDMARK) {
+		widths[ACL_GRAPH_DST_PORT] *= 4;
+		if (!ipv6 && lengths[ACL_GRAPH_DST_HIGH] !=
+				     2ULL * classes[ACL_GRAPH_AXIS_DST]) {
+			return -EINVAL;
+		}
+		widths[ACL_GRAPH_DST_HIGH] = ipv6 ? 4 : 2;
 		widths[ACL_GRAPH_DST_LOW] = 1;
 	} else if (header->format != ACL_GRAPH_PAGED) {
 		return -EINVAL;
@@ -97,6 +111,8 @@ acl_graph_prepare(
 		graph->level[level] = page;
 		page += header->lengths[level];
 	}
+	graph->net6_source = header->net6_source_words == 0 ? NULL : page;
+	graph->source_words = header->lengths[ACL_GRAPH_SRC_HIGH];
 	graph->source_ports = header->classes[ACL_GRAPH_AXIS_SRC_PORT];
 	graph->level[ACL_GRAPH_ROOT] +=
 		device * header->classes[ACL_GRAPH_AXIS_PROTOCOL] *

@@ -107,6 +107,17 @@ can always reduce the number of fields to one, at the cost of more cells.
 The graph header now identifies the format. Restart the control plane
 and dataplane together with a fresh shared memory zone when upgrading.
 
+For IPv6, `fieldmark` compiles the address intervals into two sparse
+byte trees. Each edge contributes an XOR difference. If the selected
+slot belongs to another row, the accumulated value is the exact default
+for this address. The destination tree yields its tag directly. A uniform
+source row returns a rule or a miss immediately. Other rows use the
+source tree and shared pages of 64 rule indices.
+
+Neither IPv6 tree needs a table joining address halves. The control
+plane still computes their joint partition. Independent prefixes in
+each half can produce a quadratic number of runs during compilation.
+
 Each family has a 4 GiB build budget for graph words, cache entries,
 group indices, class set complements, candidate lists and workspace
 proportional to the address class counts. Input rules and their class

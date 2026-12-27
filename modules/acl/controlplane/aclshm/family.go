@@ -20,6 +20,7 @@ type family struct {
 	ICMPProto uint8
 
 	Device, Source, Destination *classify.Stage
+	SourceRuns, DestinationRuns *classify.Net6Runs
 	IPProto                     *layout.ClassifyAttrLine
 	Ports                       *layout.AclClassifierPorts
 }
@@ -40,6 +41,9 @@ func (m *family) Build(classifier Classifier, graph *layout.AclGraphConfig, tabl
 	}
 	if classifier == ClassifierFieldmark {
 		compiled, err = compiled.Fieldmark()
+		if err == nil && m.SourceRuns != nil {
+			compiled, err = compiled.WithNet6(m.SourceRuns, m.DestinationRuns)
+		}
 		if err != nil {
 			return addressRemap{}, fmt.Errorf("%s fieldmark: %w: %w", m.Prefix, ErrInvalidRule, err)
 		}
@@ -122,32 +126,39 @@ func buildIP6(config *layout.AclModuleConfig, set *ruleset, classifier Classifie
 	if err != nil {
 		return err
 	}
-	source, err := classify.PrepareNet6(
-		set.Net6s(members, func(item *rule) []classify.Net6Network { return item.Src6 }),
-		&core.Net6SrcAttr, entity, "ip6:net6_src",
-	)
-	if err != nil {
-		return err
-	}
-	destination, err := classify.PrepareNet6(
-		set.Net6s(members, func(item *rule) []classify.Net6Network { return item.Dst6 }),
-		&core.Net6DstAttr, entity, "ip6:net6_dst",
-	)
-	if err != nil {
-		return err
-	}
 	inputs := family{
-		Entity:      entity,
-		Set:         set,
-		Members:     members,
-		Prefix:      "ip6",
-		ICMPProto:   ipProtoICMPv6,
-		Device:      device,
-		Source:      source.Stage(),
-		Destination: destination.Stage(),
-		IPProto:     &core.IpprotoAttr,
-		Ports:       &config.ClassifierPorts6,
+		Entity:    entity,
+		Set:       set,
+		Members:   members,
+		Prefix:    "ip6",
+		ICMPProto: ipProtoICMPv6,
+		Device:    device,
+		IPProto:   &core.IpprotoAttr,
+		Ports:     &config.ClassifierPorts6,
 	}
+	src := set.Net6s(members, func(item *rule) []classify.Net6Network { return item.Src6 })
+	dst := set.Net6s(members, func(item *rule) []classify.Net6Network { return item.Dst6 })
+	if classifier == ClassifierFieldmark {
+		inputs.Source, inputs.SourceRuns, err = classify.ProjectNet6(src)
+		if err != nil {
+			return err
+		}
+		inputs.Destination, inputs.DestinationRuns, err = classify.ProjectNet6(dst)
+		if err != nil {
+			return err
+		}
+		_, err = inputs.Build(classifier, &config.Graph6, rfcTables6(config))
+		return err
+	}
+	source, err := classify.PrepareNet6(src, &core.Net6SrcAttr, entity, "ip6:net6_src")
+	if err != nil {
+		return err
+	}
+	destination, err := classify.PrepareNet6(dst, &core.Net6DstAttr, entity, "ip6:net6_dst")
+	if err != nil {
+		return err
+	}
+	inputs.Source, inputs.Destination = source.Stage(), destination.Stage()
 	remap, err := inputs.Build(classifier, &config.Graph6, rfcTables6(config))
 	if err != nil {
 		return err

@@ -222,7 +222,9 @@ acl_handle(
 		}
 
 		if (ip6.count != 0 && mode != ACL_LOOKUP_RFC) {
-			acl_lookup_addresses6(prepared, &ip6);
+			if (mode != ACL_LOOKUP_FIELDMARK) {
+				acl_lookup_addresses6(prepared, &ip6);
+			}
 			acl_classify_graph(
 				&prepared->graph6,
 				&acl_config->classifier_core6.ipproto_attr,
@@ -701,11 +703,11 @@ acl_module_check(const struct acl_module_config *config) {
 		return -EINVAL;
 	}
 	if (graph4) {
-		int rc = acl_graph_check(&config->graph4.words);
+		int rc = acl_graph_check(&config->graph4.words, false);
 		if (rc != 0) {
 			return rc;
 		}
-		rc = acl_graph_check(&config->graph6.words);
+		rc = acl_graph_check(&config->graph6.words, true);
 		if (rc != 0) {
 			return rc;
 		}

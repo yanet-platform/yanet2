@@ -549,7 +549,9 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 			want := []string{
 				"l2:device:line", "l2:rules",
 				"ip4:net4_src:lpm", "ip4:net4_dst:lpm",
-				"ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:net6_dst:hi", "ip6:net6_dst:lo",
+			}
+			if classifier != aclshm.ClassifierFieldmark {
+				want = append(want, "ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:net6_dst:hi", "ip6:net6_dst:lo")
 			}
 			roles := []string{"device:line", "ipproto:line", "src_port:line", "dst_port:line"}
 			if classifier != aclshm.ClassifierRFC {

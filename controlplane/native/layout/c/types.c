@@ -120,6 +120,7 @@ enum native_layout_modules {
 	native_layout_acl_graph_max_direct_classes =
 		ACL_GRAPH_MAX_DIRECT_CLASSES,
 	native_layout_acl_graph_page_size = ACL_GRAPH_PAGE_SIZE,
+	native_layout_acl_fieldmark_page_size = ACL_FIELDMARK_PAGE_SIZE,
 	native_layout_acl_graph_fieldmark = ACL_GRAPH_FIELDMARK,
 	native_layout_acl_graph_axis_device = ACL_GRAPH_AXIS_DEVICE,
 	native_layout_acl_graph_axis_protocol = ACL_GRAPH_AXIS_PROTOCOL,

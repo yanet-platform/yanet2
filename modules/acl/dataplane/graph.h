@@ -30,17 +30,35 @@ acl_graph_protocol(const struct packet *packet, uint8_t path) {
 					    : protocol;
 }
 
+// Each IPv6 edge carries an XOR difference, a row base and a selector.
+//
+// Rows share a sparse array. A different incoming byte means this slot
+// belongs to another row, so the accumulated default is already final.
+static inline uint64_t
+acl_fieldmark_net6(const uint32_t *tree, const uint8_t *addr) {
+	const uint32_t *edge = tree;
+	uint64_t value = 0;
+	for (;;) {
+		uint64_t delta;
+		memcpy(&delta, edge, sizeof(delta));
+		value ^= delta;
+		if (edge[2] == 0) {
+			return value;
+		}
+		uint32_t key = addr[edge[3] & 15];
+		edge = tree + 4ULL * (edge[2] + key);
+		if ((edge[3] >> 8) != key + 1) {
+			return value;
+		}
+	}
+}
+
 // The tag selects one field of a 128-bit port mark and the start of
 // the associated column. A zero-width field selects its only cell.
-//
-// The graph is word-aligned, so either 64-bit load can be unaligned.
 static inline uint32_t
 acl_fieldmark_lookup(
-	const uint32_t *const *level, uint32_t port, uint32_t destination
+	const uint32_t *const *level, uint32_t port, uint64_t tag
 ) {
-	uint64_t tag;
-	memcpy(&tag, level[ACL_GRAPH_DST_HIGH] + 2ULL * destination, sizeof(tag)
-	);
 	uint32_t shift = tag & 127;
 	uint32_t width = (tag >> 7) & 63;
 	const uint32_t *mark = level[ACL_GRAPH_DST_PORT] + 4ULL * port;
@@ -84,10 +102,43 @@ acl_classify_graph(
 		uint32_t root = selector * graph->source_ports + src_port;
 		offset[idx] = level[ACL_GRAPH_ROOT][root];
 	}
+	if (fieldmark && graph->net6_source != NULL) {
+		for (uint32_t idx = 0; idx < count; ++idx) {
+			uint64_t tag = acl_fieldmark_net6(
+				level[ACL_GRAPH_DST_HIGH],
+				acl_packet_net6_dst(batch->packets, idx)
+			);
+			offset[idx] = acl_fieldmark_lookup(
+				level, offset[idx] + dst_port[idx], tag
+			);
+		}
+		for (uint32_t idx = 0; idx < count; ++idx) {
+			uint32_t row = offset[idx];
+			if (row >= graph->source_words) {
+				rules[batch->at[idx]] = (~row) - 1;
+				continue;
+			}
+			uint32_t source = acl_fieldmark_net6(
+				graph->net6_source,
+				acl_packet_net6_src(batch->packets, idx)
+			);
+			uint32_t page =
+				level[ACL_GRAPH_SRC_HIGH]
+				     [row + source / ACL_FIELDMARK_PAGE_SIZE];
+			rules[batch->at[idx]] =
+				level[ACL_GRAPH_SRC_LOW]
+				     [page + source % ACL_FIELDMARK_PAGE_SIZE];
+		}
+		return;
+	}
 	if (fieldmark) {
 		for (uint32_t idx = 0; idx < count; ++idx) {
+			uint64_t tag;
+			memcpy(&tag,
+			       level[ACL_GRAPH_DST_HIGH] + 2ULL * dst[idx],
+			       sizeof(tag));
 			offset[idx] = acl_fieldmark_lookup(
-				level, offset[idx] + dst_port[idx], dst[idx]
+				level, offset[idx] + dst_port[idx], tag
 			);
 		}
 	} else {

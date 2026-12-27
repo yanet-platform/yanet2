@@ -253,6 +253,45 @@ func checkClassifier(t *testing.T, classifier aclshm.Classifier) {
 	}
 }
 
+// Test_NewConfig_FieldmarkIPv6 verifies that both ends of a sparse row
+// and its default preserve the original first match across split masks.
+func Test_NewConfig_FieldmarkIPv6(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	var rules []aclshm.ACLRule
+	add := func(counter, source, destination string) {
+		rules = append(rules, aclshm.ACLRule{
+			Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos,
+			Src6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous(source)},
+			Dst6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous(destination)},
+			Actions: counted(aclshm.ActionAllow), Counter: counter,
+		})
+	}
+	add("exact", "2001:db8:1::ff/128", "2001:db8:2::/128")
+	add("split", "2001:db8::ff/ffff:ffff::ffff:ffff:ffff:ffff", "2001:db8:2::/64")
+	add("host", "::/0", "2001:db8:2::ff/128")
+	add("network", "::/0", "2001:db8:2::/64")
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierFieldmark))
+	require.NoError(t, err)
+	core := &configOf(module).ClassifierCore6
+	require.Zero(t, core.Net6SrcAttr)
+	require.Zero(t, core.Net6DstAttr)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	for _, tc := range []struct{ source, destination, counter string }{
+		{"2001:db8:1::ff", "2001:db8:2::", "exact"},
+		{"2001:db8:8::ff", "2001:db8:2::ff", "split"},
+		{"2001:db8:8::fe", "2001:db8:2::ff", "host"},
+		{"2001:db8:8::1:ff", "2001:db8:2::fe", "network"},
+		{"2001:db8:1::ff", "2001:db8:3::", "acl_no_match"},
+	} {
+		frame := udpFrame(t, ipv6(tc.source, tc.destination, layers.IPProtocolUDP), 100, 200)
+		before := dataplane.ruleCount(t, tc.counter)
+		_, err = dataplane.Round(0, 0, frame)
+		require.NoError(t, err)
+		require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter), tc.counter)
+	}
+}
+
 // Test_NewConfig_WideGraphAddresses verifies that the worker distinguishes
 // address classes with identical low 16 bits on both sides of a packet.
 func Test_NewConfig_WideGraphAddresses(t *testing.T) {
@@ -275,22 +314,28 @@ func Test_NewConfig_WideGraphAddresses(t *testing.T) {
 		}
 	}
 	rules := append(sourceRules, destinationRules...)
+	// Both formats use the same address classes. Only the paged graph
+	// publishes the class dictionaries separately from the graph.
+	reference := newACLDataplane(t)
+	module, err := aclshm.NewConfig(reference.owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierDAG))
+	require.NoError(t, err)
+	core := &configOf(module).ClassifierCore6
+	source := wideAddress(t, &core.Net6SrcAttr)
+	destination := wideAddress(t, &core.Net6DstAttr)
+	require.NoError(t, aclshm.FreeConfig(module))
 	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierDAG, aclshm.ClassifierFieldmark} {
 		t.Run(string(classifier), func(t *testing.T) {
-			checkWideGraph(t, rules, classifier)
+			checkWideGraph(t, rules, classifier, source, destination)
 		})
 	}
 }
 
 // checkWideGraph sends packets for classes on opposite sides of the 16-bit boundary.
-func checkWideGraph(t *testing.T, rules []aclshm.ACLRule, classifier aclshm.Classifier) {
+func checkWideGraph(t *testing.T, rules []aclshm.ACLRule, classifier aclshm.Classifier, source, destination string) {
 	t.Helper()
 	dataplane := newACLDataplane(t)
 	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(classifier))
 	require.NoError(t, err)
-	core := &configOf(module).ClassifierCore6
-	source := wideAddress(t, &core.Net6SrcAttr)
-	destination := wideAddress(t, &core.Net6DstAttr)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
 
@@ -391,6 +436,10 @@ func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
 				{name: "truncated slice", damage: func() { slice.ElemLen-- }},
 				{name: "missing IPv6 graph", damage: func() { slice.ElemLen = 0 }},
 				{name: "unknown graph format", damage: func() { header.Format = ^uint32(0) }},
+				{name: "partial IPv6 source edge", damage: func() {
+					header.Net6SourceWords++
+					header.Lengths[layout.AclGraphDstLow]--
+				}},
 				{name: "empty source address axis", damage: func() { header.Classes[layout.AclGraphAxisSrc] = 0 }},
 				{name: "too many port classes", damage: func() {
 					header.Classes[layout.AclGraphAxisDstPort] = uint32(layout.AclGraphMaxDirectClasses) + 1
@@ -621,7 +670,7 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	}{
 		{aclshm.ClassifierRFC, 32},
 		{aclshm.ClassifierDAG, 10},
-		{aclshm.ClassifierFieldmark, 10},
+		{aclshm.ClassifierFieldmark, 4},
 	} {
 		t.Run(string(tc.classifier), func(t *testing.T) {
 			dataplane := newACLDataplane(t)

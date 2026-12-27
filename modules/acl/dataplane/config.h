@@ -66,11 +66,12 @@ enum {
 		ACL_GRAPH_ICMP_BASE + ACL_GRAPH_PROTOCOL_RANGE,
 };
 
-// Device, protocol and port classes index a row directly. Address
-// classes use all 32 bits and select a page by all but the low byte.
+// Device, protocol and port classes index a row directly. The IPv6
+// Fieldmark source lookup shares pages in smaller units.
 enum {
 	ACL_GRAPH_MAX_DIRECT_CLASSES = UINT16_MAX + 1,
 	ACL_GRAPH_PAGE_SIZE = UINT8_MAX + 1,
+	ACL_FIELDMARK_PAGE_SIZE = 64,
 };
 
 enum acl_graph_axis {
@@ -101,9 +102,11 @@ enum acl_graph_format {
 };
 
 // Each family stores the class counts and level lengths before the
-// graph. Lengths and offsets count 32-bit words.
+// graph. Lengths count 32-bit words. In IPv6 Fieldmark the destination
+// tree replaces the tags and the source tree follows the last level.
 struct acl_graph_header {
 	uint32_t format;
+	uint32_t net6_source_words;
 	uint32_t classes[ACL_GRAPH_AXES];
 	uint32_t lengths[ACL_GRAPH_LEVELS];
 	uint32_t words[];
@@ -112,6 +115,8 @@ struct acl_graph_header {
 // The root starts at the device of this execution context.
 struct acl_graph {
 	const uint32_t *level[ACL_GRAPH_LEVELS];
+	const uint32_t *net6_source;
+	uint32_t source_words;
 	uint32_t source_ports;
 };
 

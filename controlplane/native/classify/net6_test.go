@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
+	"sort"
 	"testing"
 	"unsafe"
 
@@ -131,6 +132,33 @@ func Test_CompileNet6_MatchesReference(t *testing.T) {
 			dirty := bytes.Repeat([]byte{0x5a}, memorySize)
 			requireNet6MatchesReference(t, dirty, randomNet6Rules(seed, random.IntN(24)))
 		})
+	}
+}
+
+// Test_ProjectNet6_Intervals verifies that the runs preserve the exact
+// class numbering of the published classifier at all interval boundaries.
+func Test_ProjectNet6_Intervals(t *testing.T) {
+	value := func(runs []classify.Net6Run, point uint64) uint32 {
+		idx := sort.Search(len(runs), func(idx int) bool { return runs[idx].Start > point })
+		return runs[idx-1].Value
+	}
+	for seed := range uint64(24) {
+		rules := randomNet6Rules(seed, int(seed))
+		memory := layOut(make([]byte, memorySize))
+		attr := alloc[layout.ClassifyAttrNet6](memory)
+		nets, err := classify.CompileNet6(rules, attr, &memory.Entity, "net6")
+		require.NoError(t, err)
+		classes := classifytest.ReadNet6(attr)
+		stage, runs, err := classify.ProjectNet6(rules)
+		require.NoError(t, err)
+		require.Equal(t, nets.Stage(), stage)
+		for _, key := range classifytest.Net6Keys(rules) {
+			class := value(runs.Upper, key.Hi)
+			if class&classify.Net6RowMark != 0 {
+				class = value(runs.Lower[class&^classify.Net6RowMark], key.Lo)
+			}
+			require.Equal(t, classes.Class(key), class, "seed %d, address %v", seed, key)
+		}
 	}
 }
 

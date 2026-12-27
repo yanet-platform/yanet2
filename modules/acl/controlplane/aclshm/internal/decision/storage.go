@@ -27,7 +27,8 @@ func (m *Graph) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, n
 	if m.fieldmark {
 		header.Format = uint32(layout.AclGraphFieldmark)
 	}
-	count := uint64(headerWords)
+	header.Net6SourceWords = uint32(len(m.net6Source))
+	count := uint64(headerWords) + uint64(header.Net6SourceWords)
 	for level, words := range m.Levels {
 		header.Lengths[level] = uint32(len(words))
 		count += uint64(len(words))
@@ -39,9 +40,10 @@ func (m *Graph) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, n
 	}
 
 	// Copy the header in its native field order, even across extents.
-	var parts [1 + levels][]uint32
+	var parts [2 + levels][]uint32
 	parts[0] = unsafe.Slice((*uint32)(unsafe.Pointer(&header)), headerWords)
 	copy(parts[1:], m.Levels[:])
+	parts[1+levels] = m.net6Source
 	remaining := parts[:]
 	for extent := range sdk.VSliceExtents(cells) {
 		remaining = copyGraphWords(extent, remaining)
