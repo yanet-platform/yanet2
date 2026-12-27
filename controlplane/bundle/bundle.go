@@ -8,9 +8,6 @@ import (
 
 	"go.uber.org/zap"
 
-	// Blank import registers operator proto descriptors in the global
-	// protobuf registry so the gateway HTTP/gRPC proxy can resolve
-	// operatorpb services.
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	trafgen "github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
@@ -29,7 +26,6 @@ import (
 	route_mpls "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
-	_ "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
 type serviceConstructor func() (gateway.Service, error)

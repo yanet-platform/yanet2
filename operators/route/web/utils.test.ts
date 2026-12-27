@@ -298,7 +298,6 @@ describe('getRouteId', () => {
         prefix: net('::/0'),
         next_hop: 'fe80::a1a',
         peer: '::',
-        route_distinguisher: '',
         pref: 100,
         peer_as: 65000,
         origin_as: 65001,

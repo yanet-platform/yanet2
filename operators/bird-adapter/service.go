@@ -21,14 +21,12 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protowire"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	adapterfb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterfb/v1"
 	"github.com/yanet-platform/yanet2/operators/bird-adapter/internal/bird"
 	"github.com/yanet-platform/yanet2/operators/bird-adapter/internal/rib"
-	routepb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
+	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
 )
 
 const (
@@ -479,7 +477,7 @@ func (m *importHolder) OpenAttempt(ctx context.Context) (*importAttempt, error) 
 	ctx, cancel := context.WithCancelCause(ctx)
 	// The stream is never half-closed: cancelling the attempt's context is
 	// the only way the adapter ends it.
-	stream, err := routepb.NewRouteServiceClient(m.conn).FeedRIB(ctx)
+	stream, err := operatorfb.NewRouteServiceClient(m.conn).FeedRIB(ctx)
 	if err != nil {
 		cancel(err)
 		return nil, err
@@ -503,6 +501,23 @@ func (m *importHolder) RunAttempt(attempt *importAttempt) error {
 // maxUpdateBytes is the threshold for splitting batches between routes.
 const maxUpdateBytes = 2 << 20
 
+// feedEnvelopeSize bounds the root offset, two-field table and vtable,
+// vector and string lengths, terminator and alignment padding.
+func feedEnvelopeSize(name string, updates int) int {
+	const (
+		word    = flatbuffers.SizeUOffsetT
+		root    = word + 3*word + 4*flatbuffers.SizeVOffsetT
+		padding = 2*(word-1) + flatbuffers.SizeUint64 - 1
+	)
+	return root + (updates+2)*word + len(name) + 1 + padding
+}
+
+func feedSignal(name string, heartbeat bool) *xgrpc.FlatBuffer[operatorfb.FeedRIBRequest] {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&operatorfb.FeedRIBRequestT{Name: name, Heartbeat: heartbeat}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[operatorfb.FeedRIBRequest](builder)
+}
+
 // newExport builds the BIRD reader of one attempt, whose callbacks send on
 // that attempt's stream only.
 //
@@ -511,24 +526,28 @@ const maxUpdateBytes = 2 << 20
 // sending callback therefore passes the cancellation of its own context on
 // to the attempt for as long as it runs.
 func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
-	headerBytes := proto.Size(&routepb.FeedRIBRequest{Name: m.Name})
+	flush := feedSignal(m.Name, false)
+	heartbeat := feedSignal(m.Name, true)
 	onUpdate := func(ctx context.Context, routes []rib.Route) error {
 		stop := attempt.CancelWith(ctx)
 		defer stop()
 
-		var changes []*routepb.FeedRIBRequest_Update
-		batchBytes := headerBytes
+		builder := flatbuffers.NewBuilder(0)
+		var changes []flatbuffers.UOffsetT
 		sendBatch := func() error {
 			if len(changes) == 0 {
 				return nil
 			}
-			if err := attempt.Send(&routepb.FeedRIBRequest{Name: m.Name, Updates: changes}); err != nil {
+			name := builder.CreateString(m.Name)
+			updates := builder.CreateVectorOfTables(changes)
+			operatorfb.FeedRIBRequestStart(builder)
+			operatorfb.FeedRIBRequestAddName(builder, name)
+			operatorfb.FeedRIBRequestAddUpdates(builder, updates)
+			builder.Finish(operatorfb.FeedRIBRequestEnd(builder))
+			if err := attempt.Send(xgrpc.TakeFlatBuffer[operatorfb.FeedRIBRequest](builder)); err != nil {
 				return fmt.Errorf("send %d BIRD route updates failed: %w", len(changes), err)
 			}
-			// gRPC may still read a sent message, so the next batch gets a slice
-			// of its own.
-			changes = nil
-			batchBytes = headerBytes
+			changes = changes[:0]
 			return nil
 		}
 
@@ -541,7 +560,6 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 				return context.Cause(ctx)
 			}
 
-			// Log if NextHop is invalid before converting to protobuf
 			if !routes[idx].NextHop.IsValid() {
 				m.routeLog.Debug("route has invalid next_hop, skip",
 					zap.String("prefix", routes[idx].Prefix.String()),
@@ -551,28 +569,24 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 				continue
 			}
 
-			// A VPN route, one with a route distinguisher, goes on the same
-			// stream: the route operator sends it to its MPLS RIB.
-			route, err := rib.ToPBRoute(&routes[idx])
-			if err != nil {
-				m.routeLog.Debug("route cannot be converted to protobuf, skip",
-					zap.String("prefix", routes[idx].Prefix.String()),
-					zap.Error(err),
-				)
+			if !routes[idx].Prefix.IsValid() {
+				m.routeLog.Debug("skipped route with invalid prefix", zap.Stringer("prefix", routes[idx].Prefix))
 				continue
 			}
 
-			change := &routepb.FeedRIBRequest_Update{Route: route, IsDelete: routes[idx].ToRemove}
-			// The size a change adds to an update, its field tag and length
-			// included.
-			size := protowire.SizeTag(2) + protowire.SizeBytes(proto.Size(change))
-			if len(changes) > 0 && batchBytes+size > maxUpdateBytes {
+			// Account for the pending offset vector and envelope before
+			// adding a route. A single oversized route stays indivisible.
+			size := int(builder.Offset()) + feedEnvelopeSize(m.Name, len(changes)+1) + routes[idx].UpdateSizeBound()
+			if len(changes) > 0 && size > maxUpdateBytes {
 				if err := sendBatch(); err != nil {
 					return err
 				}
 			}
+			change, err := routes[idx].PutUpdate(builder)
+			if err != nil {
+				return fmt.Errorf("encode route update: %w", err)
+			}
 			changes = append(changes, change)
-			batchBytes += size
 		}
 		return sendBatch()
 	}
@@ -582,7 +596,7 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 		stop := attempt.CancelWith(ctx)
 		defer stop()
 
-		if err := attempt.Send(&routepb.FeedRIBRequest{Name: m.Name}); err != nil {
+		if err := attempt.Send(flush); err != nil {
 			return fmt.Errorf("flush BIRD routes failed: %w", err)
 		}
 
@@ -599,7 +613,7 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 		defer stop()
 
 		if attempt.SinceLastSend() >= importHeartbeatInterval {
-			if err := attempt.Send(&routepb.FeedRIBRequest{Name: m.Name, Heartbeat: true}); err != nil {
+			if err := attempt.Send(heartbeat); err != nil {
 				attempt.Cancel(fmt.Errorf("BIRD import heartbeat failed: %w", err))
 				return
 			}
@@ -622,7 +636,7 @@ func (m *importHolder) newExport(attempt *importAttempt) *bird.Export {
 type importAttempt struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
-	stream grpc.ClientStreamingClient[routepb.FeedRIBRequest, routepb.UpdateSummary]
+	stream grpc.ClientStreamingClient[xgrpc.FlatBuffer[operatorfb.FeedRIBRequest], operatorfb.UpdateSummary]
 	// lastSend is when the reader's goroutine, the only sender, last sent
 	// an update.
 	lastSend time.Time
@@ -642,7 +656,7 @@ func (m *importAttempt) Run(export *bird.Export) error {
 		// route operator closed it with a summary.
 		//
 		// It never half-closes the stream, so it may run beside the sender.
-		err := m.stream.RecvMsg(&routepb.UpdateSummary{})
+		err := m.stream.RecvMsg(&operatorfb.UpdateSummary{})
 		if err == nil {
 			err = errFeedRIBClosedByServer
 		}
@@ -660,7 +674,7 @@ func (m *importAttempt) Run(export *bird.Export) error {
 }
 
 // Send sends one update on the attempt's stream.
-func (m *importAttempt) Send(update *routepb.FeedRIBRequest) error {
+func (m *importAttempt) Send(update *xgrpc.FlatBuffer[operatorfb.FeedRIBRequest]) error {
 	err := m.stream.Send(update)
 	if errors.Is(err, io.EOF) {
 		// The receiver records the final RPC status when the server closes

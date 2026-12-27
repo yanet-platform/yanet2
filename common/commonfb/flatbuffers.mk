@@ -33,7 +33,8 @@ FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspe
 	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \
 	$(NAT64_FB)/nat64 $(UNRDUP_FB)/unrdup $(FWSTATEMAP_FB)/fwstatemap $(FWSTATE_FB)/fwstate \
 	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls $(ROUTE_FB)/route \
-	$(ROUTE_OPERATOR_FB)/neighbour $(ROUTE_OPERATOR_FB)/operator $(BIRD_ADAPTER_FB)/bird_import
+	$(ROUTE_OPERATOR_FB)/neighbour $(ROUTE_OPERATOR_FB)/operator $(ROUTE_OPERATOR_FB)/route \
+	$(BIRD_ADAPTER_FB)/bird_import
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
 METRICS_FB := common/metricsfb/v1
 METRICS_SERVICES := controlplane/ynfb/v1 $(ACL_FB) $(FORWARD_FB) \
@@ -71,6 +72,7 @@ flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_BUIL
 	$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs $(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/device.bfbs $(FB_BUILD_DIR)/$(RING_FB)/ring.bfbs $(FB_BUILD_DIR)/$(PDUMP_FB)/pdump.bfbs \
 	$(FB_BUILD_DIR)/$(ROUTE_FB)/route.bfbs $(FB_BUILD_DIR)/$(ROUTE_OPERATOR_FB)/neighbour.bfbs \
+	$(FB_BUILD_DIR)/$(ROUTE_OPERATOR_FB)/route.bfbs \
 	$(FB_BUILD_DIR)/$(PLAIN_FB)/plain.bfbs $(FB_BUILD_DIR)/$(VLAN_FB)/vlan.bfbs \
 	$(FB_BUILD_DIR)/$(VXLAN_FB)/vxlan.bfbs $(FB_BUILD_DIR)/$(TRAFGEN_FB)/trafgen.bfbs \
 	$(FB_BUILD_DIR)/$(YN_FB)/function.bfbs $(FB_BUILD_DIR)/$(YN_FB)/pipeline.bfbs $(FBGEN) | check-flatc
@@ -79,7 +81,7 @@ flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_BUIL
 	flatc --ts --gen-all -I . -o "$(FB_BUILD_DIR)/ts" $(YN_FB)/web.fbs $(PLAIN_FB)/plain.fbs $(VLAN_FB)/vlan.fbs \
 		$(VXLAN_FB)/vxlan.fbs $(TRAFGEN_FB)/trafgen.fbs $(DECAP_FB)/decap.fbs \
 		$(FWSTATE_FB)/fwstate.fbs $(FWSTATEMAP_FB)/fwstatemap.fbs $(RING_FB)/ring.fbs $(PDUMP_FB)/pdump.fbs \
-		$(ROUTE_FB)/route.fbs $(ROUTE_OPERATOR_FB)/neighbour.fbs $(COMMON_FB)/all.fbs
+		$(ROUTE_FB)/route.fbs $(ROUTE_OPERATOR_FB)/web.fbs $(COMMON_FB)/all.fbs
 	node_modules/.bin/tsc --target es2020 --module esnext --moduleResolution bundler --baseUrl node_modules \
 		--strict --skipLibCheck --declaration --outDir "$(FB_WEB)" --rootDir "$(FB_BUILD_DIR)/ts" \
 		"$(FB_BUILD_DIR)/ts/common/commonfb/v1.ts" "$(FB_BUILD_DIR)/ts/common/filterfb/v1.ts" \
@@ -98,6 +100,7 @@ flatbuffers-ts: $(FB_BUILD_DIR)/messages.bfbs $(FB_BUILD_DIR)/acl.bfbs $(FB_BUIL
 	"$(FBGEN)" -ts -out "$(FB_WEB)/ring.ts" "$(FB_BUILD_DIR)/$(RING_FB)/ring.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/pdump.ts" "$(FB_BUILD_DIR)/$(PDUMP_FB)/pdump.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/route.ts" "$(FB_BUILD_DIR)/$(ROUTE_FB)/route.bfbs"
+	"$(FBGEN)" -ts -out "$(FB_WEB)/rib.ts" "$(FB_BUILD_DIR)/$(ROUTE_OPERATOR_FB)/route.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/neighbour.ts" "$(FB_BUILD_DIR)/$(ROUTE_OPERATOR_FB)/neighbour.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/inspect.ts" "$(FB_BUILD_DIR)/$(YN_FB)/inspect.bfbs"
 	"$(FBGEN)" -ts -out "$(FB_WEB)/counters.ts" "$(FB_BUILD_DIR)/$(YN_FB)/counters.bfbs"
@@ -122,6 +125,7 @@ flatbuffers-ts-link:
 		test -f "$(FB_WEB)/ring.ts" && \
 		test -f "$(FB_WEB)/pdump.ts" && \
 		test -f "$(FB_WEB)/route.ts" && \
+		test -f "$(FB_WEB)/rib.ts" && \
 		test -f "$(FB_WEB)/neighbour.ts" && \
 		test -f "$(FB_WEB)/inspect.ts" && \
 		test -f "$(FB_WEB)/counters.ts" && \

@@ -8,7 +8,7 @@ use core::net::IpAddr;
 
 use clap::{CommandFactory, Parser};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
-use commonpb::pb::IpPrefix;
+use flatbuffers::FlatBufferBuilder;
 use netip::{Contiguous, IpNetwork};
 use tonic::codec::CompressionEncoding;
 use ync::{
@@ -17,20 +17,22 @@ use ync::{
     completion, display,
     errors::Error,
     output,
+    rpc::FlatRequest,
 };
 
-use crate::operatorpb::{
-    CountMplsRoutesRequest, DeleteRouteRequest, FlushRoutesRequest, InsertRouteRequest, ListConfigsRequest,
-    LookupMplsRouteRequest, LookupRouteRequest, RouteSourceId, ShowRoutesRequest,
-    route_service_client::RouteServiceClient, route_service_server::SERVICE_NAME,
-};
-
+mod network;
 mod render;
-
-#[allow(clippy::std_instead_of_core, non_snake_case)]
-pub mod operatorpb {
-    tonic::include_proto!("operators.route.operatorpb.v1");
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/route_client.rs"));
 }
+
+use self::{
+    network::{pack_address, pack_prefix},
+    wire::{
+        common::commonfb::v_1 as net, operators::route::operatorfb::v_1 as fb,
+        route_service_client::RouteServiceClient, route_service_server::SERVICE_NAME,
+    },
+};
 
 fn client(channel: LayeredChannel) -> RouteServiceClient<LayeredChannel> {
     RouteServiceClient::new(channel)
@@ -186,25 +188,34 @@ pub struct RouteFlushCmd {
     pub name: String,
 }
 
-#[derive(Debug, Clone, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum RouteSource {
     Static,
     Bird,
 }
 
-impl RouteSource {
-    fn to_proto(&self) -> RouteSourceId {
-        match self {
-            Self::Static => RouteSourceId::Static,
-            Self::Bird => RouteSourceId::Bird,
+impl From<RouteSource> for fb::RouteSourceID {
+    fn from(source: RouteSource) -> Self {
+        match source {
+            RouteSource::Static => Self::ROUTE_SOURCE_ID_STATIC,
+            RouteSource::Bird => Self::ROUTE_SOURCE_ID_BIRD,
         }
     }
+}
 
-    fn as_str(&self) -> &'static str {
+impl fb::RouteSourceID {
+    fn as_str(self) -> &'static str {
         match self {
-            Self::Static => "static",
-            Self::Bird => "bird",
+            Self::ROUTE_SOURCE_ID_STATIC => "static",
+            Self::ROUTE_SOURCE_ID_BIRD => "bird",
+            _ => "unknown",
         }
+    }
+}
+
+impl serde::Serialize for fb::RouteSourceID {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -214,7 +225,14 @@ fn main() -> std::process::ExitCode {
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        Ok(client.list_configs(ListConfigsRequest {}).await?.into_inner().configs)
+        let response = client.list_configs(list_request()).await?.into_inner();
+        Ok(response
+            .root()
+            .configs()
+            .unwrap_or_default()
+            .iter()
+            .map(str::to_owned)
+            .collect())
     })
 }
 
@@ -240,18 +258,25 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
 
 type RouteService = Service<RouteServiceClient<LayeredChannel>>;
 
+fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+    let mut builder = FlatBufferBuilder::new();
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    FlatRequest::finish(builder, root)
+}
+
 async fn list_configs(service: &mut RouteService) -> Result<(), Error> {
     let response = service
-        .unary("list", ListConfigsRequest {}, async |client, request| {
+        .unary("list", list_request(), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
 
+    let configs = response.root().configs().unwrap_or_default();
     output::data(
-        || &response.configs,
+        || configs,
         || {
             display::print_names_with_hint(
-                &response.configs,
+                configs.iter(),
                 format_args!("No route configurations found."),
                 format_args!("create one with 'yanet-cli-operator-route insert <prefix> --name <name> --via <addr>'"),
             )
@@ -262,59 +287,67 @@ async fn list_configs(service: &mut RouteService) -> Result<(), Error> {
 }
 
 async fn show_routes(service: &mut RouteService, cmd: RouteShowCmd) -> Result<(), Error> {
-    let request = ShowRoutesRequest {
-        name: cmd.name.clone(),
+    let mut builder = FlatBufferBuilder::new();
+    let args = fb::ShowRoutesRequestArgs {
+        name: Some(builder.create_string(&cmd.name)),
         ipv4_only: cmd.ipv4,
         ipv6_only: cmd.ipv6,
     };
-
+    let root = fb::ShowRoutesRequest::create(&mut builder, &args);
     let response = service
         .unary_with(
             "show",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("show", &format!("config '{}'", cmd.name)),
             async |client, request| client.show_routes(request).await,
         )
         .await?;
 
-    output::data(|| &response.routes, || render::show_routes(&response.routes, &cmd.name));
+    let routes = response.root().routes().unwrap_or_default();
+    output::data(|| routes, || render::show_routes(routes, &cmd.name));
 
     Ok(())
 }
 
 async fn lookup_route(service: &mut RouteService, cmd: RouteLookupCmd) -> Result<(), Error> {
-    let request = LookupRouteRequest {
-        name: cmd.name.clone(),
-        ip_addr: Some(cmd.addr.into()),
+    let mut builder = FlatBufferBuilder::new();
+    let args = fb::LookupRouteRequestArgs {
+        name: Some(builder.create_string(&cmd.name)),
+        ip_addr: Some(pack_address(&mut builder, cmd.addr)),
     };
-
+    let root = fb::LookupRouteRequest::create(&mut builder, &args);
     let response = service
         .unary_with(
             "lookup",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("lookup", &format!("config '{}'", cmd.name)),
             async |client, request| client.lookup_route(request).await,
         )
         .await?;
 
-    output::data(|| &response.routes, || render::lookup_route(&response.routes, cmd.addr));
+    let routes = response.root().routes().unwrap_or_default();
+    output::data(|| routes, || render::lookup_route(routes, cmd.addr));
 
     Ok(())
 }
 
 async fn insert_route(service: &mut RouteService, cmd: RouteInsertCmd) -> Result<(), Error> {
-    let nexthop_addrs = cmd.nexthop_addrs.iter().copied().map(Into::into).collect();
-
-    let request = InsertRouteRequest {
-        name: cmd.name.clone(),
-        prefix: Some(IpPrefix::from(cmd.prefix)),
-        nexthop_addrs,
+    let mut builder = FlatBufferBuilder::new();
+    let hops: Vec<_> = cmd
+        .nexthop_addrs
+        .iter()
+        .map(|&hop| pack_address(&mut builder, hop))
+        .collect();
+    let args = fb::InsertRouteRequestArgs {
+        name: Some(builder.create_string(&cmd.name)),
+        prefix: Some(pack_prefix(&mut builder, cmd.prefix)),
+        nexthop_addrs: Some(builder.create_vector(&hops)),
         do_flush: true,
-        source_id: cmd.source.to_proto().into(),
+        source_id: cmd.source.into(),
     };
-
+    let root = fb::InsertRouteRequest::create(&mut builder, &args);
     service
-        .unary("insert", request, async |client, request| {
+        .unary("insert", FlatRequest::finish(builder, root), async |client, request| {
             client.insert_route(request).await
         })
         .await?;
@@ -333,7 +366,7 @@ async fn insert_route(service: &mut RouteService, cmd: RouteInsertCmd) -> Result
             cmd.prefix,
             via,
             cmd.name,
-            cmd.source.as_str()
+            fb::RouteSourceID::from(cmd.source).as_str()
         ),
     );
 
@@ -341,20 +374,24 @@ async fn insert_route(service: &mut RouteService, cmd: RouteInsertCmd) -> Result
 }
 
 async fn remove_route(service: &mut RouteService, cmd: RouteRemoveCmd) -> Result<(), Error> {
-    let nexthop_addrs = cmd.nexthop_addrs.iter().copied().map(Into::into).collect();
-
-    let request = DeleteRouteRequest {
-        name: cmd.name.clone(),
-        prefix: Some(IpPrefix::from(cmd.prefix)),
-        nexthop_addrs,
+    let mut builder = FlatBufferBuilder::new();
+    let hops: Vec<_> = cmd
+        .nexthop_addrs
+        .iter()
+        .map(|&hop| pack_address(&mut builder, hop))
+        .collect();
+    let args = fb::DeleteRouteRequestArgs {
+        name: Some(builder.create_string(&cmd.name)),
+        prefix: Some(pack_prefix(&mut builder, cmd.prefix)),
+        nexthop_addrs: Some(builder.create_vector(&hops)),
         do_flush: true,
-        source_id: cmd.source.to_proto().into(),
+        source_id: cmd.source.into(),
     };
-
+    let root = fb::DeleteRouteRequest::create(&mut builder, &args);
     service
         .unary_with(
             "remove",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("remove", &format!("config '{}'", cmd.name)),
             async |client, request| client.delete_route(request).await,
         )
@@ -374,7 +411,7 @@ async fn remove_route(service: &mut RouteService, cmd: RouteRemoveCmd) -> Result
             cmd.prefix,
             via,
             cmd.name,
-            cmd.source.as_str()
+            fb::RouteSourceID::from(cmd.source).as_str()
         ),
     );
 
@@ -382,12 +419,14 @@ async fn remove_route(service: &mut RouteService, cmd: RouteRemoveCmd) -> Result
 }
 
 async fn flush_routes(service: &mut RouteService, cmd: RouteFlushCmd) -> Result<(), Error> {
-    let request = FlushRoutesRequest { name: cmd.name.clone() };
+    let mut builder = FlatBufferBuilder::new();
+    let name = Some(builder.create_string(&cmd.name));
+    let root = fb::FlushRoutesRequest::create(&mut builder, &fb::FlushRoutesRequestArgs { name });
 
     service
         .unary_with(
             "flush",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("flush", &format!("config '{}'", cmd.name)),
             async |client, request| client.flush_routes(request).await,
         )
@@ -399,54 +438,46 @@ async fn flush_routes(service: &mut RouteService, cmd: RouteFlushCmd) -> Result<
 }
 
 async fn count_mpls_routes(service: &mut RouteService, cmd: MplsCountCmd) -> Result<(), Error> {
-    let request = CountMplsRoutesRequest {
-        name: cmd.name.clone(),
+    let mut builder = FlatBufferBuilder::new();
+    let args = fb::CountMPLSRoutesRequestArgs {
+        name: Some(builder.create_string(&cmd.name)),
         ipv4_only: cmd.ipv4,
         ipv6_only: cmd.ipv6,
     };
-
+    let root = fb::CountMPLSRoutesRequest::create(&mut builder, &args);
     let response = service
         .unary_with(
             "mpls-count",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("mpls-count", &format!("config '{}'", cmd.name)),
             async |client, request| client.count_mpls_routes(request).await,
         )
         .await?;
 
-    output::data(|| &response, || render::count_mpls_routes(&response));
+    let counts = response.root();
+    output::data(|| counts, || render::count_mpls_routes(counts));
 
     Ok(())
 }
 
 async fn lookup_mpls_route(service: &mut RouteService, cmd: MplsLookupCmd) -> Result<(), Error> {
-    let request = LookupMplsRouteRequest {
-        name: cmd.name.clone(),
-        ip_addr: Some(cmd.addr.into()),
+    let mut builder = FlatBufferBuilder::new();
+    let args = fb::LookupMPLSRouteRequestArgs {
+        name: Some(builder.create_string(&cmd.name)),
+        ip_addr: Some(pack_address(&mut builder, cmd.addr)),
     };
-
+    let root = fb::LookupMPLSRouteRequest::create(&mut builder, &args);
     let response = service
         .unary_with(
             "mpls-lookup",
-            request,
+            FlatRequest::finish(builder, root),
             service.not_found("mpls-lookup", &format!("config '{}'", cmd.name)),
             async |client, request| client.lookup_mpls_route(request).await,
         )
         .await?;
 
-    output::data(
-        || &response.routes,
-        || render::lookup_mpls_route(&response.routes, cmd.addr),
-    );
+    let routes = response.root().routes().unwrap_or_default();
+    output::data(|| routes, || render::lookup_mpls_route(routes, cmd.addr));
 
     Ok(())
-}
-
-/// Serializes the `source` field of `Route` as a lowercase string name
-/// (e.g. `"static"`, `"bird"`) instead of the raw `i32` enum discriminant.
-pub fn serialize_route_source<S>(value: &i32, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    serializer.serialize_str(&render::route_source_name(*value))
 }

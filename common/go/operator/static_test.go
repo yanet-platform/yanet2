@@ -24,16 +24,15 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
-// fakeGateway accepts registrations and records route configurations
+// fakeGateway accepts registrations and records unary requests
 // alongside the functions that use them.
 type fakeGateway struct {
 	ynfb.UnimplementedGatewayServer
 
 	mu        sync.Mutex
-	configs   []*operatorpb.InsertRouteRequest
+	configs   []*healthpb.HealthCheckRequest
 	functions map[string]*ynfb.Function
 }
 
@@ -44,21 +43,21 @@ func (m *fakeGateway) Register(
 	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
 }
 
-// routeServer records all configurations in publication order.
-type routeServer struct {
-	operatorpb.UnimplementedRouteServiceServer
+// healthServer records all configurations in publication order.
+type healthServer struct {
+	healthpb.UnimplementedHealthServer
 
 	gateway *fakeGateway
 }
 
-func (m *routeServer) InsertRoute(
+func (m *healthServer) Check(
 	ctx context.Context,
-	req *operatorpb.InsertRouteRequest,
-) (*operatorpb.InsertRouteResponse, error) {
+	req *healthpb.HealthCheckRequest,
+) (*healthpb.HealthCheckResponse, error) {
 	m.gateway.mu.Lock()
 	defer m.gateway.mu.Unlock()
-	m.gateway.configs = append(m.gateway.configs, proto.Clone(req).(*operatorpb.InsertRouteRequest))
-	return &operatorpb.InsertRouteResponse{}, nil
+	m.gateway.configs = append(m.gateway.configs, proto.Clone(req).(*healthpb.HealthCheckRequest))
+	return &healthpb.HealthCheckResponse{}, nil
 }
 
 // functionServer serves the functions the fake gateway holds.
@@ -93,10 +92,10 @@ func (m *functionServer) Update(
 }
 
 // snapshot returns all published configurations and the latest functions.
-func (m *fakeGateway) snapshot() ([]*operatorpb.InsertRouteRequest, map[string]*ynfb.Function) {
+func (m *fakeGateway) snapshot() ([]*healthpb.HealthCheckRequest, map[string]*ynfb.Function) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]*operatorpb.InsertRouteRequest(nil), m.configs...), maps.Clone(m.functions)
+	return append([]*healthpb.HealthCheckRequest(nil), m.configs...), maps.Clone(m.functions)
 }
 
 // startFakeGateway serves the fake on a loopback port until the test ends
@@ -109,7 +108,7 @@ func startFakeGateway(t *testing.T) (*fakeGateway, string) {
 
 	server := grpc.NewServer()
 	ynfb.RegisterGatewayServer(server, gateway)
-	operatorpb.RegisterRouteServiceServer(server, &routeServer{gateway: gateway})
+	healthpb.RegisterHealthServer(server, &healthServer{gateway: gateway})
 	ynfb.RegisterFunctionServiceServer(server, &functionServer{gateway: gateway})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
@@ -143,11 +142,11 @@ func staticConfig(gateway, server string) operator.StaticConfig {
 	}
 }
 
-// routeTarget describes a route configuration and a function that uses it.
-func routeTarget(function string) operator.StaticTarget {
+// staticTarget pairs a typed unary request with a function.
+func staticTarget(function string) operator.StaticTarget {
 	return operator.StaticTarget{
-		Method:  operatorpb.RouteService_InsertRoute_FullMethodName,
-		Request: &operatorpb.InsertRouteRequest{Name: "main"},
+		Method:  healthpb.Health_Check_FullMethodName,
+		Request: &healthpb.HealthCheckRequest{Service: "main"},
 		Function: &ynfb.FunctionT{
 			Id: &commonfb.FunctionIdT{Name: function},
 			Chains: []*ynfb.FunctionChainT{{
@@ -177,14 +176,14 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		{
 			name: "prepared call and protobuf method",
 			targets: []operator.StaticTarget{{
-				Method: operatorpb.RouteService_InsertRoute_FullMethodName,
+				Method: healthpb.Health_Check_FullMethodName,
 				Call:   func(context.Context, grpc.ClientConnInterface) error { return nil },
 			}},
 			wantErr: "prepared call conflicts",
 		},
 		{
 			name:    "method without a slash",
-			targets: []operator.StaticTarget{{Method: "operators.route.operatorpb.v1.RouteService.InsertRoute"}},
+			targets: []operator.StaticTarget{{Method: "grpc.health.v1.Health.Check"}},
 			wantErr: "package.Service/Method",
 		},
 		{
@@ -196,7 +195,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		},
 		{
 			name:    "unknown method",
-			targets: []operator.StaticTarget{{Method: "operators.route.operatorpb.v1.RouteService/Replace"}},
+			targets: []operator.StaticTarget{{Method: "grpc.health.v1.Health/Replace"}},
 			wantErr: `has no method "Replace"`,
 		},
 		{
@@ -207,24 +206,24 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		{
 			name: "request of another type",
 			targets: []operator.StaticTarget{{
-				Method:  operatorpb.RouteService_InsertRoute_FullMethodName,
-				Request: &operatorpb.ShowRoutesRequest{},
+				Method:  healthpb.Health_Check_FullMethodName,
+				Request: &healthpb.HealthCheckResponse{},
 			}},
-			wantErr: "takes operators.route.operatorpb.v1.InsertRouteRequest, not " +
-				"operators.route.operatorpb.v1.ShowRoutesRequest",
+			wantErr: "takes grpc.health.v1.HealthCheckRequest, not " +
+				"grpc.health.v1.HealthCheckResponse",
 		},
 		{
 			name: "typed nil request",
 			targets: []operator.StaticTarget{{
-				Method:  operatorpb.RouteService_InsertRoute_FullMethodName,
-				Request: (*operatorpb.InsertRouteRequest)(nil),
+				Method:  healthpb.Health_Check_FullMethodName,
+				Request: (*healthpb.HealthCheckRequest)(nil),
 			}},
 			wantErr: "has no request",
 		},
 		{
 			name: "function without a name",
 			targets: func() []operator.StaticTarget {
-				target := routeTarget("fn:one")
+				target := staticTarget("fn:one")
 				target.Function.Id = nil
 				return []operator.StaticTarget{target}
 			}(),
@@ -233,7 +232,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		{
 			name: "function without chains",
 			targets: func() []operator.StaticTarget {
-				target := routeTarget("fn:one")
+				target := staticTarget("fn:one")
 				target.Function.Chains = nil
 				return []operator.StaticTarget{target}
 			}(),
@@ -246,7 +245,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 		},
 		{
 			name:    "function declared twice",
-			targets: []operator.StaticTarget{routeTarget("fn:one"), routeTarget("fn:one")},
+			targets: []operator.StaticTarget{staticTarget("fn:one"), staticTarget("fn:one")},
 			wantErr: `function "fn:one" is declared twice`,
 		},
 	}
@@ -264,21 +263,21 @@ func Test_NewStaticModuleOperator_RejectsInvalidTargets(t *testing.T) {
 // Test_NewStaticModuleOperator_DetachesMessages verifies that a request or
 // function mutated by the caller after construction is not what gets pushed.
 func Test_NewStaticModuleOperator_DetachesMessages(t *testing.T) {
-	target := routeTarget("fn:one")
+	target := staticTarget("fn:one")
 	gateway, endpoint := startFakeGateway(t)
 	op, err := operator.NewStaticModuleOperator(
 		"test", staticConfig(endpoint, freeEndpoint(t)), []operator.StaticTarget{target},
 	)
 	require.NoError(t, err)
 	target.Function.Chains[0].Weight = 7
-	target.Request.(*operatorpb.InsertRouteRequest).Name = "mutated"
+	target.Request.(*healthpb.HealthCheckRequest).Service = "mutated"
 
 	configs, functions := runUntilPushed(t, op, gateway)
 
 	var chain ynfb.FunctionChain
 	require.True(t, functions["fn:one"].Chains(&chain, 0))
 	require.Equal(t, uint64(1), chain.Weight())
-	require.Equal(t, "main", configs[0].GetName())
+	require.Equal(t, "main", configs[0].GetService())
 }
 
 // Test_NewStaticModuleOperator_RejectsInvalidReload verifies that a polling
@@ -297,7 +296,7 @@ func Test_NewStaticModuleOperator_RejectsInvalidReload(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := operator.NewStaticModuleOperator(
-				"test", staticConfig("127.0.0.1:1", "127.0.0.1:0"), []operator.StaticTarget{routeTarget("fn:one")},
+				"test", staticConfig("127.0.0.1:1", "127.0.0.1:0"), []operator.StaticTarget{staticTarget("fn:one")},
 				operator.WithStaticReload(tc.interval, tc.load),
 			)
 			require.ErrorContains(t, err, "reload requires a positive interval and a loader")
@@ -311,11 +310,11 @@ func Test_StaticModuleOperator_ReloadRecoversAfterInvalidSnapshots(t *testing.T)
 	gateway, endpoint := startFakeGateway(t)
 	cfg := staticConfig(endpoint, freeEndpoint(t))
 	cfg.Reconcile.Interval = xcfg.MustNonZero(time.Hour)
-	updated := routeTarget("fn:one")
-	updated.Request.(*operatorpb.InsertRouteRequest).Name = "updated"
+	updated := staticTarget("fn:one")
+	updated.Request.(*healthpb.HealthCheckRequest).Service = "updated"
 	attempts := 0
 	op, err := operator.NewStaticModuleOperator(
-		"test", cfg, []operator.StaticTarget{routeTarget("fn:one")},
+		"test", cfg, []operator.StaticTarget{staticTarget("fn:one")},
 		operator.WithStaticReload(20*time.Millisecond, func() ([]operator.StaticTarget, error) {
 			attempts++
 			switch attempts {
@@ -333,8 +332,8 @@ func Test_StaticModuleOperator_ReloadRecoversAfterInvalidSnapshots(t *testing.T)
 	require.NoError(t, err)
 
 	configs, _ := runUntilPushed(t, op, gateway)
-	require.Equal(t, "main", configs[0].GetName())
-	require.Equal(t, "updated", configs[len(configs)-1].GetName())
+	require.Equal(t, "main", configs[0].GetService())
+	require.Equal(t, "updated", configs[len(configs)-1].GetService())
 }
 
 // runUntilPushed runs the operator until the fake gateway holds the module
@@ -343,7 +342,7 @@ func runUntilPushed(
 	t *testing.T,
 	op operator.Runnable,
 	gateway *fakeGateway,
-) ([]*operatorpb.InsertRouteRequest, map[string]*ynfb.Function) {
+) ([]*healthpb.HealthCheckRequest, map[string]*ynfb.Function) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	var group errgroup.Group
@@ -366,7 +365,7 @@ func runUntilPushed(
 // sends the request as given and the function reaches the gateway as declared.
 func Test_StaticModuleOperator_PushesConfigAndFunction(t *testing.T) {
 	gateway, endpoint := startFakeGateway(t)
-	target := routeTarget("fn:one")
+	target := staticTarget("fn:one")
 	op, err := operator.NewStaticModuleOperator(
 		"test", staticConfig(endpoint, freeEndpoint(t)), []operator.StaticTarget{target},
 	)
@@ -386,7 +385,7 @@ func Test_StaticModuleOperator_ReadinessUnderInstanceName(t *testing.T) {
 	gateway, endpoint := startFakeGateway(t)
 	server := freeEndpoint(t)
 	op, err := operator.NewStaticModuleOperator(
-		"routes", staticConfig(endpoint, server), []operator.StaticTarget{routeTarget("fn:one")},
+		"routes", staticConfig(endpoint, server), []operator.StaticTarget{staticTarget("fn:one")},
 	)
 	require.NoError(t, err)
 
@@ -432,7 +431,7 @@ func Test_StaticModuleOperator_ReadinessUnderInstanceName(t *testing.T) {
 // Test_NewStaticModuleOperator_AcceptsFunctionOnlyTarget verifies that a
 // target may publish only a function, with no module config of its own.
 func Test_NewStaticModuleOperator_AcceptsFunctionOnlyTarget(t *testing.T) {
-	target := routeTarget("fn:one")
+	target := staticTarget("fn:one")
 	target.Method = ""
 	target.Request = nil
 
@@ -457,12 +456,12 @@ func Test_NewStaticModuleOperator_AcceptsFunctionOnlyTarget(t *testing.T) {
 // Test_NewMethodRequest_BuildsTypedRequest verifies that the spelled
 // method yields an empty request of the method's own input type.
 func Test_NewMethodRequest_BuildsTypedRequest(t *testing.T) {
-	request, err := operator.NewMethodRequest(operatorpb.RouteService_InsertRoute_FullMethodName, nil)
+	request, err := operator.NewMethodRequest(healthpb.Health_Check_FullMethodName, nil)
 	require.NoError(t, err)
 
-	typed, ok := request.(*operatorpb.InsertRouteRequest)
+	typed, ok := request.(*healthpb.HealthCheckRequest)
 	require.True(t, ok, "got %T", request)
-	require.True(t, proto.Equal(typed, &operatorpb.InsertRouteRequest{}))
+	require.True(t, proto.Equal(typed, &healthpb.HealthCheckRequest{}))
 }
 
 // Test_NewMethodRequest_RejectsUnlinkedService verifies that a method of a

@@ -2,7 +2,8 @@ import { Builder } from 'flatbuffers';
 import * as common from '@yanet/flatbuffers/common/commonfb/v1';
 import { DecapService } from '@yanet/flatbuffers/decap';
 import * as fb from '@yanet/flatbuffers/modules/decap/controlplane/decapfb/v1';
-import { bigIntToBytes, formatIPFromBytes, IPv4Prefix, IPv6Prefix } from '../utils/netip';
+import { IPv4Prefix, IPv6Prefix } from '../utils/netip';
+import { formatPrefix, network } from './address';
 import type { CallOptions } from './client';
 import { call } from './fb';
 
@@ -22,20 +23,6 @@ export interface DecapUpdateConfigRequest {
 }
 
 export interface DecapUpdateConfigResponse { }
-
-const network = (address: bigint, width: 32 | 128, length: number): bigint => {
-    if (length > width) throw new RangeError('Invalid prefix length ' + length);
-    const hostBits = BigInt(width - length);
-    return (address >> hostBits) << hostBits;
-};
-
-const formatPrefix = (address: bigint, width: 32 | 128, length: number): string => {
-    const base = network(address, width, length);
-    // Keep the dotted tail that identifies mapped addresses in existing drafts.
-    const mapped = width === 128 && (base >> 32n) === 0xffffn;
-    const bytes = bigIntToBytes(base, mapped ? 4 : width / 8);
-    return (mapped ? '::ffff:' : '') + formatIPFromBytes(bytes) + '/' + length;
-};
 
 export const decap = {
     showConfig: async (request: ShowConfigRequest, options?: CallOptions): Promise<ShowConfigResponse> => {

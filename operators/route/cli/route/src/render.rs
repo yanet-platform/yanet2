@@ -5,102 +5,75 @@ use core::{
 use std::collections::HashMap;
 
 use colored::Colorize;
-use commonpb::serde_with;
+use flatbuffers::{ForwardsUOffset, Vector};
 use netip::{Contiguous, IpNetwork};
 use tabled::Tabled;
 use ync::output;
 
-use crate::operatorpb::{self, RouteSourceId};
+use crate::{fb, net};
 
-pub fn show_routes(routes: &[operatorpb::Route], name: &str) {
+type Routes<'a> = Vector<'a, ForwardsUOffset<fb::Route<'a>>>;
+
+pub fn show_routes(routes: Routes<'_>, name: &str) {
     if routes.is_empty() {
         output::empty(format_args!("No routes found for '{}'.", name));
         return;
     }
 
-    let mut entries: Vec<RouteEntry> = routes.iter().cloned().map(RouteEntry::from).collect();
+    let mut entries: Vec<RouteEntry> = routes.iter().map(RouteEntry::from).collect();
     entries.sort_by(|a, b| a.prefix.0.cmp(&b.prefix.0));
     annotate_ecmp_groups(&mut entries);
     print_route_table(entries);
 }
 
-pub fn lookup_route(routes: &[operatorpb::Route], addr: IpAddr) {
+pub fn lookup_route(routes: Routes<'_>, addr: IpAddr) {
     if routes.is_empty() {
         output::empty(format_args!("No routes found for {}.", addr));
         return;
     }
 
-    let mut entries: Vec<RouteEntry> = routes.iter().cloned().map(RouteEntry::from).collect();
+    let mut entries: Vec<RouteEntry> = routes.iter().map(RouteEntry::from).collect();
     annotate_ecmp_groups(&mut entries);
     print_route_table(entries);
 }
 
-pub fn count_mpls_routes(response: &operatorpb::CountMplsRoutesResponse) {
+pub fn count_mpls_routes(response: fb::CountMPLSRoutesResponse<'_>) {
     print!("{}", format_mpls_count(response));
 }
 
 /// Formats the size of an MPLS RIB, one line per figure and source.
-fn format_mpls_count(response: &operatorpb::CountMplsRoutesResponse) -> String {
+fn format_mpls_count(response: fb::CountMPLSRoutesResponse<'_>) -> String {
     let mut text = format!(
         "Prefixes:  {}\nPublished: {}\nRoutes:\n",
-        response.prefixes, response.published
+        response.prefixes(),
+        response.published()
     );
-    for source in &response.sources {
-        text.push_str(&format!(
-            "  {:<8} {}\n",
-            route_source_name(source.source),
-            source.routes
-        ));
+    for source in response.sources().unwrap_or_default() {
+        text.push_str(&format!("  {:<8} {}\n", source.source().as_str(), source.routes()));
     }
     text
 }
 
-pub fn lookup_mpls_route(routes: &[operatorpb::MplsRoute], addr: IpAddr) {
+pub fn lookup_mpls_route(routes: Vector<'_, ForwardsUOffset<fb::MPLSRoute<'_>>>, addr: IpAddr) {
     if routes.is_empty() {
         output::empty(format_args!("No MPLS routes found for {}.", addr));
         return;
     }
 
-    let mut entries: Vec<MplsRouteEntry> = routes.iter().cloned().map(MplsRouteEntry::from).collect();
+    let mut entries: Vec<MplsRouteEntry> = routes.iter().map(MplsRouteEntry::from).collect();
     annotate_ecmp(&mut entries, |entry| &mut entry.prefix);
     ync::display::print_table_from_entries(entries);
 }
 
-#[derive(Debug)]
-pub struct LargeCommunity {
-    pub global_administrator: u32,
-    pub local_data_part1: u32,
-    pub local_data_part2: u32,
-}
-
-impl From<operatorpb::LargeCommunity> for LargeCommunity {
-    fn from(community: operatorpb::LargeCommunity) -> Self {
-        Self {
-            global_administrator: community.global_administrator,
-            local_data_part1: community.local_data_part1,
-            local_data_part2: community.local_data_part2,
-        }
-    }
-}
-
-impl Display for LargeCommunity {
+impl Display for fb::LargeCommunity {
     fn fmt(&self, f: &mut Formatter) -> Result<(), fmt::Error> {
         write!(
             f,
             "{}:{}:{}",
-            self.global_administrator, self.local_data_part1, self.local_data_part2
+            self.global_administrator(),
+            self.local_data_part1(),
+            self.local_data_part2()
         )
-    }
-}
-
-#[derive(Debug)]
-pub struct Communities(pub Vec<LargeCommunity>);
-
-impl Display for Communities {
-    fn fmt(&self, f: &mut Formatter) -> Result<(), fmt::Error> {
-        let Self(communities) = self;
-        let strings: Vec<String> = communities.iter().map(|c| c.to_string()).collect();
-        write!(f, "{}", strings.join(" "))
     }
 }
 
@@ -112,6 +85,15 @@ impl Display for Communities {
 pub enum PrefixValue {
     Parsed(Contiguous<IpNetwork>),
     Malformed(String),
+}
+
+impl From<Option<net::IPPrefix<'_>>> for PrefixValue {
+    fn from(prefix: Option<net::IPPrefix<'_>>) -> Self {
+        match prefix.map(Contiguous::<IpNetwork>::try_from) {
+            Some(Ok(network)) => Self::Parsed(network),
+            _ => Self::Malformed(format!("{prefix:?}")),
+        }
+    }
 }
 
 impl Display for PrefixValue {
@@ -182,7 +164,7 @@ pub struct RouteEntry {
     #[tabled(rename = "Peer")]
     pub peer: String,
     #[tabled(rename = "Source")]
-    pub source: String,
+    pub source: &'static str,
     #[tabled(rename = "Peer AS")]
     pub peer_as: u32,
     #[tabled(rename = "Origin")]
@@ -196,29 +178,30 @@ pub struct RouteEntry {
     #[tabled(rename = "Ifindex")]
     pub ifindex: u32,
     #[tabled(rename = "Communities")]
-    pub communities: Communities,
+    pub communities: String,
 }
 
-impl From<operatorpb::Route> for RouteEntry {
-    fn from(route: operatorpb::Route) -> Self {
-        let communities = route.large_communities.into_iter().map(|c| c.into()).collect();
-        let prefix = match route.prefix.as_ref().map(Contiguous::<IpNetwork>::try_from) {
-            Some(Ok(prefix)) => PrefixValue::Parsed(prefix),
-            _ => PrefixValue::Malformed(format!("{:?}", route.prefix)),
-        };
-
+impl From<fb::Route<'_>> for RouteEntry {
+    fn from(route: fb::Route<'_>) -> Self {
+        let communities = route
+            .large_communities()
+            .unwrap_or_default()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
         Self {
-            prefix: Prefix(prefix, route.is_best, 1),
-            next_hop: route.next_hop.as_ref().map(|a| a.to_string()).unwrap_or_default(),
-            peer: route.peer.as_ref().map(|a| a.to_string()).unwrap_or_default(),
-            source: route_source_name(route.source),
-            peer_as: route.peer_as,
-            origin_as: route.origin_as,
-            pref: route.pref,
-            med: route.med,
-            global_id: route.global_id,
-            ifindex: route.ifindex,
-            communities: Communities(communities),
+            prefix: Prefix(route.prefix().into(), route.is_best(), 1),
+            next_hop: route.next_hop().map(|hop| hop.to_string()).unwrap_or_default(),
+            peer: route.peer().map(|peer| peer.to_string()).unwrap_or_default(),
+            source: route.source().as_str(),
+            peer_as: route.peer_as(),
+            origin_as: route.origin_as(),
+            pref: route.pref(),
+            med: route.med(),
+            global_id: route.global_id(),
+            ifindex: route.ifindex(),
+            communities,
         }
     }
 }
@@ -239,7 +222,7 @@ pub struct MplsRouteEntry {
     #[tabled(rename = "Peer")]
     pub peer: String,
     #[tabled(rename = "Source")]
-    pub source: String,
+    pub source: &'static str,
     #[tabled(rename = "Pref")]
     pub pref: u32,
     #[tabled(rename = "MED")]
@@ -248,32 +231,34 @@ pub struct MplsRouteEntry {
     pub global_id: u32,
 }
 
-impl From<operatorpb::MplsRoute> for MplsRouteEntry {
-    fn from(mpls_route: operatorpb::MplsRoute) -> Self {
-        let weight = mpls_route.weight;
-        let route = mpls_route.route.unwrap_or_default();
-        let prefix = match route.prefix.as_ref().map(Contiguous::<IpNetwork>::try_from) {
-            Some(Ok(prefix)) => PrefixValue::Parsed(prefix),
-            _ => PrefixValue::Malformed(format!("{:?}", route.prefix)),
-        };
+impl From<fb::MPLSRoute<'_>> for MplsRouteEntry {
+    fn from(mpls_route: fb::MPLSRoute<'_>) -> Self {
+        let route = mpls_route.route();
         let labels = route
-            .mpls_label_stack
+            .and_then(|path| path.mpls_label_stack())
+            .unwrap_or_default()
             .iter()
             .map(|label| label.to_string())
             .collect::<Vec<_>>()
             .join(" ");
-
+        let prefix = route.and_then(|path| path.prefix());
         Self {
-            prefix: Prefix(prefix, route.is_best, 1),
-            next_hop: route.next_hop.as_ref().map(|a| a.to_string()).unwrap_or_default(),
+            prefix: Prefix(prefix.into(), route.is_some_and(|path| path.is_best()), 1),
+            next_hop: route
+                .and_then(|path| path.next_hop())
+                .map(|hop| hop.to_string())
+                .unwrap_or_default(),
             labels,
-            weight,
-            route_distinguisher: route.route_distinguisher,
-            peer: route.peer.as_ref().map(|a| a.to_string()).unwrap_or_default(),
-            source: route_source_name(route.source),
-            pref: route.pref,
-            med: route.med,
-            global_id: route.global_id,
+            weight: mpls_route.weight(),
+            route_distinguisher: route.map(|path| path.route_distinguisher()).unwrap_or_default(),
+            peer: route
+                .and_then(|path| path.peer())
+                .map(|peer| peer.to_string())
+                .unwrap_or_default(),
+            source: route.map(|path| path.source()).unwrap_or_default().as_str(),
+            pref: route.map(|path| path.pref()).unwrap_or_default(),
+            med: route.map(|path| path.med()).unwrap_or_default(),
+            global_id: route.map(|path| path.global_id()).unwrap_or_default(),
         }
     }
 }
@@ -309,83 +294,70 @@ fn print_route_table(entries: Vec<RouteEntry>) {
     ync::display::print_table_from_entries(entries);
 }
 
-/// Unknown source values use the default source's lowercase display name.
-pub fn route_source_name(value: i32) -> String {
-    let source = RouteSourceId::try_from(value).unwrap_or_default();
-
-    serde_with::short_name(source.as_str_name(), "ROUTE_SOURCE_ID_").to_lowercase()
-}
-
 #[cfg(test)]
 mod test {
-    use commonpb::pb::IpPrefix;
+    use core::assert_matches;
+
+    use flatbuffers::FlatBufferBuilder;
 
     use super::*;
 
     /// Creates a minimal row with zero metrics, identifiers set to one and an
     /// initial ECMP width of one.
-    fn entry_with(prefix: PrefixValue, source: &str, is_best: bool) -> RouteEntry {
+    fn entry_with(prefix: PrefixValue, source: &'static str, is_best: bool) -> RouteEntry {
         RouteEntry {
             prefix: Prefix(prefix, is_best, 1),
             next_hop: String::new(),
             peer: String::new(),
-            source: source.to_string(),
+            source,
             peer_as: 0,
             origin_as: 0,
             pref: 0,
             med: 0,
             global_id: 1,
             ifindex: 1,
-            communities: Communities(vec![]),
+            communities: String::new(),
         }
     }
 
     /// Creates a row from a valid CIDR prefix and an initial ECMP width of one.
-    fn make_entry(prefix_str: &str, source: &str, is_best: bool) -> RouteEntry {
+    fn make_entry(prefix_str: &str, source: &'static str, is_best: bool) -> RouteEntry {
         let prefix = Contiguous::<IpNetwork>::parse(prefix_str).expect("must be valid prefix");
         entry_with(PrefixValue::Parsed(prefix), source, is_best)
     }
 
     /// Creates a row whose malformed identity is the supplied raw string.
-    fn make_malformed_entry(prefix_str: &str, source: &str, is_best: bool) -> RouteEntry {
+    fn make_malformed_entry(prefix_str: &str, source: &'static str, is_best: bool) -> RouteEntry {
         entry_with(PrefixValue::Malformed(prefix_str.to_string()), source, is_best)
     }
 
-    /// Verifies that missing, incomplete and overlong wire prefixes retain
-    /// a malformed identity and a printable marker.
-    #[test]
-    fn test_route_entry_from_malformed_prefix_does_not_panic() {
-        let malformed = [
-            None,
-            Some(IpPrefix { prefix: None }),
-            Some(IpPrefix {
-                prefix: Some(commonpb::pb::ip_prefix::Prefix::V4(commonpb::pb::IPv4Prefix {
-                    addr: None,
-                    prefix_len: 8,
-                })),
-            }),
-            Some(IpPrefix {
-                prefix: Some(commonpb::pb::ip_prefix::Prefix::V4(commonpb::pb::IPv4Prefix {
-                    addr: Some(commonpb::pb::IPv4Address { addr: 0x0a000000 }),
-                    prefix_len: 33,
-                })),
-            }),
-        ];
-
-        for prefix in malformed {
-            let route = operatorpb::Route {
+    fn malformed_entry(args: Option<net::IPPrefixArgs<'_>>) -> RouteEntry {
+        let mut builder = FlatBufferBuilder::new();
+        let prefix = args.map(|network| net::IPPrefix::create(&mut builder, &network));
+        let root = fb::Route::create(
+            &mut builder,
+            &fb::RouteArgs {
                 prefix,
                 is_best: true,
                 ..Default::default()
-            };
+            },
+        );
+        builder.finish(root, None);
+        RouteEntry::from(flatbuffers::root::<fb::Route<'_>>(builder.finished_data()).unwrap())
+    }
 
-            let entry = RouteEntry::from(route);
-
-            assert!(
-                matches!(entry.prefix.0, PrefixValue::Malformed(..)),
-                "expected a malformed prefix, got {:?}",
-                entry.prefix.0
-            );
+    #[test]
+    fn test_route_entry_from_malformed_prefix_does_not_panic() {
+        let v4 = net::IPv4Prefix::new(&net::IPv4Address::new(0x0a000000), 33);
+        let v6 = net::IPv6Prefix::new(&net::IPv6Address::new(0, 0), 64);
+        for prefix in [
+            None,
+            Some(net::IPPrefixArgs::default()),
+            Some(net::IPPrefixArgs { v4: Some(&v4), v6: Some(&v6) }),
+            Some(net::IPPrefixArgs { v4: Some(&v4), v6: None }),
+        ] {
+            let entry = malformed_entry(prefix);
+            assert_matches!(entry.prefix.0, PrefixValue::Malformed(..));
             assert_eq!("invalid", entry.prefix.0.to_string());
         }
     }
@@ -393,15 +365,8 @@ mod test {
     #[test]
     fn test_route_entry_malformed_prefixes_stay_distinct() {
         let entry_of = |addr: u32| {
-            RouteEntry::from(operatorpb::Route {
-                prefix: Some(IpPrefix {
-                    prefix: Some(commonpb::pb::ip_prefix::Prefix::V4(commonpb::pb::IPv4Prefix {
-                        addr: Some(commonpb::pb::IPv4Address { addr }),
-                        prefix_len: 33,
-                    })),
-                }),
-                ..Default::default()
-            })
+            let v4 = net::IPv4Prefix::new(&net::IPv4Address::new(addr), 33);
+            malformed_entry(Some(net::IPPrefixArgs { v4: Some(&v4), v6: None }))
         };
 
         assert_ne!(entry_of(1).prefix.0, entry_of(2).prefix.0);
@@ -455,41 +420,79 @@ mod test {
 
     #[test]
     fn test_format_mpls_count_lists_each_source() {
-        let response = operatorpb::CountMplsRoutesResponse {
-            prefixes: 2,
-            published: 3,
-            sources: vec![
-                operatorpb::MplsSourceCount {
-                    source: RouteSourceId::Static.into(),
-                    routes: 1,
-                },
-                operatorpb::MplsSourceCount {
-                    source: RouteSourceId::Bird.into(),
-                    routes: 4,
-                },
-            ],
-        };
+        let mut builder = FlatBufferBuilder::new();
+        let sources = builder.create_vector(&[
+            fb::MPLSSourceCount::new(fb::RouteSourceID::ROUTE_SOURCE_ID_STATIC, 1),
+            fb::MPLSSourceCount::new(fb::RouteSourceID::ROUTE_SOURCE_ID_BIRD, 4),
+        ]);
+        let root = fb::CountMPLSRoutesResponse::create(
+            &mut builder,
+            &fb::CountMPLSRoutesResponseArgs {
+                prefixes: 2,
+                published: 3,
+                sources: Some(sources),
+            },
+        );
+        builder.finish(root, None);
+        let response = flatbuffers::root::<fb::CountMPLSRoutesResponse<'_>>(builder.finished_data()).unwrap();
+        let data = serde_json::to_value(response).unwrap();
+        assert_eq!(data["sources"][0]["source"], "static");
+        assert_eq!(data["sources"][1]["source"], "bird");
 
         assert_eq!(
             "Prefixes:  2\nPublished: 3\nRoutes:\n  static   1\n  bird     4\n",
-            format_mpls_count(&response)
+            format_mpls_count(response)
         );
     }
 
     #[test]
     fn test_mpls_route_entry_joins_label_stack() {
-        let entry = MplsRouteEntry::from(operatorpb::MplsRoute {
-            route: Some(operatorpb::Route {
-                mpls_label_stack: vec![100, 200],
+        let mut builder = FlatBufferBuilder::new();
+        let labels = builder.create_vector(&[100u32, 200]);
+        let route = fb::Route::create(
+            &mut builder,
+            &fb::RouteArgs {
+                mpls_label_stack: Some(labels),
                 route_distinguisher: 7,
                 ..Default::default()
-            }),
-            weight: 5,
-        });
+            },
+        );
+        let root = fb::MPLSRoute::create(&mut builder, &fb::MPLSRouteArgs { route: Some(route), weight: 5 });
+        builder.finish(root, None);
+        let entry = MplsRouteEntry::from(flatbuffers::root::<fb::MPLSRoute<'_>>(builder.finished_data()).unwrap());
 
         assert_eq!("100 200", entry.labels);
         assert_eq!(7, entry.route_distinguisher);
         assert_eq!(5, entry.weight);
+    }
+
+    #[test]
+    fn test_route_data_preserves_mapped_ip_and_source_name() {
+        let mut builder = FlatBufferBuilder::new();
+        let prefix = crate::pack_prefix(&mut builder, Contiguous::<IpNetwork>::parse("2001:db8::/32").unwrap());
+        let hop = crate::pack_address(&mut builder, "::ffff:192.0.2.7".parse().unwrap());
+        let communities = builder.create_vector(&[fb::LargeCommunity::new(64512, 8, 9)]);
+        let root = fb::Route::create(
+            &mut builder,
+            &fb::RouteArgs {
+                prefix: Some(prefix),
+                next_hop: Some(hop),
+                source: fb::RouteSourceID::ROUTE_SOURCE_ID_BIRD,
+                large_communities: Some(communities),
+                ..Default::default()
+            },
+        );
+        builder.finish(root, None);
+        let route = flatbuffers::root::<fb::Route<'_>>(builder.finished_data()).unwrap();
+        let data = serde_json::to_value(route).unwrap();
+        assert_eq!(data["prefix"], "2001:db8::/32");
+        assert_eq!(data["next_hop"], "::ffff:192.0.2.7");
+        assert_eq!(data["source"], "bird");
+        assert_eq!(data["large_communities"][0]["global_administrator"], 64512);
+        assert_eq!(data["mpls_label_stack"], serde_json::json!([]));
+        let entry = RouteEntry::from(route);
+        assert_eq!(entry.next_hop, "192.0.2.7");
+        assert_eq!(entry.communities, "64512:8:9");
     }
 
     #[test]

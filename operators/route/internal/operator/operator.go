@@ -17,7 +17,6 @@ import (
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
 	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
-	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
 )
 
 // ribReadiness drives the rib readiness scope (and, when BIRD is expected,
@@ -211,8 +210,8 @@ func NewOperator(cfg *Config, options ...Option) (*Operator, error) {
 
 	services := []operator.ServiceRegistrar{
 		func(s *grpc.Server) string {
-			operatorpb.RegisterRouteServiceServer(s, routeSvc)
-			return operatorpb.RouteService_ServiceDesc.ServiceName
+			operatorfb.RegisterRouteServiceServer(s, routeSvc)
+			return operatorfb.RouteService_ServiceDesc.ServiceName
 		},
 		func(s *grpc.Server) string {
 			operatorfb.RegisterNeighbourServiceServer(s, neighbourSvc)

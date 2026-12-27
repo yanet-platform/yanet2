@@ -13,34 +13,43 @@ import (
 	"testing/synctest"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 	birdadapter "github.com/yanet-platform/yanet2/operators/bird-adapter"
 	adapterfb "github.com/yanet-platform/yanet2/operators/bird-adapter/adapterfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
-	operatorpb "github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
+	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
 )
 
 // mustNetwork builds the wire prefix message from a CIDR string.
-func mustNetwork(t *testing.T, s string) *commonpb.IPPrefix {
+func mustNetwork(t *testing.T, s string) *commonfb.IPPrefixT {
 	t.Helper()
 
-	network, err := commonpb.NewIPPrefixFromPrefix(netip.MustParsePrefix(s))
+	builder := flatbuffers.NewBuilder(0)
+	offset, err := commonfb.PutIPPrefix(builder, netip.MustParsePrefix(s))
 	require.NoError(t, err)
+	builder.Finish(offset)
+	return commonfb.GetRootAsIPPrefix(builder.FinishedBytes(), 0).UnPack()
+}
 
-	return network
+// routeRequest passes a fixture through the codec before calling a handler.
+func routeRequest[Root any](request interface {
+	Pack(*flatbuffers.Builder) flatbuffers.UOffsetT
+}) *Root {
+	return fbtest.Receive(operatorReply[Root](request))
 }
 
 // feedRIBTestStream supplies a finite sequence of updates and accepts the
@@ -48,7 +57,7 @@ func mustNetwork(t *testing.T, s string) *commonpb.IPPrefix {
 type feedRIBTestStream struct {
 	grpc.ServerStream
 	ctx           context.Context
-	updates       []*operatorpb.FeedRIBRequest
+	updates       []*operatorfb.FeedRIBRequestT
 	index         int
 	terminalErr   error
 	cancelOnError context.CancelFunc
@@ -58,7 +67,7 @@ func (m *feedRIBTestStream) Context() context.Context {
 	return m.ctx
 }
 
-func (m *feedRIBTestStream) Recv() (*operatorpb.FeedRIBRequest, error) {
+func (m *feedRIBTestStream) Recv() (*operatorfb.FeedRIBRequest, error) {
 	if m.index == len(m.updates) {
 		if m.terminalErr != nil {
 			if m.cancelOnError != nil {
@@ -71,10 +80,10 @@ func (m *feedRIBTestStream) Recv() (*operatorpb.FeedRIBRequest, error) {
 
 	update := m.updates[m.index]
 	m.index++
-	return update, nil
+	return routeRequest[operatorfb.FeedRIBRequest](update), nil
 }
 
-func (m *feedRIBTestStream) SendAndClose(*operatorpb.UpdateSummary) error {
+func (m *feedRIBTestStream) SendAndClose(*xgrpc.FlatBuffer[operatorfb.UpdateSummary]) error {
 	return nil
 }
 
@@ -85,7 +94,7 @@ func (m *feedRIBTestStream) SendAndClose(*operatorpb.UpdateSummary) error {
 type channelFeedRIBStream struct {
 	grpc.ServerStream
 	ctx       context.Context
-	updates   chan *operatorpb.FeedRIBRequest
+	updates   chan *operatorfb.FeedRIBRequestT
 	recvCount int
 }
 
@@ -93,7 +102,7 @@ type channelFeedRIBStream struct {
 func newChannelFeedRIBStream(ctx context.Context, capacity int) *channelFeedRIBStream {
 	return &channelFeedRIBStream{
 		ctx:     ctx,
-		updates: make(chan *operatorpb.FeedRIBRequest, capacity),
+		updates: make(chan *operatorfb.FeedRIBRequestT, capacity),
 	}
 }
 
@@ -101,7 +110,7 @@ func (m *channelFeedRIBStream) Context() context.Context {
 	return m.ctx
 }
 
-func (m *channelFeedRIBStream) Recv() (*operatorpb.FeedRIBRequest, error) {
+func (m *channelFeedRIBStream) Recv() (*operatorfb.FeedRIBRequest, error) {
 	select {
 	case <-m.ctx.Done():
 		return nil, m.ctx.Err()
@@ -110,11 +119,11 @@ func (m *channelFeedRIBStream) Recv() (*operatorpb.FeedRIBRequest, error) {
 			return nil, io.EOF
 		}
 		m.recvCount++
-		return update, nil
+		return routeRequest[operatorfb.FeedRIBRequest](update), nil
 	}
 }
 
-func (m *channelFeedRIBStream) SendAndClose(*operatorpb.UpdateSummary) error {
+func (m *channelFeedRIBStream) SendAndClose(*xgrpc.FlatBuffer[operatorfb.UpdateSummary]) error {
 	return nil
 }
 
@@ -123,22 +132,25 @@ func (m *channelFeedRIBStream) SendAndClose(*operatorpb.UpdateSummary) error {
 func TestShowRoutes_StaticECMP_BothBest(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
-	nh1 := commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.168.1.1"))
-	nh2 := commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.168.1.2"))
+	nh1 := commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.168.1.1"))
+	nh2 := commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.168.1.2"))
 
-	_, err := svc.InsertRoute(t.Context(), &operatorpb.InsertRouteRequest{
+	_, err := svc.InsertRoute(t.Context(), routeRequest[operatorfb.InsertRouteRequest](&operatorfb.InsertRouteRequestT{
 		Name:         "route0",
 		Prefix:       mustNetwork(t, "10.0.0.0/24"),
-		NexthopAddrs: []*commonpb.IPAddress{nh1, nh2},
-		SourceId:     operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC,
-	})
+		NexthopAddrs: []*commonfb.IPAddressT{nh1, nh2},
+		SourceId:     operatorfb.RouteSourceIDROUTE_SOURCE_ID_STATIC,
+	}))
 	require.NoError(t, err)
 
-	resp, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+	resp, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 	require.NoError(t, err)
-	require.Len(t, resp.Routes, 2, "both ECMP nexthops must appear")
-	for _, r := range resp.Routes {
-		require.True(t, r.GetIsBest(), "static ECMP nexthop must have is_best=true")
+	shown := fbtest.Receive(resp)
+	require.Equal(t, 2, shown.RoutesLength(), "both ECMP nexthops must appear")
+	var route operatorfb.Route
+	for idx := range shown.RoutesLength() {
+		shown.Routes(&route, idx)
+		require.True(t, route.IsBest(), "static ECMP nexthop must have is_best=true")
 	}
 }
 
@@ -149,12 +161,12 @@ func TestShowRoutes_BirdDifferentPref_OnlyBetterIsBest(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
 	// Insert the lower-Pref route first so ordering is not insertion-order.
-	_, err := svc.InsertRoute(t.Context(), &operatorpb.InsertRouteRequest{
+	_, err := svc.InsertRoute(t.Context(), routeRequest[operatorfb.InsertRouteRequest](&operatorfb.InsertRouteRequestT{
 		Name:         "route0",
 		Prefix:       mustNetwork(t, "10.1.0.0/24"),
-		NexthopAddrs: []*commonpb.IPAddress{commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.2"))},
-		SourceId:     operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC,
-	})
+		NexthopAddrs: []*commonfb.IPAddressT{commonfb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.2"))},
+		SourceId:     operatorfb.RouteSourceIDROUTE_SOURCE_ID_STATIC,
+	}))
 	require.NoError(t, err)
 
 	// Use the RIB directly to insert two bird routes with distinct Prefs via
@@ -168,24 +180,38 @@ func TestShowRoutes_BirdDifferentPref_OnlyBetterIsBest(t *testing.T) {
 
 	require.True(t, ribRef.Update(
 		sessionID,
-		rib.Route{Prefix: pfx, NextHop: netip.MustParseAddr("10.0.0.10"), Peer: p1, SourceID: rib.RouteSourceBird, Pref: 200},
-		rib.Route{Prefix: pfx, NextHop: netip.MustParseAddr("10.0.0.20"), Peer: p2, SourceID: rib.RouteSourceBird, Pref: 100},
+		rib.Route{
+			Prefix: pfx, NextHop: netip.MustParseAddr("10.0.0.10"), Peer: p1,
+			SourceID: rib.RouteSourceBird, Pref: 200, ASPathLen: 3,
+		},
+		rib.Route{
+			Prefix: pfx, NextHop: netip.MustParseAddr("10.0.0.20"), Peer: p2,
+			SourceID: rib.RouteSourceBird, Pref: 100, ASPathLen: 2,
+		},
 	))
 
-	resp, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+	resp, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 	require.NoError(t, err)
 
-	// Collect is_best flags by nexthop address string for deterministic assertions.
-	bestByNexthop := map[string]bool{}
-	for _, r := range resp.Routes {
-		addr, addrErr := r.GetNextHop().ToAddr()
+	type path struct {
+		best   bool
+		length uint32
+	}
+	byNexthop := map[string]path{}
+	shown := fbtest.Receive(resp)
+	var route operatorfb.Route
+	for idx := range shown.RoutesLength() {
+		require.True(t, shown.Routes(&route, idx))
+		addr, addrErr := route.NextHop(nil).ToAddr()
 		require.NoError(t, addrErr)
-		bestByNexthop[addr.String()] = r.GetIsBest()
+		byNexthop[addr.String()] = path{best: route.IsBest(), length: route.AsPathLen()}
 	}
 
-	require.True(t, bestByNexthop["10.0.0.10"], "higher-Pref bird route must be best")
-	require.False(t, bestByNexthop["10.0.0.20"], "lower-Pref bird route must not be best")
-	require.True(t, bestByNexthop["10.0.0.2"], "static route must be best within its source")
+	require.Equal(t, map[string]path{
+		"10.0.0.10": {best: true, length: 3},
+		"10.0.0.20": {best: false, length: 2},
+		"10.0.0.2":  {best: true},
+	}, byNexthop)
 }
 
 // TestShowRoutes_UnknownConfig_NotFound verifies that ShowRoutes reports
@@ -194,7 +220,7 @@ func TestShowRoutes_BirdDifferentPref_OnlyBetterIsBest(t *testing.T) {
 func TestShowRoutes_UnknownConfig_NotFound(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
-	_, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "missing"})
+	_, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "missing"}))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -204,9 +230,9 @@ func TestShowRoutes_EmptyConfig_Success(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 	svc.getOrCreateRib("route0")
 
-	resp, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+	resp, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 	require.NoError(t, err)
-	require.Empty(t, resp.GetRoutes())
+	require.Zero(t, fbtest.Receive(resp).RoutesLength())
 }
 
 // TestLookupRoute_ThreeWay verifies that LookupRoute distinguishes an
@@ -215,36 +241,36 @@ func TestShowRoutes_EmptyConfig_Success(t *testing.T) {
 func TestLookupRoute_ThreeWay(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
-	addr := commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1"))
+	addr := commonfb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1"))
 
 	t.Run("unknown config", func(t *testing.T) {
-		_, err := svc.LookupRoute(t.Context(), &operatorpb.LookupRouteRequest{Name: "missing", IpAddr: addr})
+		_, err := svc.LookupRoute(t.Context(), routeRequest[operatorfb.LookupRouteRequest](&operatorfb.LookupRouteRequestT{Name: "missing", IpAddr: addr}))
 		require.Equal(t, codes.NotFound, status.Code(err))
 	})
 
 	t.Run("no matching route", func(t *testing.T) {
 		svc.getOrCreateRib("route0")
 
-		resp, err := svc.LookupRoute(t.Context(), &operatorpb.LookupRouteRequest{Name: "route0", IpAddr: addr})
+		resp, err := svc.LookupRoute(t.Context(), routeRequest[operatorfb.LookupRouteRequest](&operatorfb.LookupRouteRequestT{Name: "route0", IpAddr: addr}))
 		require.NoError(t, err)
-		require.Empty(t, resp.GetRoutes())
+		require.Zero(t, fbtest.Receive(resp).RoutesLength())
 	})
 
 	t.Run("matching route", func(t *testing.T) {
-		_, err := svc.InsertRoute(t.Context(), &operatorpb.InsertRouteRequest{
+		_, err := svc.InsertRoute(t.Context(), routeRequest[operatorfb.InsertRouteRequest](&operatorfb.InsertRouteRequestT{
 			Name:         "route0",
 			Prefix:       mustNetwork(t, "10.0.0.0/24"),
-			NexthopAddrs: []*commonpb.IPAddress{commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.168.1.1"))},
-			SourceId:     operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC,
-		})
+			NexthopAddrs: []*commonfb.IPAddressT{commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.168.1.1"))},
+			SourceId:     operatorfb.RouteSourceIDROUTE_SOURCE_ID_STATIC,
+		}))
 		require.NoError(t, err)
 
-		resp, err := svc.LookupRoute(t.Context(), &operatorpb.LookupRouteRequest{Name: "route0", IpAddr: addr})
+		resp, err := svc.LookupRoute(t.Context(), routeRequest[operatorfb.LookupRouteRequest](&operatorfb.LookupRouteRequestT{Name: "route0", IpAddr: addr}))
 		require.NoError(t, err)
-		matched, err := resp.GetPrefix().ToPrefix()
+		matched, err := fbtest.Receive(resp).Prefix(nil).ToPrefix()
 		require.NoError(t, err)
 		require.Equal(t, netip.MustParsePrefix("10.0.0.0/24"), matched)
-		require.Len(t, resp.GetRoutes(), 1)
+		require.Equal(t, 1, fbtest.Receive(resp).RoutesLength())
 	})
 }
 
@@ -253,24 +279,24 @@ func TestLookupRoute_ThreeWay(t *testing.T) {
 func Test_RouteService_FeedRIB_FirstNameOwnsSession(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
-	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
+	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorfb.FeedRIBRequestT{
 		{
 			Name: "route0",
-			Updates: []*operatorpb.FeedRIBRequest_Update{{
-				Route: &operatorpb.Route{
+			Updates: []*operatorfb.UpdateT{{
+				Route: &operatorfb.RouteT{
 					Prefix:  mustNetwork(t, "10.0.0.0/24"),
-					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-					Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+					NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+					Peer:    commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 				},
 			}},
 		},
 		{
 			Name: "other",
-			Updates: []*operatorpb.FeedRIBRequest_Update{{
-				Route: &operatorpb.Route{
+			Updates: []*operatorfb.UpdateT{{
+				Route: &operatorfb.RouteT{
 					Prefix:  mustNetwork(t, "10.1.0.0/24"),
-					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
-					Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.2")),
+					NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+					Peer:    commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.2")),
 				},
 			}},
 		},
@@ -278,9 +304,9 @@ func Test_RouteService_FeedRIB_FirstNameOwnsSession(t *testing.T) {
 
 	require.NoError(t, svc.FeedRIB(stream))
 
-	response, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+	response, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 	require.NoError(t, err)
-	require.Len(t, response.GetRoutes(), 2)
+	require.Equal(t, 2, fbtest.Receive(response).RoutesLength())
 	_, ok := svc.ribs.Get("other")
 	require.False(t, ok, "a later update name must not create another session RIB")
 }
@@ -300,7 +326,7 @@ func Test_RouteService_FeedRIB_HeartbeatStartsSession(t *testing.T) {
 		require.NoError(t, svc.Close())
 	}()
 
-	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
+	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorfb.FeedRIBRequestT{
 		{Name: "route0", Heartbeat: true},
 		{Name: "route0", Heartbeat: true},
 	}}
@@ -319,11 +345,11 @@ func Test_RouteService_FeedRIB_NewSessionSweepsOpenPredecessor(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const ttl = 5 * time.Minute
 		svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceRIBTTL(ttl))
-		old := &operatorpb.Route{
+		old := &operatorfb.RouteT{
 			Prefix:  mustNetwork(t, "10.0.0.0/24"),
-			NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-			Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
-			Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+			NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+			Peer:    commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+			Source:  operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 		}
 		streamA := newChannelFeedRIBStream(t.Context(), 0)
 		streamB := newChannelFeedRIBStream(t.Context(), 0)
@@ -331,18 +357,18 @@ func Test_RouteService_FeedRIB_NewSessionSweepsOpenPredecessor(t *testing.T) {
 		feeds.Go(func() error { return svc.FeedRIB(streamA) })
 		feeds.Go(func() error { return svc.FeedRIB(streamB) })
 		routes := func() int {
-			response, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+			response, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 			require.NoError(t, err)
-			return len(response.GetRoutes())
+			return fbtest.Receive(response).RoutesLength()
 		}
 
-		streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: old}}}
-		streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0"}
+		streamA.updates <- &operatorfb.FeedRIBRequestT{Name: "route0", Updates: []*operatorfb.UpdateT{{Route: old}}}
+		streamA.updates <- &operatorfb.FeedRIBRequestT{Name: "route0"}
 		synctest.Wait()
 		require.Equal(t, 1, routes())
 
 		// A stays open: only the start of B can schedule the sweep.
-		streamB.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Heartbeat: true}
+		streamB.updates <- &operatorfb.FeedRIBRequestT{Name: "route0", Heartbeat: true}
 		synctest.Wait()
 
 		time.Sleep(ttl - time.Nanosecond)
@@ -363,20 +389,20 @@ func Test_RouteService_FeedRIB_NewSessionSweepsOpenPredecessor(t *testing.T) {
 // heartbeat inside an active session leaves the RIB alone, even when it
 // carries a route withdrawal, and that the stream keeps reading after it.
 func Test_RouteService_FeedRIB_HeartbeatChangesNoRoutes(t *testing.T) {
-	route := &operatorpb.Route{
+	route := &operatorfb.RouteT{
 		Prefix:  mustNetwork(t, "10.0.0.0/24"),
-		NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-		Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+		NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+		Peer:    commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 	}
 	updates := 0
 	svc := NewRouteService(neigh.NewNeighTable(),
 		WithRouteServiceOnRIBUpdate(func(n int) { updates += n }),
 	)
 
-	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
-		{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: route}}},
+	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorfb.FeedRIBRequestT{
+		{Name: "route0", Updates: []*operatorfb.UpdateT{{Route: route}}},
 		{Name: "route0"},
-		{Name: "route0", Heartbeat: true, Updates: []*operatorpb.FeedRIBRequest_Update{{IsDelete: true, Route: route}}},
+		{Name: "route0", Heartbeat: true, Updates: []*operatorfb.UpdateT{{IsDelete: true, Route: route}}},
 		{Name: "route0", Heartbeat: true},
 	}}
 	require.NoError(t, svc.FeedRIB(stream))
@@ -385,29 +411,29 @@ func Test_RouteService_FeedRIB_HeartbeatChangesNoRoutes(t *testing.T) {
 		"an active session must read on past its heartbeats",
 	)
 	require.Equal(t, 1, updates)
-	response, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+	response, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 	require.NoError(t, err)
-	require.Len(t, response.GetRoutes(), 1)
+	require.Equal(t, 1, fbtest.Receive(response).RoutesLength())
 }
 
 // Test_RouteService_FeedRIB_OrderedChanges verifies that the route changes
 // of a batch are applied in order.
 func Test_RouteService_FeedRIB_OrderedChanges(t *testing.T) {
-	route := func(prefix string) *operatorpb.Route {
-		return &operatorpb.Route{
+	route := func(prefix string) *operatorfb.RouteT {
+		return &operatorfb.RouteT{
 			Prefix:  mustNetwork(t, prefix),
-			NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-			Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+			NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+			Peer:    commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 		}
 	}
 	cases := []struct {
 		name     string
-		update   *operatorpb.FeedRIBRequest
+		update   *operatorfb.FeedRIBRequestT
 		expected []string
 	}{
 		{
 			name: "changes applied in order",
-			update: &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{
+			update: &operatorfb.FeedRIBRequestT{Name: "route0", Updates: []*operatorfb.UpdateT{
 				{Route: route("10.0.0.0/24")},
 				{Route: route("10.0.1.0/24")},
 				{Route: route("10.0.0.0/24"), IsDelete: true},
@@ -416,7 +442,7 @@ func Test_RouteService_FeedRIB_OrderedChanges(t *testing.T) {
 		},
 		{
 			name: "announce after withdrawal",
-			update: &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{
+			update: &operatorfb.FeedRIBRequestT{Name: "route0", Updates: []*operatorfb.UpdateT{
 				{Route: route("10.0.2.0/24"), IsDelete: true},
 				{Route: route("10.0.2.0/24")},
 			}},
@@ -427,14 +453,17 @@ func Test_RouteService_FeedRIB_OrderedChanges(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := NewRouteService(neigh.NewNeighTable())
-			stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{tc.update, {Name: "route0"}}}
+			stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorfb.FeedRIBRequestT{tc.update, {Name: "route0"}}}
 			require.NoError(t, svc.FeedRIB(stream))
 
-			response, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+			response, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 			require.NoError(t, err)
 			var prefixes []string
-			for _, shown := range response.GetRoutes() {
-				prefix, err := shown.GetPrefix().ToPrefix()
+			routes := fbtest.Receive(response)
+			var shown operatorfb.Route
+			for idx := range routes.RoutesLength() {
+				routes.Routes(&shown, idx)
+				prefix, err := shown.Prefix(nil).ToPrefix()
 				require.NoError(t, err)
 				prefixes = append(prefixes, prefix.String())
 			}
@@ -446,16 +475,16 @@ func Test_RouteService_FeedRIB_OrderedChanges(t *testing.T) {
 // Test_RouteService_FeedRIB_ReadAhead verifies that a blocked writer permits
 // one queued message and one more receive, regardless of message type.
 func Test_RouteService_FeedRIB_ReadAhead(t *testing.T) {
-	flush := &operatorpb.FeedRIBRequest{Name: "route0"}
-	heartbeat := &operatorpb.FeedRIBRequest{Name: "route0", Heartbeat: true}
+	flush := &operatorfb.FeedRIBRequestT{Name: "route0"}
+	heartbeat := &operatorfb.FeedRIBRequestT{Name: "route0", Heartbeat: true}
 	for _, tc := range []struct {
 		name    string
-		between []*operatorpb.FeedRIBRequest
+		between []*operatorfb.FeedRIBRequestT
 	}{
 		{name: "consecutive batches"},
-		{name: "intervening flush", between: []*operatorpb.FeedRIBRequest{flush}},
-		{name: "consecutive flushes", between: []*operatorpb.FeedRIBRequest{flush, flush}},
-		{name: "intervening heartbeat", between: []*operatorpb.FeedRIBRequest{heartbeat}},
+		{name: "intervening flush", between: []*operatorfb.FeedRIBRequestT{flush}},
+		{name: "consecutive flushes", between: []*operatorfb.FeedRIBRequestT{flush, flush}},
+		{name: "intervening heartbeat", between: []*operatorfb.FeedRIBRequestT{heartbeat}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -517,7 +546,7 @@ func Test_RouteService_FeedRIB_FlushBeforeIdle(t *testing.T) {
 		var workers errgroup.Group
 		workers.Go(func() error { return service.FeedRIB(stream) })
 		stream.updates <- mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100)
-		stream.updates <- &operatorpb.FeedRIBRequest{Name: "route0"}
+		stream.updates <- &operatorfb.FeedRIBRequestT{Name: "route0"}
 		synctest.Wait()
 		beforeClose := changes
 		close(stream.updates)
@@ -542,7 +571,7 @@ func Test_RouteService_FeedRIB_ReceiveError(t *testing.T) {
 	stream := &feedRIBTestStream{
 		ctx:         t.Context(),
 		terminalErr: io.ErrUnexpectedEOF,
-		updates: []*operatorpb.FeedRIBRequest{
+		updates: []*operatorfb.FeedRIBRequestT{
 			first,
 			{Name: "route0", Heartbeat: true},
 			second,
@@ -572,7 +601,7 @@ func Test_RouteService_FeedRIB_ReceiveErrorAfterCancellation(t *testing.T) {
 			ctx:           ctx,
 			terminalErr:   status.Error(codes.ResourceExhausted, "message too large"),
 			cancelOnError: cancel,
-			updates: []*operatorpb.FeedRIBRequest{
+			updates: []*operatorfb.FeedRIBRequestT{
 				mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 				mplsUpdate(t, "10.0.1.0/24", "192.0.2.1", 200),
 			},
@@ -605,12 +634,12 @@ func Test_RouteService_FeedRIB_SupersededBatch(t *testing.T) {
 		defer service.Close()
 		older := newChannelFeedRIBStream(t.Context(), 3)
 		older.updates <- mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100)
-		older.updates <- &operatorpb.FeedRIBRequest{Name: "route0"}
+		older.updates <- &operatorfb.FeedRIBRequestT{Name: "route0"}
 		older.updates <- mplsUpdate(t, "10.0.1.0/24", "192.0.2.1", 100)
 		var workers errgroup.Group
 		workers.Go(func() error { return service.FeedRIB(older) })
 		synctest.Wait()
-		newer := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
+		newer := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorfb.FeedRIBRequestT{
 			mplsUpdate(t, "10.1.0.0/24", "192.0.2.2", 200),
 		}}
 		err := service.FeedRIB(newer)
@@ -661,18 +690,18 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 					require.NoError(t, svc.Close())
 				}()
 
-				peer := commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1"))
-				fromA := &operatorpb.Route{
+				peer := commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1"))
+				fromA := &operatorfb.RouteT{
 					Prefix:  mustNetwork(t, "10.0.0.0/24"),
-					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+					NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
 					Peer:    peer,
-					Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+					Source:  operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 				}
-				fromB := &operatorpb.Route{
+				fromB := &operatorfb.RouteT{
 					Prefix:  mustNetwork(t, "10.0.0.0/24"),
-					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+					NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
 					Peer:    peer,
-					Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+					Source:  operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 				}
 
 				// Queue three more batches to check the read-ahead bound.
@@ -691,7 +720,7 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 				// stay open past A's own end for the assertions below.
 				var groupA, groupB errgroup.Group
 				groupA.Go(func() error { return svc.FeedRIB(streamA) })
-				streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromA}}}
+				streamA.updates <- &operatorfb.FeedRIBRequestT{Name: "route0", Updates: []*operatorfb.UpdateT{{Route: fromA}}}
 
 				sessionA := receiveEvent(t, sessionStarted, "A's session to start")
 				require.Equal(t, uint64(1), sessionA, "setup: A's session must start first")
@@ -700,7 +729,7 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 				receiveEvent(t, routeApplied, "A's route to be applied")
 
 				groupB.Go(func() error { return svc.FeedRIB(streamB) })
-				streamB.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromB}}}
+				streamB.updates <- &operatorfb.FeedRIBRequestT{Name: "route0", Updates: []*operatorfb.UpdateT{{Route: fromB}}}
 
 				sessionB := receiveEvent(t, sessionStarted, "B's session to start")
 				require.Equal(t, uint64(2), sessionB, "setup: B's session must supersede A's")
@@ -710,9 +739,9 @@ func Test_RouteService_FeedRIB_SupersededSessionUpdateRejected(t *testing.T) {
 
 				// A's session is already superseded by the time this reaches the
 				// service, so this send is rejected by the RIB's own fence.
-				streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromA, IsDelete: tc.isDelete}}}
+				streamA.updates <- &operatorfb.FeedRIBRequestT{Name: "route0", Updates: []*operatorfb.UpdateT{{Route: fromA, IsDelete: tc.isDelete}}}
 				for range 3 {
-					streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromA}}}
+					streamA.updates <- &operatorfb.FeedRIBRequestT{Name: "route0", Updates: []*operatorfb.UpdateT{{Route: fromA}}}
 				}
 				closeStreamA()
 				require.NoError(t, groupA.Wait(), "A's FeedRIB call must end cleanly despite the rejection")
@@ -782,27 +811,27 @@ func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *test
 					require.NoError(t, svc.Close())
 				}()
 
-				peer := commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1"))
-				fromA := &operatorpb.Route{
+				peer := commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1"))
+				fromA := &operatorfb.RouteT{
 					Prefix:  mustNetwork(t, "10.0.0.0/24"),
-					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+					NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
 					Peer:    peer,
-					Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+					Source:  operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 				}
-				fromB := &operatorpb.Route{
+				fromB := &operatorfb.RouteT{
 					Prefix:  mustNetwork(t, "10.0.0.0/24"),
-					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+					NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
 					Peer:    peer,
-					Source:  operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+					Source:  operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 				}
 
-				lateUpdate := &operatorpb.FeedRIBRequest{Name: "route0", Heartbeat: tc.heartbeat}
+				lateUpdate := &operatorfb.FeedRIBRequestT{Name: "route0", Heartbeat: tc.heartbeat}
 				if tc.unconvertible {
 					// NextHop is left unset, which ToRIBRoute rejects.
-					lateUpdate.Updates = []*operatorpb.FeedRIBRequest_Update{{Route: &operatorpb.Route{
+					lateUpdate.Updates = []*operatorfb.UpdateT{{Route: &operatorfb.RouteT{
 						Prefix: mustNetwork(t, "10.0.0.0/24"),
 						Peer:   peer,
-						Source: operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+						Source: operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 					}}}
 				}
 
@@ -817,7 +846,7 @@ func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *test
 
 				var groupA, groupB errgroup.Group
 				groupA.Go(func() error { return svc.FeedRIB(streamA) })
-				streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromA}}}
+				streamA.updates <- &operatorfb.FeedRIBRequestT{Name: "route0", Updates: []*operatorfb.UpdateT{{Route: fromA}}}
 
 				sessionA := receiveEvent(t, sessionStarted, "A's session to start")
 				require.Equal(t, uint64(1), sessionA, "setup: A's session must start first")
@@ -825,7 +854,7 @@ func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *test
 				receiveEvent(t, routeApplied, "A's route to be applied")
 
 				groupB.Go(func() error { return svc.FeedRIB(streamB) })
-				streamB.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromB}}}
+				streamB.updates <- &operatorfb.FeedRIBRequestT{Name: "route0", Updates: []*operatorfb.UpdateT{{Route: fromB}}}
 
 				sessionB := receiveEvent(t, sessionStarted, "B's session to start")
 				require.Equal(t, uint64(2), sessionB, "setup: B's session must supersede A's")
@@ -841,7 +870,7 @@ func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *test
 				// under test.
 				streamA.updates <- lateUpdate
 				for range 3 {
-					streamA.updates <- &operatorpb.FeedRIBRequest{Name: "route0", Updates: []*operatorpb.FeedRIBRequest_Update{{Route: fromA}}}
+					streamA.updates <- &operatorfb.FeedRIBRequestT{Name: "route0", Updates: []*operatorfb.UpdateT{{Route: fromA}}}
 				}
 				closeStreamA()
 				require.NoError(t, groupA.Wait(), "A's FeedRIB call must end cleanly despite the rejected message")
@@ -865,30 +894,31 @@ func Test_RouteService_FeedRIB_SupersededSessionNonWritingUpdateRejected(t *test
 // Every malformed shape stays on the InvalidArgument path, and a rejected
 // insert leaves no RIB behind for the named config.
 func TestInsertRoute_MalformedPrefix_InvalidArgument(t *testing.T) {
-	nexthops := []*commonpb.IPAddress{commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.168.1.1"))}
+	nexthops := []*commonfb.IPAddressT{commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.168.1.1"))}
 
 	testCases := []struct {
 		name   string
-		prefix *commonpb.IPPrefix
+		prefix *commonfb.IPPrefixT
 	}{
 		{
 			name:   "missing prefix",
 			prefix: nil,
 		},
 		{
-			name:   "unset oneof",
-			prefix: &commonpb.IPPrefix{},
+			name:   "missing address family",
+			prefix: &commonfb.IPPrefixT{},
 		},
 		{
-			name: "missing addr",
-			prefix: &commonpb.IPPrefix{
-				Prefix: &commonpb.IPPrefix_V4{V4: &commonpb.IPv4Prefix{PrefixLen: 24}},
+			name: "both address families",
+			prefix: &commonfb.IPPrefixT{
+				V4: &commonfb.IPv4PrefixT{Addr: &commonfb.IPv4AddressT{}, PrefixLen: 24},
+				V6: &commonfb.IPv6PrefixT{Addr: &commonfb.IPv6AddressT{}, PrefixLen: 64},
 			},
 		},
 		{
 			name: "prefix length beyond address family",
-			prefix: &commonpb.IPPrefix{
-				Prefix: &commonpb.IPPrefix_V4{V4: &commonpb.IPv4Prefix{Addr: &commonpb.IPv4Address{Addr: 0x0a000000}, PrefixLen: 33}},
+			prefix: &commonfb.IPPrefixT{
+				V4: &commonfb.IPv4PrefixT{Addr: &commonfb.IPv4AddressT{Addr: 0x0a000000}, PrefixLen: 33},
 			},
 		},
 	}
@@ -897,12 +927,12 @@ func TestInsertRoute_MalformedPrefix_InvalidArgument(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			svc := NewRouteService(neigh.NewNeighTable())
 
-			_, err := svc.InsertRoute(t.Context(), &operatorpb.InsertRouteRequest{
+			_, err := svc.InsertRoute(t.Context(), routeRequest[operatorfb.InsertRouteRequest](&operatorfb.InsertRouteRequestT{
 				Name:         "route0",
 				Prefix:       testCase.prefix,
 				NexthopAddrs: nexthops,
-				SourceId:     operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC,
-			})
+				SourceId:     operatorfb.RouteSourceIDROUTE_SOURCE_ID_STATIC,
+			}))
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
 
 			_, ok := svc.ribs.Get("route0")
@@ -919,22 +949,24 @@ func TestInsertRoute_MalformedPrefix_InvalidArgument(t *testing.T) {
 func TestInsertRoute_HostBitsAreMasked(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
-	_, err := svc.InsertRoute(t.Context(), &operatorpb.InsertRouteRequest{
+	_, err := svc.InsertRoute(t.Context(), routeRequest[operatorfb.InsertRouteRequest](&operatorfb.InsertRouteRequestT{
 		Name: "route0",
 		// 10.0.0.7/24 with host bits deliberately left set.
-		Prefix: &commonpb.IPPrefix{
-			Prefix: &commonpb.IPPrefix_V4{V4: &commonpb.IPv4Prefix{Addr: &commonpb.IPv4Address{Addr: 0x0a000007}, PrefixLen: 24}},
+		Prefix: &commonfb.IPPrefixT{
+			V4: &commonfb.IPv4PrefixT{Addr: &commonfb.IPv4AddressT{Addr: 0x0a000007}, PrefixLen: 24},
 		},
-		NexthopAddrs: []*commonpb.IPAddress{commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.168.1.1"))},
-		SourceId:     operatorpb.RouteSourceID_ROUTE_SOURCE_ID_STATIC,
-	})
+		NexthopAddrs: []*commonfb.IPAddressT{commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.168.1.1"))},
+		SourceId:     operatorfb.RouteSourceIDROUTE_SOURCE_ID_STATIC,
+	}))
 	require.NoError(t, err)
 
-	resp, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+	resp, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 	require.NoError(t, err)
-	require.Len(t, resp.GetRoutes(), 1)
+	require.Equal(t, 1, fbtest.Receive(resp).RoutesLength())
 
-	prefix, err := resp.GetRoutes()[0].GetPrefix().ToPrefix()
+	var route operatorfb.Route
+	require.True(t, fbtest.Receive(resp).Routes(&route, 0))
+	prefix, err := route.Prefix(nil).ToPrefix()
 	require.NoError(t, err)
 	require.Equal(t, netip.MustParsePrefix("10.0.0.0/24"), prefix)
 }
@@ -951,9 +983,9 @@ func TestShowRoutes_ConfiguredModule_NoRIBYet_Success(t *testing.T) {
 		WithRouteServiceOnChanged(func() { onChangedCount++ }),
 	)
 
-	resp, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+	resp, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 	require.NoError(t, err)
-	require.Empty(t, resp.GetRoutes())
+	require.Zero(t, fbtest.Receive(resp).RoutesLength())
 
 	_, ok := svc.ribs.Get("route0")
 	require.False(t, ok, "answering a read for a configured module must not create a RIB")
@@ -972,10 +1004,10 @@ func TestLookupRoute_ConfiguredModule_NoRIBYet_Success(t *testing.T) {
 		WithRouteServiceOnChanged(func() { onChangedCount++ }),
 	)
 
-	addr := commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1"))
-	resp, err := svc.LookupRoute(t.Context(), &operatorpb.LookupRouteRequest{Name: "route0", IpAddr: addr})
+	addr := commonfb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1"))
+	resp, err := svc.LookupRoute(t.Context(), routeRequest[operatorfb.LookupRouteRequest](&operatorfb.LookupRouteRequestT{Name: "route0", IpAddr: addr}))
 	require.NoError(t, err)
-	require.Empty(t, resp.GetRoutes())
+	require.Zero(t, fbtest.Receive(resp).RoutesLength())
 
 	_, ok := svc.ribs.Get("route0")
 	require.False(t, ok, "answering a read for a configured module must not create a RIB")
@@ -991,11 +1023,11 @@ func TestShowRoutesAndLookupRoute_UndeclaredConfig_NotFound(t *testing.T) {
 		WithRouteServiceConfiguredModules("route0"),
 	)
 
-	_, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "other"})
+	_, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "other"}))
 	require.Equal(t, codes.NotFound, status.Code(err))
 
-	addr := commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1"))
-	_, err = svc.LookupRoute(t.Context(), &operatorpb.LookupRouteRequest{Name: "other", IpAddr: addr})
+	addr := commonfb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1"))
+	_, err = svc.LookupRoute(t.Context(), routeRequest[operatorfb.LookupRouteRequest](&operatorfb.LookupRouteRequestT{Name: "other", IpAddr: addr}))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -1009,18 +1041,18 @@ func Test_RouteService_DeleteAndFlush_UnknownConfig(t *testing.T) {
 		{
 			name: "DeleteRoute",
 			call: func(t *testing.T, service *RouteService, config string) error {
-				_, err := service.DeleteRoute(t.Context(), &operatorpb.DeleteRouteRequest{
+				_, err := service.DeleteRoute(t.Context(), routeRequest[operatorfb.DeleteRouteRequest](&operatorfb.DeleteRouteRequestT{
 					Name:    config,
 					Prefix:  mustNetwork(t, "10.0.0.0/24"),
 					DoFlush: true,
-				})
+				}))
 				return err
 			},
 		},
 		{
 			name: "FlushRoutes",
 			call: func(t *testing.T, service *RouteService, config string) error {
-				_, err := service.FlushRoutes(t.Context(), &operatorpb.FlushRoutesRequest{Name: config})
+				_, err := service.FlushRoutes(t.Context(), routeRequest[operatorfb.FlushRoutesRequest](&operatorfb.FlushRoutesRequestT{Name: config}))
 				return err
 			},
 		},
@@ -1071,14 +1103,14 @@ func TestNewOperator_ConfiguredModuleNoRIBYet_ReadsSucceedWithoutCreatingRIB(t *
 
 	moduleName := cfg.Function.Module.Unwrap()
 
-	showResp, err := op.routeSvc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: moduleName})
+	showResp, err := op.routeSvc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: moduleName}))
 	require.NoError(t, err)
-	require.Empty(t, showResp.GetRoutes())
+	require.Zero(t, fbtest.Receive(showResp).RoutesLength())
 
-	addr := commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1"))
-	lookupResp, err := op.routeSvc.LookupRoute(t.Context(), &operatorpb.LookupRouteRequest{Name: moduleName, IpAddr: addr})
+	addr := commonfb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1"))
+	lookupResp, err := op.routeSvc.LookupRoute(t.Context(), routeRequest[operatorfb.LookupRouteRequest](&operatorfb.LookupRouteRequestT{Name: moduleName, IpAddr: addr}))
 	require.NoError(t, err)
-	require.Empty(t, lookupResp.GetRoutes())
+	require.Zero(t, fbtest.Receive(lookupResp).RoutesLength())
 
 	_, ok := op.routeSvc.ribs.Get(moduleName)
 	require.False(t, ok, "answering reads for the configured module must not create a RIB")
@@ -1095,17 +1127,17 @@ func TestListConfigs_ConfiguredModule_ReportedOnceBeforeAndAfterRIB(t *testing.T
 		WithRouteServiceConfiguredModules("route0"),
 	)
 
-	resp, err := svc.ListConfigs(t.Context(), &operatorpb.ListConfigsRequest{})
+	resp, err := svc.ListConfigs(t.Context(), routeRequest[operatorfb.ListConfigsRequest](&operatorfb.ListConfigsRequestT{}))
 	require.NoError(t, err)
-	require.Equal(t, []string{"route0"}, resp.GetConfigs())
+	require.Equal(t, []string{"route0"}, fbtest.Receive(resp).UnPack().Configs)
 
 	svc.getOrCreateRib("route0")
 	svc.getOrCreateRib("route2")
 	svc.getOrCreateRib("route1")
 
-	resp, err = svc.ListConfigs(t.Context(), &operatorpb.ListConfigsRequest{})
+	resp, err = svc.ListConfigs(t.Context(), routeRequest[operatorfb.ListConfigsRequest](&operatorfb.ListConfigsRequestT{}))
 	require.NoError(t, err)
-	require.Equal(t, []string{"route0", "route1", "route2"}, resp.GetConfigs())
+	require.Equal(t, []string{"route0", "route1", "route2"}, fbtest.Receive(resp).UnPack().Configs)
 }
 
 // Test_RouteService_FeedRIB_IdleBirdImportReplaysAfterTransportRestart
@@ -1217,7 +1249,7 @@ func receiveEvent[T any](t *testing.T, events <-chan T, awaited string) T {
 func serveFeedRIB(t *testing.T, listener net.Listener, svc *RouteService) *grpc.Server {
 	t.Helper()
 	server := grpc.NewServer()
-	operatorpb.RegisterRouteServiceServer(server, svc)
+	operatorfb.RegisterRouteServiceServer(server, svc)
 	var workers errgroup.Group
 	workers.Go(func() error { return server.Serve(listener) })
 	t.Cleanup(func() {
@@ -1303,18 +1335,18 @@ func birdExportChunk(prefix netip.Prefix) []byte {
 
 // mplsUpdate returns a FeedRIB update announcing the prefix through the
 // nexthop as a VPN route under RD 1 with one label.
-func mplsUpdate(t *testing.T, prefix string, nexthop string, label uint32) *operatorpb.FeedRIBRequest {
+func mplsUpdate(t *testing.T, prefix string, nexthop string, label uint32) *operatorfb.FeedRIBRequestT {
 	t.Helper()
 
-	return &operatorpb.FeedRIBRequest{
+	return &operatorfb.FeedRIBRequestT{
 		Name: "route0",
-		Updates: []*operatorpb.FeedRIBRequest_Update{{
-			Route: &operatorpb.Route{
+		Updates: []*operatorfb.UpdateT{{
+			Route: &operatorfb.RouteT{
 				Prefix:             mustNetwork(t, prefix),
-				NextHop:            commonpb.NewIPAddressFromAddr(netip.MustParseAddr(nexthop)),
-				Peer:               commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+				NextHop:            commonfb.NewIPAddressFromAddr(netip.MustParseAddr(nexthop)),
+				Peer:               commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 				RouteDistinguisher: 1,
-				Source:             operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD,
+				Source:             operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD,
 				MplsLabelStack:     []uint32{label},
 			},
 		}},
@@ -1345,15 +1377,15 @@ func Test_RouteService_FeedRIB_VPNRoutesGoToMPLSRIB(t *testing.T) {
 		WithRouteServiceOnRIBUpdate(func(n int) { updates += n }),
 	)
 
-	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
+	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorfb.FeedRIBRequestT{
 		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 		{
 			Name: "route0",
-			Updates: []*operatorpb.FeedRIBRequest_Update{{
-				Route: &operatorpb.Route{
+			Updates: []*operatorfb.UpdateT{{
+				Route: &operatorfb.RouteT{
 					Prefix:  mustNetwork(t, "10.1.0.0/24"),
-					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
-					Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+					NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+					Peer:    commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 				},
 			}},
 		},
@@ -1368,10 +1400,12 @@ func Test_RouteService_FeedRIB_VPNRoutesGoToMPLSRIB(t *testing.T) {
 	require.Equal(t, []uint32{100}, best[0].MplsLabelStack)
 	require.Equal(t, uint64(1), best[0].RD)
 
-	response, err := svc.ShowRoutes(t.Context(), &operatorpb.ShowRoutesRequest{Name: "route0"})
+	response, err := svc.ShowRoutes(t.Context(), routeRequest[operatorfb.ShowRoutesRequest](&operatorfb.ShowRoutesRequestT{Name: "route0"}))
 	require.NoError(t, err)
-	require.Len(t, response.GetRoutes(), 1, "the VPN route must stay out of the L3 RIB")
-	prefix, err := response.GetRoutes()[0].GetPrefix().ToPrefix()
+	require.Equal(t, 1, fbtest.Receive(response).RoutesLength(), "the VPN route must stay out of the L3 RIB")
+	var route operatorfb.Route
+	require.True(t, fbtest.Receive(response).Routes(&route, 0))
+	prefix, err := route.Prefix(nil).ToPrefix()
 	require.NoError(t, err)
 	require.Equal(t, netip.MustParsePrefix("10.1.0.0/24"), prefix)
 	require.Equal(t, 1, updates, "only the L3 route counts towards the RIB readiness")
@@ -1381,15 +1415,15 @@ func Test_RouteService_FeedRIB_VPNRoutesGoToMPLSRIB(t *testing.T) {
 // flush reports an L3 change only after an L3 route and an MPLS change
 // only after a VPN route, while the end of the stream reports both.
 func Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind(t *testing.T) {
-	flush := &operatorpb.FeedRIBRequest{Name: "route0"}
-	l3Update := func() *operatorpb.FeedRIBRequest {
-		return &operatorpb.FeedRIBRequest{
+	flush := &operatorfb.FeedRIBRequestT{Name: "route0"}
+	l3Update := func() *operatorfb.FeedRIBRequestT {
+		return &operatorfb.FeedRIBRequestT{
 			Name: "route0",
-			Updates: []*operatorpb.FeedRIBRequest_Update{{
-				Route: &operatorpb.Route{
+			Updates: []*operatorfb.UpdateT{{
+				Route: &operatorfb.RouteT{
 					Prefix:  mustNetwork(t, "10.1.0.0/24"),
-					NextHop: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
-					Peer:    commonpb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
+					NextHop: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.2")),
+					Peer:    commonfb.NewIPAddressFromAddr(netip.MustParseAddr("198.51.100.1")),
 				},
 			}},
 		}
@@ -1397,31 +1431,31 @@ func Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind(t *testing.T) {
 
 	cases := []struct {
 		name        string
-		updates     []*operatorpb.FeedRIBRequest
+		updates     []*operatorfb.FeedRIBRequestT
 		l3Changes   int
 		mplsChanges int
 	}{
 		{
 			name:        "bare flush reports nothing before the stream ends",
-			updates:     []*operatorpb.FeedRIBRequest{flush},
+			updates:     []*operatorfb.FeedRIBRequestT{flush},
 			l3Changes:   1,
 			mplsChanges: 1,
 		},
 		{
 			name:        "L3 batch reports an L3 change only",
-			updates:     []*operatorpb.FeedRIBRequest{l3Update(), flush},
+			updates:     []*operatorfb.FeedRIBRequestT{l3Update(), flush},
 			l3Changes:   2,
 			mplsChanges: 1,
 		},
 		{
 			name:        "VPN batch reports an MPLS change only",
-			updates:     []*operatorpb.FeedRIBRequest{mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100), flush},
+			updates:     []*operatorfb.FeedRIBRequestT{mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100), flush},
 			l3Changes:   1,
 			mplsChanges: 2,
 		},
 		{
 			name: "mixed batch reports both changes",
-			updates: []*operatorpb.FeedRIBRequest{
+			updates: []*operatorfb.FeedRIBRequestT{
 				l3Update(),
 				mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 				flush,
@@ -1431,7 +1465,7 @@ func Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind(t *testing.T) {
 		},
 		{
 			name: "second flush reports only the batch after the first",
-			updates: []*operatorpb.FeedRIBRequest{
+			updates: []*operatorfb.FeedRIBRequestT{
 				l3Update(),
 				flush,
 				mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
@@ -1467,7 +1501,7 @@ func Test_RouteService_FeedRIB_FlushReportsOnlyChangedKind(t *testing.T) {
 func Test_RouteService_FeedRIB_VPNLabelOutOfRangeWithdraws(t *testing.T) {
 	svc := NewRouteService(neigh.NewNeighTable())
 
-	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
+	stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorfb.FeedRIBRequestT{
 		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 		mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 1<<20),
 	}}
@@ -1494,7 +1528,7 @@ func Test_RouteService_FeedRIB_SupersededSessionVPNRouteRejected(t *testing.T) {
 		return ok && len(mplsRib.Best()) == 1
 	}, time.Second, time.Millisecond)
 
-	newer := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
+	newer := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorfb.FeedRIBRequestT{
 		mplsUpdate(t, "10.1.0.0/24", "192.0.2.2", 200),
 	}}
 	require.NoError(t, svc.FeedRIB(newer))
@@ -1516,7 +1550,7 @@ func Test_RouteService_FeedRIB_EndedSessionVPNRoutesCleanedUp(t *testing.T) {
 		svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceRIBTTL(time.Minute))
 		t.Cleanup(func() { require.NoError(t, svc.Close()) })
 
-		stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorpb.FeedRIBRequest{
+		stream := &feedRIBTestStream{ctx: t.Context(), updates: []*operatorfb.FeedRIBRequestT{
 			mplsUpdate(t, "10.0.0.0/24", "192.0.2.1", 100),
 		}}
 		require.NoError(t, svc.FeedRIB(stream))
@@ -1595,16 +1629,20 @@ func Test_RouteService_MPLSRoutes_UnknownConfig(t *testing.T) {
 			svc := NewRouteService(neigh.NewNeighTable(), WithRouteServiceConfiguredModules("route0"))
 			ctx := t.Context()
 
-			count, err := svc.CountMPLSRoutes(ctx, &operatorpb.CountMPLSRoutesRequest{Name: tc.config})
+			count, err := svc.CountMPLSRoutes(ctx, routeRequest[operatorfb.CountMPLSRoutesRequest](&operatorfb.CountMPLSRoutesRequestT{Name: tc.config}))
 			require.Equal(t, tc.expected, status.Code(err))
-			require.Zero(t, count.GetPrefixes())
+			if err == nil {
+				require.Zero(t, fbtest.Receive(count).Prefixes())
+			}
 
-			lookup, err := svc.LookupMPLSRoute(ctx, &operatorpb.LookupMPLSRouteRequest{
+			lookup, err := svc.LookupMPLSRoute(ctx, routeRequest[operatorfb.LookupMPLSRouteRequest](&operatorfb.LookupMPLSRouteRequestT{
 				Name:   tc.config,
-				IpAddr: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1")),
-			})
+				IpAddr: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("10.0.0.1")),
+			}))
 			require.Equal(t, tc.expected, status.Code(err))
-			require.Empty(t, lookup.GetRoutes())
+			if err == nil {
+				require.Zero(t, fbtest.Receive(lookup).RoutesLength())
+			}
 
 			_, ok := svc.mplsRIBs.Get(tc.config)
 			require.False(t, ok, "a read must not create the MPLS RIB")
@@ -1625,28 +1663,28 @@ func Test_RouteService_CountMPLSRoutes_FamilyFilter(t *testing.T) {
 
 	cases := []struct {
 		name     string
-		request  *operatorpb.CountMPLSRoutesRequest
-		expected *operatorpb.CountMPLSRoutesResponse
+		request  *operatorfb.CountMPLSRoutesRequestT
+		expected *operatorfb.CountMPLSRoutesResponseT
 	}{
 		{
 			name:    "no filter",
-			request: &operatorpb.CountMPLSRoutesRequest{Name: "route0"},
-			expected: &operatorpb.CountMPLSRoutesResponse{
+			request: &operatorfb.CountMPLSRoutesRequestT{Name: "route0"},
+			expected: &operatorfb.CountMPLSRoutesResponseT{
 				Prefixes:  2,
 				Published: 3,
-				Sources: []*operatorpb.MPLSSourceCount{
-					{Source: operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD, Routes: 3},
+				Sources: []*operatorfb.MPLSSourceCountT{
+					{Source: operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD, Routes: 3},
 				},
 			},
 		},
 		{
 			name:    "IPv6 only",
-			request: &operatorpb.CountMPLSRoutesRequest{Name: "route0", Ipv6Only: true},
-			expected: &operatorpb.CountMPLSRoutesResponse{
+			request: &operatorfb.CountMPLSRoutesRequestT{Name: "route0", Ipv6Only: true},
+			expected: &operatorfb.CountMPLSRoutesResponseT{
 				Prefixes:  1,
 				Published: 1,
-				Sources: []*operatorpb.MPLSSourceCount{
-					{Source: operatorpb.RouteSourceID_ROUTE_SOURCE_ID_BIRD, Routes: 1},
+				Sources: []*operatorfb.MPLSSourceCountT{
+					{Source: operatorfb.RouteSourceIDROUTE_SOURCE_ID_BIRD, Routes: 1},
 				},
 			},
 		},
@@ -1654,9 +1692,9 @@ func Test_RouteService_CountMPLSRoutes_FamilyFilter(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			response, err := svc.CountMPLSRoutes(t.Context(), tc.request)
+			response, err := svc.CountMPLSRoutes(t.Context(), routeRequest[operatorfb.CountMPLSRoutesRequest](tc.request))
 			require.NoError(t, err)
-			require.True(t, proto.Equal(tc.expected, response), "got %v", response)
+			require.Equal(t, tc.expected, fbtest.Receive(response).UnPack())
 		})
 	}
 }
@@ -1670,25 +1708,26 @@ func Test_RouteService_LookupMPLSRoute_LongestMatch(t *testing.T) {
 		vpnPath("10.1.0.0/16", "192.0.2.2", "198.51.100.1", 200),
 	)
 
-	response, err := svc.LookupMPLSRoute(t.Context(), &operatorpb.LookupMPLSRouteRequest{
+	response, err := svc.LookupMPLSRoute(t.Context(), routeRequest[operatorfb.LookupMPLSRouteRequest](&operatorfb.LookupMPLSRouteRequestT{
 		Name:   "route0",
-		IpAddr: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.1.2.3")),
-	})
+		IpAddr: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("10.1.2.3")),
+	}))
 	require.NoError(t, err)
-	prefix, err := response.GetPrefix().ToPrefix()
+	prefix, err := fbtest.Receive(response).Prefix(nil).ToPrefix()
 	require.NoError(t, err)
 	require.Equal(t, netip.MustParsePrefix("10.1.0.0/16"), prefix)
-	require.Len(t, response.GetRoutes(), 1)
-	require.Equal(t, []uint32{200}, response.GetRoutes()[0].GetRoute().GetMplsLabelStack())
-	require.True(t, response.GetRoutes()[0].GetRoute().GetIsBest())
+	require.Equal(t, 1, fbtest.Receive(response).RoutesLength())
+	route := fbtest.Receive(response).UnPack().Routes[0].Route
+	require.Equal(t, []uint32{200}, route.MplsLabelStack)
+	require.True(t, route.IsBest)
 
-	response, err = svc.LookupMPLSRoute(t.Context(), &operatorpb.LookupMPLSRouteRequest{
+	response, err = svc.LookupMPLSRoute(t.Context(), routeRequest[operatorfb.LookupMPLSRouteRequest](&operatorfb.LookupMPLSRouteRequestT{
 		Name:   "route0",
-		IpAddr: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
-	})
+		IpAddr: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("192.0.2.1")),
+	}))
 	require.NoError(t, err)
-	require.Nil(t, response.GetPrefix())
-	require.Empty(t, response.GetRoutes())
+	require.Nil(t, fbtest.Receive(response).Prefix(nil))
+	require.Zero(t, fbtest.Receive(response).RoutesLength())
 }
 
 // Test_RouteService_LookupMPLSRoute_Weight verifies that a lookup reports the
@@ -1721,13 +1760,13 @@ func Test_RouteService_LookupMPLSRoute_Weight(t *testing.T) {
 			svc := NewRouteService(neigh.NewNeighTable(), options...)
 			feedMPLSPaths(t, svc, path)
 
-			response, err := svc.LookupMPLSRoute(t.Context(), &operatorpb.LookupMPLSRouteRequest{
+			response, err := svc.LookupMPLSRoute(t.Context(), routeRequest[operatorfb.LookupMPLSRouteRequest](&operatorfb.LookupMPLSRouteRequestT{
 				Name:   "route0",
-				IpAddr: commonpb.NewIPAddressFromAddr(netip.MustParseAddr("10.1.2.3")),
-			})
+				IpAddr: commonfb.NewIPAddressFromAddr(netip.MustParseAddr("10.1.2.3")),
+			}))
 			require.NoError(t, err)
-			require.Len(t, response.GetRoutes(), 1)
-			require.Equal(t, tc.expected, response.GetRoutes()[0].GetWeight())
+			require.Equal(t, 1, fbtest.Receive(response).RoutesLength())
+			require.Equal(t, tc.expected, fbtest.Receive(response).UnPack().Routes[0].Weight)
 		})
 	}
 }

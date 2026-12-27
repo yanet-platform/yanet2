@@ -3006,14 +3006,14 @@ dependencies = [
  "clap",
  "clap_complete",
  "colored",
+ "flatbuffers 26.12.11",
  "netip",
- "prost",
  "serde",
+ "serde_json",
  "tabled",
  "tonic",
  "yanet-cli",
  "yanet-cli-build",
- "yanet-commonpb",
 ]
 
 [[package]]

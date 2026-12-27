@@ -9,15 +9,25 @@ import (
 	"sync"
 	"time"
 
+	flatbuffers "github.com/google/flatbuffers/go"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
+	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 	"github.com/yanet-platform/yanet2/operators/route/neigh"
-	"github.com/yanet-platform/yanet2/operators/route/operatorpb/v1"
+	operatorfb "github.com/yanet-platform/yanet2/operators/route/operatorfb/v1"
+)
+
+var (
+	routeInserted = operatorReply[operatorfb.InsertRouteResponse](&operatorfb.InsertRouteResponseT{})
+	routeDeleted  = operatorReply[operatorfb.DeleteRouteResponse](&operatorfb.DeleteRouteResponseT{})
+	routesFlushed = operatorReply[operatorfb.FlushRoutesResponse](&operatorfb.FlushRoutesResponseT{})
+	feedSummary   = operatorReply[operatorfb.UpdateSummary](&operatorfb.UpdateSummaryT{})
 )
 
 // RouteService implements the operator-owned RouteService surface.
@@ -27,7 +37,7 @@ import (
 // the RIB on such a report, and within a reconcile interval after an
 // unreported change; the gateways get FIBs built from it.
 type RouteService struct {
-	operatorpb.UnimplementedRouteServiceServer
+	operatorfb.UnimplementedRouteServiceServer
 
 	ribs       *RIBStore
 	mplsRIBs   *MPLSRIBStore
@@ -122,11 +132,9 @@ func (m *RouteService) isConfigured(name string) bool {
 // See Configs for what that set contains.
 func (m *RouteService) ListConfigs(
 	ctx context.Context,
-	req *operatorpb.ListConfigsRequest,
-) (*operatorpb.ListConfigsResponse, error) {
-	return &operatorpb.ListConfigsResponse{
-		Configs: m.Configs(),
-	}, nil
+	req *operatorfb.ListConfigsRequest,
+) (*xgrpc.FlatBuffer[operatorfb.ListConfigsResponse], error) {
+	return operatorReply[operatorfb.ListConfigsResponse](&operatorfb.ListConfigsResponseT{Configs: m.Configs()}), nil
 }
 
 // Snapshot returns a snapshot of all RIBs keyed by config name.
@@ -136,19 +144,20 @@ func (m *RouteService) Snapshot() map[string]*rib.RIB {
 
 func (m *RouteService) ShowRoutes(
 	ctx context.Context,
-	req *operatorpb.ShowRoutesRequest,
-) (*operatorpb.ShowRoutesResponse, error) {
-	name := req.GetName()
+	req *operatorfb.ShowRoutesRequest,
+) (*xgrpc.FlatBuffer[operatorfb.ShowRoutesResponse], error) {
+	name := string(req.Name())
 	holder, ok := m.getRib(name)
 	if !ok {
 		if m.isConfigured(name) {
-			return &operatorpb.ShowRoutesResponse{}, nil
+			return operatorReply[operatorfb.ShowRoutesResponse](&operatorfb.ShowRoutesResponseT{}), nil
 		}
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 	ribDump := holder.DumpRoutes()
 
-	response := &operatorpb.ShowRoutesResponse{}
+	builder := flatbuffers.NewBuilder(0)
+	var offsets []flatbuffers.UOffsetT
 
 	for prefixLen := range ribDump {
 		for prefix, routesList := range ribDump[prefixLen] {
@@ -156,93 +165,109 @@ func (m *RouteService) ShowRoutes(
 				continue
 			}
 
-			if req.GetIpv4Only() && !prefix.Addr().Is4() {
+			if req.Ipv4Only() && !prefix.Addr().Is4() {
 				continue
 			}
-			if req.GetIpv6Only() && !prefix.Addr().Is6() {
+			if req.Ipv6Only() && !prefix.Addr().Is6() {
 				continue
 			}
 
 			bestMask := routesList.BestPerSourceMask()
-			for idx, r := range routesList.Routes {
-				route, err := operatorpb.FromRIBRoute(&r, bestMask[idx])
+			for idx := range routesList.Routes {
+				route, err := operatorfb.PutRIBRoute(builder, &routesList.Routes[idx], bestMask[idx])
 				if err != nil {
 					return nil, status.Errorf(codes.Internal, "failed to convert route: %v", err)
 				}
-				response.Routes = append(response.Routes, route)
+				offsets = append(offsets, route)
 			}
 		}
 	}
 
-	return response, nil
+	routes := builder.CreateVectorOfTables(offsets)
+	operatorfb.ShowRoutesResponseStart(builder)
+	operatorfb.ShowRoutesResponseAddRoutes(builder, routes)
+	builder.Finish(operatorfb.ShowRoutesResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[operatorfb.ShowRoutesResponse](builder), nil
 }
 
 func (m *RouteService) LookupRoute(
 	ctx context.Context,
-	req *operatorpb.LookupRouteRequest,
-) (*operatorpb.LookupRouteResponse, error) {
-	name := req.GetName()
-	addr, err := req.GetIpAddr().ToAddr()
+	req *operatorfb.LookupRouteRequest,
+) (*xgrpc.FlatBuffer[operatorfb.LookupRouteResponse], error) {
+	name := string(req.Name())
+	addr, err := req.IpAddr(nil).ToAddr()
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid ip_addr (bytes=%x): %v", req.GetIpAddr().GetAddr(), err)
+		return nil, status.Errorf(codes.InvalidArgument, "invalid ip_addr: %v", err)
 	}
 
 	holder, ok := m.getRib(name)
 	if !ok {
 		if m.isConfigured(name) {
-			return &operatorpb.LookupRouteResponse{}, nil
+			return operatorReply[operatorfb.LookupRouteResponse](&operatorfb.LookupRouteResponseT{}), nil
 		}
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 
 	prefix, routes, ok := holder.LongestMatch(addr)
 	if !ok {
-		return &operatorpb.LookupRouteResponse{}, nil
+		return operatorReply[operatorfb.LookupRouteResponse](&operatorfb.LookupRouteResponseT{}), nil
 	}
 
-	matched, err := commonpb.NewIPPrefixFromPrefix(prefix)
+	builder := flatbuffers.NewBuilder(0)
+	matched, err := commonfb.PutIPPrefix(builder, prefix)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to convert matched prefix %q: %v", prefix, err)
 	}
 
-	response := &operatorpb.LookupRouteResponse{
-		Prefix: matched,
-		Routes: make([]*operatorpb.Route, 0, len(routes.Routes)),
-	}
+	offsets := make([]flatbuffers.UOffsetT, 0, len(routes.Routes))
 
 	bestMask := routes.BestPerSourceMask()
-	for idx, r := range routes.Routes {
-		route, err := operatorpb.FromRIBRoute(&r, bestMask[idx])
+	for idx := range routes.Routes {
+		route, err := operatorfb.PutRIBRoute(builder, &routes.Routes[idx], bestMask[idx])
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to convert route: %v", err)
 		}
-		response.Routes = append(response.Routes, route)
+		offsets = append(offsets, route)
 	}
 
-	return response, nil
+	entries := builder.CreateVectorOfTables(offsets)
+	operatorfb.LookupRouteResponseStart(builder)
+	operatorfb.LookupRouteResponseAddPrefix(builder, matched)
+	operatorfb.LookupRouteResponseAddRoutes(builder, entries)
+	builder.Finish(operatorfb.LookupRouteResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[operatorfb.LookupRouteResponse](builder), nil
+}
+
+// Decode every next hop before applying any part of a mutation.
+func routeNexthops(count int, at func(*commonfb.IPAddress, int) bool) ([]netip.Addr, error) {
+	nexthops := make([]netip.Addr, count)
+	var wire commonfb.IPAddress
+	for idx := range nexthops {
+		at(&wire, idx)
+		address, err := wire.ToAddr()
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid nexthop_addrs[%d]: %v", idx, err)
+		}
+		nexthops[idx] = address
+	}
+	return nexthops, nil
 }
 
 func (m *RouteService) InsertRoute(
 	ctx context.Context,
-	req *operatorpb.InsertRouteRequest,
-) (*operatorpb.InsertRouteResponse, error) {
-	name := req.GetName()
-	prefix, err := req.GetPrefix().ToPrefix()
+	req *operatorfb.InsertRouteRequest,
+) (*xgrpc.FlatBuffer[operatorfb.InsertRouteResponse], error) {
+	name := string(req.Name())
+	prefix, err := req.Prefix(nil).ToPrefix()
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid prefix: %v", err)
 	}
 
-	addrs := req.GetNexthopAddrs()
-	nexthops := make([]netip.Addr, 0, len(addrs))
-	for _, a := range addrs {
-		nexthop, parseErr := a.ToAddr()
-		if parseErr != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "invalid nexthop_addrs entry (bytes=%x): %v", a.GetAddr(), parseErr)
-		}
-		nexthops = append(nexthops, nexthop)
+	nexthops, err := routeNexthops(req.NexthopAddrsLength(), req.NexthopAddrs)
+	if err != nil {
+		return nil, err
 	}
-
-	sourceID := req.RouteSourceID()
+	sourceID := rib.RouteSourceID(req.SourceId())
 	holder := m.getOrCreateRib(name)
 
 	for _, nexthopAddr := range nexthops {
@@ -253,38 +278,32 @@ func (m *RouteService) InsertRoute(
 
 	// Wake the reconcile loop only when the caller explicitly asks for a
 	// flush — otherwise the RIB mutation is buffered until a later flush.
-	if req.GetDoFlush() {
+	if req.DoFlush() {
 		m.onChanged()
 	}
 
-	return &operatorpb.InsertRouteResponse{}, nil
+	return routeInserted, nil
 }
 
 func (m *RouteService) DeleteRoute(
 	ctx context.Context,
-	req *operatorpb.DeleteRouteRequest,
-) (*operatorpb.DeleteRouteResponse, error) {
-	name := req.GetName()
-	prefix, err := req.GetPrefix().ToPrefix()
+	req *operatorfb.DeleteRouteRequest,
+) (*xgrpc.FlatBuffer[operatorfb.DeleteRouteResponse], error) {
+	name := string(req.Name())
+	prefix, err := req.Prefix(nil).ToPrefix()
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid prefix: %v", err)
 	}
 
-	addrs := req.GetNexthopAddrs()
-	nexthops := make([]netip.Addr, 0, len(addrs))
-	for _, a := range addrs {
-		nexthop, parseErr := a.ToAddr()
-		if parseErr != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "invalid nexthop_addrs entry (bytes=%x): %v", a.GetAddr(), parseErr)
-		}
-		nexthops = append(nexthops, nexthop)
+	nexthops, err := routeNexthops(req.NexthopAddrsLength(), req.NexthopAddrs)
+	if err != nil {
+		return nil, err
 	}
-
-	sourceID := req.RouteSourceID()
+	sourceID := rib.RouteSourceID(req.SourceId())
 	holder, ok := m.getRib(name)
 	if !ok {
 		if m.isConfigured(name) {
-			return &operatorpb.DeleteRouteResponse{}, nil
+			return routeDeleted, nil
 		}
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
@@ -297,110 +316,115 @@ func (m *RouteService) DeleteRoute(
 
 	// Wake the reconcile loop only when the caller explicitly asks for a
 	// flush — otherwise the RIB mutation is buffered until a later flush.
-	if req.GetDoFlush() {
+	if req.DoFlush() {
 		m.onChanged()
 	}
 
-	return &operatorpb.DeleteRouteResponse{}, nil
+	return routeDeleted, nil
 }
 
 func (m *RouteService) FlushRoutes(
 	ctx context.Context,
-	req *operatorpb.FlushRoutesRequest,
-) (*operatorpb.FlushRoutesResponse, error) {
-	name := req.GetName()
+	req *operatorfb.FlushRoutesRequest,
+) (*xgrpc.FlatBuffer[operatorfb.FlushRoutesResponse], error) {
+	name := string(req.Name())
 	if _, ok := m.getRib(name); !ok {
 		if m.isConfigured(name) {
-			return &operatorpb.FlushRoutesResponse{}, nil
+			return routesFlushed, nil
 		}
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 
 	m.onChanged()
 
-	return &operatorpb.FlushRoutesResponse{}, nil
+	return routesFlushed, nil
 }
 
 // CountMPLSRoutes counts the prefixes and paths of the named MPLS RIB.
 func (m *RouteService) CountMPLSRoutes(
 	ctx context.Context,
-	req *operatorpb.CountMPLSRoutesRequest,
-) (*operatorpb.CountMPLSRoutesResponse, error) {
-	name := req.GetName()
+	req *operatorfb.CountMPLSRoutesRequest,
+) (*xgrpc.FlatBuffer[operatorfb.CountMPLSRoutesResponse], error) {
+	name := string(req.Name())
 	holder, ok := m.mplsRIBs.Get(name)
 	if !ok {
 		if m.isConfigured(name) {
-			return &operatorpb.CountMPLSRoutesResponse{}, nil
+			return operatorReply[operatorfb.CountMPLSRoutesResponse](&operatorfb.CountMPLSRoutesResponseT{}), nil
 		}
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 
-	count := holder.Count(!req.GetIpv6Only(), !req.GetIpv4Only())
+	count := holder.Count(!req.Ipv6Only(), !req.Ipv4Only())
 
-	response := &operatorpb.CountMPLSRoutesResponse{
+	response := &operatorfb.CountMPLSRoutesResponseT{
 		Prefixes:  uint64(count.Prefixes),
 		Published: uint64(count.Published),
 	}
 	for _, source := range slices.Sorted(maps.Keys(count.Routes)) {
-		response.Sources = append(response.Sources, &operatorpb.MPLSSourceCount{
-			Source: operatorpb.RouteSourceID(source),
+		response.Sources = append(response.Sources, &operatorfb.MPLSSourceCountT{
+			Source: operatorfb.RouteSourceID(source),
 			Routes: uint64(count.Routes[source]),
 		})
 	}
 
-	return response, nil
+	return operatorReply[operatorfb.CountMPLSRoutesResponse](response), nil
 }
 
 // LookupMPLSRoute returns the paths of the longest prefix of the named MPLS
 // RIB that covers the address.
 func (m *RouteService) LookupMPLSRoute(
 	ctx context.Context,
-	req *operatorpb.LookupMPLSRouteRequest,
-) (*operatorpb.LookupMPLSRouteResponse, error) {
-	name := req.GetName()
-	addr, err := req.GetIpAddr().ToAddr()
+	req *operatorfb.LookupMPLSRouteRequest,
+) (*xgrpc.FlatBuffer[operatorfb.LookupMPLSRouteResponse], error) {
+	name := string(req.Name())
+	addr, err := req.IpAddr(nil).ToAddr()
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid ip_addr (bytes=%x): %v", req.GetIpAddr().GetAddr(), err)
+		return nil, status.Errorf(codes.InvalidArgument, "invalid ip_addr: %v", err)
 	}
 
 	holder, ok := m.mplsRIBs.Get(name)
 	if !ok {
 		if m.isConfigured(name) {
-			return &operatorpb.LookupMPLSRouteResponse{}, nil
+			return operatorReply[operatorfb.LookupMPLSRouteResponse](&operatorfb.LookupMPLSRouteResponseT{}), nil
 		}
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 
 	prefix, paths, ok := holder.LongestMatch(addr)
 	if !ok {
-		return &operatorpb.LookupMPLSRouteResponse{}, nil
+		return operatorReply[operatorfb.LookupMPLSRouteResponse](&operatorfb.LookupMPLSRouteResponseT{}), nil
 	}
 
-	matched, err := commonpb.NewIPPrefixFromPrefix(prefix)
+	builder := flatbuffers.NewBuilder(0)
+	matched, err := commonfb.PutIPPrefix(builder, prefix)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to convert matched prefix %q: %v", prefix, err)
 	}
 
-	response := &operatorpb.LookupMPLSRouteResponse{
-		Prefix: matched,
-		Routes: make([]*operatorpb.MPLSRoute, 0, len(paths)),
-	}
+	offsets := make([]flatbuffers.UOffsetT, 0, len(paths))
 	for _, path := range paths {
-		route, err := operatorpb.FromRIBRoute(&path.Route, path.IsBest)
+		route, err := operatorfb.PutRIBRoute(builder, &path.Route, path.IsBest)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to convert route: %v", err)
 		}
-		response.Routes = append(response.Routes, &operatorpb.MPLSRoute{
-			Route:  route,
-			Weight: path.Route.Weight(m.weightCommunity),
-		})
+		operatorfb.MPLSRouteStart(builder)
+		operatorfb.MPLSRouteAddRoute(builder, route)
+		operatorfb.MPLSRouteAddWeight(builder, path.Route.Weight(m.weightCommunity))
+		offsets = append(offsets, operatorfb.MPLSRouteEnd(builder))
 	}
 
-	return response, nil
+	entries := builder.CreateVectorOfTables(offsets)
+	operatorfb.LookupMPLSRouteResponseStart(builder)
+	operatorfb.LookupMPLSRouteResponseAddPrefix(builder, matched)
+	operatorfb.LookupMPLSRouteResponseAddRoutes(builder, entries)
+	builder.Finish(operatorfb.LookupMPLSRouteResponseEnd(builder))
+	return xgrpc.TakeFlatBuffer[operatorfb.LookupMPLSRouteResponse](builder), nil
 }
 
+type feedStream = grpc.ClientStreamingServer[operatorfb.FeedRIBRequest, xgrpc.FlatBuffer[operatorfb.UpdateSummary]]
+
 type feedMessage struct {
-	Update *operatorpb.FeedRIBRequest
+	Update *operatorfb.FeedRIBRequest
 	Err    error
 }
 
@@ -408,7 +432,7 @@ type feedMessage struct {
 //
 // Cancellation releases a blocked send. gRPC ends a blocked receive when
 // the handler returns.
-func readFeed(ctx context.Context, stream operatorpb.RouteService_FeedRIBServer) <-chan feedMessage {
+func readFeed(ctx context.Context, stream feedStream) <-chan feedMessage {
 	messages := make(chan feedMessage, 1)
 	go func() {
 		defer close(messages)
@@ -432,7 +456,7 @@ func readFeed(ctx context.Context, stream operatorpb.RouteService_FeedRIBServer)
 // A route with a route distinguisher goes to the MPLS RIB of the same name
 // and does not count towards the RIB readiness. A flush reports only the
 // kinds of routes that arrived since the previous one.
-func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) error {
+func (m *RouteService) FeedRIB(stream feedStream) error {
 	var (
 		name          string
 		err           error
@@ -448,28 +472,30 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 	var l3Routes, mplsRoutes []rib.Route
 	// Each batch takes each RIB lock once and preserves the order of
 	// changes within that RIB.
-	applyRoutes := func(changes []*operatorpb.FeedRIBRequest_Update) bool {
+	applyRoutes := func(batch *operatorfb.FeedRIBRequest) bool {
 		clear(l3Routes)
 		clear(mplsRoutes)
 		l3Routes, mplsRoutes = l3Routes[:0], mplsRoutes[:0]
-		for _, change := range changes {
-			route, err := operatorpb.ToRIBRoute(change.GetRoute(), change.GetIsDelete())
+		var change operatorfb.Update
+		for idx := range batch.UpdatesLength() {
+			batch.Updates(&change, idx)
+			route, err := change.ToRIBRoute()
 			if err != nil {
 				// An unconvertible route never reaches Update's fence, so a
 				// superseded stream is closed here and its cleanup scheduled.
 				if !ribRef.IsActive(sessionID) {
 					return false
 				}
-				m.log.Error("failed to convert proto route to RIB route",
+				m.log.Error("failed to decode route update",
 					zap.Uint64("session_id", sessionID),
 					zap.Error(err),
 				)
 				continue
 			}
 			if route.RD != 0 {
-				mplsRoutes = append(mplsRoutes, m.mplsRoute(*route))
+				mplsRoutes = append(mplsRoutes, m.mplsRoute(route))
 			} else {
-				l3Routes = append(l3Routes, *route)
+				l3Routes = append(l3Routes, route)
 			}
 		}
 		if len(mplsRoutes) > 0 {
@@ -496,7 +522,7 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 		update := message.Update
 		err = message.Err
 		if err == io.EOF {
-			err = stream.SendAndClose(&operatorpb.UpdateSummary{})
+			err = stream.SendAndClose(feedSummary)
 			break
 		}
 		if err != nil {
@@ -506,7 +532,7 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 		// session, so an import whose BIRD table is empty still takes the
 		// RIB over.
 		if ribRef == nil {
-			name = update.GetName()
+			name = string(update.Name())
 			ribRef = m.getOrCreateRib(name)
 			mplsRef = m.mplsRIBs.GetOrCreate(name)
 			sessionID, mplsSessionID = m.newSessions(ribRef, mplsRef)
@@ -525,8 +551,8 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 			}
 		}
 
-		if !update.GetHeartbeat() && len(update.GetUpdates()) > 0 {
-			if !applyRoutes(update.GetUpdates()) {
+		if !update.Heartbeat() && update.UpdatesLength() > 0 {
+			if !applyRoutes(update) {
 				err = m.terminateFeedRIBSession(stream, name, sessionID)
 				break
 			}
@@ -538,7 +564,7 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 			err = m.terminateFeedRIBSession(stream, name, sessionID)
 			break
 		}
-		if update.GetHeartbeat() {
+		if update.Heartbeat() {
 			continue
 		}
 		m.log.Info("flushed routes due to FeedRIB flush event",
@@ -557,7 +583,7 @@ func (m *RouteService) FeedRIB(stream operatorpb.RouteService_FeedRIBServer) err
 	}
 
 	if ribRef != nil {
-		m.log.Info("FeedRIB session ended; scheduling cleanup",
+		m.log.Info("ended FeedRIB session",
 			zap.Uint64("session_id", sessionID),
 			zap.String("name", name),
 			zap.Duration("ttl", m.ribTTL),
@@ -601,7 +627,7 @@ func (m *RouteService) mplsRoute(route rib.Route) rib.Route {
 // non-writing message caught by the advisory liveness check, so any of
 // them ends a superseded stream the same way.
 func (m *RouteService) terminateFeedRIBSession(
-	stream operatorpb.RouteService_FeedRIBServer,
+	stream feedStream,
 	name string,
 	sessionID uint64,
 ) error {
@@ -609,7 +635,7 @@ func (m *RouteService) terminateFeedRIBSession(
 		zap.Uint64("session_id", sessionID),
 		zap.String("name", name),
 	)
-	return stream.SendAndClose(&operatorpb.UpdateSummary{})
+	return stream.SendAndClose(feedSummary)
 }
 
 func (m *RouteService) getRib(name string) (*rib.RIB, bool) {
