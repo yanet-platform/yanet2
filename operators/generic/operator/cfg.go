@@ -142,13 +142,11 @@ type ModuleConfig struct {
 	// File is the path to the module config file, the method's request in
 	// YAML.
 	File xcfg.NonEmptyString `yaml:"file"`
-	// Descriptors names a FlatBuffers binary schema (.bfbs) or protobuf
-	// descriptor set installed by the module package.
+	// Descriptors names a FlatBuffers binary schema (.bfbs) installed by
+	// the module package.
 	//
-	// When set, the method, its request and its reply are resolved from
-	// the set, even for a module linked into this binary, so a module built
-	// outside this tree is configured by the same binary. Empty resolves
-	// them among the descriptors linked into this binary.
+	// An explicit schema takes precedence over all linked schemas.
+	// Leave the path empty to use a schema linked into this binary.
 	Descriptors string `yaml:"descriptors"`
 }
 

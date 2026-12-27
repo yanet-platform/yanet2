@@ -20,7 +20,7 @@ func flatBuffersMethod(config ModuleConfig, linked []*dynamic.Schema) (*dynamic.
 	method := config.Method.Unwrap()
 	if path != "" {
 		if filepath.Ext(path) != ".bfbs" {
-			return nil, nil
+			return nil, fmt.Errorf("schema %q must have a .bfbs extension", path)
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -42,7 +42,7 @@ func flatBuffersMethod(config ModuleConfig, linked []*dynamic.Schema) (*dynamic.
 			return found, err
 		}
 	}
-	return nil, nil
+	return nil, fmt.Errorf("method %q is not linked into this binary", method)
 }
 
 // buildCall binds the configured name before serialization. The comparison

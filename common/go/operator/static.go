@@ -9,10 +9,6 @@ import (
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
-	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/readiness"
@@ -30,18 +26,7 @@ type StaticTarget struct {
 	// Name labels the target in logs and errors, the module config's name
 	// for the module operators.
 	Name string
-	// Method is the unary gRPC method that replaces the module config,
-	// spelled as "package.Service/Method".
-	//
-	// Empty when the target only publishes a function.
-	Method string
-	// Descriptors resolves the method, its request and its reply, nil
-	// resolving them among the descriptors linked into this binary.
-	Descriptors *protoregistry.Files
-	// Request is the message the method receives, sent as is.
-	Request proto.Message
-	// Call is a prepared RPC for a target with its own wire format.
-	// It is mutually exclusive with the protobuf method and request.
+	// Call applies the module config. A function-only target leaves it nil.
 	Call StaticCall
 	// Function is published after the configs, nil when the target owns
 	// none.
@@ -210,8 +195,7 @@ type preparedTarget struct {
 	IgnorePdump bool
 }
 
-// staticTargets checks every target against its descriptors and returns
-// the copy the operator keeps, messages detached from the caller.
+// staticTargets validates the snapshot and freezes the functions for publication.
 func staticTargets(targets []StaticTarget) ([]preparedTarget, error) {
 	if len(targets) == 0 {
 		return nil, errors.New("at least one target must be configured")
@@ -220,24 +204,8 @@ func staticTargets(targets []StaticTarget) ([]preparedTarget, error) {
 	functions := map[string]bool{}
 	out := make([]preparedTarget, 0, len(targets))
 	for idx, target := range targets {
-		switch {
-		case target.Call != nil:
-			if target.Method != "" || target.Request != nil || target.Descriptors != nil {
-				return nil, fmt.Errorf("target %d: prepared call conflicts with protobuf method", idx)
-			}
-		case target.Method == "" && target.Request == nil:
-			if target.Function == nil {
-				return nil, fmt.Errorf("target %d: neither a method nor a function", idx)
-			}
-		default:
-			method, err := resolveMethod(target.Method, target.Request, target.Descriptors)
-			if err != nil {
-				return nil, fmt.Errorf("target %d: %w", idx, err)
-			}
-			request := proto.Clone(target.Request)
-			target.Call = func(ctx context.Context, conn grpc.ClientConnInterface) error {
-				return conn.Invoke(ctx, method.Full, request, method.Reply.New().Interface())
-			}
+		if target.Call == nil && target.Function == nil {
+			return nil, fmt.Errorf("target %d: neither a method nor a function", idx)
 		}
 		if target.Name == "" {
 			target.Name = fmt.Sprintf("target %d", idx)
@@ -279,105 +247,6 @@ func staticScopes(cfg StaticConfig) []readiness.ScopeSpec {
 // applies there.
 func staticScope(gateway string) string {
 	return "config:" + gateway
-}
-
-// resolvedMethod is a unary method ready to be invoked over a connection.
-type resolvedMethod struct {
-	// Full is the method as the transport spells it, with a leading slash.
-	Full string
-	// Reply builds a fresh response message for each call.
-	Reply protoreflect.MessageType
-}
-
-// methodDescriptor finds the spelled method in the descriptor set, or among
-// the descriptors linked into this binary when files is nil, refusing a
-// streaming one.
-func methodDescriptor(method string, files *protoregistry.Files) (protoreflect.MethodDescriptor, error) {
-	service, name, ok := strings.Cut(strings.TrimPrefix(method, "/"), "/")
-	if !ok || service == "" || name == "" {
-		return nil, fmt.Errorf("method %q must be spelled as package.Service/Method", method)
-	}
-	resolver, where := protoregistry.GlobalFiles, "linked into this binary"
-	if files != nil {
-		resolver, where = files, "in the descriptor set"
-	}
-	descriptor, err := resolver.FindDescriptorByName(protoreflect.FullName(service))
-	if err != nil {
-		return nil, fmt.Errorf("service %q is not %s", service, where)
-	}
-	serviceDescriptor, ok := descriptor.(protoreflect.ServiceDescriptor)
-	if !ok {
-		return nil, fmt.Errorf("%q is not a service", service)
-	}
-	found := serviceDescriptor.Methods().ByName(protoreflect.Name(name))
-	if found == nil {
-		return nil, fmt.Errorf("service %q has no method %q", service, name)
-	}
-	if found.IsStreamingClient() || found.IsStreamingServer() {
-		return nil, fmt.Errorf(
-			"method %q is streaming, a module config needs a unary one", method,
-		)
-	}
-	return found, nil
-}
-
-// NewMethodRequest builds an empty request for the spelled unary method,
-// resolved in the descriptor set, or among the descriptors linked into this
-// binary when files is nil.
-//
-// A method resolved in a set takes a dynamic message of the set's request
-// type, even when this binary links that type.
-func NewMethodRequest(method string, files *protoregistry.Files) (proto.Message, error) {
-	descriptor, err := methodDescriptor(method, files)
-	if err != nil {
-		return nil, err
-	}
-	if files != nil {
-		return dynamicpb.NewMessage(descriptor.Input()), nil
-	}
-	request, err := protoregistry.GlobalTypes.FindMessageByName(descriptor.Input().FullName())
-	if err != nil {
-		return nil, fmt.Errorf(
-			"request %s of method %q is not linked into this binary",
-			descriptor.Input().FullName(), method,
-		)
-	}
-	return request.New().Interface(), nil
-}
-
-// resolveMethod turns the spelled method into a call, refusing one the
-// descriptors do not hold, a streaming one, or a request of another type.
-//
-// A method resolved in a set replies with a dynamic message of the set's
-// reply type.
-func resolveMethod(
-	method string,
-	request proto.Message,
-	files *protoregistry.Files,
-) (resolvedMethod, error) {
-	descriptor, err := methodDescriptor(method, files)
-	if err != nil {
-		return resolvedMethod{}, err
-	}
-	if request == nil || !request.ProtoReflect().IsValid() {
-		return resolvedMethod{}, fmt.Errorf("method %q has no request", method)
-	}
-	want := descriptor.Input().FullName()
-	if got := request.ProtoReflect().Descriptor().FullName(); got != want {
-		return resolvedMethod{}, fmt.Errorf("method %q takes %s, not %s", method, want, got)
-	}
-	full := "/" + string(descriptor.Parent().FullName()) + "/" + string(descriptor.Name())
-	if files != nil {
-		return resolvedMethod{Full: full, Reply: dynamicpb.NewMessageType(descriptor.Output())}, nil
-	}
-	reply, err := protoregistry.GlobalTypes.FindMessageByName(descriptor.Output().FullName())
-	if err != nil {
-		return resolvedMethod{}, fmt.Errorf(
-			"reply %s of method %q is not linked into this binary",
-			descriptor.Output().FullName(), method,
-		)
-	}
-	return resolvedMethod{Full: full, Reply: reply}, nil
 }
 
 // staticGatewayActuator pushes the targets to one gateway: every module

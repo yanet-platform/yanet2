@@ -1,8 +1,7 @@
 use core::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // Decoding mirrors the Go xproto contract: an omitted or null field
-    // takes its zero value and unknown keys are ignored.
+    // Omitted or null fields use defaults. Unknown keys are ignored.
     let serialize_deserialize = "#[derive(serde::Serialize, serde::Deserialize)]#[serde(default)]";
     let null_as_default = "#[serde(deserialize_with = \"crate::null_as_default\")]";
 
