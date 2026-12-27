@@ -348,7 +348,8 @@ jobs:
         run: |
           meson setup build -Dbuildtype=release
           mapfile -t targets < <(sed -n 's#^build/##p' <<<"$FUNCTIONAL_BINARIES")
-          ninja -C build "${targets[@]}"
+          # Match the locale Python sets for Meson so ccache reuses the release test objects.
+          LC_CTYPE=C.UTF-8 ninja -C build "${targets[@]}"
 
       - name: Check functional test binaries
         run: |
