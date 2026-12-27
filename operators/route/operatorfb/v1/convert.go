@@ -1,8 +1,8 @@
 package operatorfb
 
 import (
-	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"net/netip"
 	"slices"
@@ -14,128 +14,121 @@ import (
 	"github.com/yanet-platform/yanet2/operators/route/internal/rib"
 )
 
-// RouteRecord writes both BIRD announcements and RIB snapshots directly
-// from native addresses. The community vector must belong to this builder.
-type RouteRecord struct {
-	Prefix      netip.Prefix
-	NextHop     netip.Addr
-	Peer        netip.Addr
-	RD          uint64
-	PeerAS      uint32
-	OriginAS    uint32
-	Med         uint32
-	Pref        uint32
-	ASPathLen   uint32
-	Source      RouteSourceID
-	Communities flatbuffers.UOffsetT
-	IsBest      bool
-	GlobalID    uint32
-	Ifindex     uint32
-	Labels      []uint32
-}
-
-func (m *RouteRecord) Put(builder *flatbuffers.Builder) (flatbuffers.UOffsetT, error) {
-	prefix, err := commonfb.PutIPPrefix(builder, m.Prefix)
-	if err != nil {
-		return 0, err
-	}
-	nextHop := commonfb.PutIPAddress(builder, m.NextHop)
-	var peer, labels flatbuffers.UOffsetT
-	if m.Peer.IsValid() {
-		peer = commonfb.PutIPAddress(builder, m.Peer)
-	}
-	if len(m.Labels) != 0 {
-		RouteStartMplsLabelStackVector(builder, len(m.Labels))
-		for _, label := range slices.Backward(m.Labels) {
-			builder.PrependUint32(label)
-		}
-		labels = builder.EndVector(len(m.Labels))
-	}
-	RouteStart(builder)
-	RouteAddPrefix(builder, prefix)
-	RouteAddNextHop(builder, nextHop)
-	RouteAddPeer(builder, peer)
-	RouteAddRouteDistinguisher(builder, m.RD)
-	RouteAddPeerAs(builder, m.PeerAS)
-	RouteAddOriginAs(builder, m.OriginAS)
-	RouteAddMed(builder, m.Med)
-	RouteAddPref(builder, m.Pref)
-	RouteAddAsPathLen(builder, m.ASPathLen)
-	RouteAddSource(builder, m.Source)
-	RouteAddLargeCommunities(builder, m.Communities)
-	RouteAddIsBest(builder, m.IsBest)
-	RouteAddGlobalId(builder, m.GlobalID)
-	RouteAddIfindex(builder, m.Ifindex)
-	RouteAddMplsLabelStack(builder, labels)
-	return RouteEnd(builder), nil
-}
-
 // PutRIBRoute writes one route and marks it as best when the caller selected it.
 func PutRIBRoute(builder *flatbuffers.Builder, route *rib.Route, best bool) (flatbuffers.UOffsetT, error) {
-	record := RouteRecord{
-		Prefix:    route.Prefix,
-		NextHop:   route.NextHop,
-		Peer:      route.Peer,
-		RD:        route.RD,
-		PeerAS:    route.PeerAS,
-		OriginAS:  route.OriginAS,
-		Med:       route.Med,
-		Pref:      route.Pref,
-		ASPathLen: uint32(route.ASPathLen),
-		Source:    RouteSourceID(route.SourceID),
-		IsBest:    best,
-		GlobalID:  route.GlobalID,
-		Ifindex:   route.Ifindex,
-		Labels:    route.MplsLabelStack,
-	}
+	var communities flatbuffers.UOffsetT
 	if count := len(route.LargeCommunities); count > 0 {
 		RouteStartLargeCommunitiesVector(builder, count)
 		for idx := count - 1; idx >= 0; idx-- {
 			community := route.LargeCommunities[idx]
 			CreateLargeCommunity(builder, community.GlobalAdministrator, community.LocalDataPart1, community.LocalDataPart2)
 		}
-		record.Communities = builder.EndVector(count)
+		communities = builder.EndVector(count)
 	}
-	return record.Put(builder)
+	prefix, err := commonfb.PutIPPrefix(builder, route.Prefix)
+	if err != nil {
+		return 0, err
+	}
+	nextHop := commonfb.PutIPAddress(builder, route.NextHop)
+	var peer, labels flatbuffers.UOffsetT
+	if route.Peer.IsValid() {
+		peer = commonfb.PutIPAddress(builder, route.Peer)
+	}
+	if len(route.MplsLabelStack) != 0 {
+		RouteStartMplsLabelStackVector(builder, len(route.MplsLabelStack))
+		for _, label := range slices.Backward(route.MplsLabelStack) {
+			builder.PrependUint32(label)
+		}
+		labels = builder.EndVector(len(route.MplsLabelStack))
+	}
+	RouteStart(builder)
+	RouteAddPrefix(builder, prefix)
+	RouteAddNextHop(builder, nextHop)
+	RouteAddPeer(builder, peer)
+	RouteAddRouteDistinguisher(builder, route.RD)
+	RouteAddPeerAs(builder, route.PeerAS)
+	RouteAddOriginAs(builder, route.OriginAS)
+	RouteAddMed(builder, route.Med)
+	RouteAddPref(builder, route.Pref)
+	RouteAddAsPathLen(builder, uint32(route.ASPathLen))
+	RouteAddSource(builder, RouteSourceID(route.SourceID))
+	RouteAddLargeCommunities(builder, communities)
+	RouteAddIsBest(builder, best)
+	RouteAddGlobalId(builder, route.GlobalID)
+	RouteAddIfindex(builder, route.Ifindex)
+	RouteAddMplsLabelStack(builder, labels)
+	return RouteEnd(builder), nil
 }
 
-// ToRIBRoute copies attributes retained by the RIB out of the incoming batch.
-func (m *Update) ToRIBRoute() (rib.Route, error) {
-	var route Route
-	if m.Route(&route) == nil {
-		return rib.Route{}, errors.New("route is required")
+// RIBRoutes decodes a validated batch in wire order. Both attribute
+// vectors advance past rejected routes as well as accepted ones.
+func (m *FeedRIBRequest) RIBRoutes() iter.Seq2[rib.Route, error] {
+	return func(yield func(rib.Route, error) bool) {
+		var update Update
+		var communityOffset, labelOffset int
+		for idx := range m.UpdatesLength() {
+			m.Updates(&update, idx)
+			route, err := m.decodeRoute(&update, communityOffset, labelOffset)
+			communityOffset += int(update.LargeCommunityCount())
+			labelOffset += int(update.MplsLabelCount())
+			if !yield(route, err) {
+				return
+			}
+		}
 	}
-	var network commonfb.IPPrefix
-	prefix, err := route.Prefix(&network).ToPrefix()
+}
+
+func updateAddress(address *commonfb.IPv6Address, family AddressFamily) (netip.Addr, error) {
+	value := address.ToAddr()
+	switch family {
+	case AddressFamilyIPV4:
+		if !value.Is4In6() {
+			return netip.Addr{}, fmt.Errorf("expected IPv4-mapped address, got %s", value)
+		}
+		return value.Unmap(), nil
+	case AddressFamilyIPV6:
+		return value, nil
+	default:
+		return netip.Addr{}, fmt.Errorf("invalid address family %d", family)
+	}
+}
+
+func (m *FeedRIBRequest) decodeRoute(update *Update, communityOffset, labelOffset int) (rib.Route, error) {
+	var address commonfb.IPv6Address
+	network, err := updateAddress(update.Prefix(&address), update.PrefixFamily())
 	if err != nil {
 		return rib.Route{}, fmt.Errorf("invalid prefix: %w", err)
 	}
-	var address commonfb.IPAddress
-	nextHop, err := route.NextHop(&address).ToAddr()
+	prefix, err := network.Prefix(int(update.PrefixLen()))
+	if err != nil {
+		return rib.Route{}, fmt.Errorf("invalid prefix: %w", err)
+	}
+	nextHop, err := updateAddress(update.NextHop(&address), update.NextHopFamily())
 	if err != nil {
 		return rib.Route{}, fmt.Errorf("invalid next_hop: %w", err)
 	}
-	peer, err := route.Peer(&address).ToAddr()
+	peer, err := updateAddress(update.Peer(&address), update.PeerFamily())
 	if err != nil {
 		return rib.Route{}, fmt.Errorf("invalid peer: %w", err)
 	}
 
-	communities := make([]rib.LargeCommunity, route.LargeCommunitiesLength())
+	// One long-lived route must not retain the rest of the batch.
+	communities := make([]rib.LargeCommunity, update.LargeCommunityCount())
 	var community LargeCommunity
 	for idx := range communities {
-		route.LargeCommunities(&community, idx)
+		m.LargeCommunities(&community, communityOffset+idx)
 		communities[idx] = rib.LargeCommunity{
 			GlobalAdministrator: community.GlobalAdministrator(),
 			LocalDataPart1:      community.LocalDataPart1(),
 			LocalDataPart2:      community.LocalDataPart2(),
 		}
 	}
-	labels := make([]uint32, route.MplsLabelStackLength())
+	labels := make([]uint32, update.MplsLabelCount())
 	for idx := range labels {
-		labels[idx] = route.MplsLabelStack(idx)
+		labels[idx] = m.MplsLabelStack(labelOffset + idx)
 	}
 	source := rib.RouteSourceUnknown
-	switch route.Source() {
+	switch update.Source() {
 	case RouteSourceIDROUTE_SOURCE_ID_BIRD:
 		source = rib.RouteSourceBird
 	case RouteSourceIDROUTE_SOURCE_ID_STATIC:
@@ -146,19 +139,19 @@ func (m *Update) ToRIBRoute() (rib.Route, error) {
 		Prefix:           prefix,
 		NextHop:          nextHop,
 		Peer:             peer,
-		GlobalID:         route.GlobalId(),
-		Ifindex:          route.Ifindex(),
-		RD:               route.RouteDistinguisher(),
+		GlobalID:         update.GlobalId(),
+		Ifindex:          update.Ifindex(),
+		RD:               update.RouteDistinguisher(),
 		LargeCommunities: communities,
 		UpdatedAt:        time.Now(),
-		PeerAS:           route.PeerAs(),
-		OriginAS:         route.OriginAs(),
-		Med:              route.Med(),
-		Pref:             route.Pref(),
+		PeerAS:           update.PeerAs(),
+		OriginAS:         update.OriginAs(),
+		Med:              update.Med(),
+		Pref:             update.Pref(),
 		// Saturation keeps an overlong AS path from wrapping to the best cost.
-		ASPathLen:      uint8(min(route.AsPathLen(), math.MaxUint8)),
+		ASPathLen:      uint8(min(update.AsPathLen(), math.MaxUint8)),
 		SourceID:       source,
 		MplsLabelStack: labels,
-		ToRemove:       m.IsDelete(),
+		ToRemove:       update.IsDelete(),
 	}, nil
 }

@@ -32,6 +32,12 @@ Import logic:
 - Automatically reconnects on errors
 - Manages sessions for stale route cleanup
 
+Upgrade the adapter and route operator together. The
+[`FeedRIB` batch layout](../../../../docs/arch.md#upgrading-route-rib-clients)
+requires matching schemas at both ends of the stream. The adapter splits
+dumps between routes at 2 MiB before compression. A single larger route
+travels alone. The adapter sends one flush after the last batch of each dump.
+
 ## Usage - Quick Start
 
 ### Start Server
@@ -120,7 +126,6 @@ route flush -c route0
   to the route service endpoint is dropped about 20 s after a heartbeat goes
   unacknowledged, and the import reconnects and replays; keepalive pings
   every 5.5 minutes are only the fallback. Both cover only the hop to that
-  endpoint and are no recovery guarantee. The route service must understand
-  heartbeats, so deploy the route operator before the adapter
+  endpoint and are no recovery guarantee.
 - **Session management** for stale route cleanup on restart
 - **Graceful shutdown** on termination signal

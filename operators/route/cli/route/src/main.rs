@@ -22,6 +22,10 @@ use ync::{
 
 mod network;
 mod render;
+#[expect(
+    clippy::unnecessary_cast,
+    reason = "flatc 26.12.11 emits identity pointer casts for one-byte fields in inline route updates"
+)]
 mod wire {
     include!(concat!(env!("OUT_DIR"), "/route_client.rs"));
 }

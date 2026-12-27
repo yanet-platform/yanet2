@@ -81,14 +81,18 @@ func Test_AdapterService_SetupConfig_DialOptionsKeepCredentials(t *testing.T) {
 	})
 }
 
-// Test_AdapterService_Batching verifies that one dump preserves route
-// order in a single update followed by a flush.
+// Test_AdapterService_Batching verifies that skipping a route without a next
+// hop keeps its neighbours in order in one batch followed by a flush.
 func Test_AdapterService_Batching(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		network := memnet.NewNetwork()
 		serveBIRDExport(t, network.Listen("bird.sock"), func(idx int, connection net.Conn) error {
-			for group := range byte(3) {
-				if _, err := connection.Write(birdRouteChunk(group + 1)); err != nil {
+			// The next hop is the only attribute following the fixed header.
+			missingHop := birdRouteChunk(4)[:72]
+			binary.LittleEndian.PutUint32(missingHop[:4], uint32(len(missingHop)-4))
+			binary.LittleEndian.PutUint32(missingHop[68:], 0)
+			for _, chunk := range [][]byte{birdRouteChunk(1), missingHop, birdRouteChunk(2), birdRouteChunk(3)} {
+				if _, err := connection.Write(chunk); err != nil {
 					return nil
 				}
 			}
@@ -99,19 +103,19 @@ func Test_AdapterService_Batching(t *testing.T) {
 		serveRouteService(t, network.Listen(memoryRouteOperator), receiver)
 		request := adapterfb.NewSetupConfigRequest("bird0", &adapterfb.ImportConfigT{
 			Sockets:       []string{"bird.sock"},
-			DumpThreshold: 3,
+			DumpThreshold: 4,
 		})
 		startMemoryImport(t, network, fbtest.Receive(request))
 		updates := receiveEvent(t, receiver.Committed)
 		require.Len(t, updates, 2)
 		require.Equal(t, 3, updates[0].UpdatesLength())
-		for idx := range updates[0].UpdatesLength() {
-			var change operatorfb.Update
-			require.True(t, updates[0].Updates(&change, idx))
-			prefix, err := change.Route(nil).Prefix(nil).ToPrefix()
+		require.NoError(t, updates[0].Validate())
+		var groups []byte
+		for route, err := range updates[0].RIBRoutes() {
 			require.NoError(t, err)
-			require.Equal(t, byte(idx+1), prefix.Addr().As16()[5])
+			groups = append(groups, route.Prefix.Addr().As16()[5])
 		}
+		require.Equal(t, []byte{1, 2, 3}, groups)
 		require.True(t, isFlush(updates[1]))
 	})
 }
@@ -865,13 +869,9 @@ func Test_AdapterService_VPNRouteSentOnFeedRIB(t *testing.T) {
 		distinguishers := map[netip.Prefix]uint64{}
 		for len(distinguishers) < 2 {
 			for _, update := range receiveEvent(t, receiver.Committed) {
-				for idx := range update.UpdatesLength() {
-					var change operatorfb.Update
-					require.True(t, update.Updates(&change, idx))
-					route := change.Route(nil)
-					prefix, err := route.Prefix(nil).ToPrefix()
+				for route, err := range update.RIBRoutes() {
 					require.NoError(t, err)
-					distinguishers[prefix] = route.RouteDistinguisher()
+					distinguishers[route.Prefix] = route.RD
 				}
 			}
 		}
@@ -916,13 +916,12 @@ func Test_AdapterService_SetupConfig_ChainedReplacementsNeverOverlap(t *testing.
 					}
 					continue
 				}
-				var change operatorfb.Update
-				update.Updates(&change, 0)
-				prefix, err := change.Route(nil).Prefix(nil).ToPrefix()
-				if err == nil && prefix == thirdPrefix {
-					select {
-					case thirdSent <- struct{}{}:
-					default:
+				for route, err := range update.RIBRoutes() {
+					if err == nil && route.Prefix == thirdPrefix {
+						select {
+						case thirdSent <- struct{}{}:
+						default:
+						}
 					}
 				}
 			}

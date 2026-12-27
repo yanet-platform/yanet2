@@ -1,5 +1,6 @@
 include "common/commonfb/v1/ipaddr.fbs";
 include "common/commonfb/v1/ipprefix.fbs";
+include "common/commonfb/v1/ipv6addr.fbs";
 
 namespace operators.route.operatorfb.v1;
 
@@ -114,10 +115,42 @@ table FeedRIBRequest {
   updates:[Update];
   /// A heartbeat checks session liveness and ignores any updates.
   heartbeat:bool;
+  /// Consecutive runs in update order, one per update, including empty runs.
+  large_communities:[LargeCommunity];
+  /// Consecutive stacks in update order, outermost label first in each stack.
+  mpls_label_stack:[uint];
 }
 
-table Update {
-  route:Route;
+/// The address width in bits distinguishes IPv4 from IPv4-mapped IPv6.
+enum AddressFamily:ubyte {
+  NONE = 0,
+  IPV4 = 32,
+  IPV6 = 128
+}
+
+/// IPv4 occupies the IPv4-mapped range. The family of each address is
+/// independent. Host bits below the prefix length are masked off.
+struct Update {
+  prefix:common.commonfb.v1.IPv6Address;
+  next_hop:common.commonfb.v1.IPv6Address;
+  peer:common.commonfb.v1.IPv6Address;
+  route_distinguisher:ulong;
+  peer_as:uint;
+  origin_as:uint;
+  med:uint;
+  pref:uint;
+  as_path_len:uint;
+  source:RouteSourceID;
+  global_id:uint;
+  ifindex:uint;
+  /// Each count consumes that many entries from the corresponding batch
+  /// vector, even when the update is skipped. Both vectors must be exhausted.
+  large_community_count:uint;
+  mpls_label_count:uint;
+  prefix_len:ubyte;
+  prefix_family:AddressFamily;
+  next_hop_family:AddressFamily;
+  peer_family:AddressFamily;
   is_delete:bool;
 }
 
