@@ -121,9 +121,29 @@ impl Node for Net6Attr {
 impl<'p> NodeRef<'p> for Net6Ref<'p> {
     type Key = [u8; 16];
 
-    #[inline(always)]
     fn class(&self, _: &impl Resolve<'p>, addr: [u8; 16]) -> u32 {
         Net6Ref::class(self, &addr)
+    }
+
+    #[inline]
+    fn classes<T>(&self, _: &impl Resolve<'p>, items: &[T], key: impl Fn(&T) -> Self::Key, classes: &mut [u32]) {
+        let len = items.len().min(classes.len());
+        let (groups, tail) = items[..len].as_chunks::<{ Net6Ref::LANES }>();
+        let (outputs, rest) = classes[..len].as_chunks_mut::<{ Net6Ref::LANES }>();
+        for (group, output) in groups.iter().zip(outputs) {
+            *output = self.window(&group.each_ref().map(&key), group.len());
+        }
+
+        // For one or two addresses, packing a window costs more than
+        // overlapping the walks saves.
+        if tail.len() < 3 {
+            for (class, item) in rest.iter_mut().zip(tail) {
+                *class = Net6Ref::class(self, &key(item));
+            }
+        } else {
+            let keys: [_; Net6Ref::LANES] = array::from_fn(|i| tail.get(i).map_or([0; 16], &key));
+            rest.copy_from_slice(&self.window(&keys, tail.len())[..tail.len()]);
+        }
     }
 }
 

@@ -36,6 +36,7 @@ use crate::{
     bindings,
     common::lpm::{Lpm, LpmRef},
     dp::{PrepareCx, Refusal, VSlice},
+    prefix::lookup_batch,
     value::{ContextSlot, Line},
 };
 
@@ -213,9 +214,27 @@ pub struct Net6Ref<'p> {
 }
 
 impl Net6Ref<'_> {
+    // Independent walks overlap the latency of a page miss. The width
+    // bounds scratch space, not the size of the caller's burst.
+    const LANES: usize = 8;
+
+    fn window<const N: usize>(&self, keys: &[[u8; 16]; N], len: usize) -> [u32; N] {
+        let active = core::array::from_fn(|i| i < len);
+        let mut rows = lookup_batch(&self.hi, keys.each_ref().map(|addr| halves(addr).0), active);
+        let split = rows.map(|row| row & ROW_MARK != 0);
+        if split.contains(&true) {
+            let columns = lookup_batch(&self.lo, keys.each_ref().map(|addr| halves(addr).1), split);
+            for (row, column) in rows.iter_mut().zip(columns) {
+                if *row & ROW_MARK != 0 {
+                    *row = self.comb.get(*row & !ROW_MARK, column);
+                }
+            }
+        }
+        rows
+    }
+
     /// The class of an address: the value of its high half, or for a marked
     /// one the table's value at that row and at the class of the low half.
-    #[inline(always)]
     fn class(&self, addr: &[u8; 16]) -> u32 {
         let (hi, lo) = halves(addr);
         let value = lpm_value(&self.hi, hi);
@@ -440,7 +459,7 @@ mod tests {
 
     use yanet_sdk_testing::{BlockArena, View};
 
-    use super::{Line, Net6Ref, ROW_MARK, Rule, RuleTableRef, TableRef};
+    use super::{BURST, Line, Net6Ref, NodeRef, ROW_MARK, Rule, RuleTableRef, TableRef};
     use crate::{bindings, common::lpm::tests::leaves, dp::Refusal, prefix::view as lpm};
 
     /// Writes a value at an address of a block of the arena.
@@ -505,6 +524,85 @@ mod tests {
         assert_eq!([7, 40, 41, 42], classes);
     }
 
+    /// verifies that a split at the root survives while the other addresses
+    /// read the same byte from two different child pages.
+    #[test]
+    fn test_net6_classes_keep_distinct_pages_and_one_split() {
+        let (view, _) = line(&[0]);
+        let mut hi = [leaves(|_| ROW_MARK | 1), leaves(|_| 0), leaves(|_| 5)];
+        hi[0][1] = 1 << 1;
+        hi[0][2] = 2 << 1;
+        let lo = [leaves(|_| 2)];
+        let attr = Net6Ref {
+            hi: lpm(&hi),
+            lo: lpm(&lo),
+            comb: TABLE,
+        };
+
+        let keys = [1, 2, 1, 0, 2, 1, 2, 1].map(|first| {
+            let mut addr = [0; 16];
+            addr[0] = first;
+            addr
+        });
+        let mut classes = [u32::MAX; 8];
+        attr.classes(&view, &keys, |&key| key, &mut classes);
+        assert_eq!([0, 5, 0, 12, 5, 0, 5, 0], classes);
+    }
+
+    /// verifies that short and deep prefixes can finish at different
+    /// levels in the same window, including rows split by the low half.
+    #[test]
+    fn test_net6_classes_mixed_depths_and_tails() {
+        let (view, _) = line(&[0]);
+        let mut hi = core::array::from_fn::<_, 8, _>(|level| leaves(|_| 20 + level as u32));
+        let mut lo = core::array::from_fn::<_, 8, _>(|level| leaves(|_| (level % 3) as u32));
+        for depth in 0..7 {
+            let child = ((depth + 1) as u32) << 1;
+            hi[depth][0x20] = child;
+            lo[depth][0x30] = child;
+        }
+        hi[7] = leaves(|byte| ROW_MARK | u32::from(byte & 1));
+        lo[7] = leaves(|byte| u32::from(byte % 3));
+        let attr = Net6Ref {
+            hi: lpm(&hi),
+            lo: lpm(&lo),
+            comb: TABLE,
+        };
+        let keys: [[u8; 16]; BURST] = core::array::from_fn(|i| {
+            let mut addr = [0x20; 16];
+            addr[7] = i as u8;
+            addr[8..15].fill(0x30);
+            addr[15] = (i / 2) as u8;
+            if i < 16 {
+                addr[i] = 0xff;
+            } else if i % 3 == 0 {
+                addr[0] = 0;
+            }
+            addr
+        });
+        let expected = keys.map(|key| attr.class(&key));
+        for n in 0..=BURST {
+            for (input, output) in [(BURST, n), (n, BURST)] {
+                let calls = core::cell::Cell::new(0);
+                let mut actual = [u32::MAX; BURST];
+                attr.classes(
+                    &view,
+                    &keys[..input],
+                    |key| {
+                        let i = calls.get();
+                        assert_eq!(&keys[i], key);
+                        calls.set(i + 1);
+                        *key
+                    },
+                    &mut actual[..output],
+                );
+                assert_eq!(n, calls.get());
+                assert_eq!(&expected[..n], &actual[..n]);
+                assert!(actual[n..].iter().all(|&value| value == u32::MAX));
+            }
+        }
+    }
+
     /// verifies that no rule has no index and any other rule its own.
     #[test]
     fn test_rule_index_is_none_for_no_rule_only() {
@@ -514,7 +612,7 @@ mod tests {
     }
 
     /// A frozen line of the supplied words in one leaked arena.
-    fn line(values: &[u32]) -> (View<'static>, &'static Line) {
+    fn line<'p>(values: &[u32]) -> (View<'p>, &'p Line) {
         let arena = BlockArena::new();
         let addr = block(arena, size_of::<Line>());
         lay_line(arena, addr, values);
@@ -602,5 +700,9 @@ mod tests {
         let comb = TableRef { cells: &[], v_dim: 0, h_dim: 0 };
         let attr = Net6Ref { hi: lpm(&hi), lo: lpm(&lo), comb };
         assert_eq!(7, attr.class(&[0; 16]));
+        let (view, _) = line(&[0]);
+        let mut classes = [0; BURST];
+        attr.classes(&view, &[[0; 16]; BURST], |&key| key, &mut classes);
+        assert_eq!([7; BURST], classes);
     }
 }

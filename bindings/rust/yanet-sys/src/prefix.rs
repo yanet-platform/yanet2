@@ -126,15 +126,7 @@ impl<'p, const K: usize> LpmRef<'p, K> {
             if slot & FLAG != 0 || hop + 1 == K {
                 break;
             }
-            // A child slot encodes twice the page index. Scale that even
-            // word directly so the next dependent load needs only one shift.
-            let start = slot as usize * (PAGE_LEN / 2);
-            let Some(child) = self
-                .pages
-                .as_flattened()
-                .get(start..start + PAGE_LEN)
-                .and_then(|words| words.try_into().ok())
-            else {
+            let Some(child) = self.child(slot) else {
                 core::hint::cold_path();
                 return None;
             };
@@ -143,4 +135,50 @@ impl<'p, const K: usize> LpmRef<'p, K> {
         let value = slot >> 1;
         (value != bindings::LPM_VALUE_INVALID).then_some(value)
     }
+
+    // A child slot encodes twice the page index. Scale that even
+    // word directly so the next dependent load needs only one shift.
+    #[inline]
+    fn child(&self, slot: u32) -> Option<&'p Page> {
+        let start = slot as usize * (PAGE_LEN / 2);
+        self.pages.as_flattened().get(start..start + PAGE_LEN)?.try_into().ok()
+    }
+}
+
+/// Active searches return the stored value or the invalid marker on a miss.
+/// Disabled searches return zero without reading a slot.
+///
+/// Passing eight key pointers and a mask across a call boundary costs
+/// most on short groups that need both halves of an IPv6 address.
+#[inline(always)]
+pub fn lookup_batch<const K: usize, const N: usize>(
+    table: &LpmRef<'_, K>,
+    keys: [&[u8; K]; N],
+    active: [bool; N],
+) -> [u32; N] {
+    const { assert!(K >= 1 && K <= 16) };
+    let Some(root) = table.pages.first() else {
+        return active.map(|on| if on { bindings::LPM_VALUE_INVALID } else { 0 });
+    };
+
+    // An inactive search starts at a leaf of value zero.
+    let mut slots: [u32; N] = core::array::from_fn(|i| if active[i] { root[usize::from(keys[i][0])] } else { FLAG });
+
+    // Issue independent page loads before following their children.
+    // Finished searches keep their leaves until the last search ends.
+    for depth in 1..K {
+        let mut advanced = false;
+        for (slot, key) in slots.iter_mut().zip(keys) {
+            if *slot & FLAG == 0 {
+                *slot = table
+                    .child(*slot)
+                    .map_or(u32::MAX, |page| page[usize::from(key[depth])]);
+                advanced = true;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    slots.map(|slot| slot >> 1)
 }
