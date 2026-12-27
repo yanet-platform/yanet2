@@ -6,22 +6,20 @@ use core::{
     net::{Ipv4Addr, Ipv6Addr},
 };
 
-use super::{FLAG, LpmRef, Page};
+use crate::{
+    bindings,
+    prefix::{Page, view as table},
+};
 
 /// The leaf slot of a value, shifted past the flag as the Go builder
 /// stores it.
 const fn leaf(value: u32) -> u32 {
-    (value << 1) | FLAG
+    (value << 1) | bindings::LPM_VALUE_FLAG
 }
 
 /// The slot of the child page of an index.
 const fn child(index: u32) -> u32 {
     index << 1
-}
-
-/// The table over the pages, as a prepare step resolves it.
-pub fn table<const K: usize>(pages: &[Page]) -> LpmRef<'_, K> {
-    LpmRef { pages }
 }
 
 /// A page of leaves: a key byte maps to its value.

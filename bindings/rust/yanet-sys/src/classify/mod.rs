@@ -444,11 +444,7 @@ mod tests {
     use yanet_sdk_testing::{BlockArena, View};
 
     use super::{Line, Net6Ref, ROW_MARK, Rule, RuleTableRef, TableRef};
-    use crate::{
-        bindings,
-        common::lpm::tests::{leaves, table as lpm},
-        dp::Refusal,
-    };
+    use crate::{bindings, common::lpm::tests::leaves, dp::Refusal, prefix::view as lpm};
 
     /// Writes a value at an address of a block of the arena.
     pub fn put<T>(arena: &'static BlockArena, addr: usize, value: T) {
