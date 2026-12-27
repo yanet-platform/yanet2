@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/experimental"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	commonpb "github.com/yanet-platform/yanet2/common/commonpb/v1"
@@ -46,6 +47,7 @@ type fakeGateway struct {
 	ynfb.UnimplementedGatewayServer
 
 	mu              sync.Mutex
+	registrations   map[string]bool
 	fibs            []*routefb.UpdateFIBRequest
 	functions       map[string]*ynfb.Function
 	fibError        error
@@ -132,12 +134,22 @@ func (m *fakeGateway) storeFunction(function *ynfb.Function) error {
 	return nil
 }
 
-// Register accepts every operator that asks.
+// Register records the services advertised by the operator.
 func (m *fakeGateway) Register(
 	ctx context.Context,
 	req *ynfb.RegisterRequest,
 ) (*xgrpc.FlatBuffer[ynfb.RegisterResponse], error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.registrations[string(req.Backend(nil).Name())] = true
 	return ynfb.NewRegisterResponse(ynfb.RegistrationStatusREGISTRATION_STATUS_REGISTERED), nil
+}
+
+// registered reports whether the gateway has seen the named service.
+func (m *fakeGateway) registered(name string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.registrations[name]
 }
 
 // lastFIBRequest exposes the latest recorded request for read-only assertions.
@@ -271,7 +283,10 @@ func startMemoryGateway(t *testing.T, network *memnet.Network, name string) (*fa
 func serveFakeGateway(t *testing.T, listener net.Listener) *fakeGateway {
 	t.Helper()
 
-	gateway := &fakeGateway{functions: map[string]*ynfb.Function{}}
+	gateway := &fakeGateway{
+		registrations: map[string]bool{},
+		functions:     map[string]*ynfb.Function{},
+	}
 	server := grpc.NewServer()
 	ynfb.RegisterGatewayServer(server, gateway)
 	ynfb.RegisterFunctionServiceServer(server, &gatewayFunctionServer{gateway: gateway})
@@ -386,6 +401,45 @@ func requireFIBClassifications(
 			"expected exactly one %s series for gateway=%s module=%s", name, gateway, module,
 		)
 	}
+}
+
+// Test_Operator_RouteOperatorService verifies that the advertised service
+// returns Unimplemented for both reserved methods over FlatBuffers.
+func Test_Operator_RouteOperatorService(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		network := memnet.NewNetwork()
+		gateway, gatewayConfig := startMemoryGateway(t, network, "gw0")
+		config := op.DefaultConfig()
+		config.NetlinkMonitor.Disabled = true
+		config.Gateways = []operator.GatewayConfig{gatewayConfig}
+		connection := runMemoryOperator(t, network, config)
+		client := operatorfb.NewRouteOperatorServiceClient(connection)
+
+		builder := flatbuffers.NewBuilder(0)
+		builder.Finish((&operatorfb.SwitchRequestT{}).Pack(builder))
+		_, err := client.Switch(
+			requestContext(t), xgrpc.TakeFlatBuffer[operatorfb.SwitchRequest](builder), grpc.WaitForReady(true),
+		)
+		require.Equal(t, codes.Unimplemented, status.Code(err))
+
+		builder.Finish((&operatorfb.StatusRequestT{}).Pack(builder))
+		_, err = client.Status(requestContext(t), xgrpc.TakeFlatBuffer[operatorfb.StatusRequest](builder))
+		require.Equal(t, codes.Unimplemented, status.Code(err))
+
+		// Unknown methods also return Unimplemented. A registered handler
+		// rejects a protobuf request before dispatching to the stub.
+		for _, method := range []string{
+			operatorfb.RouteOperatorService_Switch_FullMethodName,
+			operatorfb.RouteOperatorService_Status_FullMethodName,
+		} {
+			err := connection.Invoke(requestContext(t), method, &emptypb.Empty{}, &emptypb.Empty{})
+			require.Equal(t, codes.InvalidArgument, status.Code(err), method)
+		}
+
+		synctest.Wait()
+		require.True(t, gateway.registered("operators.route.operatorfb.v1.RouteOperatorService"))
+		require.False(t, gateway.registered("operators.route.operatorpb.v1.RouteOperatorService"))
+	})
 }
 
 // Test_Operator_Metrics_ServesReconcileAndApplyFamilies verifies that the

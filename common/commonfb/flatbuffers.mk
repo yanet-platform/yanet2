@@ -32,8 +32,8 @@ FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspe
 	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
 	$(BLACKHOLE_FB)/blackhole $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \
 	$(NAT64_FB)/nat64 $(UNRDUP_FB)/unrdup $(FWSTATEMAP_FB)/fwstatemap $(FWSTATE_FB)/fwstate \
-	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls $(ROUTE_FB)/route $(ROUTE_OPERATOR_FB)/neighbour \
-	$(BIRD_ADAPTER_FB)/bird_import
+	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls $(ROUTE_FB)/route \
+	$(ROUTE_OPERATOR_FB)/neighbour $(ROUTE_OPERATOR_FB)/operator $(BIRD_ADAPTER_FB)/bird_import
 FB_SCHEMAS := $(addprefix $(FB_BUILD_DIR)/,$(addsuffix .bfbs,$(FB_SERVICES)))
 METRICS_FB := common/metricsfb/v1
 METRICS_SERVICES := controlplane/ynfb/v1 $(ACL_FB) $(FORWARD_FB) \
