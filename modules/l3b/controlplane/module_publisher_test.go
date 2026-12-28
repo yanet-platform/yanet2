@@ -314,6 +314,10 @@ func Test_ModulePublisher_RejectsRetainedModule(t *testing.T) {
 	}
 	stale := prepare("unused")
 	request := prepare("empty")
+	_, err := first.CreateModuleConfig(ctx, nil)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	_, err = first.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequestT{Permit: request.Permit})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	result, err := first.CreateModuleConfig(ctx, request)
 	require.NoError(t, err)
 	require.NotEmpty(t, result.Accepted.Incarnation)
