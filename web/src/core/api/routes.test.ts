@@ -6,6 +6,7 @@ import { decodeListConfigsRequest, decodeShowFIBRequest, decodeUpdateFIBRequest 
 import * as rib from '@yanet/flatbuffers/operators/route/operatorfb/v1';
 import * as ribCodec from '@yanet/flatbuffers/rib';
 import { ipAddressToString, ipPrefixToString, writeIPAddress, writeIPPrefix } from './address';
+import { setApiBase } from './client';
 import { decodeString } from './fb';
 import { route, routeOperator, RouteSourceID } from './routes';
 
@@ -24,6 +25,7 @@ const sent = (method: string, service = 'modules.route.controlplane.routefb.v1.R
 };
 
 afterEach(() => {
+    setApiBase('');
     vi.unstubAllGlobals();
 });
 
@@ -84,6 +86,23 @@ describe('Route forwarding tables', () => {
 
 describe('Route operator', () => {
     const service = 'operators.route.operatorfb.v1.RouteService';
+
+    it('keeps a same-origin route edit on the original gateway after switching to a remote one', async () => {
+        const options = { baseUrl: '' };
+        const request = { name: 'rib0', prefix: '192.0.2.0/24', source_id: RouteSourceID.STATIC };
+        const deleted = new Builder();
+        deleted.finish(rib.DeleteRouteResponse.createDeleteRouteResponse(deleted));
+        respond(deleted.asUint8Array());
+        await route.deleteRoute({ ...request, nexthop_addrs: ['192.0.2.1'] }, options);
+        sent('DeleteRoute', service);
+
+        setApiBase('https://second');
+        const inserted = new Builder();
+        inserted.finish(rib.InsertRouteResponse.createInsertRouteResponse(inserted));
+        respond(inserted.asUint8Array());
+        await route.insertRoute({ ...request, nexthop_addrs: ['192.0.2.2'] }, options);
+        sent('InsertRoute', service);
+    });
 
     it('lists operator configurations separately from module configurations', async () => {
         const builder = new Builder();

@@ -1,6 +1,8 @@
 export interface CallOptions {
     signal?: AbortSignal;
     compress?: boolean;
+    /** Keep related calls on one gateway, including the same-origin gateway (''). */
+    baseUrl?: string;
 }
 
 /** Error thrown for a non-2xx HTTP response from an API call.
@@ -33,7 +35,7 @@ let apiBase = '';
  */
 const apiCredentials: RequestCredentials = 'include';
 
-/** Set the base URL prefix for all API calls. An empty string means same-origin. */
+/** Set the default gateway for new calls. An empty string means same-origin. */
 export const setApiBase = (base: string): void => {
     apiBase = base;
 };
@@ -71,6 +73,7 @@ export const post = async (
     accept: string,
     options?: CallOptions,
 ): Promise<Response> => {
+    const url = `${options?.baseUrl ?? apiBase}/api/${servicePath}`;
     const headers: Record<string, string> = {
         'Content-Type': 'application/flatbuffers',
         Accept: accept,
@@ -82,7 +85,7 @@ export const post = async (
         headers['Content-Encoding'] = 'gzip';
     }
 
-    const response = await fetch(`${apiBase}/api/${servicePath}`, {
+    const response = await fetch(url, {
         method: 'POST',
         headers,
         body: requestBody,
