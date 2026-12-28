@@ -23,7 +23,7 @@ const sortConfigs = (a: string, b: string): number =>
     compareNatural(a, b);
 
 /** Loads route configs and their routes from the operator backend. */
-export const useRIB = (): UseRIBResult => {
+export const useRIB = (baseUrl: string): UseRIBResult => {
     const [configs, setConfigs] = useState<string[]>([]);
     const [configRoutes, setConfigRoutes] = useState<Map<string, Route[]>>(new Map());
     const [selectedIds, setSelectedIds] = useState<Map<string, Set<string>>>(new Map());
@@ -39,14 +39,14 @@ export const useRIB = (): UseRIBResult => {
             setRefreshing(true);
         }
         try {
-            const configsResponse = await API.routeOperator.listConfigs();
+            const configsResponse = await API.routeOperator.listConfigs({ baseUrl });
             const configsList = configsResponse.configs || [];
 
             const routesMap = new Map<string, Route[]>();
             await Promise.all(
                 configsList.map(async (name, idx) => {
                     try {
-                        const res = await API.route.showRoutes({ name });
+                        const res = await API.route.showRoutes({ name }, { baseUrl });
                         routesMap.set(name, res.routes || []);
                     } catch (err) {
                         toaster.error(`route-fetch-error-${idx}`, `Failed to load routes for ${name}`, err);
@@ -73,7 +73,7 @@ export const useRIB = (): UseRIBResult => {
                 }
             }
         }
-    }, [writeCache]);
+    }, [baseUrl, writeCache]);
 
     useEffect(() => {
         let cancelled = false;

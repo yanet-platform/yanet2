@@ -1,11 +1,28 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ApiError, loadKnownConfigs, post } from './client';
+// @vitest-environment node
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { ApiError, loadKnownConfigs, post, setApiBase } from './client';
+
+afterEach(() => {
+    setApiBase('');
+    vi.unstubAllGlobals();
+});
+
+describe('Gateway selection', () => {
+    it('sends a request only to the original gateway when the selection changes during compression', async () => {
+        const fetch = vi.fn().mockResolvedValue(new Response());
+        vi.stubGlobal('fetch', fetch);
+        setApiBase('https://first');
+        const response = post('test.Service/Update', Uint8Array.of(1), 'application/flatbuffers', { compress: true });
+        setApiBase('https://second');
+        await response;
+
+        expect(fetch).toHaveBeenCalledExactlyOnceWith('https://first/api/test.Service/Update', expect.objectContaining({
+            headers: expect.objectContaining({ 'Content-Encoding': 'gzip' }),
+        }));
+    });
+});
 
 describe('ApiError', () => {
-    beforeEach(() => {
-        vi.unstubAllGlobals();
-    });
-
     it.each([
         [404, 'Not Found'],
         [500, 'Internal Server Error'],

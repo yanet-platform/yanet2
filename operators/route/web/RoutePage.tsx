@@ -7,6 +7,7 @@ import { BulkDeleteModal, CommandPaletteHeader } from '@yanet/core/components';
 import type { Command, RowAdapter, ShortcutSection, PagePaletteContribution } from '@yanet/core/components/command-palette';
 import { useListNavigation, usePageContribution, useTabCycle } from '@yanet/core/hooks';
 import { API } from '@yanet/core/api';
+import { useGateways } from '@yanet/core/gateways';
 import { toaster, parseIPAddress } from '@yanet/core/utils';
 import { stringToIPAddress } from '@yanet/core/utils/netip';
 import { RouteSourceID, type Route } from '@yanet/core/api/routes';
@@ -21,7 +22,11 @@ import '@yanet/core/styles/chrome.scss';
 import './route.scss';
 
 const RoutePage: React.FC = () => {
-    const { configs, configRoutes, selectedIds, loading, refreshing, reload, addLocalConfig, setSelected, cachedConfigs, cachedCounts } = useRIB();
+    const { activeGateway } = useGateways();
+    const baseUrl = activeGateway?.baseUrl ?? '';
+    const {
+        configs, configRoutes, selectedIds, loading, refreshing, reload, addLocalConfig, setSelected, cachedConfigs, cachedCounts,
+    } = useRIB(baseUrl);
 
     const [activeConfig, setActiveConfig] = useState('');
     const [search, setSearch] = useState('');
@@ -169,7 +174,7 @@ const RoutePage: React.FC = () => {
                         nexthop_addrs: [op.nexthop],
                         do_flush: false,
                         source_id: RouteSourceID.STATIC,
-                    });
+                    }, { baseUrl });
                 } else {
                     await API.route.insertRoute({
                         name: currentConfig,
@@ -177,7 +182,7 @@ const RoutePage: React.FC = () => {
                         nexthop_addrs: op.nexthops,
                         do_flush: op.doFlush,
                         source_id: RouteSourceID.STATIC,
-                    });
+                    }, { baseUrl });
                 }
             }
 
@@ -187,7 +192,7 @@ const RoutePage: React.FC = () => {
             toaster.error('route-add-error', isEdit ? 'Failed to update route' : 'Failed to add route', err);
             throw err;
         }
-    }, [currentConfig, reload, drawer.mode, drawer.route]);
+    }, [baseUrl, currentConfig, reload, drawer.mode, drawer.route]);
 
     const handleDeleteRoute = useCallback(async (route: Route): Promise<void> => {
         const prefix = routePrefix(route);
@@ -202,7 +207,7 @@ const RoutePage: React.FC = () => {
                 nexthop_addrs: [route.next_hop],
                 do_flush: true,
                 source_id: RouteSourceID.STATIC,
-            });
+            }, { baseUrl });
             await reload();
             setSelected(currentConfig, new Set());
             toaster.success('route-delete-success', 'Route deleted.');
@@ -210,7 +215,7 @@ const RoutePage: React.FC = () => {
             toaster.error('route-delete-error', 'Failed to delete route', err);
             throw err;
         }
-    }, [currentConfig, reload, setSelected]);
+    }, [baseUrl, currentConfig, reload, setSelected]);
 
     const handleDeleteRowRequest = useCallback((id: string): void => {
         const route = allRows.find((r) => getRouteId(r) === id) || null;
@@ -227,12 +232,12 @@ const RoutePage: React.FC = () => {
     const handleFlush = useCallback(async (): Promise<void> => {
         if (!currentConfig) return;
         try {
-            await API.route.flushRoutes({ name: currentConfig });
+            await API.route.flushRoutes({ name: currentConfig }, { baseUrl });
             toaster.success('flush-success', `Flushed routes for ${currentConfig}.`);
         } catch (err) {
             toaster.error('flush-error', 'Failed to flush routes', err);
         }
-    }, [currentConfig]);
+    }, [baseUrl, currentConfig]);
 
     const handleBulkDelete = useCallback(async (): Promise<void> => {
         const routes = allRows.filter((r) => currentSelected.has(getRouteId(r)));
@@ -251,7 +256,7 @@ const RoutePage: React.FC = () => {
                     nexthop_addrs: [route.next_hop],
                     do_flush: true,
                     source_id: RouteSourceID.STATIC,
-                });
+                }, { baseUrl });
                 deleted++;
             } catch (err) {
                 toaster.error('bulk-delete-error', `Failed to delete route ${prefix}`, err);
@@ -266,7 +271,7 @@ const RoutePage: React.FC = () => {
         if (skipped > 0) {
             toaster.warning('bulk-delete-skip', `Skipped ${skipped} route${skipped !== 1 ? 's' : ''} without prefix or nexthop.`);
         }
-    }, [allRows, currentSelected, currentConfig, reload, setSelected]);
+    }, [allRows, currentSelected, baseUrl, currentConfig, reload, setSelected]);
 
     const handleLookupIP = useCallback((ip: string): void => {
         setLookupInitialQuery(ip);
