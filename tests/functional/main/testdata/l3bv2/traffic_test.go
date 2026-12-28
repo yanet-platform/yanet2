@@ -378,14 +378,17 @@ func Test_L3B_Traffic(t *testing.T) {
 			}
 			after := pins(3)
 			require.Equal(t, before.ChainId, after.ChainId)
-			for idx, row := range after.Records {
-				require.True(t, pb.Equal(before.Records[idx].Real, row.Real))
+			require.True(t, pb.Equal(before.Records[2], after.Records[2]))
+			for idx, row := range after.Records[:2] {
+				require.Equal(t, pb.LayerRoleFront, row.LayerRole)
+				require.True(t, pb.Equal(before.Records[idx].Real, row.Real) ||
+					paired && pb.Equal(current.Page.Reals[0].Real, row.Real))
 				require.True(t, pb.Equal(before.Records[idx].Key, row.Key))
 				require.Equal(t, before.Records[idx].LayerId, row.LayerId)
 			}
 			last := waitForTraffic(end)
 			if paired {
-				data := pb.Pack(&pb.ListSessionsResponseT{Page: after})
+				data := pb.Pack(&pb.ListSessionsResponseT{Page: before})
 				require.NoError(t, os.WriteFile("/run/l3b-removed", data, 0600))
 			}
 			t.Logf("UDP incoming by worker: before=%v after RPC=%v after removal=%v", start, end, last)
