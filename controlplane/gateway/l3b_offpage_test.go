@@ -112,7 +112,7 @@ func Test_Gateway_L3BOffPageReadiness(t *testing.T) {
 		require.Equal(t, page.End.Complete, len(page.End.NextCursor) == 0)
 		require.NotEmpty(t, page.VsState.Publication)
 		require.Equal(t, page.VsState.Publication, page.Reals[0].Publication)
-		for _, scope := range []pb.ReadinessScope{pb.ReadinessScopeSelection, pb.ReadinessScopeServing} {
+		for _, scope := range []pb.ReadinessScope{pb.ReadinessScopeSelection, pb.ReadinessScopeServing, pb.ReadinessScopeSession} {
 			found := false
 			for _, group := range page.VsState.Readiness {
 				if group.Scope == scope {
@@ -120,7 +120,7 @@ func Test_Gateway_L3BOffPageReadiness(t *testing.T) {
 					found = true
 					require.Equal(t, pb.AvailabilityAvailable, group.Availability)
 					require.Equal(t, page.VsState.Publication, group.Provenance)
-					require.Equal(t, &ready, group.Ready, scope.String())
+					require.Equal(t, new(ready || scope == pb.ReadinessScopeSession), group.Ready, scope.String())
 				}
 			}
 			require.True(t, found, scope.String())
@@ -167,22 +167,31 @@ func Test_Gateway_L3BOffPageReadiness(t *testing.T) {
 		require.Equal(t, deadline != 0, pb.Value(row.SelectorWeight) > 0)
 		require.Equal(t, deadline, pb.Value(row.DeadlineMs))
 	}
+	const workerStart = 4_000_000_000_000
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(workerStart)))
 	deadline := now() + 1500
 	applyBatch(t, client, gatewayBatch(t, client, ref, []uint64{0, deadline}, 1, 1))
 	active := read(nil, true)
 	require.Equal(t, before.AcceptedToken, active.AcceptedToken)
 	verify(active, before.End.NextCursor, deadline)
-	if current := now(); current < deadline {
-		time.Sleep(time.Duration(deadline-current) * time.Millisecond)
-	}
-	require.GreaterOrEqual(t, now(), deadline)
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(workerStart+1500)))
+	require.Less(t, now(), deadline)
 	expired := read(nil, false)
 	require.Equal(t, active.AcceptedToken, expired.AcceptedToken)
 	require.Equal(t, active.VsState.Publication, expired.VsState.Publication)
 	verify(expired, active.End.NextCursor, 0)
-	deadline = now() + 1500
+	deadline = now() + 3000
 	applyBatch(t, client, gatewayBatch(t, client, ref, []uint64{0, deadline}, 1, 1))
 	renewed := read(nil, true)
 	require.Equal(t, before.AcceptedToken, renewed.AcceptedToken)
 	verify(renewed, expired.End.NextCursor, deadline)
+
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(0)))
+	unavailable := read(renewed.End.NextCursor, false).Reals[0]
+	require.True(t, pb.Equal(real, unavailable.Real))
+	require.Equal(t, pb.AvailabilityUnavailable, unavailable.Health)
+	require.Nil(t, unavailable.HealthEligible)
+	require.Nil(t, unavailable.EffectiveEnabled)
+	require.Nil(t, unavailable.SelectorWeight)
+	require.Nil(t, unavailable.DeadlineMs)
 }

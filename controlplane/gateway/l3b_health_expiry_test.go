@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -102,20 +103,29 @@ func Test_Gateway_L3BHealthExpiry(t *testing.T) {
 		require.True(t, pb.Equal(ref, page.Vs))
 		return page
 	}
-	enable := func() *pb.RealRefT {
+	setAdmin := func(enabled bool) {
 		t.Helper()
 		page := read()
 		require.Len(t, page.Reals, 1)
 		row := page.Reals[0]
-		require.False(t, row.AdminEnabled)
+		require.NotEqual(t, enabled, row.AdminEnabled)
 		result, err := pb.Call(ctx, client.UpdateRealServerState, &pb.UpdateRealServerStateRequestT{
-			Name: ref.Name, ExpectedToken: token, Targets: []*pb.SetStateT{{Real: row.Real, Enabled: new(true)}},
+			Name: ref.Name, ExpectedToken: token, Targets: []*pb.SetStateT{{Real: row.Real, Enabled: &enabled}},
 		})
 		require.NoError(t, err)
 		token = result.Accepted.Token
-		return row.Real
 	}
-	real := enable()
+	page := read()
+	require.Len(t, page.Reals, 1)
+	real := page.Reals[0].Real
+	rawDeadline := func() uint64 {
+		t.Helper()
+		result, err := pb.Call(ctx, client.ListRealServerStates, &pb.ListRealServerStatesRequestT{Vs: ref})
+		require.NoError(t, err)
+		require.Len(t, result.States, 1)
+		require.True(t, pb.Equal(real, result.States[0].Real))
+		return result.States[0].ValidUntilMs
+	}
 	state := func(active bool) *pb.RealRuntimeT {
 		t.Helper()
 		page := read()
@@ -125,7 +135,9 @@ func Test_Gateway_L3BHealthExpiry(t *testing.T) {
 		require.True(t, row.AdminEnabled)
 		require.Equal(t, &active, row.HealthEligible)
 		require.Equal(t, &active, row.EffectiveEnabled)
+		require.NotNil(t, row.SelectorWeight)
 		require.Equal(t, active, pb.Value(row.SelectorWeight) > 0)
+		require.Equal(t, active, row.DeadlineMs != nil)
 		return row
 	}
 	generation := func() uint64 {
@@ -140,6 +152,7 @@ func Test_Gateway_L3BHealthExpiry(t *testing.T) {
 	})
 	require.NoError(t, err)
 	healthPipeline(t, dataplane)
+	expectedDestination := "192.0.2.1"
 	packet := func(port layers.UDPPort, forward bool) {
 		t.Helper()
 		network := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: net.IPv4(10, 0, 0, 1), DstIP: service.Key.Vip}
@@ -160,13 +173,31 @@ func Test_Gateway_L3BHealthExpiry(t *testing.T) {
 		require.Len(t, result.Output, 1)
 		decoded := gopacket.NewPacket(result.Output[0], layers.LayerTypeEthernet, gopacket.Default)
 		require.NotNil(t, decoded.NetworkLayer())
-		require.Equal(t, "192.0.2.1", decoded.NetworkLayer().NetworkFlow().Dst().String())
+		require.Equal(t, expectedDestination, decoded.NetworkLayer().NetworkFlow().Dst().String())
 	}
+	const workerStart = 4_000_000_000_000
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(workerStart)))
 	packet(12345, false)
 	now, err := objectshm.MonotonicMillis()
 	require.NoError(t, err)
 	accepted := gatewayBatch(t, client, ref, []uint64{now + 600}, 1)
 	applyBatch(t, client, accepted)
+	after, err := objectshm.MonotonicMillis()
+	require.NoError(t, err)
+	require.Less(t, after, now+600)
+	// Accept while admin is off. BOOTTIME expires before enablement, but
+	// the worker has not advanced since the original conversion.
+	disabled := read().Reals[0]
+	require.False(t, disabled.AdminEnabled)
+	require.Equal(t, new(true), disabled.HealthEligible)
+	require.Equal(t, new(false), disabled.EffectiveEnabled)
+	require.Equal(t, new(uint32(0)), disabled.SelectorWeight)
+	require.Equal(t, now+600, pb.Value(disabled.DeadlineMs))
+	require.Eventually(t, func() bool {
+		current, err := objectshm.MonotonicMillis()
+		return err == nil && current >= now+600
+	}, 3*time.Second, 2*time.Millisecond)
+	setAdmin(true)
 	active := state(true)
 	installed := generation()
 	packet(12345, true)
@@ -176,17 +207,39 @@ func Test_Gateway_L3BHealthExpiry(t *testing.T) {
 	pin := sessions.Page.Records[0]
 	require.True(t, pb.Equal(real, pin.Real))
 	require.EqualValues(t, 12345, pb.Value(pin.Key.ClientPort))
-	require.Greater(t, pin.ExpiresAtMs, pb.Value(active.DeadlineMs))
+	require.EqualValues(t, workerStart, sessions.Page.NowMs)
+	require.Equal(t, now+600, pb.Value(active.DeadlineMs))
+	workerDeadline := func(wantRing ...uint32) uint64 {
+		t.Helper()
+		gen, err := dataplane.Instance().Pin()
+		require.NoError(t, err)
+		defer gen.Release()
+		for _, entry := range gen.Objects() {
+			if entry.Type == objectshm.SessionTableObjectType {
+				vs := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(gen.LookupObject(objectshm.VirtualServiceObjectType, entry.Name)))
+				if wantRing != nil {
+					ring := &vs.VirtualService.RealRing
+					require.EqualValues(t, len(wantRing), ring.Count)
+					require.Equal(t, wantRing, unsafe.Slice(ring.ServerIndexes.Get(), ring.Count))
+				}
+				return vs.VirtualService.RealServers.Get().EligibleUntilMs
+			}
+		}
+		t.Fatal("missing service descriptor")
+		return 0
+	}
+	cutoff := workerDeadline()
+	require.GreaterOrEqual(t, cutoff, workerStart+(now+600-after))
+	require.LessOrEqual(t, cutoff, uint64(workerStart+600))
+	require.Greater(t, pin.ExpiresAtMs, cutoff)
 	// Let the worker retain the enabled generation across the health cutoff.
-	require.Eventually(t, func() bool {
-		now, err := objectshm.MonotonicMillis()
-		return err == nil && now >= pb.Value(active.DeadlineMs)
-	}, 3*time.Second, 2*time.Millisecond)
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(int64(cutoff-1))))
+	require.Equal(t, active.Publication, state(true).Publication)
+	packet(12345, true)
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(int64(cutoff))))
 	expired := state(false)
 	require.Equal(t, active.Publication, expired.Publication)
-	now, err = objectshm.MonotonicMillis()
-	require.NoError(t, err)
-	require.Less(t, now, pin.ExpiresAtMs)
+	require.Equal(t, now+600, rawDeadline())
 	packet(12345, false)
 	packet(12346, false)
 	require.Equal(t, installed, generation())
@@ -199,6 +252,98 @@ func Test_Gateway_L3BHealthExpiry(t *testing.T) {
 	state(true)
 	packet(12345, true)
 	packet(12346, true)
+
+	// Advance only the worker past the renewed lease, then rebuild the VS
+	// while the same operational evidence is still live on the operator clock.
+	renewed := workerDeadline()
+	require.Greater(t, renewed, cutoff)
+	setAdmin(false)
+	require.Equal(t, new(true), read().Reals[0].HealthEligible)
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(int64(renewed))))
+	setAdmin(true)
+	current, err := objectshm.MonotonicMillis()
+	require.NoError(t, err)
+	require.Less(t, current, now+30000)
+	require.Equal(t, renewed, workerDeadline())
+	state(false)
+	packet(12345, false)
+	packet(12347, false)
+	before := generation()
+	service.Metadata = "republished"
+	replaced, err := pb.Call(ctx, client.UpdateVirtualService, &pb.UpdateVirtualServiceRequestT{
+		Vs: service, ExpectedToken: token,
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, before, generation())
+	token = replaced.Accepted.Token
+	state(false)
+	require.Equal(t, now+30000, rawDeadline())
+	require.Equal(t, renewed, workerDeadline())
+	packet(12345, false)
+	packet(12347, false)
+
+	// A weight-only update rotates the CAS token without renewing health.
+	applyBatch(t, client, gatewayBatch(t, client, ref, []uint64{now + 30000}, 2))
+	weighted := state(false)
+	require.EqualValues(t, 2, weighted.ConfiguredWeight)
+	require.Equal(t, now+30000, rawDeadline())
+	require.Equal(t, renewed, workerDeadline())
+	packet(12345, false)
+	packet(12347, false)
+
+	applyBatch(t, client, gatewayBatch(t, client, ref, []uint64{now + 60000}, 2))
+	require.Greater(t, workerDeadline(), renewed)
+	packet(12345, true)
+	packet(12347, true)
+
+	applyBatch(t, client, gatewayBatch(t, client, ref, []uint64{1}, 2))
+	require.EqualValues(t, 1, rawDeadline())
+	require.Zero(t, workerDeadline())
+	state(false)
+
+	// Rebuild at the first worker cutoff while both operator leases are live.
+	service.Reals.Members = append(service.Reals.Members, &pb.RealT{
+		AssignmentId: make([]byte, 32), InitialAdminEnabled: new(true),
+		Key: &pb.RealKeyT{DestinationAddress: []byte{192, 0, 2, 2}},
+	})
+	replaced, err = pb.Call(ctx, client.UpdateVirtualService, &pb.UpdateVirtualServiceRequestT{
+		Vs: service, ExpectedToken: token,
+	})
+	require.NoError(t, err)
+	token = replaced.Accepted.Token
+	deadlines := []uint64{now + 60000, now + 120000}
+	applyBatch(t, client, gatewayBatch(t, client, ref, deadlines, 2, 1))
+	boundary := workerDeadline(0, 0, 1)
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(int64(boundary))))
+	applyBatch(t, client, gatewayBatch(t, client, ref, deadlines, 2, 1))
+	rows := read().Reals
+	require.Len(t, rows, 2)
+	require.EqualValues(t, 2, rows[0].ConfiguredWeight)
+	for idx, row := range rows {
+		require.Equal(t, new(idx == 1), row.HealthEligible)
+		require.Equal(t, new(idx == 1), row.EffectiveEnabled)
+		require.Equal(t, new(uint32(idx)), row.SelectorWeight)
+	}
+	require.Nil(t, rows[0].DeadlineMs)
+	require.Equal(t, deadlines[1], pb.Value(rows[1].DeadlineMs))
+	require.Equal(t, boundary, workerDeadline(1))
+	expectedDestination = "192.0.2.2"
+	packet(12348, true)
+
+	service.Reals.Members[1].AssignmentId[0] = 1
+	replaced, err = pb.Call(ctx, client.UpdateVirtualService, &pb.UpdateVirtualServiceRequestT{
+		Vs: service, ExpectedToken: token,
+	})
+	require.NoError(t, err)
+	token = replaced.Accepted.Token
+	reassigned := read().Reals
+	require.Len(t, reassigned, 2)
+	require.True(t, pb.Equal(rows[1].Real, reassigned[1].Real))
+	require.True(t, reassigned[1].AdminEnabled)
+	require.Equal(t, new(false), reassigned[1].HealthEligible)
+	require.Equal(t, new(false), reassigned[1].EffectiveEnabled)
+	require.Equal(t, new(uint32(0)), reassigned[1].SelectorWeight)
+	packet(12348, false)
 }
 
 // Route IPv4 through the existing L3B module "test" and back out on "port0".

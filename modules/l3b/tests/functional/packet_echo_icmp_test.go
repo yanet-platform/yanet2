@@ -310,11 +310,11 @@ func Test_L3b_PacketICMPPins(t *testing.T) {
 						t.Run(fmt.Sprintf("%s/type%d/%s", []string{"TCP", "UDP"}[idx], kind, variant), func(t *testing.T) {
 							before, other := readPin(t, idx), readPin(t, 1-idx)
 							frame := family.quotedError(protocol, kind, variant)
-							start, err := objectshm.MonotonicMillis()
+							start, err := objectshm.WorkerMillis(harness.Instance())
 							require.NoError(t, err)
 							result, err := harness.Round(0, 0, frame)
 							require.NoError(t, err)
-							end, err := objectshm.MonotonicMillis()
+							end, err := objectshm.WorkerMillis(harness.Instance())
 							require.NoError(t, err)
 							require.Equal(t, credit, bucket.Credit)
 							require.Equal(t, other, readPin(t, 1-idx))

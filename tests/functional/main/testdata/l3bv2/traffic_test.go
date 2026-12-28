@@ -621,14 +621,14 @@ func Test_L3B_Traffic(t *testing.T) {
 		require.NoError(t, err)
 		var pin pb.ListSessionsResponse
 		require.True(t, pin.InitFlatBuffer(previous))
-		records := pin.UnPack().Page.Records
+		priorPage := pin.UnPack().Page
+		require.Equal(t, priorPage.ClockDomain, page.ClockDomain)
+		records := priorPage.Records
 		require.Len(t, records, 1)
 		back := *records[0]
 		back.LayerRole = pb.LayerRoleBack
-		now, err := objectshm.MonotonicMillis()
-		require.NoError(t, err)
-		require.Greater(t, back.ExpiresAtMs, now, "back expired before %s", step)
-		t.Logf("%s: back still live for %d ms", step, back.ExpiresAtMs-now)
+		require.Greater(t, back.ExpiresAtMs, page.NowMs, "back expired before %s", step)
+		t.Logf("%s: back still live for %d ms", step, back.ExpiresAtMs-page.NowMs)
 		if step == "resize" {
 			require.Len(t, page.Records, 1)
 			require.True(t, pb.Equal(&back, page.Records[0]))
@@ -660,7 +660,7 @@ func Test_L3B_Traffic(t *testing.T) {
 	require.Equal(t, pb.TransportUdp, row.Key.Protocol)
 	require.EqualValues(t, 12345, pb.Value(row.Key.ClientPort))
 	require.EqualValues(t, 53, pb.Value(row.Key.VipPort))
-	data := pb.Pack(&pb.ListSessionsResponseT{Page: &pb.SessionPageT{Records: []*pb.SessionRecordT{row}}})
+	data := pb.Pack(&pb.ListSessionsResponseT{Page: &pb.SessionPageT{ClockDomain: page.ClockDomain, Records: []*pb.SessionRecordT{row}}})
 	if step == "pin" {
 		require.NoError(t, os.WriteFile("/run/l3b-pin", data, 0600))
 	} else {

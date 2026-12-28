@@ -180,6 +180,8 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 		return true
 	}
 	const pinned = 12345
+	const workerStart = 4_000_000_000_000
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(workerStart)))
 	var previous *pb.VsStatusPageT
 	var initial map[uint32]uint64
 	var installed uint64
@@ -235,7 +237,7 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 		require.True(t, packet(t, pinned))
 		initial = sessions(t)
 		require.Len(t, initial, 1)
-		require.Greater(t, initial[pinned], pb.Value(previous.Reals[0].DeadlineMs))
+		require.Greater(t, initial[pinned], uint64(workerStart+3000))
 		installed = instance.Cp.CpConfigGen.Load().Gen
 	}))
 	require.NotNil(t, previous)
@@ -252,7 +254,7 @@ func Test_Gateway_L3BOwnerHealth(t *testing.T) {
 		current, err := objectshm.MonotonicMillis()
 		return err == nil && current >= deadline
 	}, 5*time.Second, 2*time.Millisecond)
-	require.Less(t, now(t), initial[pinned])
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(workerStart+3000)))
 	require.False(t, packet(t, pinned))
 	require.False(t, packet(t, 12346))
 	require.False(t, packet(t, 12347))
