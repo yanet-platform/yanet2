@@ -78,9 +78,12 @@ func selectorIdentity(real *pb.RealRefT) string {
 	return string(append(encoded, real.Incarnation...))
 }
 
-// Resolve eligibility before filling the shared descriptor. Materialize the
-// selector only after its contiguous storage and worker scratch are allocated.
-func (m *virtualView) SelectorWeights(config *objectshm.VirtualServiceConfig, result *adaptiveState) ([]string, []uint32) {
+func (m *virtualView) eligible(position int, now uint64) bool {
+	state := &m.States[position]
+	return *state.AdminEnabled && state.ConfiguredWeight > 0 && m.deadlines[position] > now
+}
+
+func (m *virtualView) SelectorWeights(config *objectshm.VirtualServiceConfig, result *adaptiveState, now uint64) ([]string, []uint32) {
 	adaptive := m.scheduler == pb.SchedulerWlc
 	var identities []string
 	if adaptive {
@@ -88,14 +91,16 @@ func (m *virtualView) SelectorWeights(config *objectshm.VirtualServiceConfig, re
 	}
 	weights := make([]uint32, len(m.States))
 	for idx, position := range m.order {
-		state := m.States[position]
+		state := &m.States[position]
 		if adaptive {
 			identities[idx] = selectorIdentity(state.Real)
 		}
-		if !*state.AdminEnabled || m.deadlines[position] == 0 {
+		if *state.AdminEnabled {
+			config.RealServers[idx].EligibleUntilMs = m.deadlines[position]
+		}
+		if !m.eligible(position, now) {
 			continue
 		}
-		config.RealServers[idx].EligibleUntilMs = m.deadlines[position]
 		weights[idx] = state.ConfiguredWeight
 		if adaptive {
 			weights[idx] = result.SelectorWeight(state.Real, weights[idx])

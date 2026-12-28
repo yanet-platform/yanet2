@@ -18,7 +18,7 @@ import (
 // expired and invalid records, cross layers, and return owned IPv4/IPv6 values.
 func Test_VirtualService_ReadSessionsPaging(t *testing.T) {
 	owner, _ := serviceOwner(t)
-	start, err := l3bshm.MonotonicMillis()
+	start, err := l3bshm.WorkerMillis(owner.Instance)
 	require.NoError(t, err)
 	deadline := start + 60_000
 	table, err := l3bshm.NewSessionTable(owner, "svc", 2, 16, 4)

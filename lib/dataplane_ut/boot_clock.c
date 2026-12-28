@@ -14,6 +14,20 @@ dataplane_ut_set_clock(struct dataplane_ut_clock *script) {
 	active_clock = script;
 }
 
+void
+dataplane_ut_checkpoint(void) {
+	struct dataplane_ut_clock *script = active_clock;
+	if (!script) {
+		return;
+	}
+	if (script->gate == DATAPLANE_UT_CHECKPOINT) {
+		script->gate = 0;
+		script->on_gate();
+	} else if (!script->samples && ++script->checkpoints % 32 == 0) {
+		nanosleep(&(struct timespec){.tv_nsec = 1}, NULL);
+	}
+}
+
 int
 __real_clock_gettime(clockid_t clock, struct timespec *instant);
 

@@ -242,8 +242,14 @@ dataplane_ut_run_timed(
 	uint64_t *reads
 );
 
-// One parsed packet per worker. A positive gate stops at that boot-clock
-// read. A zero second gate runs worker 1 entirely inside worker 0's stop.
+// Pause at the first instrumented point without reading a clock.
+#define DATAPLANE_UT_CHECKPOINT UINT32_MAX
+
+void
+dataplane_ut_checkpoint(void);
+
+// A gate selects a checkpoint or a one-based boot-clock read.
+// A zero second gate runs worker 1 entirely inside worker 0's stop.
 // On failure the caller still owns both remaining inputs and results.
 struct dataplane_ut_lane {
 	struct packet_list input;

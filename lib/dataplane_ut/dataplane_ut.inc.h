@@ -42,6 +42,7 @@ dataplane_ut_batch_profile(
 struct dataplane_ut_clock {
 	const uint64_t *samples;
 	uint64_t reads;
+	uint64_t checkpoints;
 	uint64_t gate;
 	void (*on_gate)(void);
 };

@@ -1712,7 +1712,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 						t.Fatalf("unknown session fill mode %q", tc.sessionFill)
 					}
 					var expectedSessions []objectshm.Session
-					start, err := objectshm.MonotonicMillis()
+					start, err := objectshm.WorkerMillis(harness.Instance())
 					require.NoError(t, err)
 					for _, source := range sources {
 						for _, port := range []uint16{sourcePort, sourcePort + 1} {
@@ -1751,7 +1751,7 @@ func Test_L3b_ConfiguredRealsGateEcho(t *testing.T) {
 					} else {
 						require.GreaterOrEqual(t, len(seedSessions), 2)
 					}
-					end, err := objectshm.MonotonicMillis()
+					end, err := objectshm.WorkerMillis(harness.Instance())
 					require.NoError(t, err)
 					observed := append([]objectshm.Session(nil), seedSessions...)
 					for idx := range observed {

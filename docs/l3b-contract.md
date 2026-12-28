@@ -784,10 +784,10 @@ and real views apply only after their identity is safely established.
 | Echo eligibility acquisition failure; unclaimed Echo destination; Echo reply construction/buffer failure | S4 | Existing acquisition, no-matching-VS and preparation-failure reasons on the Echo branch, respectively; module only, no reply or invented VS/real. |
 | Descriptor acquisition exhaustion | S5 | Pre-provisioned l3b acquisition-failure accounting, module and only safely known child context; never fabricated session miss. |
 | Session lookup/read failure; selector/coherent selection failure; no eligible real/empty selector; invalid live pin not authorized to reschedule | S5 | l3b module and VS, plus real only when safely resolved; distinct causes, not ordinary miss. |
-| Deadline arithmetic failure; required insertion, refresh, copy-forward or rebind failure; suppression-resource admission failure; bounded authority revalidation/repreparation failure | S5 | l3b module/VS and safely established real, distinguish each required operation/cause; no partial session/suppression changes. |
+| Deadline arithmetic failure; required insertion, refresh, copy-forward or rebind failure; suppression-resource admission failure; bounded authority revalidation failure | S5 | l3b module/VS and safely established real, distinguish each required operation/cause; no partial session/suppression changes. |
 | Malformed applicable MSS option/tail; MSS buffer failure | Before l3b | Separate set_mss, no VS/real drop counter or l3b session access. |
 | Encapsulation representable-length failure; headroom/buffer failure | S5 | l3b module/VS and selected real; no mode fallback or successful output increment. |
-| Reverse-delivery acquisition/read failure; required deadline, refresh, copy-forward, suppression, revalidation/repreparation or encapsulation length/buffer failure | S6 | Existing shared failure reasons on the delivery branch, distinct per cause; l3b module and safely established VS/real, no partial session/suppression effect or successful output. |
+| Reverse-delivery acquisition/read failure; required deadline, refresh, copy-forward, suppression, revalidation or encapsulation length/buffer failure | S6 | Existing shared failure reasons on the delivery branch, distinct per cause; l3b module and safely established VS/real, no partial session/suppression effect or successful output. |
 | Missing/expired session at reverse delivery after owned query; invalid reverse-delivery pin | S6 | l3b delivery owner with known VS, real only when established; no requery/reselect/refanout. |
 | Absent, multiple, stale or unprovable ingress/service association | S6 | External distributor diagnostics, distinct association reasons; no fabricated l3b child attribution. |
 | Quoted-source mismatch; received clone without an owner | S6 | Distinct external distributor reasons outside O16/O17. Count the mismatch before association/query and the clone miss after the ownership query. Neither reserves clone credit or sends clones. |
@@ -832,7 +832,13 @@ from the network key and is not reconstructed by current real lookup.
   UDP uses `udp`; a permitted ICMP-error refresh uses `other`. Durations are
   uint32 milliseconds, widened to uint64 before checked deadline addition.
   Session now, t, deadlines, expires_at, page_now and retire_not_before are uint64
-  milliseconds in the same identified dataplane monotonic clock domain. If
+  milliseconds in the instance's worker clock domain (`YANET_WORKER`).
+  The control plane uses the latest published worker nanoseconds divided by
+  1,000,000 for session pages, cleanup status and retirement. Without a
+  published time, session reads and retirement fail closed and the expiry
+  phase is unavailable. A lagging round may miss a back pin once another
+  worker reaches the retirement watermark. Generation acknowledgement and
+  reader fences still apply independently of time. If
   `now > UINT64_MAX - ttl`, a required insert or refresh leaves the prior
   record unchanged and counted-drops the packet, with no wrap, saturation or
   infinite lifetime. OPS and read-only queries do not refresh deadlines or
@@ -1059,23 +1065,23 @@ physical inspection may still show that back; forwarding/query/WLC cannot use it
 | Refresh-on-hit | The record changed | Re-read current authority and classify it; do not reinstate the old record or real. A deadline-only change is not a rebind. |
 | Copy-forward-on-back-hit | Front authority appeared | Use current front authority, never republish the suppressed back. |
 | Reschedule | Another operation rebound the pin | Reclassify the current pin: use an eligible hit; an invalid live pin permits rebind only under the existing UDP or TCP SYN-without-RST gate, otherwise counted-drop. |
-| Stateful operation with lookup | The pin expired before commit and a genuine miss is established | Select a fresh eligible real; stateful forwarding requires insertion. UDP OPS does not participate in lookup or reclassification. |
+| Stateful operation with lookup | The pin is expired at the processing worker's round time and a genuine miss is established | Select a fresh eligible real; stateful forwarding requires insertion. UDP OPS does not participate in lookup or reclassification. |
 
 Stateful lookup preserves an existing eligible pin; only authorized rescheduling
 can rebind it. Initial SYN instead atomically replaces the pin with its own new
 selection, including concurrent SYNs. Commits are serially ordered; a successful
 front write atomically suppresses the old back without resurrection. No new
 lock/CAS algorithm is selected. Final prepared packet contents, including encapsulation, must match the
-validated full real key AND real incarnation. If either differs from the prepared
-target, reprepare and revalidate before handoff and any required commit. A changed
-deadline alone does not require a different target, but refresh must be a valid
+validated full real key AND real incarnation. On mismatch, count and drop the
+packet before handoff or commit. A changed deadline alone does not require a
+different target, but refresh must be a valid
 serially ordered write using checked `now + timeout` for the permitted class (or
 `other` for permitted ICMP delivery), never a stale record restore or
 `max(old_deadline, new_deadline)`. Shorter and zero deadlines remain allowed.
 UDP OPS neither reads nor mutates sessions; selected-real eligibility and the
 prepared packet's match to that target remain mandatory.
 
-Revalidation, any repreparation and required commit must fit bounded work. If
+Revalidation and required commit must fit bounded work. If
 coherent state cannot be established or a required write cannot be performed,
 counted-drop without partial session or suppression changes by this operation;
 normal expiry and independent concurrent operations remain possible. Front
@@ -1085,12 +1091,40 @@ does not roll back. This chooses no numeric retry budget, counter tags, lock/CAS
 algorithm or ABA layout, changes no hash or WRR cursor rule, and promises no
 progress under continuous churn.
 
-Finish fallible packet preparation first, then sample the session clock once
-as t inside each final bounded authority-validation/commit attempt. Use that
-same t for liveness/expiry and any required checked
-t+duration. Reclassification requiring repreparation abandons that attempt;
-the next attempt samples a fresh t. Preserve serial ordering, shorter/zero
-deadlines, UDP OPS session-free behavior and reverse-ICMP no-create/no-reselect.
+The processing worker publishes its round time before object requests. Use
+that one sample, truncated to milliseconds, for every packet in the front:
+session discovery, reverse ownership and delivery, real eligibility and
+checked deadline addition through commit. A delay during preparation does
+not resample time or trigger reselection. Another worker may serialize a
+shorter refresh; the layer's historical maximum never decreases. A WLC
+scan uses its own worker's round sample for pins and reals, and independently
+measures scan start and completion with CLOCK_BOOTTIME.
+
+Operational `valid_until_ms` and the `deadline_ms` reported for healthy
+reals are absolute uint64 CLOCK_BOOTTIME milliseconds. On first acceptance
+of new health evidence, sample the latest published worker time and then
+CLOCK_BOOTTIME once per group. Convert a positive remaining lifetime with
+checked `worker_now + (valid_until_ms - boot_now)`, even when the real is
+administratively disabled. Reject a missing clock or unrepresentable result.
+An expired input produces a zero worker deadline. Keep that result, including
+zero, while the real incarnation, assignment and `valid_until_ms` are unchanged.
+CAS token rotation, administrative changes, weight changes, republication and
+WLC updates do not convert the same evidence again.
+
+After acceptance only worker time determines health. At or after the worker
+deadline, the real is ineligible for selection, WLC and existing pins under
+the direction-specific rules. Each status page uses the latest published
+worker time for health, effective enablement, selector weights and VS-wide
+selection and serving readiness. Session readiness is independent.
+Administrative disable prevents forwarding without discarding health.
+
+Workers derive round time from TSC calibrated once against CLOCK_REALTIME.
+If workers lag or stop publishing rounds, health expiry and status can lag
+or pause even after the external deadline. The conversion does not bound
+drift, suspend effects or the age of the round sample. It does not prove a
+hard CLOCK_BOOTTIME cutoff. Clock
+comparability and an error budget remain prerequisites for that guarantee
+under the [observations contract](l3b-observations-contract.md).
 
 ## 8. WLC Contract
 
@@ -2399,7 +2433,7 @@ transition, verify `UNAVAILABLE` without a numeric value or a new identity.
 | Live IPv4 LSRR/SSRR with a remaining route; malformed IPv4 source-route length/pointer | Two distinct reasons at the detecting l3b invocation before dispatch; exhausted LSRR/SSRR, Record Route and Timestamp are non-drop controls; quoted options stay structural. |
 | Exhaust descriptor acquisition budget | Reachable pre-provisioned counter, no session-miss substitution or cursor advance. |
 | Session read failure; coherent selector failure; no eligible real/empty selector; unauthorized invalid-live-pin reschedule | Distinguish causes, not an ordinary miss; real attribution only when safely resolved. |
-| Deadline overflow; required insertion; refresh; copy-forward; rebind; suppression admission; bounded revalidation; repreparation failure | Independently fail each required step; no partial operation-owned session/suppression effect. |
+| Deadline overflow; required insertion; refresh; copy-forward; rebind; suppression admission; bounded revalidation failure | Independently fail each required step; no partial operation-owned session/suppression effect. |
 | Malformed applicable MSS option/tail; required MSS buffer failure | Separate set_mss drops without partial modification, before l3b or its session/cursor effects. |
 | Encapsulation length; encapsulation headroom/buffer failure | No fallback or output increment; B is entry to l3b, after separate set_mss if configured. |
 | Reverse delivery missing/expired session after owned query; invalid reverse pin | Delivery-owner drop without requery/reselect/refan; no invented real. |
@@ -2485,8 +2519,8 @@ The following additional bounded vectors are **NOT RUN**:
   changing operation needing a fresh identity is ResourceExhausted. Lost metadata
   is Unavailable/no reset; parent reuse requires distinguishability and fencing. Kind-scoped
   name revisions do not cross-invalidate; exhausted detach stays pending/accounted
-  without a third table. Delayed packet preparation crosses expiry; final attempt
-  uses one fresh t for expiry/deadline, repreparation resamples; shorter/zero,
+  without a third table. Delayed packet preparation crosses expiry; the original
+  round sample still governs expiry and deadline addition; shorter/zero,
   ordinary UDP OPS session-free behavior and reverse-ICMP restrictions remain.
 - Mutation-token anti-revival (**NOT RUN**): for ModuleConfig name N, incarnation
   I1, accepted v1 and token T, delay `DeleteModuleConfig(N, T)`. Accept v2 with U;
@@ -2837,8 +2871,9 @@ Required discriminating vectors include:
   With uint64 millisecond now=4294967295 and ttl=1, expiry=4294967296;
   widen before addition rather than wrapping at uint32. With now=UINT64_MAX-1,
   ttl=1 reaches UINT64_MAX; ttl=2 fails without changing prior state.
-  At zero timeout expiry equals the final-attempt now and is immediately expired;
-  readback uses uint64 milliseconds with the same expiry predicate.
+  At zero timeout the physical deadline equals the writing worker's round
+  time. The pin is immediately inactive even for an earlier round. It still
+  suppresses the back; physical readback uses the page's expiry predicate.
 - Q/H ownership (**NOT RUN**): Monalive supplies checker/real results, not a ready
   quorum decision; operator computes transitions and keeps hysteresis for current
   contributing membership. Old configuration or legacy quorum flags cannot
@@ -2962,8 +2997,8 @@ Required discriminating vectors include:
   not portable-placement guarantees; explicit recovery rebuilding is preserved.
 
 - Concurrent session authority (**NOT RUN**): two workers miss the same key and
-  prepare for different full real keys; after one commits a live eligible pin,
-  the other adopts it as a hit and reprepares rather than overwriting it. Repeat
+  race to select different full real keys. After one commits a live eligible pin,
+  the other adopts it as a hit before preparation rather than overwriting it. Repeat
   with equal full real keys but different real incarnations, adopting only a pin
   eligible under the packet's applicable protected descriptor. A mismatching
   prepared target must never reach handoff.
@@ -2985,7 +3020,7 @@ Required discriminating vectors include:
   reinstating the old real/record. A deadline-only change is not rebind; verify
   a valid serially ordered checked refresh, including shorter and zero timeouts,
   without max(old,new) or a monotonic per-session deadline rule.
-- Back/front conflict (**NOT RUN**): front appears during prepared back copy;
+- Back/front conflict (**NOT RUN**): front appears before back copy;
   use current front and matching preparation, never republish suppressed back,
   including after front expiry/reuse. Front commit and suppression stay atomic.
 - Stateful reschedule/expiry (**NOT RUN**): another operation rebinds first;
@@ -2995,7 +3030,7 @@ Required discriminating vectors include:
   uses its own no-lookup selection and required write; UDP OPS participates in
   none of these lookups/writes. Reverse ICMP cannot reselect,rebind or create;
   query stays read-only.
-- Failure/admission (**NOT RUN**): exhaust bounded work, fail repreparation or a
+- Failure/admission (**NOT RUN**): exhaust bounded work, fail preparation or a
   required write, and inject final-target mismatch. Counted-drop without partial
   operation-owned state/suppression, allowing normal expiry/concurrent changes;
   postcommit loss does not roll back. A full bucket of unrelated live sessions

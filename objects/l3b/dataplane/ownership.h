@@ -50,5 +50,6 @@ enum l3b_distribution
 l3b_distribute_error(
 	struct module_ectx *source,
 	struct packet *packet,
-	const struct l3b_quote *quote
+	const struct l3b_quote *quote,
+	uint64_t now_ms
 );

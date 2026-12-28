@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "common/strutils.h"
+#include "lib/dataplane/config/zone.h"
 
 #include "modules/l3b/dataplane/config.h"
 #include "modules/l3b/dataplane/dataplane.h"
@@ -63,6 +64,8 @@ fuzz_setup() {
 		return EXIT_FAILURE;
 	}
 
+	static struct dp_worker worker = {.current_time = 1000000};
+	fuzz_params.worker = &worker;
 	return l3b_test_config(&fuzz_params.cp_module);
 }
 

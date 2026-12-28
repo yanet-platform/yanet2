@@ -1,5 +1,6 @@
 #pragma once
 
+#include "objects/l3b/dataplane/clock.h"
 #include "process.h"
 
 // Match the writer's aligned stores without taking a packet's bucket lock.
@@ -38,6 +39,7 @@ struct l3b_scan {
 	fwmap_t *back;
 	struct l3b_sample *slot;
 	uint64_t worker;
+	uint64_t now_ms;
 	uint16_t workers;
 };
 
@@ -56,10 +58,9 @@ l3b_sample_candidate(struct l3b_scan *scan, fwmap_t *layer, uint32_t idx) {
 	}
 	struct l3s_value *candidate =
 		(struct l3s_value *)fwmap_get_value(layer, idx);
-	uint64_t now;
-	if (!l3b_now_ms(&now)) {
-		return false;
-	}
+#ifdef YANET_DATAPLANE_UT
+	dataplane_ut_checkpoint();
+#endif
 	struct l3s_value pinned;
 	l3b_sample_words(
 		&pinned, candidate, offsetof(struct l3s_value, sequence)
@@ -69,7 +70,7 @@ l3b_sample_candidate(struct l3b_scan *scan, fwmap_t *layer, uint32_t idx) {
 	    __atomic_load_n(&candidate->sequence, __ATOMIC_RELAXED)) {
 		return false;
 	}
-	if (pinned.suppressed || pinned.expires_at <= now) {
+	if (pinned.suppressed || pinned.expires_at <= scan->now_ms) {
 		return true;
 	}
 	// Each physical slot has one writer. Publish its immutable key through
@@ -107,7 +108,7 @@ l3b_sample_candidate(struct l3b_scan *scan, fwmap_t *layer, uint32_t idx) {
 		pos = (pos + 1) % size;
 	}
 	int real = l3b_real_by_destination(scan->service, &pinned);
-	if (real >= 0 && l3b_real_is_ready(scan->service, real, now)) {
+	if (real >= 0 && l3b_real_is_ready(scan->service, real, scan->now_ms)) {
 		uint64_t *counts = ADDR_OF(&scan->slot->counts);
 		counts[real]++;
 	}
@@ -192,11 +193,16 @@ l3b_sample_request(struct object_ectx *context, uint64_t generation) {
 	}
 	struct l3b_session_table_object *table =
 		ADDR_OF(&object->virtual_service.session_table);
+	struct agent *owner = ADDR_OF(&object->cp_object.entity.agent);
+	struct dp_config *config = ADDR_OF(&owner->dp_config);
+	struct dp_worker **workers = ADDR_OF(&config->workers);
+	struct dp_worker *worker = ADDR_OF(&workers[context->worker_idx]);
 	struct l3b_scan scan = {
 		.service = &object->virtual_service,
 		.table = &table->table,
 		.slot = slot,
 		.worker = context->worker_idx,
+		.now_ms = worker->current_time / 1000000,
 		.workers = object->sample_count
 	};
 	slot->valid =
