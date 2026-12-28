@@ -386,11 +386,11 @@ func (m *ModulePublisher) PrepareCreate(ctx context.Context, request *pb.Prepare
 }
 
 func (m *ModulePublisher) CreateModuleConfig(ctx context.Context, request *pb.CreateModuleConfigRequestT) (*pb.CreateModuleConfigResponseT, error) {
-	config := request.Config
-	name := config.Name
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
+	config := request.Config
+	name := config.Name
 	generation, err := m.beginWrite(ctx)
 	if err != nil {
 		return nil, err
