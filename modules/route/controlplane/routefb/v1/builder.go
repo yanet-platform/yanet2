@@ -35,8 +35,10 @@ func NewFIBBuilder(entries, hosts int) *FIBBuilder {
 		entry   = word + 3*word + 3*word + 2*address + 2*word
 		host    = word + 3*word + address + 2*word + 2*flatbuffers.SizeUint64
 	)
+	// Reserve at least one entry for the name and vectors of an empty dump.
+	size := max(entry, entries*entry+hosts*host)
 	return &FIBBuilder{
-		builder: flatbuffers.NewBuilder(entries*entry + hosts*host),
+		builder: flatbuffers.NewBuilder(size),
 		entries: make([]flatbuffers.UOffsetT, 0, entries),
 		hosts:   make([]flatbuffers.UOffsetT, 0, hosts),
 		shared:  map[countedRoute]flatbuffers.UOffsetT{},
