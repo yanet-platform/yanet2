@@ -304,7 +304,7 @@ NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
 
 # Builds native packages and compiles their test suites without cgo, and
 # refuses any Go file importing C.
-native-nocgo: native-layout
+native-nocgo: flatbuffers-go native-layout
 	@set -eu; \
 	packages=$$(CGO_ENABLED=0 go list $(NATIVE_PACKAGES)); \
 	if [ -n "$$packages" ]; then CGO_ENABLED=0 go build $$packages; fi
