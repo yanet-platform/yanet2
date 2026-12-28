@@ -8,6 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	readinessfb "github.com/yanet-platform/yanet2/common/readinessfb/v1"
 )
 
@@ -49,8 +50,8 @@ func (m *scopeState) Snapshot() *readinessfb.ScopeT {
 		Reasons: reasons,
 	}
 	if !m.observedAt.IsZero() {
-		scope.ObservedAt = readinessfb.NewTimestamp(m.observedAt)
-		scope.LastTransitionTime = readinessfb.NewTimestamp(m.lastTransitionTime)
+		scope.ObservedAt = commonfb.NewTimestamp(m.observedAt)
+		scope.LastTransitionTime = commonfb.NewTimestamp(m.lastTransitionTime)
 	}
 	if m.expectedObservationInterval > 0 {
 		scope.ExpectedObservationInterval = readinessfb.NewDuration(m.expectedObservationInterval)

@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
@@ -127,7 +128,7 @@ func packChain(builder *flatbuffers.Builder, chain zone.FunctionChain) flatbuffe
 }
 
 func packChainModule(builder *flatbuffers.Builder, module zone.ChainModule) flatbuffers.UOffsetT {
-	info := ynfb.ChainModuleInfoT{Type: module.Type, Name: module.Name}
+	info := commonfb.ModuleIdT{Type: module.Type, Name: module.Name}
 	return info.Pack(builder)
 }
 
@@ -206,6 +207,6 @@ func packDevice(builder *flatbuffers.Builder, device zone.Device) flatbuffers.UO
 }
 
 func packDevicePipeline(builder *flatbuffers.Builder, pipeline zone.DevicePipeline) flatbuffers.UOffsetT {
-	info := ynfb.DevicePipelineInfoT{Name: pipeline.Name, Weight: pipeline.Weight}
+	info := commonfb.DevicePipelineT{Name: pipeline.Name, Weight: pipeline.Weight}
 	return info.Pack(builder)
 }

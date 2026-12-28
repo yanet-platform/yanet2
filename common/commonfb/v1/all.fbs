@@ -4,3 +4,4 @@ include "ipprefix.fbs";
 include "iprange.fbs";
 include "macaddr.fbs";
 include "target.fbs";
+include "timestamp.fbs";

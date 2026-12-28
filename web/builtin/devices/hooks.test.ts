@@ -3,6 +3,7 @@ import { Builder } from 'flatbuffers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API } from '@yanet/core/api';
 import { toaster } from '@yanet/core/utils';
+import { DevicePipeline } from '@yanet/flatbuffers/common/commonfb/v1';
 import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
 import { ShowDeviceVlanResponse } from '@yanet/flatbuffers/devices/vlan/controlplane/vlanfb/v1';
 import { useDeviceData } from './hooks';
@@ -14,8 +15,8 @@ afterEach(() => {
 
 const mockInspect = (type: string) => {
     const builder = new Builder();
-    const input = fb.DevicePipelineInfo.createDevicePipelineInfo(builder, builder.createString('\uFEFFin'), 1n);
-    const output = fb.DevicePipelineInfo.createDevicePipelineInfo(builder, builder.createString('\uFEFFout'), 2n);
+    const input = DevicePipeline.createDevicePipeline(builder, builder.createString('\uFEFFin'), 1n);
+    const output = DevicePipeline.createDevicePipeline(builder, builder.createString('\uFEFFout'), 2n);
     const device = fb.DeviceInfo.createDeviceInfo(
         builder, builder.createString(type), builder.createString('\uFEFFport'),
         fb.DeviceInfo.createInputPipelinesVector(builder, [input]),

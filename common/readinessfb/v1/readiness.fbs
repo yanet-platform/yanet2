@@ -1,3 +1,5 @@
+include "common/commonfb/v1/timestamp.fbs";
+
 namespace common.readinessfb.v1;
 
 /// An empty list selects every scope. Unknown names are ignored.
@@ -22,12 +24,6 @@ table Reason {
   message:string;
 }
 
-/// Seconds since the Unix epoch and the fractional part of the second.
-struct Timestamp {
-  seconds:long;
-  nanos:int;
-}
-
 struct Duration {
   seconds:long;
   nanos:int;
@@ -38,8 +34,8 @@ table Scope {
   state:State;
   reasons:[Reason];
   /// Timestamps are absent until the first observation.
-  observed_at:Timestamp;
-  last_transition_time:Timestamp;
+  observed_at:common.commonfb.v1.Timestamp;
+  last_transition_time:common.commonfb.v1.Timestamp;
   /// Nominal freshness cadence, absent for scopes without a heartbeat.
   expected_observation_interval:Duration;
 }

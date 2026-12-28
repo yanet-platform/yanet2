@@ -354,13 +354,10 @@ func fail(report *RestoreReport, progress func(string), section, object string, 
 // deviceBindings is the pipeline bindings of a device as the instance
 // description lists them.
 func deviceBindings(info ynfb.DeviceInfo) *commonfb.DeviceT {
-	convert := func(pipelines iter.Seq[ynfb.DevicePipelineInfo]) []*commonfb.DevicePipelineT {
+	convert := func(pipelines iter.Seq[commonfb.DevicePipeline]) []*commonfb.DevicePipelineT {
 		var converted []*commonfb.DevicePipelineT
 		for pipeline := range pipelines {
-			converted = append(converted, &commonfb.DevicePipelineT{
-				Name:   string(pipeline.Name()),
-				Weight: pipeline.Weight(),
-			})
+			converted = append(converted, pipeline.UnPack())
 		}
 		return converted
 	}

@@ -14,8 +14,11 @@ mod wire {
     include!(concat!(env!("OUT_DIR"), "/gateway_client.rs"));
 }
 
-pub use self::fb::{BackendKind, RegisteredBackend, Timestamp};
 use self::wire::{controlplane::ynfb::v_1 as fb, gateway_client::GatewayClient, gateway_server::SERVICE_NAME};
+pub use self::{
+    fb::{BackendKind, RegisteredBackend},
+    wire::common::commonfb::v_1::Timestamp,
+};
 
 pub async fn list_services(connection: &Connection, action: &'static str) -> Result<Registry, Error> {
     let mut service = Service::new(connection, SERVICE_NAME, |channel: LayeredChannel| {

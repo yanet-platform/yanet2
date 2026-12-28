@@ -8,6 +8,7 @@ use ync::{display, output};
 use crate::{
     fb,
     memory::{MemoryNodes, MemoryTree, node_live},
+    wire::common::commonfb::v_1::DevicePipeline,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -292,7 +293,10 @@ fn pool_records(owner: &str, allocator: fb::AllocatorInfo<'_>) -> Vec<Record> {
         .collect()
 }
 
-fn bindings<'a>(pipelines: impl IntoIterator<Item = fb::DevicePipelineInfo<'a>>) -> String {
+fn bindings<'a, I>(pipelines: I) -> String
+where
+    I: IntoIterator<Item = DevicePipeline<'a>>,
+{
     list(
         pipelines.into_iter().map(|pipeline| {
             format!(

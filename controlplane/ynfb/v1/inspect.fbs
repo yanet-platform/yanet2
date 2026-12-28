@@ -1,3 +1,5 @@
+include "common/commonfb/v1/target.fbs";
+
 namespace controlplane.ynfb.v1;
 
 rpc_service InspectService {
@@ -49,16 +51,11 @@ table CPConfigInfo {
   generation:ulong;
 }
 
-table ChainModuleInfo {
-  type:string;
-  name:string;
-}
-
 table FunctionChainInfo {
   name:string;
   weight:ulong;
   /// Module configurations in packet processing order.
-  modules:[ChainModuleInfo];
+  modules:[common.commonfb.v1.ModuleId];
 }
 
 table FunctionInfo {
@@ -107,13 +104,8 @@ table CPMemoryInfo {
 table DeviceInfo {
   type:string;
   name:string;
-  input_pipelines:[DevicePipelineInfo];
-  output_pipelines:[DevicePipelineInfo];
+  input_pipelines:[common.commonfb.v1.DevicePipeline];
+  output_pipelines:[common.commonfb.v1.DevicePipeline];
   /// Device registry index.
   index:uint;
-}
-
-table DevicePipelineInfo {
-  name:string;
-  weight:ulong;
 }

@@ -214,7 +214,8 @@ $(METRICS_BINDINGS): %/metrics_rpc.fb.go: $(FB_BUILD_DIR)/%/metrics.bfbs $(FBGEN
 	"$(FBGEN)" -package $(notdir $(patsubst %/v1,%,$*)) -shared $(METRICS_FB) -out $@ $<
 
 $(READINESS_FB)/readiness.fb.go: $(call fb_inputs,$(READINESS_FB)/readiness)
-	flatc --go --gen-onefile --gen-object-api --go-namespace readinessfb --filename-suffix .fb -o $(@D) $<
+	flatc --go --gen-onefile --gen-object-api --go-namespace readinessfb --filename-suffix .fb \
+		--go-module-name github.com/yanet-platform/yanet2 -I . -o $(@D) $<
 
 $(READINESS_SCHEMAS): $(FB_BUILD_DIR)/%/readiness.bfbs: $(call fb_inputs,%/readiness)
 	flatc -b --schema --bfbs-builtins -I . -o "$(@D)" $<

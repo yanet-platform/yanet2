@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 )
@@ -475,7 +476,7 @@ func describeBindings(info ynfb.DeviceInfo) string {
 	)
 }
 
-func describePipelines(pipelines iter.Seq[ynfb.DevicePipelineInfo]) string {
+func describePipelines(pipelines iter.Seq[commonfb.DevicePipeline]) string {
 	var names []string
 	for pipeline := range pipelines {
 		names = append(names, fmt.Sprintf("%s:%d", pipeline.Name(), pipeline.Weight()))

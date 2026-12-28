@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/internal/auth/core"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
@@ -111,13 +112,12 @@ func (m *GatewayService) ListServices(
 	builder := flatbuffers.NewBuilder(128 * len(backends))
 	offsets := make([]flatbuffers.UOffsetT, len(backends))
 	for idx, backend := range backends {
-		lastSeen := backend.LastSeenAt()
 		entry := ynfb.RegisteredBackendT{
 			Backend: &ynfb.BackendDescT{
 				Name:     backend.Service(),
 				Endpoint: backend.Endpoint(),
 			},
-			LastSeenAt: &ynfb.TimestampT{Seconds: lastSeen.Unix(), Nanos: int32(lastSeen.Nanosecond())},
+			LastSeenAt: commonfb.NewTimestamp(backend.LastSeenAt()),
 			Kind:       backendKindToWire(backend.Kind()),
 		}
 		offsets[idx] = entry.Pack(builder)
