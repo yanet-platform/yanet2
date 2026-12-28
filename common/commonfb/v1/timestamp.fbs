@@ -1,0 +1,7 @@
+namespace common.commonfb.v1;
+
+/// Seconds since the Unix epoch and the fractional part of the second.
+struct Timestamp {
+  seconds:long;
+  nanos:int;
+}

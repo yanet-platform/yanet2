@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { Builder } from 'flatbuffers';
+import { DevicePipeline } from '@yanet/flatbuffers/common/commonfb/v1';
 import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
 import { decodeInspectRequest } from '@yanet/flatbuffers/inspect';
 import { inspect, inventoryConfigNames, unionConfigNames } from './inspect';
@@ -49,7 +50,7 @@ describe('Dataplane inspection', () => {
             builder, builder.createString('acl'), builder.createString('acl0'), value,
         );
         const configs = fb.InstanceInfo.createCpConfigsVector(builder, [config]);
-        const pipeline = fb.DevicePipelineInfo.createDevicePipelineInfo(builder, builder.createString('p0'), value);
+        const pipeline = DevicePipeline.createDevicePipeline(builder, builder.createString('p0'), value);
         const inputs = fb.DeviceInfo.createInputPipelinesVector(builder, [pipeline]);
         const device = fb.DeviceInfo.createDeviceInfo(builder, 0, builder.createString('eth0'), inputs, 0, 7);
         const devices = fb.InstanceInfo.createDevicesVector(builder, [device]);

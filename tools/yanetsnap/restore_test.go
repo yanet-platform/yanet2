@@ -32,7 +32,7 @@ func Test_Restore_LeavesADeviceWithoutACapturedConfiguration(t *testing.T) {
 	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
 		Devices: []*ynfb.DeviceInfoT{{
 			Type: "plain", Name: "port0", Index: 0,
-			InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 1}},
+			InputPipelines: []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}},
 		}},
 	}}
 	snapshot := writeSnapshot(t, instance, nil)

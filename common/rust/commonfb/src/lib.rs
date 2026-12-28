@@ -1,4 +1,4 @@
-//! Shared FlatBuffers network types and target identifiers.
+//! Shared FlatBuffers network types, target identifiers and timestamps.
 
 #[allow(clippy::derivable_impls, clippy::extra_unused_lifetimes, clippy::missing_safety_doc)]
 mod generated {

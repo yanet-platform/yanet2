@@ -334,7 +334,7 @@ func Test_Replay_Restore_FailsForAPipelineOverAHeldOutConfig(t *testing.T) {
 		Pipelines: []*ynfb.PipelineInfoT{{Name: "in", Functions: []string{"fn:dump"}}},
 		Devices: []*ynfb.DeviceInfoT{{
 			Type: "plain", Name: "port0", Index: 0,
-			InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 1}},
+			InputPipelines: []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}},
 		}},
 	}}
 	function := firewallFunction("fn:dump", &commonfb.ModuleIdT{Type: "pdump", Name: "capture0"})
@@ -572,8 +572,8 @@ func Test_NeedsPayloadReset_ReadsTheDevices(t *testing.T) {
 				instance.Devices = append(instance.Devices, &ynfb.DeviceInfoT{Type: deviceType})
 			}
 			for _, moduleType := range tc.modules {
-				module := &ynfb.ChainModuleInfoT{Type: moduleType}
-				chain := &ynfb.FunctionChainInfoT{Modules: []*ynfb.ChainModuleInfoT{module}}
+				module := &commonfb.ModuleIdT{Type: moduleType}
+				chain := &ynfb.FunctionChainInfoT{Modules: []*commonfb.ModuleIdT{module}}
 				instance.Functions = append(instance.Functions, &ynfb.FunctionInfoT{Chains: []*ynfb.FunctionChainInfoT{chain}})
 			}
 

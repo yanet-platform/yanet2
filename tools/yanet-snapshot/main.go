@@ -26,6 +26,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -470,7 +471,7 @@ func describeChains(function ynfb.FunctionInfo) string {
 	return strings.Join(chains, " ")
 }
 
-func describePipelines(pipelines iter.Seq[ynfb.DevicePipelineInfo]) string {
+func describePipelines(pipelines iter.Seq[commonfb.DevicePipeline]) string {
 	var names []string
 	for pipeline := range pipelines {
 		names = append(names, fmt.Sprintf("%s:%d", pipeline.Name(), pipeline.Weight()))

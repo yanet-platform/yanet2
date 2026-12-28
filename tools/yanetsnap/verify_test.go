@@ -31,11 +31,11 @@ func capturedSnapshot(t *testing.T) *yanetsnap.Snapshot {
 			Devices: []*ynfb.DeviceInfoT{
 				{
 					Type: "vlan", Name: "vlan100", Index: 0,
-					InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 1}},
+					InputPipelines: []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}},
 				},
 				{
 					Type: "trafgen", Name: "tg0", Index: 1,
-					InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "gen", Weight: 1}},
+					InputPipelines: []*commonfb.DevicePipelineT{{Name: "gen", Weight: 1}},
 				},
 			},
 		}),
@@ -424,7 +424,7 @@ func Test_Compare_Except_LeavesObjectsOut(t *testing.T) {
 func Test_CompareRegistries_ReportsDeviceDifferences(t *testing.T) {
 	bound := &ynfb.DeviceInfoT{
 		Type: "vlan", Name: "vlan100",
-		InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 1}},
+		InputPipelines: []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}},
 	}
 	expected := snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{bound, {Type: "plain", Name: "port0"}}})
 	cases := []struct {
@@ -441,7 +441,7 @@ func Test_CompareRegistries_ReportsDeviceDifferences(t *testing.T) {
 			name: "other weight",
 			device: &ynfb.DeviceInfoT{
 				Type: "vlan", Name: "vlan100",
-				InputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 2}},
+				InputPipelines: []*commonfb.DevicePipelineT{{Name: "in", Weight: 2}},
 			},
 			want: []string{"device vlan/vlan100 differs: snapshot vlan in [in:1] out [], target vlan in [in:2] out []"},
 		},

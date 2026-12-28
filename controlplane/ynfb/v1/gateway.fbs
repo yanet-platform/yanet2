@@ -1,3 +1,5 @@
+include "common/commonfb/v1/timestamp.fbs";
+
 namespace controlplane.ynfb.v1;
 
 rpc_service Gateway {
@@ -26,16 +28,10 @@ enum BackendKind:int {
   BACKEND_KIND_EXTERNAL = 3
 }
 
-/// Seconds since the Unix epoch and the fractional part of the second.
-struct Timestamp {
-  seconds:long;
-  nanos:int;
-}
-
 table RegisteredBackend {
   backend:BackendDesc;
   /// Only external backends refresh this timestamp on a heartbeat.
-  last_seen_at:Timestamp;
+  last_seen_at:common.commonfb.v1.Timestamp;
   kind:BackendKind;
 }
 

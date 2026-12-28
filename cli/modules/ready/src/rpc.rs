@@ -12,7 +12,7 @@ mod wire {
     include!(concat!(env!("OUT_DIR"), "/readiness_client.rs"));
 }
 
-use self::wire::common::readinessfb::v_1 as fb;
+use self::wire::common::{commonfb::v_1::Timestamp, readinessfb::v_1 as fb};
 
 type Response = FlatResponse<fb::ReadyResponse<'static>>;
 
@@ -90,8 +90,8 @@ pub struct SecondsNanos {
     pub nanos: i32,
 }
 
-impl From<&fb::Timestamp> for SecondsNanos {
-    fn from(value: &fb::Timestamp) -> Self {
+impl From<&Timestamp> for SecondsNanos {
+    fn from(value: &Timestamp) -> Self {
         Self {
             seconds: value.seconds(),
             nanos: value.nanos(),
@@ -174,8 +174,8 @@ mod tests {
                 name: Some(name),
                 state: fb::State::STATE_NOT_READY,
                 reasons: Some(reasons),
-                observed_at: Some(&fb::Timestamp::new(1_700_000_001, 234)),
-                last_transition_time: Some(&fb::Timestamp::new(1_700_000_000, 567)),
+                observed_at: Some(&Timestamp::new(1_700_000_001, 234)),
+                last_transition_time: Some(&Timestamp::new(1_700_000_000, 567)),
                 expected_observation_interval: Some(&fb::Duration::new(30, 123)),
             },
         );

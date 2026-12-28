@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -52,15 +53,15 @@ func Test_Inspect_Inspect_ReportsDevicesWithPipelines(t *testing.T) {
 			Type:            "plain",
 			Name:            "d0",
 			Index:           0,
-			InputPipelines:  []*ynfb.DevicePipelineInfoT{},
-			OutputPipelines: []*ynfb.DevicePipelineInfoT{},
+			InputPipelines:  []*commonfb.DevicePipelineT{},
+			OutputPipelines: []*commonfb.DevicePipelineT{},
 		},
 		{
 			Type:            "plain",
 			Name:            "extra",
 			Index:           1,
-			InputPipelines:  []*ynfb.DevicePipelineInfoT{{Name: "in", Weight: 3}},
-			OutputPipelines: []*ynfb.DevicePipelineInfoT{{Name: "out", Weight: 1}},
+			InputPipelines:  []*commonfb.DevicePipelineT{{Name: "in", Weight: 3}},
+			OutputPipelines: []*commonfb.DevicePipelineT{{Name: "out", Weight: 1}},
 		},
 	}
 	require.Equal(t, want, response.InstanceInfo(nil).UnPack().Devices)
@@ -136,7 +137,7 @@ func Test_Inspect_ConfigurationAndMemory(t *testing.T) {
 	require.Equal(t, &ynfb.CPConfigInfoT{Type: "blackhole", Name: "drop", Generation: module.Gen}, info.CpConfigs[0])
 	require.Len(t, info.Functions, 1)
 	expectedFunction := &ynfb.FunctionInfoT{Name: "function", Chains: []*ynfb.FunctionChainInfoT{{
-		Name: "chain", Weight: 3, Modules: []*ynfb.ChainModuleInfoT{{Type: "blackhole", Name: "drop"}},
+		Name: "chain", Weight: 3, Modules: []*commonfb.ModuleIdT{{Type: "blackhole", Name: "drop"}},
 	}}}
 	require.Equal(t, expectedFunction, info.Functions[0])
 	require.Len(t, info.Pipelines, 1)

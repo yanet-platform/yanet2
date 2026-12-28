@@ -5,6 +5,7 @@ import (
 
 	flatbuffers "github.com/google/flatbuffers/go"
 
+	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 )
 
@@ -59,14 +60,14 @@ func (m *FunctionInfo) AllChains() iter.Seq[FunctionChainInfo] {
 	return tables(m.ChainsLength(), m.Chains)
 }
 
-func (m *FunctionChainInfo) AllModules() iter.Seq[ChainModuleInfo] {
+func (m *FunctionChainInfo) AllModules() iter.Seq[commonfb.ModuleId] {
 	return tables(m.ModulesLength(), m.Modules)
 }
 
-func (m *DeviceInfo) AllInputPipelines() iter.Seq[DevicePipelineInfo] {
+func (m *DeviceInfo) AllInputPipelines() iter.Seq[commonfb.DevicePipeline] {
 	return tables(m.InputPipelinesLength(), m.InputPipelines)
 }
 
-func (m *DeviceInfo) AllOutputPipelines() iter.Seq[DevicePipelineInfo] {
+func (m *DeviceInfo) AllOutputPipelines() iter.Seq[commonfb.DevicePipeline] {
 	return tables(m.OutputPipelinesLength(), m.OutputPipelines)
 }
