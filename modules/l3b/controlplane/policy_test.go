@@ -374,6 +374,10 @@ func Test_L3BModule_PolicyCursors(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, batch.Services, 3)
 	require.Equal(t, pb.PolicyKindUnbound, batch.Services[0].Kind)
+	require.True(t, pb.Equal(ref, batch.Services[0].PolicyRef))
+	require.NotNil(t, batch.Services[0].Accepted)
+	require.Equal(t, b.Service.Incarnation, batch.Services[0].Accepted.Incarnation)
+	require.Equal(t, b.ExpectedToken, batch.Services[0].Accepted.Token)
 	require.Nil(t, batch.Services[1].Accepted)
 	row := batch.Services[2]
 	require.Equal(t, pb.PolicyKindRules, row.Kind)
