@@ -1,9 +1,9 @@
-import { Builder } from 'flatbuffers';
+import { Builder, Encoding } from 'flatbuffers';
 import { ACLService } from '@yanet/flatbuffers/acl';
 import * as fb from '@yanet/flatbuffers/modules/acl/controlplane/aclfb/v1';
 import { encodeUpdate, readRule, TCP_FLAGS } from './aclWire';
 import type { CallOptions } from './client';
-import { call } from './fb';
+import { call, decodeString } from './fb';
 import type { Device, ListConfigsResponse } from './shared';
 export type { Device, ListConfigsResponse };
 
@@ -139,7 +139,10 @@ export const acl = {
         const builder = new Builder();
         builder.finish(fb.ListConfigsRequest.createListConfigsRequest(builder));
         const response = await call(ACLService.ListConfigs, builder.asUint8Array(), options);
-        return { configs: Array.from({ length: response.configsLength() }, (_, idx) => response.configs(idx)!) };
+        return {
+            configs: Array.from({ length: response.configsLength() }, (_, idx) =>
+                decodeString(response.configs(idx, Encoding.UTF8_BYTES))),
+        };
     },
 
     showConfig: async (request: ShowConfigRequest, options?: CallOptions): Promise<ShowConfigResponse> => {
@@ -147,9 +150,9 @@ export const acl = {
         builder.finish(fb.ShowConfigRequest.createShowConfigRequest(builder, builder.createString(request.name ?? '')));
         const response = await call(ACLService.ShowConfig, builder.asUint8Array(), options);
         return {
-            name: response.name() ?? '',
-            fwtable_name_v4: response.fwtableNameV4() ?? '',
-            fwtable_name_v6: response.fwtableNameV6() ?? '',
+            name: decodeString(response.name(Encoding.UTF8_BYTES)),
+            fwtable_name_v4: decodeString(response.fwtableNameV4(Encoding.UTF8_BYTES)),
+            fwtable_name_v6: decodeString(response.fwtableNameV6(Encoding.UTF8_BYTES)),
             rules: Array.from({ length: response.rulesLength() }, (_, idx) => readRule(response.rules(idx)!)),
         };
     },

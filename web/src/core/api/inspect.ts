@@ -1,8 +1,8 @@
-import { Builder } from 'flatbuffers';
+import { Builder, Encoding } from 'flatbuffers';
 import { InspectService } from '@yanet/flatbuffers/inspect';
 import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
 import type { CallOptions } from './client';
-import { call } from './fb';
+import { call, decodeString } from './fb';
 
 export type { DeviceInfo, InstanceInfo } from '@yanet/flatbuffers/controlplane/ynfb/v1';
 
@@ -25,8 +25,8 @@ export const inventoryConfigNames = async (moduleType: string): Promise<string[]
     if (!info) return names;
     for (let idx = 0; idx < info.cpConfigsLength(); idx++) {
         const config = info.cpConfigs(idx)!;
-        if (config.type() !== moduleType) continue;
-        const name = config.name();
+        if (decodeString(config.type(Encoding.UTF8_BYTES)) !== moduleType) continue;
+        const name = decodeString(config.name(Encoding.UTF8_BYTES));
         if (name) names.push(name);
     }
     return names;

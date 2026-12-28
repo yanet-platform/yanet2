@@ -1,7 +1,8 @@
-import { Builder, type Offset } from 'flatbuffers';
+import { Builder, Encoding, type Offset } from 'flatbuffers';
 import { Device, Fragment, PortRange, ProtoRange } from '@yanet/flatbuffers/common/filterfb/v1';
 import * as fb from '@yanet/flatbuffers/modules/acl/controlplane/aclfb/v1';
 import type { Action, Rule, Transport, UpdateConfigRequest } from './acl';
+import { decodeString } from './fb';
 import { network, readIPv4, readIPv6, vector, writeNetworks } from './filterWire';
 
 export const TCP_FLAGS = ['fin', 'syn', 'rst', 'psh', 'ack', 'urg', 'ece', 'cwr'] as const;
@@ -127,9 +128,11 @@ export const readRule = (rule: fb.Rule): Rule => {
     return {
         kind: Number(rule.kind()),
         fragment: fragment ? { kind: fragment.kind() } : undefined,
-        counter: rule.counter() ?? '',
+        counter: decodeString(rule.counter(Encoding.UTF8_BYTES)),
         actions: Array.from({ length: rule.actionsLength() }, (_, idx): Action => ({ kind: Number(rule.actions(idx)!.kind()) })),
-        devices: Array.from({ length: rule.devicesLength() }, (_, idx) => ({ name: rule.devices(idx)!.name() ?? '' })),
+        devices: Array.from({ length: rule.devicesLength() }, (_, idx) => ({
+            name: decodeString(rule.devices(idx)!.name(Encoding.UTF8_BYTES)),
+        })),
         sources4: Array.from({ length: rule.sources4Length() }, (_, idx) => readIPv4(rule.sources4(idx)!)),
         sources6: Array.from({ length: rule.sources6Length() }, (_, idx) => readIPv6(rule.sources6(idx)!)),
         destinations4: Array.from({ length: rule.destinations4Length() }, (_, idx) => readIPv4(rule.destinations4(idx)!)),
