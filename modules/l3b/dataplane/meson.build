@@ -33,3 +33,10 @@ lib_l3b_dp_dep = declare_dependency(
 )
 
 dataplane_module_deps += lib_l3b_dp_dep
+
+# Compile checkpoints only into the native helper.
+lib_l3b_dp_test_dep = declare_dependency(
+  sources: dp_sources,
+  dependencies: dp_dependencies,
+  compile_args: ['-DYANET_DATAPLANE_UT'],
+)

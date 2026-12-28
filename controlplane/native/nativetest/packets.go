@@ -318,7 +318,7 @@ func (m *Dataplane) run(round round, build func(*arena, *helperproto.Request) ([
 	}
 	scratch := m.newArena()
 	request := round.Request
-	if len(round.BootTime) != 0 {
+	if round.BootTime != nil {
 		samples := scratchArray[uint64](&scratch, len(round.BootTime)+1)
 		if scratch.Err != nil {
 			return nil, scratch.Err
@@ -357,7 +357,7 @@ func (m *Dataplane) run(round round, build func(*arena, *helperproto.Request) ([
 		return nil, err
 	}
 	result.OutstandingMbufs = release.Outstanding
-	if len(round.BootTime) != 0 && report.Value != uint64(len(round.BootTime)) {
+	if round.BootTime != nil && report.Value != uint64(len(round.BootTime)) {
 		return nil, fmt.Errorf("round used %d of %d boot time samples: %w", report.Value, len(round.BootTime), syscall.EPROTO)
 	}
 	return result, nil
@@ -480,11 +480,13 @@ func (m *Dataplane) SegmentedRoundWithHeadroom(worker int, device uint16, headro
 }
 
 // TimedSegmentedRound supplies one millisecond value per boot clock read.
-// MaxUint64 simulates an unavailable clock. A read count mismatch returns
-// EPROTO after execution, so the round may already have changed state.
+//
+// An empty script asserts zero reads. MaxUint64 simulates a failure.
+// A read count mismatch returns EPROTO after execution, so the round may
+// already have changed state.
 func (m *Dataplane) TimedSegmentedRound(worker int, device uint16, samples []uint64, headroom []uint16, frames ...[][]byte) (*RoundResult, error) {
-	if len(samples) == 0 {
-		return nil, refused(syscall.EINVAL, "missing boot time samples")
+	if samples == nil {
+		return nil, refused(syscall.EINVAL, "missing boot time script")
 	}
 	return m.segmentedRound(worker, device, nil, headroom, frames, true, samples)
 }
@@ -522,8 +524,11 @@ func (m *Dataplane) segmentedRound(worker int, device uint16, tailroom, limits [
 	return m.run(round, m.built(data, exact(tailroom)))
 }
 
+// RoundCheckpoint pauses at the first instrumented point without a clock read.
+const RoundCheckpoint = math.MaxUint32
+
 // TimedRoundPair runs workers 0 and 1 on independent frames. Both must
-// reach their one-based boot-clock gates before either can resume. A zero
+// reach their checkpoint or one-based boot-clock gate before resuming. A zero
 // second gate instead runs worker 1 entirely during worker 0's pause.
 // Failure after dispatch does not roll back packet effects.
 func (m *Dataplane) TimedRoundPair(device uint16, frames [2][]byte, samples [2][]uint64, gate [2]uint32) ([2]*RoundResult, error) {
@@ -531,8 +536,8 @@ func (m *Dataplane) TimedRoundPair(device uint16, frames [2][]byte, samples [2][
 }
 
 // PausedRoundPair calls paused after worker 1 finishes and before worker 0
-// resumes at its one-based clock gate. The callback must not issue helper
-// requests and must return within the pair's two-second deadline.
+// resumes at its gate. The callback must not issue helper requests and
+// must return within the pair's two-second deadline.
 func (m *Dataplane) PausedRoundPair(device uint16, frames [2][]byte, samples [2][]uint64, gate uint32, paused func()) ([2]*RoundResult, error) {
 	if paused == nil {
 		return [2]*RoundResult{}, refused(syscall.EINVAL, "missing pause callback")
@@ -553,7 +558,7 @@ func (m *Dataplane) timedRoundPair(device uint16, frames [2][]byte, samples [2][
 	requests := scratchArray[helperproto.Request](&scratch, 2)
 	reports := scratchArray[helperproto.Report](&scratch, 2)
 	for idx, script := range samples {
-		if len(script) > math.MaxUint32 || int(gate[idx]) > len(script) {
+		if len(script) > math.MaxUint32 || (gate[idx] != RoundCheckpoint && int(gate[idx]) > len(script)) {
 			return results, refused(syscall.EINVAL, "worker %d gate %d with %d samples", idx, gate[idx], len(script))
 		}
 		// Even a zero-read lane must install a non-null clock script.

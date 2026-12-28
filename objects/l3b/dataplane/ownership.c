@@ -5,7 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "clock.h"
 #include "common/container_of.h"
 #include "common/strutils.h"
 #include "lib/controlplane/config/zone.h"
@@ -175,13 +174,13 @@ l3b_distribution_ready(const struct module_ectx *source) {
 
 // Release both locks before delivery. Only the ownership verdict escapes.
 static enum l3b_distribution
-l3b_query_owner(struct virtual_service *service, const struct l3s_key *key) {
+l3b_query_owner(
+	struct virtual_service *service, const struct l3s_key *key, uint64_t now
+) {
 	struct l3b_session_table_object *table =
 		ADDR_OF(&service->session_table);
 	struct l3s_write read __attribute__((cleanup(l3s_release))) = {0};
-	uint64_t now;
-	if (!table || !l3s_begin(&table->table, key, &read) ||
-	    !l3b_now_ms(&now)) {
+	if (!table || !l3s_begin(&table->table, key, &read)) {
 		return L3B_INDETERMINATE;
 	}
 	const struct l3s_value *pin = l3s_discover(&read, now);
@@ -195,7 +194,8 @@ enum l3b_distribution
 l3b_distribute_error(
 	struct module_ectx *source,
 	struct packet *packet,
-	const struct l3b_quote *quote
+	const struct l3b_quote *quote,
+	uint64_t now_ms
 ) {
 	if (!l3b_distribution_ready(source)) {
 		return L3B_UNPROVABLE;
@@ -242,7 +242,8 @@ l3b_distribute_error(
 		key.src_port = quote->client_port;
 		key.dst_port = quote->service_port;
 	}
-	enum l3b_distribution ownership = l3b_query_owner(service, &key);
+	enum l3b_distribution ownership =
+		l3b_query_owner(service, &key, now_ms);
 	if (ownership != L3B_OWNED) {
 		return ownership;
 	}

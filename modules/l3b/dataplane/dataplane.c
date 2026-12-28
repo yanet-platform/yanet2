@@ -349,6 +349,10 @@ l3b_handle_packets(
 	ip6_idx = 0;
 
 	struct counter_storage *counters = module_ectx->abs_counter_storage;
+	const struct l3b_round round = {
+		.worker = dp_worker->idx,
+		.now_ms = dp_worker->current_time / 1000000,
+	};
 	struct packet *packet;
 	packet_idx = 0;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
@@ -476,7 +480,7 @@ l3b_handle_packets(
 				);
 			uint32_t selected = UINT32_MAX;
 			enum l3b_outcome outcome = l3b_virtual_service_process(
-				dp_worker,
+				round,
 				virtual_service,
 				roots,
 				packet,

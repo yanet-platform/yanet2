@@ -46,7 +46,7 @@ struct l3s_value {
 	uint8_t port_present;
 	uint16_t port;
 	uint32_t suppressed;
-	// Absolute CLOCK_BOOTTIME deadline in milliseconds.
+	// Absolute worker deadline in milliseconds.
 	uint64_t expires_at;
 	// Destination address of the pinned real server; IPv4 uses the first
 	// 4 bytes, zero-padded.
@@ -157,10 +157,11 @@ l3s_discover(struct l3s_write *write, uint64_t now) {
 		write->previous = (struct l3s_value *)fwmap_get_value(
 			write->front, write->entry.idx
 		);
-	} else if (write->older && !write->older->suppressed) {
+	} else {
 		write->previous = write->older;
 	}
-	return write->previous && write->previous->expires_at > now
+	return write->previous && !write->previous->suppressed &&
+			       write->previous->expires_at > now
 		       ? write->previous
 		       : NULL;
 }
@@ -200,6 +201,8 @@ l3s_commit(
 			return false;
 		}
 	}
+	// An earlier round must not revive an immediately expired pin.
+	value->suppressed = ttl == 0;
 	value->expires_at = now + ttl;
 	// Zero is the unallocated sentinel in fwmap, even at clock origin.
 	if (!value->expires_at) {

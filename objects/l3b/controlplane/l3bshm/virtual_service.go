@@ -68,7 +68,7 @@ func NewReplacement(owner *agent.Agent, generation *zone.Generation, name string
 
 // RealErrors is the real-scoped prefix of enum l3b_outcome after forwarded.
 func RealErrors() []string {
-	return []string{"encap_length", "encap_buffer", "real_disabled", "invalid_pin", "deadline", "session_insert", "session_refresh", "session_copy", "session_rebind", "revalidation", "repreparation", "reverse_expired"}
+	return []string{"encap_length", "encap_buffer", "real_disabled", "invalid_pin", "deadline", "session_insert", "session_refresh", "session_copy", "session_rebind", "revalidation", "reverse_expired"}
 }
 
 // ForwardingErrors follows enum l3b_outcome in both module and VS groups.

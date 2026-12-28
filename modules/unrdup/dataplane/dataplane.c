@@ -1174,7 +1174,8 @@ unrdup_distribute(
 	struct packet *packet,
 	const struct unrdup_offending_flow *flow,
 	const struct unrdup_service *service,
-	const uint8_t *incarnation
+	const uint8_t *incarnation,
+	uint64_t now_ms
 ) {
 	static const uint8_t zero[32];
 	if (!incarnation || !memcmp(incarnation, zero, 32) ||
@@ -1195,7 +1196,7 @@ unrdup_distribute(
 		.module_incarnation = service->module_incarnation,
 		.vs_incarnation = incarnation,
 	};
-	return l3b_distribute_error(context, packet, &quote);
+	return l3b_distribute_error(context, packet, &quote, now_ms);
 }
 
 struct unrdup_origin {
@@ -1571,7 +1572,12 @@ unrdup_handle_packets(
 				goto drop;
 			}
 			enum l3b_distribution verdict = unrdup_distribute(
-				module_ectx, packet, &flow, service, incarnation
+				module_ectx,
+				packet,
+				&flow,
+				service,
+				incarnation,
+				dp_worker->current_time / 1000000
 			);
 			uint64_t reason = config->unprovable;
 			switch (verdict) {

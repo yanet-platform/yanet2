@@ -29,7 +29,7 @@ func (m *ModulePublisher) ReclaimSessions(ctx context.Context) error {
 		return err
 	}
 	defer m.finishWrite(ctx, generation)
-	now, err := objectshm.MonotonicMillis()
+	now, err := objectshm.WorkerMillis(m.owner.Instance)
 	if err != nil {
 		return publicationError(err)
 	}

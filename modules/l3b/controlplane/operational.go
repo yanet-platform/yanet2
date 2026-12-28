@@ -4,20 +4,27 @@ import (
 	"bytes"
 	"context"
 	"maps"
+	"math"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v2"
 	"github.com/yanet-platform/yanet2/modules/l3b/internal/identity"
+	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
+
+type realInput struct {
+	State          *pb.RealServerStateT
+	WorkerDeadline uint64
+}
 
 func (m *virtualView) CreatedStates(previous *virtualView) []*pb.RealServerStateT {
 	var rows []*pb.RealServerStateT
 	for _, idx := range m.order {
 		id := string(m.States[idx].Real.Incarnation)
-		if previous == nil || previous.Inputs[id] == nil {
-			rows = append(rows, pb.Clone(m.Inputs[id], pb.GetRootAsRealServerState))
+		if previous == nil || previous.Inputs[id].State == nil {
+			rows = append(rows, pb.Clone(m.Inputs[id].State, pb.GetRootAsRealServerState))
 		}
 	}
 	return rows
@@ -59,7 +66,7 @@ func (m *ModulePublisher) ListRealServerStates(ctx context.Context, req *pb.List
 	resp := &pb.ListRealServerStatesResponseT{End: &pb.PageEndT{}}
 	remaining := m.policy.ResponseBytes - cursorOverhead - positionSize - 16
 	for pos < len(view.States) && len(resp.States) < min(limit, m.policy.ScanSteps) {
-		row := view.Inputs[string(view.States[pos].Real.Incarnation)]
+		row := view.Inputs[string(view.States[pos].Real.Incarnation)].State
 		remaining -= statusField(pb.Size(row))
 		if remaining < 0 {
 			if len(resp.States) == 0 {
@@ -126,7 +133,7 @@ func (m *ModulePublisher) updateInputs(ctx context.Context, group *pb.BatchUpdat
 	if !bytes.Equal(group.Vs.Incarnation, view.Incarnation[:]) {
 		return status.Error(codes.Aborted, "virtual service replaced")
 	}
-	var next map[string]*pb.RealServerStateT
+	var next map[string]realInput
 	seen := map[string]bool{}
 	for idx, target := range group.Targets {
 		row := result.Targets[idx]
@@ -139,7 +146,8 @@ func (m *ModulePublisher) updateInputs(ctx context.Context, group *pb.BatchUpdat
 			return status.Error(codes.InvalidArgument, "duplicate real")
 		}
 		seen[id] = true
-		current := view.Inputs[id]
+		input := view.Inputs[id]
+		current := input.State
 		switch {
 		case current == nil || !pb.Equal(current.Real, target.Real) || !bytes.Equal(current.AssignmentId, target.AssignmentId):
 			row.Error = realFailure(status.Error(codes.FailedPrecondition, "assignment changed"))
@@ -154,12 +162,46 @@ func (m *ModulePublisher) updateInputs(ctx context.Context, group *pb.BatchUpdat
 			updated := pb.Clone(current, pb.GetRootAsRealServerState)
 			updated.Enabled, updated.Weight, updated.ValidUntilMs = pb.Value(target.Enabled), pb.Value(target.Weight), pb.Value(target.ValidUntilMs)
 			updated.Token, updated.Sequence = identity.NewToken(), target.Sequence
-			next[id] = updated
+			if !updated.Enabled {
+				input.WorkerDeadline = 0
+			}
+			input.State = updated
+			next[id] = input
 			row.Token = bytes.Clone(updated.Token)
 		}
 	}
 	if next == nil {
 		return nil
+	}
+	// Sample once per group. Reading worker time first bounds the lease
+	// even if the boot clock read is delayed.
+	var workerNow, bootNow uint64
+	var sampled bool
+	for id := range seen {
+		input, ok := next[id]
+		if !ok || !input.State.Enabled || input.State.ValidUntilMs == view.Inputs[id].State.ValidUntilMs {
+			continue
+		}
+		if !sampled {
+			workerNow, err = objectshm.WorkerMillis(m.owner.Instance)
+			if err != nil {
+				return publicationError(err)
+			}
+			bootNow, err = objectshm.MonotonicMillis()
+			if err != nil {
+				return publicationError(err)
+			}
+			sampled = true
+		}
+		input.WorkerDeadline = 0
+		if until := input.State.ValidUntilMs; until > bootNow {
+			remaining := until - bootNow
+			if remaining > math.MaxUint64/1_000_000-workerNow {
+				return status.Error(codes.Unavailable, "health lease exceeds worker clock range")
+			}
+			input.WorkerDeadline = workerNow + remaining
+		}
+		next[id] = input
 	}
 	_, err = m.publishVirtual(ctx, gen, name, view.Incarnation[:], view.Export, virtualUpdate{Inputs: next})
 	return err
