@@ -408,11 +408,11 @@ func Test_NewConfig_RegistersRuleCounters(t *testing.T) {
 		"l2/2", "web/2", "rule 2/2", "rule 4/2", "dns6/2", "tunnels/2", "fragments/2", "rest/2",
 	}, counterNames(&entry.Registry))
 
-	var ids []uint64
+	var ids []uint32
 	for _, target := range unsafe.Slice(config.Targets.Get(), config.TargetCount) {
 		ids = append(ids, target.CounterId)
 	}
-	require.Equal(t, []uint64{0, 1, 2, 1, 3, 4, 5, 6, 7}, ids)
+	require.Equal(t, []uint32{0, 1, 2, 1, 3, 4, 5, 6, 7}, ids)
 }
 
 // Test_NewConfig_MapsActions verifies that a target holds its rule's
@@ -421,16 +421,15 @@ func Test_NewConfig_RegistersRuleCounters(t *testing.T) {
 func Test_NewConfig_MapsActions(t *testing.T) {
 	kinds := []aclshm.ACLAction{
 		{Kind: aclshm.ActionLog}, {Kind: aclshm.ActionCount}, {Kind: aclshm.ActionCheckState},
-		{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionDeny}, {Kind: aclshm.ActionAllow},
+		{Kind: aclshm.ActionCreateState}, {Kind: aclshm.ActionDeny}, {Kind: aclshm.ActionLog},
+		{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionAllow},
 	}
 	config := newConfig(t, newOwner(), []aclshm.ACLRule{{Kind: aclshm.RuleKindL2, Actions: kinds}, {Kind: aclshm.RuleKindL2, Actions: deny}}, "", "")
 
 	targets := unsafe.Slice(config.Targets.Get(), config.TargetCount)
 	require.Len(t, targets, 2)
-	require.Equal(t, uint64(6), targets[0].ActionCount)
-	require.Equal(t, [8]uint64{5, 2, 3, 4, 1, 0, 0, 0}, targets[0].Actions)
-	require.Equal(t, uint64(1), targets[1].ActionCount)
-	require.Equal(t, [8]uint64{1}, targets[1].Actions)
+	require.Equal(t, uint32(0x13625436), targets[0].Program)
+	require.Equal(t, uint32(2), targets[1].Program)
 }
 
 // Test_NewConfig_EmptyRulesetHoldsNoTargets verifies that a configuration

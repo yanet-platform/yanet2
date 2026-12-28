@@ -39,6 +39,7 @@ func (m Graph) WithNet6(src, dst *classify.Net6Runs) (Graph, error) {
 			return Graph{}, err
 		}
 	}
+	original := m
 	if err := m.packSources(&budget); err != nil {
 		return Graph{}, err
 	}
@@ -54,6 +55,7 @@ func (m Graph) WithNet6(src, dst *classify.Net6Runs) (Graph, error) {
 	if err != nil {
 		return Graph{}, err
 	}
+	m.overlaySources(original, budget)
 	return m, nil
 }
 

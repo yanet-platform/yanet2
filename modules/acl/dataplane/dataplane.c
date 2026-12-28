@@ -269,10 +269,10 @@ acl_handle(
 			);
 		}
 
+		// Gather independent target loads before executing actions in
+		// packet order. A matched rule may have an empty program.
+		struct acl_target targets[ACL_HANDLE_MAX_BATCH];
 		for (uint32_t idx = 0; idx < count; ++idx) {
-			packet = packets[idx];
-			struct acl_target *target = NULL;
-
 			// The action resolves to the first matching rule across
 			// the l2 filter and the family filters of the packet.
 			//
@@ -287,21 +287,29 @@ acl_handle(
 				action = prepared->l2_rule;
 			}
 
+			rules[idx] = action;
 			if (action != CLASSIFY_RULE_INVALID) {
-				target = acl_config->abs_targets + action;
+				targets[idx] = acl_config->abs_targets[action];
 			}
+		}
 
+		for (uint32_t idx = 0; idx < count; ++idx) {
+			packet = packets[idx];
 			const uint64_t pkt_len = packet_data_len(packet);
 
-			if (target != NULL) {
+			if (rules[idx] != CLASSIFY_RULE_INVALID) {
+				const struct acl_target *target = targets + idx;
 				enum sync_packet_direction push_sync_packet =
 					SYNC_NONE;
 				bool allow = false;
 
-				for (uint64_t action_idx = 0;
-				     action_idx < target->action_count;
-				     ++action_idx) {
-					switch (target->actions[action_idx]) {
+				for (uint32_t program = target->program;
+				     program != 0;
+				     program >>= ACL_ACTION_BITS) {
+					uint32_t opcode =
+						program &
+						((1U << ACL_ACTION_BITS) - 1);
+					switch (opcode - 1) {
 					case ACTION_ALLOW: {
 						allow = true;
 						goto apply;

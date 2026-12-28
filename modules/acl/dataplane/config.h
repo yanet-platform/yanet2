@@ -23,7 +23,8 @@ struct counter_value_handle;
 #define ACTION_CREATE_STATE 4
 #define ACTION_LOG 5
 
-#define ACL_MAX_ACTIONS 8
+#define ACL_ACTION_BITS 4
+#define ACL_MAX_ACTIONS (32 / ACL_ACTION_BITS)
 
 // Sentinel for "no object link at this slot". object_link_get_address
 // returns NULL for any index >= object_link_count, so a config with no
@@ -31,10 +32,10 @@ struct counter_value_handle;
 #define ACL_OBJECT_LINK_NONE UINT64_MAX
 
 struct acl_target {
-	// FIXME: use dynamic allocation
-	uint64_t actions[ACL_MAX_ACTIONS];
-	uint64_t action_count;
-	uint64_t counter_id;
+	// Each nibble holds an action plus one, first action in the low
+	// nibble. A zero suffix ends the program even when ALLOW is last.
+	uint32_t program;
+	uint32_t counter_id;
 };
 
 /*
@@ -72,6 +73,7 @@ enum {
 	ACL_GRAPH_MAX_DIRECT_CLASSES = UINT16_MAX + 1,
 	ACL_GRAPH_PAGE_SIZE = UINT8_MAX + 1,
 	ACL_FIELDMARK_PAGE_SIZE = 64,
+	ACL_SOURCE_LANES = 32,
 };
 
 enum acl_graph_axis {
@@ -107,6 +109,8 @@ enum acl_graph_format {
 struct acl_graph_header {
 	uint32_t format;
 	uint32_t net6_source_words;
+	// Zero selects pages. Otherwise each exception carries a rank tag.
+	uint32_t source_rank_bits;
 	uint32_t classes[ACL_GRAPH_AXES];
 	uint32_t lengths[ACL_GRAPH_LEVELS];
 	uint32_t words[];
@@ -117,6 +121,7 @@ struct acl_graph {
 	const uint32_t *level[ACL_GRAPH_LEVELS];
 	const uint32_t *net6_source;
 	uint32_t source_words;
+	uint32_t source_rank_bits;
 	uint32_t source_ports;
 };
 

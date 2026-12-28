@@ -38,7 +38,7 @@ func repeatedRuleRequest(
 // before decoding any action, even one with an unknown kind.
 func Test_Snapshot_ActionCapacity(t *testing.T) {
 	builder := flatbuffers.NewBuilder(0)
-	const count = len(layout.AclTarget{}.Actions) + 1
+	const count = int(layout.AclMaxActions) + 1
 	aclfb.RuleStartActionsVector(builder, count)
 	for range count {
 		aclfb.CreateAction(builder, 3)

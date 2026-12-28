@@ -46,7 +46,7 @@ const metricsConcurrencyTestTimeout = 5 * time.Second
 // Test_MaxActions_MatchesC verifies that the request action bound matches the
 // dataplane target capacity.
 func Test_MaxActions_MatchesC(t *testing.T) {
-	capacity := len(layout.AclTarget{}.Actions)
+	capacity := int(layout.AclMaxActions)
 	require.NoError(t, aclshm.CheckActionCount(0, capacity))
 	require.ErrorIs(t, aclshm.CheckActionCount(0, capacity+1), aclshm.ErrInvalidRule)
 }

@@ -27,7 +27,7 @@ const configSize = unsafe.Sizeof(layout.AclModuleConfig{})
 const targetSize = unsafe.Sizeof(layout.AclTarget{})
 
 // maxActions is the count of actions a target holds (ACL_MAX_ACTIONS).
-const maxActions = len(layout.AclTarget{}.Actions)
+const maxActions = int(layout.AclMaxActions)
 
 // The object types of the fwstate maps a configuration links.
 const (
@@ -308,17 +308,20 @@ func buildTargets(config *layout.AclModuleConfig, rules []ACLRule) error {
 	for idx := range rules {
 		rule := &rules[idx]
 		for action, item := range rule.Actions {
-			targets[idx].Actions[action] = targetActions[item.Kind]
+			opcode := uint32(targetActions[item.Kind]) + 1
+			targets[idx].Program |= opcode << (action * int(layout.AclActionBits))
 		}
-		targets[idx].ActionCount = uint64(len(rule.Actions))
 
 		counter := rule.Counter
 		if counter == "" {
 			counter = fmt.Sprintf("rule %d", idx)
 		}
-		if targets[idx].CounterId, err = cpconfig.RegisterCounter(registry, counter, ruleCounterSize); err != nil {
+		id, err := cpconfig.RegisterCounter(registry, counter, ruleCounterSize)
+		if err != nil {
 			return fmt.Errorf("register counter %q of rule %d: %w", counter, idx, err)
 		}
+		// The registry allocates 32-bit indices.
+		targets[idx].CounterId = uint32(id)
 	}
 	return nil
 }

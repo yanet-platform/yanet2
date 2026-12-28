@@ -44,10 +44,11 @@ const (
 // selects a directory of address pages or a packed mark. The destination
 // then selects a source row.
 type Graph struct {
-	Classes    Classes
-	Levels     [levels][]uint32
-	fieldmark  bool
-	net6Source []uint32
+	Classes        Classes
+	SourceRankBits uint32
+	Levels         [levels][]uint32
+	fieldmark      bool
+	net6Source     []uint32
 }
 
 func isAddress(axis int) bool {

@@ -104,7 +104,7 @@ every destination in the group. A destination tag selects a field of a
 selects the source row. A constant group needs no bits. Combining groups
 can always reduce the number of fields to one, at the cost of more cells.
 
-The graph header now identifies the format. Restart the control plane
+The graph header and action records changed. Restart the control plane
 and dataplane together with a fresh shared memory zone when upgrading.
 
 For IPv6, `fieldmark` compiles the address intervals into two sparse
@@ -112,7 +112,23 @@ byte trees. Each edge contributes an XOR difference. If the selected
 slot belongs to another row, the accumulated value is the exact default
 for this address. The destination tree yields its tag directly. A uniform
 source row returns a rule or a miss immediately. Other rows use the
-source tree and shared pages of 64 rule indices.
+source tree and either shared pages of 64 rule indices or a sparse
+table of exceptions.
+
+The compiler groups source rows and gives two sources the same rank
+within a group if they have the same winner in every row of that group.
+Each source has room for 32 ranks of 16 bits each. A destination cell
+selects a rank and supplies a default rule and a row offset. The worker
+adds the rank to the offset and accepts the resulting slot only if its
+tag matches the rank. Every row has a distinct offset, so a matching
+slot belongs to that row. Both defaults and exceptions can be misses.
+
+The compiler keeps pages if the ranks or tagged answers would overflow,
+the packing search exceeds its budget or the result would take more
+space. This choice applies to the whole IPv6 graph.
+
+All three classifiers use the same eight-byte action record. It holds
+the counter index and up to eight actions in execution order.
 
 Neither IPv6 tree needs a table joining address halves. The control
 plane still computes their joint partition. Independent prefixes in

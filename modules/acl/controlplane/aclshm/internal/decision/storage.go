@@ -28,6 +28,7 @@ func (m *Graph) Commit(target *layout.AclGraphConfig, entity *layout.CpEntity, n
 		header.Format = uint32(layout.AclGraphFieldmark)
 	}
 	header.Net6SourceWords = uint32(len(m.net6Source))
+	header.SourceRankBits = m.SourceRankBits
 	count := uint64(headerWords) + uint64(header.Net6SourceWords)
 	for level, words := range m.Levels {
 		header.Lengths[level] = uint32(len(words))

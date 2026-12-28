@@ -71,7 +71,8 @@ acl_graph_check(const struct shm_vmap_desc *slice, bool ipv6) {
 			return -EINVAL;
 		}
 		total += header->net6_source_words;
-	} else if (header->net6_source_words != 0) {
+	} else if (header->net6_source_words != 0 ||
+		   header->source_rank_bits != 0) {
 		return -EINVAL;
 	}
 	if (header->format == ACL_GRAPH_FIELDMARK) {
@@ -82,6 +83,17 @@ acl_graph_check(const struct shm_vmap_desc *slice, bool ipv6) {
 		}
 		widths[ACL_GRAPH_DST_HIGH] = ipv6 ? 4 : 2;
 		widths[ACL_GRAPH_DST_LOW] = 1;
+		if (header->source_rank_bits != 0) {
+			if (header->source_rank_bits > 16 ||
+			    lengths[ACL_GRAPH_SRC_HIGH] !=
+				    (uint64_t)classes[ACL_GRAPH_AXIS_SRC] *
+					    (ACL_SOURCE_LANES / 2)) {
+				return -EINVAL;
+			}
+			widths[ACL_GRAPH_DST_LOW] = 2;
+			widths[ACL_GRAPH_SRC_HIGH] = ACL_SOURCE_LANES / 2;
+			widths[ACL_GRAPH_SRC_LOW] = 1;
+		}
 	} else if (header->format != ACL_GRAPH_PAGED) {
 		return -EINVAL;
 	}
@@ -113,6 +125,7 @@ acl_graph_prepare(
 	}
 	graph->net6_source = header->net6_source_words == 0 ? NULL : page;
 	graph->source_words = header->lengths[ACL_GRAPH_SRC_HIGH];
+	graph->source_rank_bits = header->source_rank_bits;
 	graph->source_ports = header->classes[ACL_GRAPH_AXIS_SRC_PORT];
 	graph->level[ACL_GRAPH_ROOT] +=
 		device * header->classes[ACL_GRAPH_AXIS_PROTOCOL] *

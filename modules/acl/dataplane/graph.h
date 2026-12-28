@@ -72,16 +72,67 @@ acl_fieldmark_net6(const uint32_t *tree, const uint8_t *addr) {
 // The tag selects one field of a 128-bit port mark and the start of
 // the associated column. A zero-width field selects its only cell.
 static inline uint32_t
-acl_fieldmark_lookup(
-	const uint32_t *const *level, uint32_t port, uint64_t tag
-) {
+acl_fieldmark_cell(const uint32_t *const *level, uint32_t port, uint64_t tag) {
 	uint32_t shift = tag & 127;
 	uint32_t width = (tag >> 7) & 63;
 	const uint32_t *mark = level[ACL_GRAPH_DST_PORT] + 4ULL * port;
 	uint64_t word;
 	memcpy(&word, mark + 2 * (shift / 64), sizeof(word));
 	uint64_t rank = (word >> (shift % 64)) & ((UINT64_C(1) << width) - 1);
-	return level[ACL_GRAPH_DST_LOW][(tag >> 13) + rank];
+	return (tag >> 13) + rank;
+}
+
+// Only nonconstant rows need a source lookup.
+//
+// Each destination cell supplies a default and a selector for exceptions.
+// The rank tag distinguishes the row's own exceptions from other rows
+// sharing the same array.
+static inline void
+acl_fieldmark_overlay(
+	const struct acl_graph *graph,
+	struct acl_family_batch *batch,
+	uint32_t *rules,
+	const uint32_t *dst_port,
+	const uint64_t *tags
+) {
+	const uint32_t *const *level = graph->level;
+	uint32_t *edges = batch->core;
+	uint32_t *ranks = batch->left;
+	uint8_t active[ACL_HANDLE_MAX_BATCH];
+	uint32_t needed = 0;
+	for (uint32_t idx = 0; idx < batch->count; ++idx) {
+		uint32_t cell = acl_fieldmark_cell(
+			level, edges[idx] + dst_port[idx], tags[idx]
+		);
+		const uint32_t *row = level[ACL_GRAPH_DST_LOW] + 2ULL * cell;
+		rules[batch->at[idx]] = row[1];
+		active[needed] = idx;
+		edges[needed] = row[0];
+		needed += row[0] != UINT32_MAX;
+	}
+	for (uint32_t idx = 0; idx < needed; ++idx) {
+		ranks[idx] = acl_fieldmark_net6(
+			graph->net6_source,
+			acl_packet_net6_src(batch->packets, active[idx])
+		);
+	}
+	for (uint32_t idx = 0; idx < needed; ++idx) {
+		uint32_t lane = edges[idx] % ACL_SOURCE_LANES;
+		uint64_t word = (uint64_t)ranks[idx] * (ACL_SOURCE_LANES / 2) +
+				lane / 2;
+		ranks[idx] =
+			(level[ACL_GRAPH_SRC_HIGH][word] >> (16 * (lane % 2))) &
+			UINT16_MAX;
+	}
+	uint32_t bits = graph->source_rank_bits;
+	uint32_t mask = (1U << bits) - 1;
+	for (uint32_t idx = 0; idx < needed; ++idx) {
+		uint32_t slot = edges[idx] / ACL_SOURCE_LANES + ranks[idx];
+		uint32_t value = level[ACL_GRAPH_SRC_LOW][slot];
+		if ((value & mask) == ranks[idx] + 1) {
+			rules[batch->at[active[idx]]] = (value >> bits) - 1;
+		}
+	}
 }
 
 // Walk one level for the whole batch before following dependent offsets.
@@ -126,12 +177,19 @@ acl_classify_graph(
 				acl_packet_net6_dst(batch->packets, idx)
 			);
 		}
+		if (graph->source_rank_bits != 0) {
+			acl_fieldmark_overlay(
+				graph, batch, rules, dst_port, tags
+			);
+			return;
+		}
 		uint8_t active[ACL_HANDLE_MAX_BATCH];
 		uint32_t needed = 0;
 		for (uint32_t idx = 0; idx < count; ++idx) {
-			uint32_t row = acl_fieldmark_lookup(
+			uint32_t cell = acl_fieldmark_cell(
 				level, offset[idx] + dst_port[idx], tags[idx]
 			);
+			uint32_t row = level[ACL_GRAPH_DST_LOW][cell];
 			rules[batch->at[idx]] = (~row) - 1;
 			active[needed] = idx;
 			offset[needed] = row;
@@ -161,9 +219,10 @@ acl_classify_graph(
 			memcpy(&tag,
 			       level[ACL_GRAPH_DST_HIGH] + 2ULL * dst[idx],
 			       sizeof(tag));
-			offset[idx] = acl_fieldmark_lookup(
+			uint32_t cell = acl_fieldmark_cell(
 				level, offset[idx] + dst_port[idx], tag
 			);
+			offset[idx] = level[ACL_GRAPH_DST_LOW][cell];
 		}
 	} else {
 		for (uint32_t idx = 0; idx < count; ++idx) {

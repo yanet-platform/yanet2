@@ -273,8 +273,8 @@ func Test_NewConfig_FieldmarkIPv6(t *testing.T) {
 	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierFieldmark))
 	require.NoError(t, err)
 	core := &configOf(module).ClassifierCore6
-	require.Zero(t, core.Net6SrcAttr)
-	require.Zero(t, core.Net6DstAttr)
+	require.Equal(t, &layout.ClassifyAttrNet6{}, &core.Net6SrcAttr)
+	require.Equal(t, &layout.ClassifyAttrNet6{}, &core.Net6DstAttr)
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 	dataplane.publishTopology(t)
 	for _, tc := range []struct{ source, destination, counter string }{
@@ -289,6 +289,77 @@ func Test_NewConfig_FieldmarkIPv6(t *testing.T) {
 		_, err = dataplane.Round(0, 0, frame)
 		require.NoError(t, err)
 		require.Equal(t, before+1, dataplane.ruleCount(t, tc.counter), tc.counter)
+	}
+}
+
+// Test_NewConfig_FieldmarkOverlay verifies that interleaved defaults and
+// exceptions select the right rules even when their slots overlap.
+func Test_NewConfig_FieldmarkOverlay(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	var rules []aclshm.ACLRule
+	var frames [][]byte
+	const hosts = 64
+	for idx := range hosts {
+		src := fmt.Sprintf("2001:db8:1::%x", idx)
+		dst := fmt.Sprintf("2001:db8:2::%x", idx)
+		rules = append(rules, aclshm.ACLRule{
+			Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos,
+			Src6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous(src + "/128")},
+			Dst6s:   []xnetip.BiContiguous{xnetip.MustParseBiContiguous(dst + "/128")},
+			Actions: counted(aclshm.ActionAllow), Counter: fmt.Sprintf("host%d", idx),
+		})
+		// The middle destination has a constant miss. Only the last
+		// packet matches, so the active indices differ from the input.
+		frames = append(frames,
+			udpFrame(t, ipv6("2001:db8:3::1", dst, layers.IPProtocolUDP), 100, 200),
+			udpFrame(t, ipv6(src, "2001:db8:3::1", layers.IPProtocolUDP), 100, 200),
+			udpFrame(t, ipv6(src, dst, layers.IPProtocolUDP), 100, 200),
+		)
+	}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "", aclshm.WithClassifier(aclshm.ClassifierFieldmark))
+	require.NoError(t, err)
+	extent := configOf(module).Graph6.Words.Extents.Get()
+	require.NotNil(t, extent)
+	header := (*layout.AclGraphHeader)(unsafe.Pointer(extent.Block.Get()))
+	require.NotZero(t, header.SourceRankBits)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	for start := 0; start < len(frames); start += 32 {
+		_, err := dataplane.Round(0, 0, frames[start:start+32]...)
+		require.NoError(t, err)
+	}
+	require.Equal(t, uint64(2*hosts), dataplane.ruleCount(t, "acl_no_match"))
+	for idx := range hosts {
+		require.Equal(t, uint64(1), dataplane.ruleCount(t, fmt.Sprintf("host%d", idx)))
+	}
+}
+
+// Test_NewConfig_ActionProgram verifies that the final action still runs
+// in a full record and that an empty record differs from a miss.
+func Test_NewConfig_ActionProgram(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	var actions []aclshm.ACLAction
+	for range layout.AclMaxActions - 1 {
+		actions = append(actions, aclshm.ACLAction{Kind: aclshm.ActionCount})
+	}
+	actions = append(actions, aclshm.ACLAction{Kind: aclshm.ActionAllow})
+	rules := []aclshm.ACLRule{
+		{Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Src6s: clients6, Dst6s: any6, Actions: actions, Counter: "full"},
+		{Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Src6s: servers6, Dst6s: any6},
+	}
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+	var frames [][]byte
+	for _, source := range []string{"2001:db8:1::1", "2001:db8:2::1", "2001:db8:3::1"} {
+		frames = append(frames, udpFrame(t, ipv6(source, "2001:db8::1", layers.IPProtocolUDP), 100, 200))
+	}
+	_, err = dataplane.Round(0, 0, frames...)
+	require.NoError(t, err)
+	require.Equal(t, layout.AclMaxActions-1, dataplane.ruleCount(t, "full"))
+	for _, counter := range []string{"acl_action_allow", "acl_action_non_term", "acl_no_match"} {
+		require.Equal(t, uint64(1), dataplane.ruleCount(t, counter), counter)
 	}
 }
 
@@ -471,6 +542,7 @@ func Test_UpdateModules_RefusesInvalidGraph(t *testing.T) {
 				{name: "truncated slice", damage: func() { slice.ElemLen-- }},
 				{name: "missing IPv6 graph", damage: func() { slice.ElemLen = 0 }},
 				{name: "unknown graph format", damage: func() { header.Format = ^uint32(0) }},
+				{name: "oversized source rank", damage: func() { header.SourceRankBits = 17 }},
 				{name: "partial IPv6 source edge", damage: func() {
 					header.Net6SourceWords++
 					header.Lengths[layout.AclGraphDstLow]--
