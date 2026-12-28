@@ -8,11 +8,8 @@
 if yanet_go_binaries and native_layout_enabled
   native_dataplane_helper = executable(
     'dataplane-helper',
-    # Compile dispatch with handler timing only in this executable. Its
-    # definitions satisfy the worker before the static pipeline archive.
-    files('dataplane_helper/main.c', '../../lib/dataplane/pipeline/pipeline.c'),
+    files('dataplane_helper/main.c'),
     native_layout_gen[1],
-    c_args: ['-DYANET_PROFILE_MODULES'],
     dependencies: [
       lib_dataplane_ut_timed_dep,
       lib_logging_dep,

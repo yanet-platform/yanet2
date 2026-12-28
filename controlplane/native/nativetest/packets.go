@@ -951,6 +951,9 @@ type RoundProfile struct {
 
 // ProfileRounds breaks down a replay by stage and module type.
 //
+// The worker keeps one generation for the entire replay. Configuration
+// changes wait until the original handlers have been restored.
+//
 // The extra clock reads affect the measured work. Use MeasureRounds for
 // throughput comparisons without per-burst or per-handler timing.
 func (m *Dataplane) ProfileRounds(rounds uint64, frames [][]byte, config BenchConfig) (RoundProfile, error) {

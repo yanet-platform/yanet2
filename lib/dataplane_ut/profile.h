@@ -19,9 +19,6 @@ struct dataplane_ut_profile {
 	struct dataplane_ut_module_profile modules[];
 };
 
-// Only the thread dispatching a profiled benchmark records samples.
-extern _Thread_local struct dataplane_ut_profile *dataplane_ut_active_profile;
-
 static inline uint64_t
 dataplane_ut_now_ns(void) {
 	struct timespec now;

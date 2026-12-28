@@ -14,6 +14,7 @@
 #include "common/memory_address.h"
 #include "common/strutils.h"
 #include "lib/controlplane/agent/agent.h"
+#include "lib/controlplane/config/cp_module.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/controlplane/config/zone.h"
 #include "lib/counters/counters.h"
@@ -41,7 +42,7 @@
 #include "dataplane_ut.inc.h"
 #include "profile.h"
 
-_Thread_local struct dataplane_ut_profile *dataplane_ut_active_profile;
+static _Thread_local struct dataplane_ut_profile *active_profile;
 
 // A call the prepare probe's hook logged, and the dataplane it came from.
 struct dataplane_ut_probe_entry {
@@ -1024,7 +1025,7 @@ dispatch_locked(
 	// Feed each input packet onto its named device's input entry, the
 	// same way the worker deposits its staged RX batch into the
 	// pipeline; device IDs follow the packet order.
-	struct dataplane_ut_profile *profile = dataplane_ut_active_profile;
+	struct dataplane_ut_profile *profile = active_profile;
 	uint64_t start = profile ? dataplane_ut_now_ns() : 0;
 	size_t input_idx = 0;
 	struct packet *packet;
@@ -1353,8 +1354,13 @@ run_burst(
 		ut->mock_time_ns += batch->burst_time_step_ns;
 	}
 	struct dataplane_ut_round_result output;
-	run_admitted(ut, worker, device_ids, &input, &output);
-	struct dataplane_ut_profile *profile = dataplane_ut_active_profile;
+	struct dataplane_ut_profile *profile = active_profile;
+	if (profile != NULL) {
+		// The profile holds the round lock across all bursts.
+		dispatch_locked(ut, worker, device_ids, &input, &output);
+	} else {
+		run_admitted(ut, worker, device_ids, &input, &output);
+	}
 	uint64_t restore = profile ? dataplane_ut_now_ns() : 0;
 	dispose_benchmark_result(ut, &output, saved, count);
 	int result = 0;
@@ -1411,6 +1417,110 @@ dataplane_ut_batch_run(
 		} while (first < batch->count);
 	}
 	return 0;
+}
+
+// Placements of a type normally share one handler. A commit hook can
+// specialize a placement, so keep its actual handler too.
+struct saved_handler {
+	struct module_ectx *ctx;
+	module_handler handler;
+	struct saved_handler *next;
+};
+
+struct handler_slot {
+	module_handler handler;
+	struct saved_handler *overrides;
+};
+
+static _Thread_local struct handler_slot *profile_handlers;
+
+static void
+profile_module(
+	struct dp_worker *worker,
+	struct module_ectx *ctx,
+	struct packet_front *front
+) {
+	uint64_t idx = ctx->abs_cp_module->dp_module_idx;
+	struct handler_slot *slot = &profile_handlers[idx];
+	module_handler handler = slot->handler;
+	for (struct saved_handler *it = slot->overrides; it; it = it->next) {
+		if (it->ctx == ctx) {
+			handler = it->handler;
+			break;
+		}
+	}
+	size_t packets = packet_front_input_count(front);
+	uint64_t start = dataplane_ut_now_ns();
+	handler(worker, ctx, front);
+	uint64_t elapsed = dataplane_ut_now_ns() - start;
+	struct dataplane_ut_module_profile *sample =
+		&active_profile->modules[idx];
+	sample->elapsed_ns += elapsed;
+	sample->calls++;
+	sample->packets += packets;
+}
+
+int
+dataplane_ut_batch_profile(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_batch *batch,
+	const uint16_t *device_ids,
+	uint64_t rounds,
+	struct dataplane_ut_profile *profile,
+	uint64_t *elapsed_ns
+) {
+	size_t count = ut->dp_config->module_count;
+	profile_handlers = calloc(count, sizeof(*profile_handlers));
+	if (count != 0 && profile_handlers == NULL) {
+		return -ENOMEM;
+	}
+	// Keep delivery from retiring the worker's contexts until every
+	// handler has been restored, even on a failed replay.
+	dataplane_ut_round_lock_acquire(ut);
+	struct config_gen_ectx *root = (void *)dataplane_ut_worker_ectx(ut, 0);
+	struct module_ectx *first = root ? root->committed_modules : NULL;
+	size_t placements = 0;
+	for (struct module_ectx *ctx = first; ctx;
+	     ctx = ctx->previous_committed) {
+		++placements;
+	}
+	int rc = -ENOMEM;
+	struct saved_handler *saved = calloc(placements, sizeof(*saved));
+	if (placements != 0 && saved == NULL) {
+		goto unlock;
+	}
+	size_t idx = 0;
+	for (struct module_ectx *ctx = first; ctx;
+	     ctx = ctx->previous_committed) {
+		struct saved_handler *entry = &saved[idx++];
+		entry->ctx = ctx;
+		entry->handler = ctx->handler;
+		struct handler_slot *slot =
+			&profile_handlers[ctx->abs_cp_module->dp_module_idx];
+		if (slot->handler == NULL) {
+			slot->handler = ctx->handler;
+		} else if (slot->handler != ctx->handler) {
+			entry->next = slot->overrides;
+			slot->overrides = entry;
+		}
+		ctx->handler = profile_module;
+	}
+
+	active_profile = profile;
+	uint64_t start = dataplane_ut_now_ns();
+	rc = dataplane_ut_batch_run(ut, batch, 0, device_ids, rounds);
+	*elapsed_ns = dataplane_ut_now_ns() - start;
+	active_profile = NULL;
+
+	for (size_t i = 0; i < placements; ++i) {
+		saved[i].ctx->handler = saved[i].handler;
+	}
+	free(saved);
+unlock:
+	dataplane_ut_round_lock_release(ut);
+	free(profile_handlers);
+	profile_handlers = NULL;
+	return rc;
 }
 
 int

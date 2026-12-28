@@ -664,14 +664,20 @@ run(const struct dataplane_helper_request *req,
 						 sizeof(*profile->modules)) {
 				return -EINVAL;
 			}
-			dataplane_ut_active_profile = profile;
+			return dataplane_ut_batch_profile(
+				ut,
+				benchmark.batch,
+				benchmark.devices,
+				req->value,
+				profile,
+				&report->value
+			);
 		}
 		uint64_t start = dataplane_ut_now_ns();
 		status = dataplane_ut_batch_run(
 			ut, benchmark.batch, 0, benchmark.devices, req->value
 		);
 		report->value = dataplane_ut_now_ns() - start;
-		dataplane_ut_active_profile = NULL;
 		return status;
 	}
 	case dataplane_helper_op_bench_release:
