@@ -62,10 +62,10 @@ func Test_L3B_ReverseICMPFanout(t *testing.T) {
 				{2000, true, false},  // Exactly two, including the 0.002 carried at 1334.
 			} {
 				frames := [][][]byte{{message}}
-				samples := []uint64{step.now, step.now}
+				samples := []uint64{step.now}
 				if step.batch {
 					frames = append(frames, [][]byte{competing})
-					samples = append(samples, step.now, step.now)
+					samples = append(samples, step.now)
 				}
 				result, err := dataplane.TimedSegmentedRound(0, 0, samples, nil, frames...)
 				require.NoError(t, err, "time %d", step.now)

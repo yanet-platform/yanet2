@@ -24,8 +24,8 @@ func Test_L3BModule_StatusCellBudget(t *testing.T) {
 		name   string
 		budget uint32
 	}{
-		{"102 pairs defer first Echo", 102},
-		{"101 pairs defer reasons", 101},
+		{"100 pairs defer first Echo", 100},
+		{"99 pairs defer reasons", 99},
 		{"2 pairs fit only Echo", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) { checkStatusCellBudget(t, tc.budget) })
@@ -94,7 +94,7 @@ func checkStatusCellBudget(t *testing.T, budget uint32) {
 
 	// Each metric costs two pairs, including the zero-valued reasons.
 	semantics := []string{"module", "module:reasons", string(append([]byte("echo:"), 4, 192, 0, 2, 20))}
-	widths := []int{3, 48, 1}
+	widths := []int{3, 47, 1}
 	replies, dropped := uint64(2*len(echo)), uint64(len(miss))
 	want := map[string][2]uint64{
 		"rx":       {3, replies + dropped},
@@ -137,9 +137,9 @@ func checkStatusCellBudget(t *testing.T, budget uint32) {
 			require.LessOrEqual(t, len(workers), 2)
 			if len(request.Cursor) == 0 && limit == 100 {
 				switch budget {
-				case 102:
+				case 100:
 					require.Len(t, page.Groups, 2)
-				case 101:
+				case 99:
 					require.Len(t, page.Groups, 1)
 				}
 			}

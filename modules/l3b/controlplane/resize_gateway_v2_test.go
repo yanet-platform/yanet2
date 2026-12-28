@@ -84,7 +84,7 @@ func Test_L3BModule_ResizeSessionsThroughGateway(t *testing.T) {
 	}
 	checkVersion(original, 64, nil)
 	// Seed physical records only. All topology changes go through the public RPC.
-	now, err := objectshm.MonotonicMillis()
+	now, err := objectshm.WorkerMillis(dataplane.Instance())
 	require.NoError(t, err)
 	var tableName string
 	func() {

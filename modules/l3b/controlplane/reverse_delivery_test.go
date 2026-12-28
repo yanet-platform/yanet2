@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -251,27 +252,28 @@ func Test_L3B_ReverseICMPRevalidation(t *testing.T) {
 	router := netip.MustParseAddr("203.0.113.9")
 	for _, tc := range []struct {
 		name, reason string
-		samples      []uint64
 	}{
-		{"expired before delivery", "reverse_expired", []uint64{60999, 61000}},
-		{"expired after preparation", "reverse_expired", []uint64{60998, 60999, 61000}},
-		{"disabled", "invalid_pin", []uint64{1001, 1002}},
-		{"unavailable clock", "unrdup_indeterminate", []uint64{math.MaxUint64}},
-		{"failed refresh", "session_refresh", []uint64{1001, 1002, 1003}},
-		{"OPS suppresses UDP refresh", "", []uint64{1001, 1002, 1003}},
-		{"OPS copies UDP pin", "", []uint64{1001, 1002, 1003}},
-		{"OPS refuses failed copy", "session_copy", []uint64{1001, 1002, 1003}},
-		{"OPS retains TCP refresh", "", []uint64{1001, 1002, 1003}},
-		{"different port", "unrdup_not_owned", []uint64{1001}},
-		{"portless", "", []uint64{1001, 1002, 1003}},
-		{"both ports", "", []uint64{1001, 1002, 1003}},
-		{"first fragment", "", []uint64{1001, 1002, 1003}},
-		{"partial second port", "unrdup_quote_ports", nil},
-		{"other VIP", "unrdup_misaddressed", nil},
+		{"expired", "unrdup_not_owned"},
+		{"health expired", "invalid_pin"},
+		{"disabled", "invalid_pin"},
+		{"failed refresh", "session_refresh"},
+		{"OPS suppresses UDP refresh", ""},
+		{"OPS copies UDP pin", ""},
+		{"OPS refuses failed copy", "session_copy"},
+		{"OPS retains TCP refresh", ""},
+		{"different port", "unrdup_not_owned"},
+		{"portless", ""},
+		{"both ports", ""},
+		{"first fragment", ""},
+		{"partial second port", "unrdup_quote_ports"},
+		{"other VIP", "unrdup_misaddressed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := sessionConfig()
 			config.SessionTimeouts.Other = 12345
+			if tc.name == "health expired" {
+				config.RealServers[0].EligibleUntilMs = 1003
+			}
 			protocol := layers.IPProtocolUDP
 			if tc.name == "OPS retains TCP refresh" {
 				protocol = layers.IPProtocolTCP
@@ -289,7 +291,8 @@ func Test_L3B_ReverseICMPRevalidation(t *testing.T) {
 			dataplane, service, table := reverseDeliveryPipeline(t, config, vip, protocol)
 			request, _ := reverseICMPFrames(t, client, vip, router, protocol, 53001, 443)
 			_, message := reverseICMPVariant(t, client, vip, router, protocol, port, 443, variant)
-			first, err := dataplane.TimedSegmentedRound(0, 0, []uint64{990, 1000}, nil, [][]byte{request})
+			setWorkerMillis(t, dataplane, 1000)
+			first, err := dataplane.TimedSegmentedRound(0, 0, []uint64{}, nil, [][]byte{request})
 			require.NoError(t, err)
 			require.Len(t, first.Output, 1)
 			require.NoError(t, service.UpdateRing([]uint32{1}))
@@ -311,12 +314,12 @@ func Test_L3B_ReverseICMPRevalidation(t *testing.T) {
 				}
 			}
 			before := *pin
-			var result *nativetest.RoundResult
-			if tc.samples == nil {
-				result, err = dataplane.Round(0, 0, message)
-			} else {
-				result, err = dataplane.TimedSegmentedRound(0, 0, tc.samples, nil, [][]byte{message})
+			now := uint64(1003)
+			if tc.name == "expired" {
+				now = before.ExpiresAt
 			}
+			setWorkerMillis(t, dataplane, now)
+			result, err := dataplane.TimedSegmentedRound(0, 0, []uint64{}, nil, [][]byte{message})
 			require.NoError(t, err)
 			require.EqualValues(t, 1, front.KeyCursor)
 			require.EqualValues(t, 1, *table.WorkerCursors.Get())
@@ -327,13 +330,13 @@ func Test_L3B_ReverseICMPRevalidation(t *testing.T) {
 			require.Len(t, positions, 1)
 			if tc.reason != "" {
 				require.Empty(t, result.Output)
-				if tc.name == "different port" {
+				distributor := strings.HasPrefix(tc.reason, "unrdup_")
+				if tc.reason == "unrdup_not_owned" {
 					require.Equal(t, [][]byte{message}, result.Drop)
 					dataplane.RequireModuleCounter(t, positions[0], "drop", 0, 0)
-				} else if len(tc.samples) > 1 {
+				} else if !distributor {
 					require.Len(t, result.Drop, 1)
-					if len(tc.samples) == 3 {
-						// The last clock sample follows encapsulation.
+					if tc.reason == "session_refresh" || tc.reason == "session_copy" {
 						require.Len(t, result.Drop[0], len(message)+20)
 						require.Equal(t, message[14:], result.Drop[0][34:])
 					} else {
@@ -348,7 +351,7 @@ func Test_L3B_ReverseICMPRevalidation(t *testing.T) {
 					dataplane.RequireModuleCounter(t, positions[0], "drop", 1, uint64(len(message)))
 				}
 				require.Equal(t, before, *pin)
-				if len(tc.samples) <= 1 {
+				if distributor {
 					counts, err := generation.ModuleCounters(positions[0], []string{tc.reason})
 					require.NoError(t, err)
 					require.Len(t, counts, 1)
@@ -382,6 +385,68 @@ func Test_L3B_ReverseICMPRevalidation(t *testing.T) {
 	}
 }
 
+// Test_L3B_ReversePinLoss verifies that the second owned error cannot use
+// a pin expired by delivery of the first error in the same front.
+func Test_L3B_ReversePinLoss(t *testing.T) {
+	client := netip.MustParseAddr("198.51.100.7")
+	vip := netip.MustParseAddr("192.0.2.20")
+	router := netip.MustParseAddr("203.0.113.9")
+	request, first := reverseICMPFrames(t, client, vip, router, layers.IPProtocolUDP, 53001, 443)
+	_, second := reverseICMPFrames(t, client, vip, router.Next(), layers.IPProtocolUDP, 53001, 443)
+	config := sessionConfig()
+	config.SessionTimeouts.Resolved = true
+	config.SessionTimeouts.Other = 0
+	dataplane, service, table := reverseDeliveryPipeline(t, config, vip, layers.IPProtocolUDP)
+	setWorkerMillis(t, dataplane, 1000)
+	initial, err := dataplane.Round(0, 0, request)
+	require.NoError(t, err)
+	require.Len(t, initial.Output, 1)
+	require.NoError(t, service.UpdateRing([]uint32{1}))
+
+	setWorkerMillis(t, dataplane, 1001)
+	result, err := dataplane.TimedSegmentedRound(0, 0, []uint64{}, nil, [][]byte{first}, [][]byte{second})
+	require.NoError(t, err)
+	require.Len(t, result.Output, 1)
+	require.Equal(t, first[14:], result.Output[0][34:])
+	require.Equal(t, config.RealServers[0].DestinationAddress.AsSlice(), result.Output[0][30:34])
+	require.Equal(t, [][]byte{second}, result.Drop)
+	generation, err := dataplane.Instance().Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	positions := generation.NamedModulePositions("unrdup", "reverse")
+	require.Len(t, positions, 1)
+	counts, err := generation.ModuleCounters(positions[0], []string{"unrdup_owned"})
+	require.NoError(t, err)
+	require.Len(t, counts, 1)
+	require.Equal(t, [][]uint64{{2}}, counts[0].Values)
+	dataplane.RequireModuleCounter(t, positions[0], "drop", 0, 0)
+	balancer := generation.NamedModulePositions("l3b", "test")
+	require.Len(t, balancer, 1)
+	dataplane.RequireModuleCounter(t, balancer[0], "drop", 1, uint64(len(second)))
+	require.Equal(t, [2]uint64{1, uint64(len(second))}, nativeServiceAmounts(t, dataplane.Instance(), "pins", "reverse_expired"))
+
+	front := table.Table.Head.Load()
+	_, pin, err := objectshm.ReadSlot(front, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1001, pin.ExpiresAt)
+	require.EqualValues(t, 4, pin.Sequence)
+	require.EqualValues(t, 61000, statemap.MaxDeadline(front))
+	setWorkerMillis(t, dataplane, 1000)
+	late, err := dataplane.Round(0, 0, first)
+	require.NoError(t, err)
+	require.Empty(t, late.Output)
+	require.Equal(t, [][]byte{first}, late.Drop)
+	misses, err := generation.ModuleCounters(positions[0], []string{"unrdup_not_owned"})
+	require.NoError(t, err)
+	require.Len(t, misses, 1)
+	require.Equal(t, [][]uint64{{1}}, misses[0].Values)
+	_, unchanged, err := objectshm.ReadSlot(front, 0)
+	require.NoError(t, err)
+	require.Equal(t, pin, unchanged)
+	require.EqualValues(t, 1, front.KeyCursor)
+	require.EqualValues(t, 1, *table.WorkerCursors.Get())
+}
+
 // Test_L3B_ReverseSegments verifies that the distributor counts complete frames even on a late delivery failure.
 func Test_L3B_ReverseSegments(t *testing.T) {
 	client := netip.MustParseAddr("198.51.100.7")
@@ -400,7 +465,8 @@ func Test_L3B_ReverseSegments(t *testing.T) {
 	bucket := (*layout.UnrdupModuleConfig)(unsafe.Pointer(generation.LookupModule("unrdup", "reverse"))).Services.Get()
 	credit, last := bucket.Credit, bucket.LastMs
 	request, message := reverseICMPFrames(t, client, vip, router, layers.IPProtocolUDP, 53001, 443)
-	first, err := dataplane.TimedSegmentedRound(0, 0, []uint64{990, 1000}, nil, [][]byte{request})
+	setWorkerMillis(t, dataplane, 1000)
+	first, err := dataplane.TimedSegmentedRound(0, 0, []uint64{}, nil, [][]byte{request})
 	require.NoError(t, err)
 	require.Len(t, first.Output, 1)
 	front := table.Table.Head.Load()
@@ -409,13 +475,13 @@ func Test_L3B_ReverseSegments(t *testing.T) {
 	const limit = math.MaxUint16 - int(helperproto.MbufHeadroom)
 	var drops, dropped uint64
 	for _, tc := range []struct {
-		length  int
-		room    uint16
-		reason  string
-		samples []uint64
+		length int
+		room   uint16
+		reason string
+		now    uint64
 	}{
-		{limit, 19, "encap_buffer", []uint64{1001, 1002}},
-		{limit, 20, "", []uint64{1005, 1006, 1007}},
+		{limit, 19, "encap_buffer", 1002},
+		{limit, 20, "", 1007},
 	} {
 		frame := make([]byte, tc.length)
 		copy(frame, message)
@@ -424,7 +490,8 @@ func Test_L3B_ReverseSegments(t *testing.T) {
 		binary.BigEndian.PutUint16(frame[24:26], reverseChecksum(frame[14:34]))
 		clear(frame[36:38])
 		binary.BigEndian.PutUint16(frame[36:38], reverseChecksum(frame[34:]))
-		result, err := dataplane.TimedSegmentedRound(0, 0, tc.samples, []uint16{tc.room}, [][]byte{frame})
+		setWorkerMillis(t, dataplane, tc.now)
+		result, err := dataplane.TimedSegmentedRound(0, 0, []uint64{}, []uint16{tc.room}, [][]byte{frame})
 		require.NoError(t, err)
 		require.Equal(t, credit, bucket.Credit)
 		require.Equal(t, last, bucket.LastMs)
@@ -520,11 +587,11 @@ func Test_L3B_ReverseICMPDelivery(t *testing.T) {
 				checkOwnership(0, 0)
 				// Only a lookup can still reach A. Any new selection would pick B.
 				require.NoError(t, service.UpdateRing([]uint32{1}))
-				before, err := objectshm.MonotonicMillis()
+				before, err := objectshm.WorkerMillis(dataplane.Instance())
 				require.NoError(t, err)
 				result, err := dataplane.Round(0, 0, message)
 				require.NoError(t, err)
-				after, err := objectshm.MonotonicMillis()
+				after, err := objectshm.WorkerMillis(dataplane.Instance())
 				require.NoError(t, err)
 				require.Empty(t, result.Drop)
 				require.Len(t, result.Output, 1)
@@ -630,7 +697,7 @@ func Test_L3B_ReverseCloneLabel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			frame := reverseICMPClone(t, message, netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2"))
 			binary.BigEndian.PutUint32(frame[14:18], 6<<28|0xb9<<20|tc.label)
-			result, err := dataplane.TimedSegmentedRound(0, tc.device, []uint64{start, start}, nil, [][]byte{frame})
+			result, err := dataplane.TimedSegmentedRound(0, tc.device, []uint64{start}, nil, [][]byte{frame})
 			require.NoError(t, err)
 			require.Equal(t, [][]byte{message}, result.Drop)
 			require.Len(t, result.DropDescriptors, 1)

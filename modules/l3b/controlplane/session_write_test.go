@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/gopacket/gopacket/layers"
@@ -50,6 +51,12 @@ func Test_L3B_SessionWriteFailure(t *testing.T) {
 			checkSessionWriteFailure(t, tc.fault, tc.reason, tc.protocol, tc.selected)
 		})
 	}
+}
+
+// setWorkerMillis publishes a round time on all workers between requests.
+func setWorkerMillis(t *testing.T, dataplane *nativetest.Dataplane, milliseconds uint64) {
+	t.Helper()
+	require.NoError(t, dataplane.SetTime(time.UnixMilli(int64(milliseconds))))
 }
 
 // sessionConfig gives two eligible servers independent identities.
@@ -288,37 +295,26 @@ func checkSessionWriteFailure(t *testing.T, fault, reason string, protocol layer
 
 // Test_L3B_ClockMismatch verifies that a script error preserves round effects and releases the clock.
 func Test_L3B_ClockMismatch(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		samples []uint64
-		writes  uint32
-	}{
-		{"missing commit time", []uint64{990}, 0},
-		{"unused sample after commit", []uint64{990, 1000, 1010}, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dataplane, _, object := sessionPipeline(t, sessionConfig(), layers.IPProtocolUDP)
-			frame := nativeFrame(t, false, layers.IPProtocolUDP, "10.0.0.1", "192.0.2.20", 12345, 80)
-			front := object.Table.Head.Load()
-			result, err := dataplane.TimedSegmentedRound(0, 0, tc.samples, nil, [][]byte{frame})
-			require.Nil(t, result)
-			require.ErrorIs(t, err, syscall.EPROTO)
-			require.NotErrorIs(t, err, nativetest.ErrRefused)
-			require.Equal(t, tc.writes, front.KeyCursor)
-			require.EqualValues(t, 1, *object.WorkerCursors.Get())
-			if tc.writes == 1 {
-				require.EqualValues(t, 61000, (*layout.L3sValue)(statemap.Value(front, 0)).ExpiresAt)
-			}
-			result, err = dataplane.Round(0, 0, frame)
-			require.NoError(t, err)
-			require.Len(t, result.Output, 1)
-			require.EqualValues(t, 1, front.KeyCursor)
-		})
-	}
+	dataplane, _, object := sessionPipeline(t, sessionConfig(), layers.IPProtocolUDP)
+	setWorkerMillis(t, dataplane, 1000)
+	frame := nativeFrame(t, false, layers.IPProtocolUDP, "10.0.0.1", "192.0.2.20", 12345, 80)
+	front := object.Table.Head.Load()
+	result, err := dataplane.TimedSegmentedRound(0, 0, []uint64{990}, nil, [][]byte{frame})
+	require.Nil(t, result)
+	require.ErrorIs(t, err, syscall.EPROTO)
+	require.NotErrorIs(t, err, nativetest.ErrRefused)
+	require.EqualValues(t, 1, front.KeyCursor)
+	require.EqualValues(t, 1, *object.WorkerCursors.Get())
+	require.EqualValues(t, 61000, (*layout.L3sValue)(statemap.Value(front, 0)).ExpiresAt)
+	result, err = dataplane.TimedSegmentedRound(0, 0, []uint64{}, nil, [][]byte{frame}, [][]byte{frame})
+	require.NoError(t, err)
+	require.Len(t, result.Output, 2)
+	require.EqualValues(t, 1, front.KeyCursor)
+	require.EqualValues(t, 6, (*layout.L3sValue)(statemap.Value(front, 0)).Sequence)
 }
 
-// Test_L3B_SessionExpiry verifies that only the newly prepared target can
-// receive a packet whose original pin expired before commit.
+// Test_L3B_SessionExpiry verifies that a packet at the pin's exact worker
+// deadline selects anew and a failed replacement leaves the old pin intact.
 func Test_L3B_SessionExpiry(t *testing.T) {
 	const expiry = 61000
 	const maxPayload = math.MaxUint16 - int(helperproto.MbufHeadroom) - 18 - 20 - 8
@@ -327,15 +323,12 @@ func Test_L3B_SessionExpiry(t *testing.T) {
 		firstIPv6    bool
 		room         uint16
 		payload      int
-		samples      []uint64
 	}{
-		{"IPv4 to IPv6", "", false, 44, 100, []uint64{60999, expiry, 61007}},
-		{"IPv6 to IPv4", "", true, 44, 100, []uint64{60999, expiry, 61007}},
-		{"short second buffer", "encap_buffer", false, 43, 100, []uint64{60999, expiry}},
-		{"largest tagged frame to IPv4", "", true, 44, maxPayload, []uint64{60999, expiry, 61007}},
-		{"second server expires", "revalidation", false, 44, 100, []uint64{60999, expiry, 61007}},
-		{"second clock fails", "deadline", false, 44, 100, []uint64{60999, expiry, math.MaxUint64}},
-		{"second deadline overflows", "deadline", false, 44, 100, []uint64{60999, expiry, math.MaxUint64 - 5000}},
+		{"IPv4 to IPv6", "", false, 44, 100},
+		{"IPv6 to IPv4", "", true, 44, 100},
+		{"short second buffer", "encap_buffer", false, 43, 100},
+		{"largest tagged frame to IPv4", "", true, 44, maxPayload},
+		{"second server expires", "real_disabled", false, 44, 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := sessionConfig()
@@ -349,8 +342,8 @@ func Test_L3B_SessionExpiry(t *testing.T) {
 			server.SourceNet = xnetip.MustParseNetwork("2001:db8::1/128")
 			server.SourceOffset = 16
 			server.DestinationAddress = netip.MustParseAddr("2001:db8::2")
-			if tc.reason == "revalidation" {
-				config.RealServers[1].EligibleUntilMs = 61007
+			if tc.reason == "real_disabled" {
+				config.RealServers[1].EligibleUntilMs = expiry
 			}
 			dataplane, service, object := sessionPipeline(t, config, layers.IPProtocolUDP)
 			frame := greSourceFrame(t, "10.0.0.1", netip.MustParseAddr("192.0.2.20"), 80, layers.IPv4DontFragment, 12345, make([]byte, tc.payload))
@@ -363,7 +356,8 @@ func Test_L3B_SessionExpiry(t *testing.T) {
 				real := config.RealServers[idx]
 				return tag(expectedTunnelFrame(frame, pb.EncapsulationGre, real.SourceNet.Addr(), real.DestinationAddress))
 			}
-			first, err := dataplane.TimedSegmentedRound(0, 0, []uint64{990, 1000}, nil, segments)
+			setWorkerMillis(t, dataplane, 1000)
+			first, err := dataplane.TimedSegmentedRound(0, 0, []uint64{}, nil, segments)
 			require.NoError(t, err)
 			require.Empty(t, first.Drop)
 			require.Equal(t, [][]byte{want(0)}, first.Output)
@@ -374,7 +368,8 @@ func Test_L3B_SessionExpiry(t *testing.T) {
 			require.EqualValues(t, expiry, before.ExpiresAt)
 			require.EqualValues(t, 1, *object.WorkerCursors.Get())
 			require.NoError(t, service.UpdateRing([]uint32{1}))
-			result, err := dataplane.TimedSegmentedRound(0, 0, tc.samples, []uint16{tc.room}, segments)
+			setWorkerMillis(t, dataplane, expiry)
+			result, err := dataplane.TimedSegmentedRound(0, 0, []uint64{}, []uint16{tc.room}, segments)
 			require.NoError(t, err)
 			require.EqualValues(t, 2, *object.WorkerCursors.Get())
 			require.EqualValues(t, 1, front.KeyCursor)
@@ -398,7 +393,6 @@ func Test_L3B_SessionExpiry(t *testing.T) {
 				bytes := uint64(len(input))
 				dataplane.RequireModuleCounter(t, positions[0], tc.reason, 1, bytes)
 				dataplane.RequireModuleCounter(t, positions[0], "drop", 1, uint64(len(result.Drop[0])))
-				dataplane.RequireModuleCounter(t, positions[0], "repreparation", 0, 0)
 				require.Equal(t, [2]uint64{1, bytes}, amount(tc.reason))
 				require.Equal(t, [2]uint64{1, bytes}, amount(name(1)+"/"+tc.reason))
 				require.Zero(t, amount(name(0)+"/"+tc.reason))
@@ -410,7 +404,7 @@ func Test_L3B_SessionExpiry(t *testing.T) {
 			dataplane.RequireModuleCounter(t, positions[0], "tx", 2, uint64(len(want(0))+len(want(1))))
 			dataplane.RequireModuleCounter(t, positions[0], "drop", 0, 0)
 			require.Equal(t, config.RealServers[1].Incarnation, pin.Incarnation)
-			require.EqualValues(t, 121007, pin.ExpiresAt)
+			require.EqualValues(t, expiry+60000, pin.ExpiresAt)
 			require.Equal(t, pin.ExpiresAt, statemap.MaxDeadline(front))
 			require.Equal(t, [2]uint64{1, uint64(len(want(1)))}, amount(name(1)))
 			descriptor := result.OutputDescriptors[0]

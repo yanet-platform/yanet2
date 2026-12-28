@@ -149,7 +149,7 @@ func checkStatusBudget(t *testing.T, steps, limit uint32) {
 				require.Equal(t, publication, row.Publication)
 				require.NotEmpty(t, row.Real.Incarnation)
 				require.True(t, bytes.HasSuffix(groups[idx].SemanticId, row.Real.Incarnation))
-				require.Len(t, groups[idx].Values, 15)
+				require.Len(t, groups[idx].Values, 14)
 				require.Equal(t, "forwarded", groups[idx].Values[0].Metric)
 				seen++
 			}

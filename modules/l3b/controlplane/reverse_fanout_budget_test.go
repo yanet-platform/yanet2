@@ -99,12 +99,12 @@ func Test_L3B_ReverseFanoutBudget(t *testing.T) {
 				case "overflowing product":
 					wantLast, wantCredit = start+longInterval+2, capacity-2000
 				}
-				samples = []uint64{wantLast, wantLast}
+				samples = []uint64{wantLast}
 				outputs = [][]byte{want4, want6}
 			case "failed copies":
 				require.NoError(t, dataplane.SetAllocationBudget(0))
 				defer func() { require.NoError(t, dataplane.SetAllocationBudget(-1)) }()
-				samples = []uint64{start, start}
+				samples = []uint64{start}
 				wantCredit = 0
 			case "credit above capacity":
 				bucket.Credit = math.MaxUint64
@@ -114,18 +114,18 @@ func Test_L3B_ReverseFanoutBudget(t *testing.T) {
 			case "busy":
 				bucket.Locked = 1
 			case "clock failed":
-				samples = []uint64{start, math.MaxUint64}
+				samples = []uint64{math.MaxUint64}
 			case "clock reversed":
-				samples = []uint64{start - 1, start - 1}
+				samples = []uint64{start - 1}
 			case "missing IPv4 source":
 				module.Source4 = layout.Net{}
-				samples = []uint64{start}
+				samples = []uint64{}
 			case "missing IPv6 source":
 				module.Source6 = layout.Net{}
-				samples = []uint64{start}
+				samples = []uint64{}
 			case "empty peers and locals", "only local peers":
 				require.Zero(t, bucket.PeerCount)
-				samples = []uint64{start}
+				samples = []uint64{}
 			}
 			active, locked := bucket.Active, bucket.Locked
 			var result *nativetest.RoundResult
