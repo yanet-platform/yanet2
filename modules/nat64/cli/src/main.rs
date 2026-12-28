@@ -26,6 +26,7 @@ use self::wire::{
 
 fn client(channel: LayeredChannel) -> Nat64ServiceClient<LayeredChannel> {
     Nat64ServiceClient::new(channel)
+        .max_decoding_message_size(256 * 1024 * 1024)
         .send_compressed(CompressionEncoding::Zstd)
         .accept_compressed(CompressionEncoding::Zstd)
         .accept_compressed(CompressionEncoding::Gzip)

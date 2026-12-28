@@ -747,6 +747,7 @@ impl L3BService {
     pub async fn new(connection: &ConnectionArgs, action: &'static str) -> Result<Self, Error> {
         let service = Service::connect_for(connection, action, SERVICE_NAME, |channel| {
             L3bServiceClient::new(channel)
+                .max_decoding_message_size(256 * 1024 * 1024)
                 .send_compressed(CompressionEncoding::Zstd)
                 .accept_compressed(CompressionEncoding::Zstd)
                 .accept_compressed(CompressionEncoding::Gzip)
