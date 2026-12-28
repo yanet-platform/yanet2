@@ -105,11 +105,11 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	var expireAt atomic.Uint64
 	gate := cpconfig.WithGenerationCheck(func(_, _ *layout.CpConfigGen) error {
 		if deadline := expireAt.Swap(0); deadline != 0 {
-			now, err := objectshm.MonotonicMillis()
+			now, err := objectshm.WorkerMillis(dataplane.Instance())
 			if err != nil || now >= deadline {
 				return errors.New("renewal missed pre-expiry gate")
 			}
-			time.Sleep(time.Duration(deadline-now) * time.Millisecond)
+			return dataplane.SetTime(time.UnixMilli(int64(deadline)))
 		}
 		if refuse.Swap(false) {
 			capture()
@@ -169,10 +169,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 	started := []uint64{now, now, now}
 	if checkWLC && checkSwitch {
 		// Stagger probes so only the second real expires during the slot switch test.
-		time.Sleep(time.Second)
-		later, err := objectshm.MonotonicMillis()
-		require.NoError(t, err)
-		started[0], started[2] = later, later
+		started[1] -= 1000
 	}
 	deadlines := []uint64{started[0] + age, started[1] + age, started[2] + age}
 	applyBatch(t, client, gatewayBatch(t, client, ref, deadlines, 1, 1, 1))
@@ -362,15 +359,15 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			require.True(t, pb.Equal(refs[idx], page.Reals[idx].Real))
 			require.Equal(t, page.VsState.Publication, group.Provenance)
 			require.Equal(t, pb.AvailabilityAvailable, group.Availability)
-			require.Len(t, group.Values, 15)
+			require.Len(t, group.Values, 14)
 			require.Equal(t, "forwarded", group.Values[0].Metric)
 			require.Equal(t, &packets, group.Values[0].Packets)
-			require.Equal(t, "incoming", group.Values[13].Metric)
-			require.Equal(t, &packets, group.Values[13].Packets)
-			require.Equal(t, "drop", group.Values[14].Metric)
-			require.Equal(t, new(uint64), group.Values[14].Packets)
-			require.Equal(t, new(uint64), group.Values[14].Bytes)
-			for offset, reason := range []string{"encap_length", "encap_buffer", "real_disabled", "invalid_pin", "deadline", "session_insert", "session_refresh", "session_copy", "session_rebind", "revalidation", "repreparation", "reverse_expired"} {
+			require.Equal(t, "incoming", group.Values[12].Metric)
+			require.Equal(t, &packets, group.Values[12].Packets)
+			require.Equal(t, "drop", group.Values[13].Metric)
+			require.Equal(t, new(uint64), group.Values[13].Packets)
+			require.Equal(t, new(uint64), group.Values[13].Bytes)
+			for offset, reason := range []string{"encap_length", "encap_buffer", "real_disabled", "invalid_pin", "deadline", "session_insert", "session_refresh", "session_copy", "session_rebind", "revalidation", "reverse_expired"} {
 				metric := group.Values[offset+1]
 				require.Equal(t, reason, metric.Metric)
 				require.Equal(t, new(uint64), metric.Packets)
@@ -489,10 +486,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		require.Equal(t, watermark, statemap.MaxDeadline(front.Next.Load()))
 		require.NoError(t, publisher.ReclaimSessions(ctx))
 		require.NotNil(t, front.Next.Load())
-		require.Eventually(t, func() bool {
-			now, err := objectshm.MonotonicMillis()
-			return err == nil && now >= watermark
-		}, 3*time.Second, 10*time.Millisecond)
+		require.NoError(t, dataplane.SetTime(time.UnixMilli(int64(watermark))))
 		require.NoError(t, publisher.ReclaimSessions(ctx))
 		require.Nil(t, front.Next.Load())
 		require.NotNil(t, table.Table.Stale.Load())
@@ -506,9 +500,7 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		frames := [2][]byte{frame(12345), frame(12346)}
 		paired := func() {
 			t.Helper()
-			now, err := objectshm.MonotonicMillis()
-			require.NoError(t, err)
-			results, err := dataplane.TimedRoundPair(0, frames, [2][]uint64{{now, now}, {now, now}}, [2]uint32{1, 1})
+			results, err := dataplane.TimedRoundPair(0, frames, [2][]uint64{}, [2]uint32{nativetest.RoundCheckpoint, nativetest.RoundCheckpoint})
 			require.NoError(t, err)
 			for idx, want := range []string{first, next} {
 				result := results[idx]
@@ -990,11 +982,8 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 			require.EqualValues(t, 40, pb.Value(before.Reals[0].SelectorWeight))
 			require.EqualValues(t, 2, pb.Value(before.Reals[1].SelectorWeight))
 			ring := activeRing()
-			deadline := pb.Value(before.Reals[1].DeadlineMs)
-			require.Eventually(t, func() bool {
-				current, err := objectshm.MonotonicMillis()
-				return err == nil && current+500 >= deadline
-			}, 11*time.Second, 50*time.Millisecond)
+			deadline := unsafe.Slice(working.RealServers.Get(), working.RealServerCount)[1].EligibleUntilMs
+			require.Positive(t, deadline)
 			now, err := objectshm.MonotonicMillis()
 			require.NoError(t, err)
 			renewal := gatewayBatch(t, client, ref, []uint64{now + age, now + age, now + age}, weights...)
@@ -1337,6 +1326,56 @@ func checkPublishedSelector(t *testing.T, checkWLC, checkSwitch bool) {
 		after, err := pb.Call(ctx, client.GetVirtualService, &pb.GetVirtualServiceRequestT{Name: ref.Name})
 		require.NoError(t, err)
 		require.True(t, pb.Equal(accepted, after))
+
+		// Expire the old pins, then give B and C four and sixteen live pins.
+		for _, record := range list() {
+			watermark = max(watermark, record.ExpiresAtMs)
+		}
+		require.NoError(t, dataplane.SetTime(time.UnixMilli(int64(watermark))))
+		now, err := objectshm.MonotonicMillis()
+		require.NoError(t, err)
+		deadlines = []uint64{now + 10000, now + 60000, now + 60000}
+		service.WlcPower = new(uint32(10))
+		replace(pb.SchedulerWlc, "ABC")
+		set(0, 1, 0)
+		for idx := range 4 {
+			require.Equal(t, "192.0.2.2", packet(layers.UDPPort(13000+idx)))
+		}
+		set(0, 0, 1)
+		for idx := range 16 {
+			require.Equal(t, "192.0.2.3", packet(layers.UDPPort(14000+idx)))
+		}
+		set(1, 1, 1)
+		expectedCounts = [3]uint64{0, 4, 16}
+		all := sample(complete)
+		require.EqualValues(t, 4, pb.Value(all.Reals[1].SelectorWeight))
+
+		// A expires only on the worker clock. Its zero count must no longer
+		// affect B's boost, even when the operational input is reissued.
+		require.NoError(t, dataplane.SetTime(time.UnixMilli(int64(watermark+10000))))
+		require.NoError(t, publisher.RecomputeWLC(ctx))
+		fewer := read()
+		require.Equal(t, new(false), fewer.Reals[0].HealthEligible)
+		require.Equal(t, new(false), fewer.Reals[0].EffectiveEnabled)
+		require.Equal(t, new(uint32(0)), fewer.Reals[0].SelectorWeight)
+		require.NotEqual(t, all.VsState.Wlc.InputPublication, fewer.VsState.Wlc.InputPublication)
+		require.Equal(t, pb.WlcFreshnessFallback, fewer.VsState.Wlc.Freshness)
+		require.NotContains(t, activeRing().indexes, uint32(0))
+		active := sample(complete)
+		require.Equal(t, pb.WlcFreshnessFresh, active.VsState.Wlc.Freshness)
+		require.EqualValues(t, 6, pb.Value(active.Reals[1].SelectorWeight))
+		require.EqualValues(t, 1, pb.Value(active.Reals[2].SelectorWeight))
+		require.NotContains(t, activeRing().indexes, uint32(0))
+
+		set(1, 1, 1)
+		reissued := read()
+		require.Equal(t, active.VsState.Wlc.InputPublication, reissued.VsState.Wlc.InputPublication)
+		require.Equal(t, pb.WlcFreshnessFresh, reissued.VsState.Wlc.Freshness)
+		for idx := range active.Reals {
+			require.Equal(t, active.Reals[idx].SelectorWeight, reissued.Reals[idx].SelectorWeight)
+		}
+		require.NotContains(t, activeRing().indexes, uint32(0))
+		require.NotEmpty(t, sample(complete).VsState.Wlc.ConfirmationId)
 		return
 	}
 	t.Fatal("missing published service")
