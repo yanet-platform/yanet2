@@ -189,8 +189,8 @@ func DecodeServiceExport(body []byte) (string, error) {
 // EncodeVirtualState keeps observations in the publisher's contiguous storage.
 func EncodeVirtualState(service *VirtualServiceT, slots uint32, states []AcceptedRealT) ([]byte, error) {
 	refs := make([]*AcceptedRealT, len(states))
-	for i := range states {
-		refs[i] = &states[i]
+	for idx := range states {
+		refs[idx] = &states[idx]
 	}
 	return EncodeVirtualServiceExport(service, slots, refs)
 }
@@ -202,9 +202,9 @@ func DecodeVirtualState(body []byte) (*VirtualServiceT, uint32, []AcceptedRealT,
 	}
 	states := make([]AcceptedRealT, view.RealStateLength())
 	var row AcceptedReal
-	for i := range states {
-		view.RealState(&row, i)
-		row.UnPackTo(&states[i])
+	for idx := range states {
+		view.RealState(&row, idx)
+		row.UnPackTo(&states[idx])
 	}
 	return view.Vs(nil).UnPack(), view.ActualSlots(), states, nil
 }
