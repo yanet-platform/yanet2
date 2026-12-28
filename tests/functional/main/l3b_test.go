@@ -820,17 +820,45 @@ func testL3B(testFramework *framework.TestFramework) {
 	testFramework.Run("Remove_active_real_under_UDP_traffic", func(machine *framework.TestFramework, t *testing.T) {
 		trafficStep(t, machine, "rebind-udp")
 		trafficStep(t, machine, "enable")
-		read := func() map[string][]uint64 {
-			return selectedCounterValues(t, machine, "--kind module --module-type l3b --module-name "+l3bModuleName,
-				nil, "rx", "tx", "drop", "session_read", "session_refresh", "ring_empty",
-			)
+		read := func() [2]map[string][]uint64 {
+			t.Helper()
+			output, err := machine.ExecuteCommand(machine.Paths.CLI("yanet-cli-counters") +
+				" --format json --kind module --module-type l3b --module-name " + l3bModuleName +
+				" rx tx drop session_read session_refresh ring_empty")
+			require.NoError(t, err, output)
+			var response struct {
+				Groups []struct {
+					Counters []struct {
+						Name      string
+						Instances []struct{ Values []uint64 }
+					}
+				}
+			}
+			require.NoError(t, json.Unmarshal([]byte(output), &response))
+			workers := [2]map[string][]uint64{{}, {}}
+			for _, group := range response.Groups {
+				for _, counter := range group.Counters {
+					require.Len(t, counter.Instances, len(workers))
+					for worker, instance := range counter.Instances {
+						require.Len(t, instance.Values, 2, counter.Name)
+						values := workers[worker][counter.Name]
+						if values == nil {
+							values = make([]uint64, 2)
+							workers[worker][counter.Name] = values
+						}
+						values[0] += instance.Values[0]
+						values[1] += instance.Values[1]
+					}
+				}
+			}
+			return workers
 		}
 		build := func(sequence uint32) []byte {
 			return createNAT64Packet(net.ParseIP(l3bClientIP), net.ParseIP(l3bVirtualIP),
 				&layers.UDP{SrcPort: l3bClientPort + layers.UDPPort(sequence%2), DstPort: l3bVirtualPort},
 				binary.BigEndian.AppendUint32([]byte("l3b-remove-real"), sequence))
 		}
-		// Pin both flows before the membership change fences the stream.
+		// Pin both flows to the original real before adding the survivor.
 		second := build(1)
 		copy(second, framework.MustParseMAC("52:54:00:11:00:03"))
 		frame, err := machine.SendPacketAndCapture(1, 0, second, 2*time.Second)
@@ -838,41 +866,38 @@ func testL3B(testFramework *framework.TestFramework) {
 		require.Equal(t, ipv4Bytes(l3bRealIP), frame[30:34])
 		require.Equal(t, second[14:], frame[34:])
 		trafficStep(t, machine, "add-real")
-		for _, tc := range []struct{ health, step, destination string }{
-			{"enable-pair", "remove-pinned", l3bRealIP},
-			{"enable", "remove-real", l3bSurvivorIP},
+		for _, tc := range []struct{ health, step, original, survivor string }{
+			{"enable-pair", "remove-pinned", l3bRealIP, l3bSurvivorIP},
+			{"enable", "remove-real", l3bSurvivorIP, ""},
 		} {
-			checkDeniedUDP(t, machine, "before-"+tc.health)
+			checkUDPDelivery(t, machine, "before-"+tc.health, tc.original)
 			trafficStep(t, machine, tc.health)
 			before := read()
 			var sequences [2][]uint32
+			var original [2]uint32
 			sent := stream(t, machine, tc.step, build, func(frame []byte) {
 				packet := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
 				outer, ok := packet.NetworkLayer().(*layers.IPv4)
 				require.True(t, ok)
 				require.Equal(t, layers.IPProtocolIPv4, outer.Protocol)
-				require.Equal(t, tc.destination, outer.DstIP.String())
 				datagram, ok := packet.Layer(layers.LayerTypeUDP).(*layers.UDP)
 				require.True(t, ok)
 				require.Len(t, datagram.Payload, len("l3b-remove-real")+4)
 				sequence := binary.BigEndian.Uint32(datagram.Payload[len("l3b-remove-real"):])
 				worker := sequence % 2
+				destination := outer.DstIP.String()
+				if destination == tc.original {
+					require.EqualValues(t, len(sequences[worker]), original[worker], "worker %d returned to removed real at %d", worker, sequence)
+					original[worker]++
+				} else {
+					require.Equal(t, tc.survivor, destination, "worker %d sequence %d", worker, sequence)
+				}
 				require.Equal(t, build(sequence)[14:], outer.Payload)
 				sequences[worker] = append(sequences[worker], sequence)
 			})
 			// Drain both flows before distinguishing reordering from a lost packet.
 			after := read()
-			forwarded := [2]uint32{uint32(len(sequences[0])), uint32(len(sequences[1]))}
-			for _, metric := range []string{"rx", "tx", "drop", "session_read", "session_refresh", "ring_empty"} {
-				require.Len(t, before[metric], 2, metric)
-				require.Len(t, after[metric], 2, metric)
-			}
-			t.Logf("UDP capture: sent=%d captured=%v rx=%d tx=%d drop=%d", sent, forwarded,
-				after["rx"][0]-before["rx"][0], after["tx"][0]-before["tx"][0], after["drop"][0]-before["drop"][0],
-			)
-			t.Logf("UDP reasons: session_read=%d session_refresh=%d ring_empty=%d",
-				after["session_read"][0]-before["session_read"][0], after["session_refresh"][0]-before["session_refresh"][0], after["ring_empty"][0]-before["ring_empty"][0],
-			)
+			require.Zero(t, sent%2)
 			for worker, flow := range sequences {
 				for idx, sequence := range flow {
 					expected := uint32(2*idx + worker)
@@ -880,18 +905,22 @@ func testL3B(testFramework *framework.TestFramework) {
 						t.Fatalf("worker %d index %d: expected %d, received %d, expected packet found at index %d", worker, idx, expected, sequence, slices.Index(flow, expected))
 					}
 				}
+				count := uint32(len(flow))
+				require.Positive(t, original[worker])
+				if tc.survivor != "" {
+					require.Less(t, original[worker], count)
+					require.Equal(t, sent/2, count)
+				} else {
+					require.Less(t, count, sent/2)
+				}
+				dropped := sent/2 - count
+				requirePacketDelta(t, before[worker], after[worker], map[string]uint64{
+					"rx": uint64(sent / 2), "tx": uint64(count), "drop": uint64(dropped),
+					"session_read": 0, "session_refresh": 0, "ring_empty": uint64(dropped),
+				})
+				t.Logf("%s worker %d: sent=%d original=%d survivor=%d dropped=%d", tc.step, worker, sent/2, original[worker], count-original[worker], dropped)
 			}
-			for _, count := range forwarded {
-				require.Positive(t, count)
-				require.Less(t, count, sent/2)
-			}
-			output := forwarded[0] + forwarded[1]
-			requirePacketDelta(t, before, after, map[string]uint64{
-				"rx": uint64(sent), "tx": uint64(output), "drop": uint64(sent - output),
-				"session_read": 0, "session_refresh": 0, "ring_empty": uint64(sent - output),
-			})
-			t.Logf("UDP removal: sent=%d forwarded=%v dropped=%d destination=%s", sent, forwarded, sent-output, tc.destination)
-			checkDeniedUDP(t, machine, "after-"+tc.step)
+			checkUDPDelivery(t, machine, "after-"+tc.step, tc.survivor)
 		}
 		trafficStep(t, machine, "readd-real")
 		checkDeniedUDP(t, machine, "before-reenable")
@@ -905,12 +934,32 @@ func testL3B(testFramework *framework.TestFramework) {
 
 func checkDeniedUDP(t *testing.T, machine *framework.TestFramework, marker string) {
 	t.Helper()
+	checkUDPDelivery(t, machine, marker, "")
+}
+
+// checkUDPDelivery expects an intact tunnel to the selected real or a counted drop if none remains.
+func checkUDPDelivery(t *testing.T, machine *framework.TestFramework, marker, destination string) {
+	t.Helper()
 	acl := func() map[string][]uint64 {
 		return selectedCounterValues(t, machine, "--kind module --module-type acl --module-name acl0", nil, "rx", "tx", "drop")
 	}
 	aclBefore := acl()
 	before := l3bModuleCounters(t, machine)
-	frames, err := machine.SendPacketAndCaptureAllUnfiltered(0, 0, l3bDatagram(l3bClientIP, marker), 300*time.Millisecond)
+	request := l3bDatagram(l3bClientIP, marker)
+	if destination != "" {
+		frame, err := machine.SendPacketAndCapture(0, 0, request, 2*time.Second)
+		require.NoError(t, err)
+		outer, ok := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default).NetworkLayer().(*layers.IPv4)
+		require.True(t, ok)
+		require.Equal(t, layers.IPProtocolIPv4, outer.Protocol)
+		require.Equal(t, destination, outer.DstIP.String())
+		length := binary.BigEndian.Uint16(request[16:18])
+		require.Equal(t, request[14:14+length], outer.Payload)
+		requirePacketDelta(t, aclBefore, acl(), map[string]uint64{"rx": 1, "tx": 1, "drop": 0})
+		requirePacketDelta(t, before, l3bModuleCounters(t, machine), map[string]uint64{"rx": 1, "tx": 1, "drop": 0})
+		return
+	}
+	frames, err := machine.SendPacketAndCaptureAllUnfiltered(0, 0, request, 300*time.Millisecond)
 	require.NoError(t, err)
 	for _, frame := range frames {
 		require.False(t, bytes.Contains(frame, []byte(marker)))
