@@ -298,6 +298,107 @@ func Test_Dataplane_MeasureRounds_Bursts(t *testing.T) {
 	dataplane.RequireModuleCounter(t, path, "rx", rounds*size, uint64(rounds*bytesPerRound))
 }
 
+// Test_Dataplane_MeasureRounds_DeviceOrder verifies that each replay keeps
+// frames on their ingress devices, including the last partial burst.
+func Test_Dataplane_MeasureRounds_DeviceOrder(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Devices:     []string{"port0", "port1"},
+		DeviceTypes: []string{"plain"},
+		Modules:     []string{"blackhole"},
+	})
+	owner := dataplane.AttachAgent(t, "native", uint64(8*datasize.MB))
+	module, err := cpconfig.NewBlackhole(owner, "sink")
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
+		Name:    "drop",
+		Modules: []cpconfig.ChainModuleConfig{{Type: "blackhole", Name: "sink"}},
+	})
+	dataplane.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{
+		Name:  "port1",
+		Input: []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
+	})
+
+	// Distinct powers of two identify the frames in each byte counter.
+	seed := udpFrame(t)
+	frames := make([][]byte, 5)
+	for idx := range frames {
+		frames[idx] = append(slices.Clone(seed), make([]byte, 1<<idx)...)
+	}
+	const rounds = 3
+	_, err = dataplane.MeasureRounds(rounds, frames, nativetest.BenchConfig{
+		DeviceIDs: []uint16{0, 1, 1, 0, 1},
+		BurstSize: 2,
+	})
+	require.NoError(t, err)
+	path := zone.ModulePosition{
+		Device: "port0", Pipeline: "input", Function: "drop", Chain: "drop",
+		ModuleType: "blackhole", ModuleName: "sink",
+	}
+	dataplane.RequireModuleCounter(t, path, "rx", rounds*2, uint64(rounds*(2*len(seed)+1+8)))
+	path.Device = "port1"
+	dataplane.RequireModuleCounter(t, path, "rx", rounds*3, uint64(rounds*(3*len(seed)+2+4+16)))
+	workers, err := dataplane.Instance().WorkerCounters()
+	require.NoError(t, err)
+	require.Equal(t, uint64(rounds*3), workers[0].Iterations)
+}
+
+// Test_Dataplane_ProfileRounds_ModuleTypes verifies that calls from multiple
+// instances accumulate by type and include each final partial burst.
+func Test_Dataplane_ProfileRounds_ModuleTypes(t *testing.T) {
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
+		Modules: []string{"blackhole", "dscp", "forward"},
+	})
+	owner := dataplane.AttachAgent(t, "native", uint64(8*datasize.MB))
+	first, err := dscpshm.NewConfig(owner, "first", dscpshm.Config{})
+	require.NoError(t, err)
+	second, err := dscpshm.NewConfig(owner, "second", dscpshm.Config{})
+	require.NoError(t, err)
+	sink, err := cpconfig.NewBlackhole(owner, "sink")
+	require.NoError(t, err)
+	publishPipeline(t, dataplane, []*layout.CpModule{first, second, sink}, owner, cpconfig.ChainConfig{
+		Name: "mark",
+		Modules: []cpconfig.ChainModuleConfig{
+			{Type: "dscp", Name: "first"}, {Type: "dscp", Name: "second"},
+			{Type: "blackhole", Name: "sink"},
+		},
+	})
+
+	frames := slices.Repeat([][]byte{udpFrame(t)}, 5)
+	profile, err := dataplane.ProfileRounds(3, frames, nativetest.BenchConfig{BurstSize: 2})
+	require.NoError(t, err)
+	require.Len(t, profile.Modules, 2)
+	mark := profile.Modules["dscp"]
+	drop := profile.Modules["blackhole"]
+	require.Equal(t, uint64(18), mark.Calls)
+	require.Equal(t, uint64(30), mark.Packets)
+	require.Equal(t, uint64(9), drop.Calls)
+	require.Equal(t, uint64(15), drop.Packets)
+	require.Positive(t, mark.Elapsed)
+	require.Positive(t, drop.Elapsed)
+	require.Positive(t, profile.Input)
+	require.Positive(t, profile.Collect)
+	require.Positive(t, profile.Restore)
+	require.GreaterOrEqual(t, profile.Pipeline, mark.Elapsed+drop.Elapsed)
+	require.GreaterOrEqual(t, profile.Elapsed, profile.Input+profile.Pipeline+profile.Collect+profile.Restore)
+}
+
+// Test_Dataplane_ProfileRounds_Retry verifies that a failed replay releases
+// the batch and leaves no samples in the next profile.
+func Test_Dataplane_ProfileRounds_Retry(t *testing.T) {
+	dataplane, _ := blackholeDataplane(t)
+	frames := [][]byte{udpFrame(t)}
+	require.NoError(t, dataplane.SetTime(time.Unix(0, 1)))
+	_, err := dataplane.ProfileRounds(3, frames, nativetest.BenchConfig{BurstTimeStep: math.MaxInt64})
+	require.ErrorIs(t, err, syscall.EOVERFLOW)
+	_, err = dataplane.MeasureRounds(1, frames, nativetest.BenchConfig{})
+	require.NoError(t, err)
+	profile, err := dataplane.ProfileRounds(1, frames, nativetest.BenchConfig{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), profile.Modules["blackhole"].Calls)
+	require.Equal(t, uint64(1), profile.Modules["blackhole"].Packets)
+}
+
 // Test_Dataplane_MeasureRounds_GeometryRetry verifies that dispatch stops
 // at the first burst that changes geometry and a retry includes the tail.
 func Test_Dataplane_MeasureRounds_GeometryRetry(t *testing.T) {

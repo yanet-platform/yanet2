@@ -39,6 +39,9 @@
 #include "lib/utils/packet.h"
 
 #include "dataplane_ut.inc.h"
+#include "profile.h"
+
+_Thread_local struct dataplane_ut_profile *dataplane_ut_active_profile;
 
 // A call the prepare probe's hook logged, and the dataplane it came from.
 struct dataplane_ut_probe_entry {
@@ -933,27 +936,43 @@ dataplane_ut_admit_round(
 	return false;
 }
 
-// Recycled batches have already passed admission at registration.
-static void
-run_admitted(
-	struct dataplane_ut *ut,
-	size_t worker_idx,
-	const uint16_t *device_ids,
-	struct packet_list *input,
-	struct dataplane_ut_round_result *result
-) {
-	pthread_mutex_t *lock = dp_config_external_round_lock(ut->dp_config);
-	pthread_mutex_lock(lock);
-	dataplane_ut_run_locked(ut, worker_idx, device_ids, input, result);
-	pthread_mutex_unlock(lock);
+// Metadata to restore after dispatch, with optional storage for payload reset.
+struct saved_packet {
+	struct packet *pkt;
+	struct packet state;
+	uint8_t *data;
+	uint32_t data_len;
+	uint16_t segment_count;
+	uint16_t first_data_off;
+	uint16_t first_data_len;
+};
+
+struct dataplane_ut_input {
+	struct packet_list *list;
+	const struct saved_packet *saved;
+	size_t remaining;
+};
+
+// Reading the next pointer in each cold packet serializes the whole burst.
+// Replays already have every packet address in the snapshot array.
+static inline struct packet *
+next_packet(struct dataplane_ut_input *input) {
+	if (input->list != NULL) {
+		return packet_list_pop(input->list);
+	}
+	if (input->remaining == 0) {
+		return NULL;
+	}
+	--input->remaining;
+	return (input->saved++)->pkt;
 }
 
-void
-dataplane_ut_run_locked(
+static void
+dispatch_locked(
 	struct dataplane_ut *ut,
 	size_t worker_idx,
 	const uint16_t *device_ids,
-	struct packet_list *input,
+	struct dataplane_ut_input *input,
 	struct dataplane_ut_round_result *result
 ) {
 	if (worker_idx >= ut->dp_config->worker_count) {
@@ -969,7 +988,7 @@ dataplane_ut_run_locked(
 		packet_list_init(&result->drop);
 
 		struct packet *packet;
-		while ((packet = packet_list_pop(input)) != NULL) {
+		while ((packet = next_packet(input)) != NULL) {
 			packet_list_add(&result->drop, packet);
 		}
 		return;
@@ -990,7 +1009,7 @@ dataplane_ut_run_locked(
 	if (config_gen_ectx == NULL) {
 		// No active pipeline: drop everything.
 		struct packet *packet;
-		while ((packet = packet_list_pop(input)) != NULL) {
+		while ((packet = next_packet(input)) != NULL) {
 			packet_list_add(&result->drop, packet);
 		}
 		return;
@@ -1004,10 +1023,12 @@ dataplane_ut_run_locked(
 
 	// Feed each input packet onto its named device's input entry, the
 	// same way the worker deposits its staged RX batch into the
-	// pipeline; the array parallels the input list's order.
+	// pipeline; device IDs follow the packet order.
+	struct dataplane_ut_profile *profile = dataplane_ut_active_profile;
+	uint64_t start = profile ? dataplane_ut_now_ns() : 0;
 	size_t input_idx = 0;
 	struct packet *packet;
-	while ((packet = packet_list_pop(input)) != NULL) {
+	while ((packet = next_packet(input)) != NULL) {
 		struct device_ectx *device_ectx = config_gen_ectx_get_device(
 			config_gen_ectx, device_ids[input_idx++]
 		);
@@ -1022,8 +1043,10 @@ dataplane_ut_run_locked(
 		);
 	}
 
+	uint64_t pipeline = profile ? dataplane_ut_now_ns() : 0;
 	bool tx_buckets_filled =
 		worker_pipeline_round(dp_worker, config_gen_ectx);
+	uint64_t collect = profile ? dataplane_ut_now_ns() : 0;
 
 	packet_list_concat(&result->output, &packet_front->output);
 	packet_list_concat(&result->drop, &packet_front->drop);
@@ -1045,6 +1068,38 @@ dataplane_ut_run_locked(
 			);
 		}
 	}
+	if (profile != NULL) {
+		profile->collect_ns += dataplane_ut_now_ns() - collect;
+		profile->pipeline_ns += collect - pipeline;
+		profile->input_ns += pipeline - start;
+	}
+}
+
+void
+dataplane_ut_run_locked(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	const uint16_t *device_ids,
+	struct packet_list *input,
+	struct dataplane_ut_round_result *result
+) {
+	struct dataplane_ut_input packets = {.list = input};
+	dispatch_locked(ut, worker_idx, device_ids, &packets, result);
+}
+
+// Recycled batches have already passed admission at registration.
+static void
+run_admitted(
+	struct dataplane_ut *ut,
+	size_t worker_idx,
+	const uint16_t *device_ids,
+	struct dataplane_ut_input *input,
+	struct dataplane_ut_round_result *result
+) {
+	pthread_mutex_t *lock = dp_config_external_round_lock(ut->dp_config);
+	pthread_mutex_lock(lock);
+	dispatch_locked(ut, worker_idx, device_ids, input, result);
+	pthread_mutex_unlock(lock);
 }
 
 int
@@ -1058,20 +1113,10 @@ dataplane_ut_run(
 	if (!dataplane_ut_admit_round(ut, input, result)) {
 		return -EINVAL;
 	}
-	run_admitted(ut, worker_idx, device_ids, input, result);
+	struct dataplane_ut_input packets = {.list = input};
+	run_admitted(ut, worker_idx, device_ids, &packets, result);
 	return 0;
 }
-
-// Metadata to restore after dispatch, with optional storage for payload reset.
-struct saved_packet {
-	struct packet *pkt;
-	struct packet state;
-	uint8_t *data;
-	uint32_t data_len;
-	uint16_t segment_count;
-	uint16_t first_data_off;
-	uint16_t first_data_len;
-};
 
 struct dataplane_ut_batch {
 	size_t count;
@@ -1195,16 +1240,8 @@ dataplane_ut_batch_take_bursts(
 	}
 	packet_list_init(input);
 	batch->burst_time_step_ns = burst_time_step_ns;
-	if (burst_size == 0 || burst_size >= batch->count) {
-		return 0;
-	}
-	// Cut each link in both the first dispatch and its restored image.
-	// The timed loop never has to walk the list to find a boundary.
-	batch->burst_size = burst_size;
-	for (size_t end = burst_size; end < batch->count; end += burst_size) {
-		struct saved_packet *tail = &batch->saved[end - 1];
-		tail->pkt->next = NULL;
-		tail->state.next = NULL;
+	if (burst_size != 0 && burst_size < batch->count) {
+		batch->burst_size = burst_size;
 	}
 	return 0;
 }
@@ -1305,11 +1342,7 @@ run_burst(
 	size_t count
 ) {
 	struct saved_packet *saved = batch->saved + first;
-	struct packet_list input = {0};
-	if (count != 0) {
-		input.first = saved->pkt;
-		input.last = &saved[count - 1].pkt->next;
-	}
+	struct dataplane_ut_input input = {.saved = saved, .remaining = count};
 	if (first != 0) {
 		device_ids += first;
 	}
@@ -1321,6 +1354,8 @@ run_burst(
 	}
 	struct dataplane_ut_round_result output;
 	run_admitted(ut, worker, device_ids, &input, &output);
+	struct dataplane_ut_profile *profile = dataplane_ut_active_profile;
+	uint64_t restore = profile ? dataplane_ut_now_ns() : 0;
 	dispose_benchmark_result(ut, &output, saved, count);
 	int result = 0;
 	for (size_t idx = 0; idx < count; ++idx) {
@@ -1328,6 +1363,9 @@ run_burst(
 		if (result == 0) {
 			result = rc;
 		}
+	}
+	if (profile != NULL) {
+		profile->restore_ns += dataplane_ut_now_ns() - restore;
 	}
 	return result;
 }

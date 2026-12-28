@@ -915,24 +915,102 @@ func (m *Dataplane) releaseBenchLocked() error {
 
 // MeasureRounds returns the time spent recycling the frames in the C worker.
 //
+// Timing includes input scheduling, pipeline execution, result collection
+// and packet restoration. Frame parsing and helper IPC are outside the timer.
+//
 // Setup models the worker's RX cache: each refill hands out slots in
 // reverse order while frames keep their input order. The helper requests
 // 2 MiB backing for populated pages before timing. If the kernel declines,
 // the same layout runs on smaller pages.
 func (m *Dataplane) MeasureRounds(rounds uint64, frames [][]byte, config BenchConfig) (time.Duration, error) {
+	profile, err := m.measureRounds(rounds, frames, config, false)
+	return profile.Elapsed, err
+}
+
+// ModuleProfile sums calls to one module type across all its instances.
+// Packets counts the inputs to each call, including repeated visits.
+type ModuleProfile struct {
+	Elapsed time.Duration
+	Calls   uint64
+	Packets uint64
+}
+
+// RoundProfile reports wall time across all passes over the input.
+//
+// Pipeline includes the module handlers and their timing overhead. Modules
+// contains only the types called. Elapsed also includes work outside the
+// four stages, such as preparing each worker round and taking snapshots.
+type RoundProfile struct {
+	Elapsed  time.Duration
+	Input    time.Duration // Schedule parsed packets on their ingress devices.
+	Pipeline time.Duration // Run the worker pipeline, including due entries.
+	Collect  time.Duration // Gather output, drops and transmit buckets.
+	Restore  time.Duration // Reclaim extra packets and restore the originals.
+	Modules  map[string]ModuleProfile
+}
+
+// ProfileRounds breaks down a replay by stage and module type.
+//
+// The extra clock reads affect the measured work. Use MeasureRounds for
+// throughput comparisons without per-burst or per-handler timing.
+func (m *Dataplane) ProfileRounds(rounds uint64, frames [][]byte, config BenchConfig) (RoundProfile, error) {
+	return m.measureRounds(rounds, frames, config, true)
+}
+
+func (m *Dataplane) measureRounds(rounds uint64, frames [][]byte, config BenchConfig, profile bool) (RoundProfile, error) {
 	if !m.benchMu.TryLock() {
-		return 0, errors.New("a benchmark batch is already prepared")
+		return RoundProfile{}, errors.New("a benchmark batch is already prepared")
 	}
 	defer m.benchMu.Unlock()
 	_, err := m.prepareBench(frames, config)
 	if err != nil {
-		return 0, err
+		return RoundProfile{}, err
 	}
-	var elapsed time.Duration
+	var result RoundProfile
 	if len(frames) != 0 {
-		elapsed, err = m.runBench(rounds)
+		if profile {
+			result, err = m.profileBench(rounds)
+		} else {
+			result.Elapsed, err = m.runBench(rounds)
+		}
 	}
-	return elapsed, errors.Join(err, m.releaseBench())
+	return result, errors.Join(err, m.releaseBench())
+}
+
+func (m *Dataplane) profileBench(rounds uint64) (RoundProfile, error) {
+	modules := m.Instance().DataplaneModules()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// Copy the profile before another request can reuse the scratch arena.
+	scratch := m.newArena()
+	stages := scratchValue[helperproto.DataplaneUtProfile](&scratch)
+	entries := scratchArray[helperproto.DataplaneUtModuleProfile](&scratch, len(modules))
+	if scratch.Err != nil {
+		return RoundProfile{}, scratch.Err
+	}
+	report, err := m.exchangeLocked("profile benchmark", helperproto.Request{
+		Op: uint64(helperproto.OpBenchProfile), Value: rounds, Count: uint64(len(modules)),
+	})
+	if err != nil {
+		return RoundProfile{}, err
+	}
+	result := RoundProfile{
+		Elapsed:  time.Duration(report.Value),
+		Input:    time.Duration(stages.InputNs),
+		Pipeline: time.Duration(stages.PipelineNs),
+		Collect:  time.Duration(stages.CollectNs),
+		Restore:  time.Duration(stages.RestoreNs),
+		Modules:  map[string]ModuleProfile{},
+	}
+	for idx, entry := range entries {
+		if entry.Calls != 0 {
+			result.Modules[modules[idx].Name] = ModuleProfile{
+				Elapsed: time.Duration(entry.ElapsedNs), Calls: entry.Calls, Packets: entry.Packets,
+			}
+		}
+	}
+	return result, nil
 }
 
 // Bench times one complete pass per iteration, excluding request and reply I/O.

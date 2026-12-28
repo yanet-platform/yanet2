@@ -8,6 +8,11 @@
 #include "lib/dataplane/packet/packet.h"
 #include "lib/logging/log.h"
 
+#ifdef YANET_PROFILE_MODULES
+#include "lib/controlplane/config/cp_module.h"
+#include "lib/dataplane_ut/profile.h"
+#endif
+
 static inline void
 counter_add_packets_bytes(
 	struct counter_value_handle *counter, uint64_t packets, uint64_t bytes
@@ -41,7 +46,20 @@ module_ectx_process(
 		module_ectx->rx_counter, packets_count, input_bytes
 	);
 
+#ifdef YANET_PROFILE_MODULES
+	struct dataplane_ut_profile *profile = dataplane_ut_active_profile;
+	uint64_t start = profile ? dataplane_ut_now_ns() : 0;
+#endif
 	module_ectx->handler(dp_worker, module_ectx, packet_front);
+#ifdef YANET_PROFILE_MODULES
+	if (profile != NULL) {
+		uint64_t elapsed = dataplane_ut_now_ns() - start;
+		const uint64_t idx = module_ectx->abs_cp_module->dp_module_idx;
+		profile->modules[idx].elapsed_ns += elapsed;
+		profile->modules[idx].calls++;
+		profile->modules[idx].packets += packets_count;
+	}
+#endif
 
 	counter_add_packets_bytes(
 		module_ectx->tx_counter,

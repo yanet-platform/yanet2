@@ -18,6 +18,8 @@
 
 #include <stdint.h>
 
+#include "lib/dataplane_ut/profile.h"
+
 // The descriptor of the storage the helper inherits from the client.
 //
 // The storage holds the dataplane zone, the control-plane zone, the packet
@@ -110,6 +112,9 @@ enum dataplane_helper_request_op {
 	// A reply value of one requires a resume request for the final report.
 	dataplane_helper_op_round_pair = 21,
 	dataplane_helper_op_resume_pair,
+	// Time the passes as for a benchmark run, writing a profile followed
+	// by count module records at the start of scratch.
+	dataplane_helper_op_bench_profile,
 };
 
 // A request: its operation, then the arguments the operation reads.

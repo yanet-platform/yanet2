@@ -15,8 +15,8 @@ dataplane_ut_admit_round(
 	struct dataplane_ut_round_result *result
 );
 
-// Take the helper's packet list and split it once for all subsequent
-// rounds. A zero burst size keeps the whole list in one worker call.
+// Take the helper's packet list on success. A zero burst size keeps
+// the whole batch in one worker call.
 int
 dataplane_ut_batch_take_bursts(
 	struct dataplane_ut_batch *batch,
