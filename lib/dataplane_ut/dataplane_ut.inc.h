@@ -6,6 +6,7 @@
 
 struct dp_worker;
 struct config_gen_ectx;
+struct dataplane_ut_profile;
 
 // On refusal, release the entire input and leave both result lists empty.
 bool
@@ -15,14 +16,26 @@ dataplane_ut_admit_round(
 	struct dataplane_ut_round_result *result
 );
 
-// Take the helper's packet list and split it once for all subsequent
-// rounds. A zero burst size keeps the whole list in one worker call.
+// Take the helper's packet list on success. A zero burst size keeps
+// the whole batch in one worker call.
 int
 dataplane_ut_batch_take_bursts(
 	struct dataplane_ut_batch *batch,
 	struct packet_list *input,
 	size_t burst_size,
 	uint64_t burst_time_step_ns
+);
+
+// Profile a prepared batch on worker zero. The caller supplies one record
+// for each loaded module type after the profile header.
+int
+dataplane_ut_batch_profile(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_batch *batch,
+	const uint16_t *device_ids,
+	uint64_t rounds,
+	struct dataplane_ut_profile *profile,
+	uint64_t *elapsed_ns
 );
 
 // Only the current thread observes the script, until cleared with NULL.

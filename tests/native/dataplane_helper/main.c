@@ -650,19 +650,34 @@ run(const struct dataplane_helper_request *req,
 		return status;
 	case dataplane_helper_op_bench_prepare:
 		return prepare_benchmark(req, report);
-	case dataplane_helper_op_bench_run: {
+	case dataplane_helper_op_bench_run:
+	case dataplane_helper_op_bench_profile: {
 		if (benchmark.batch == NULL) {
 			return -EINVAL;
 		}
-		struct timespec start, end;
-		clock_gettime(CLOCK_MONOTONIC, &start);
+		if (req->op == dataplane_helper_op_bench_profile) {
+			struct dataplane_ut_profile *profile = (void *)scratch;
+			size_t available = batch_memory - scratch;
+			if (req->count != ut->dp_config->module_count ||
+			    available < sizeof(*profile) ||
+			    req->count > (available - sizeof(*profile)) /
+						 sizeof(*profile->modules)) {
+				return -EINVAL;
+			}
+			return dataplane_ut_batch_profile(
+				ut,
+				benchmark.batch,
+				benchmark.devices,
+				req->value,
+				profile,
+				&report->value
+			);
+		}
+		uint64_t start = dataplane_ut_now_ns();
 		status = dataplane_ut_batch_run(
 			ut, benchmark.batch, 0, benchmark.devices, req->value
 		);
-		clock_gettime(CLOCK_MONOTONIC, &end);
-		report->value =
-			(uint64_t)(end.tv_sec - start.tv_sec) * 1000000000 +
-			(uint64_t)end.tv_nsec - (uint64_t)start.tv_nsec;
+		report->value = dataplane_ut_now_ns() - start;
 		return status;
 	}
 	case dataplane_helper_op_bench_release:

@@ -22,15 +22,19 @@
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/pipeline/econtext.h"
 
-#include "lib/dataplane_ut/dataplane_ut.h"
+#include "lib/dataplane_ut/dataplane_ut.inc.h"
+#include "lib/dataplane_ut/profile.h"
 #include "lib/dataplane_ut/stages.h"
+#include "lib/utils/packet.h"
 
 #include "lib/errors/errors.h"
 
 #include "lib/logging/log.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #define ZERO_WEIGHT_TEST_MEMORY_LIMIT (8u * 1024u * 1024u)
 
@@ -264,6 +268,73 @@ zero_weight_stage(struct dataplane_ut *ut, size_t *output, size_t *dropped) {
 	return TEST_SUCCESS;
 }
 
+static void
+pass_silently(
+	struct dp_worker *worker,
+	struct module_ectx *ctx,
+	struct packet_front *front
+) {
+	(void)worker;
+	(void)ctx;
+	packet_front_pass(front);
+}
+
+// Two placements of one type run different handlers. A failed profile
+// must restore both, including the one invoked on an empty front.
+static int
+profile_placements(struct dataplane_ut *ut) {
+	struct module_ectx *first = zero_weight_probe(ut, 0);
+	struct module_ectx *second = zero_weight_probe(ut, 1);
+	second->handler = pass_silently;
+	zero_weight_forget();
+	struct packet_list input;
+	packet_list_init(&input);
+	TEST_ASSERT_SUCCESS(
+		dataplane_ut_stage_input_append(
+			&input,
+			zero_weight_test_frame,
+			sizeof(zero_weight_test_frame)
+		),
+		"build profile input"
+	);
+	struct packet *packet = input.first;
+	struct dataplane_ut_batch *batch = dataplane_ut_batch_new(1, 0);
+	TEST_ASSERT_NOT_NULL(batch, "allocate batch");
+	TEST_ASSERT_SUCCESS(
+		dataplane_ut_batch_take_bursts(
+			batch, &input, 1, UINT64_MAX / 2 + 1
+		),
+		"prepare profile"
+	);
+	struct dataplane_ut_profile *profile =
+		calloc(1, sizeof(*profile) + sizeof(*profile->modules));
+	TEST_ASSERT_NOT_NULL(profile, "allocate profile");
+	uint64_t elapsed;
+	uint16_t device = 0;
+	int rc = dataplane_ut_batch_profile(
+		ut, batch, &device, 2, profile, &elapsed
+	);
+	TEST_ASSERT_EQUAL(
+		rc, -EOVERFLOW, "time must overflow on the second burst"
+	);
+	TEST_ASSERT_EQUAL(
+		profile->modules[0].calls, 2, "both placements must run"
+	);
+	TEST_ASSERT_EQUAL(zero_weight_log.count, 1, "only one placement logs");
+	TEST_ASSERT(
+		zero_weight_log.calls[0].module_ectx == first, "wrong handler"
+	);
+	TEST_ASSERT(
+		first->handler == zero_weight_handler &&
+			second->handler == pass_silently,
+		"profile left handlers installed"
+	);
+	free(profile);
+	dataplane_ut_batch_free(batch);
+	free_packet(packet);
+	return TEST_SUCCESS;
+}
+
 // Verifies, in one sequence on the input entry of dev0, that a function
 // of two chains runs each chain on the packets its weight selects, and
 // that at weights of zero it drops every packet and still runs both
@@ -334,7 +405,7 @@ run_zero_weight_test(struct dataplane_ut *ut) {
 	if (zero_weight_ran_in_own_contexts(ut) != TEST_SUCCESS) {
 		return TEST_FAILED;
 	}
-	return TEST_SUCCESS;
+	return profile_placements(ut);
 }
 
 int

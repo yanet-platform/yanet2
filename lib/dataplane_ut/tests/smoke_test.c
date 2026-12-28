@@ -663,7 +663,7 @@ main(void) {
 		packet_list_init(&input);
 		packet_list_add(&input, packet);
 
-		uint16_t no_devices[1] = {0};
+		uint16_t no_devices[2] = {0};
 		struct dataplane_ut_round_result result;
 		int rc = dataplane_ut_run(
 			ut, cfg.worker_count + 1, no_devices, &input, &result
@@ -696,8 +696,8 @@ main(void) {
 			rte_pktmbuf_free(packet_to_mbuf(dropped));
 		}
 
-		// Recycled rounds must restore packet routing state after every
-		// run.
+		// Recycled rounds borrow the list and restore its links and
+		// routing state after every run.
 		struct rte_mbuf *round_mbuf = dataplane_ut_alloc_mbuf(ut);
 		TEST_ASSERT_NOT_NULL(
 			round_mbuf, "dataplane_ut_alloc_mbuf returned NULL"
@@ -707,20 +707,29 @@ main(void) {
 		round_packet->mbuf = round_mbuf;
 		round_packet->recirc_remaining = 61;
 		round_packet->recirc_initialized = 1;
+		struct rte_mbuf *tail_mbuf = dataplane_ut_alloc_mbuf(ut);
+		TEST_ASSERT_NOT_NULL(
+			tail_mbuf, "dataplane_ut_alloc_mbuf returned NULL"
+		);
+		struct packet *tail = mbuf_to_packet(tail_mbuf);
+		*tail = (struct packet){.mbuf = tail_mbuf};
 
 		struct packet_list rounds_input;
 		packet_list_init(&rounds_input);
 		packet_list_add(&rounds_input, round_packet);
+		packet_list_add(&rounds_input, tail);
 		TEST_ASSERT_SUCCESS(
 			dataplane_ut_run_rounds(
 				ut, 0, no_devices, &rounds_input, 5, 0
 			),
 			"run_rounds failed"
 		);
-		TEST_ASSERT_EQUAL(
-			(long)packet_list_count(&rounds_input),
-			1L,
-			"run_rounds must restore the fixed packet set"
+		TEST_ASSERT(
+			rounds_input.first == round_packet &&
+				round_packet->next == tail &&
+				tail->next == NULL &&
+				rounds_input.last == &tail->next,
+			"run_rounds must restore the original list"
 		);
 		TEST_ASSERT_EQUAL(
 			(long)rounds_input.first->recirc_remaining,
@@ -733,8 +742,8 @@ main(void) {
 			"run_rounds must restore recirculation initialization "
 			"state"
 		);
-		round_packet = packet_list_pop(&rounds_input);
-		rte_pktmbuf_free(packet_to_mbuf(round_packet));
+		rte_pktmbuf_free(round_mbuf);
+		rte_pktmbuf_free(tail_mbuf);
 
 		dataplane_ut_free(ut);
 	}
