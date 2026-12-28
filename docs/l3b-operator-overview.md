@@ -77,11 +77,11 @@ automatic action provided by the L3B operator.
 1. Block reannouncement and withdraw all node prefixes independently of the
    director. Check BIRD removal and withdrawal on every affected export.
    If the outcome is unknown, escalate and keep the block in place. Do not
-   assume traffic has stopped. Use the same drain before a planned upgrade.
+   assume traffic has stopped.
 2. Once drained, stop both the director and dataplane and close all mappings.
    Prevent automatic restarts until both have stopped. Starting a dataplane
-   truncates its storage before taking the liveness lock. Upgrade or roll back
-   both binaries together. Pod recreation alone does not prove fresh storage.
+   truncates its storage before taking the liveness lock.
+   Pod recreation alone does not prove fresh storage.
 3. Supply fresh dataplane storage. Start the dataplane and director,
    then submit the complete desired snapshot for the new operator epoch.
 4. Verify routes, pipelines, Service policy adoption, L3B worker publication
