@@ -56,7 +56,7 @@ impl Rule {
     pub const NONE: Self = Self(u32::MAX);
 
     /// Index of the rule in the ruleset, `None` for no rule.
-    #[inline(always)]
+    #[inline]
     pub fn index(self) -> Option<usize> {
         (self != Self::NONE).then_some(self.0 as usize)
     }
@@ -141,7 +141,7 @@ impl<'p> TableRef<'p> {
     ///
     /// A cell past the cells, which the control plane never builds, reads
     /// all ones.
-    #[inline(always)]
+    #[inline]
     fn get(&self, row: u32, column: u32) -> u32 {
         debug_assert!(row < self.v_dim, "index {row} outside a table of {}", self.v_dim);
         debug_assert!(column < self.h_dim, "index {column} outside a table of {}", self.h_dim);
@@ -170,7 +170,7 @@ const _: fn(&bindings::value_table) -> (*mut bindings::memory_context, u32, u32,
     |table| (table.memory_context, table.v_dim, table.h_dim, &table.values);
 
 impl Line {
-    #[inline(always)]
+    #[inline]
     fn get<'g>(&'g self, cx: &impl Resolve<'g>, index: u32) -> u32 {
         debug_assert!(index < self.len(), "index {index} outside a table of {}", self.len());
         // SAFETY: only the sealed packet tree calls here. The control plane
@@ -326,7 +326,7 @@ impl<'p> RuleTableRef<'p> {
     ///
     /// A left class past the map, which the control plane never builds, reads
     /// no rule.
-    #[inline(always)]
+    #[inline]
     fn rule(&self, left: u32, right: u32) -> Rule {
         let index = left as usize;
         debug_assert!(
@@ -424,13 +424,13 @@ const ROW_MARK: u32 = bindings::FILTER_NET6_ROW_MARK;
 
 /// The value an LPM of a classifier holds for a key, as C reads it: the
 /// invalid value where no range covers the key, which a compile never leaves.
-#[inline(always)]
+#[inline]
 fn lpm_value<const K: usize>(lpm: &LpmRef<'_, K>, key: &[u8; K]) -> u32 {
     lpm.lookup(key).unwrap_or(bindings::LPM_VALUE_INVALID)
 }
 
 /// The high and the low half of an IPv6 address.
-#[inline(always)]
+#[inline]
 fn halves(addr: &[u8; 16]) -> (&[u8; 8], &[u8; 8]) {
     let (hi, lo) = addr.split_at(8);
     // Each half is eight bytes long.
@@ -444,7 +444,7 @@ fn halves(addr: &[u8; 16]) -> (&[u8; 8], &[u8; 8]) {
 ///
 /// The other rules are fewer than the rules.
 #[doc(alias = "classify_results_min")]
-#[inline(always)]
+#[inline]
 pub fn results_min(rules: &mut [Rule], extra: &[Rule]) {
     let extra = &extra[..rules.len()];
     for (Rule(rule), &Rule(extra)) in rules.iter_mut().zip(extra) {

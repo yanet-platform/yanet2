@@ -149,7 +149,7 @@ impl<B> ObjectConfig<B> {
     pub const BODY_OFFSET: usize = core::mem::offset_of!(Self, body);
 
     /// Object body.
-    #[inline(always)]
+    #[inline]
     pub fn body(&self) -> &B {
         &self.body
     }

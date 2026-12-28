@@ -23,6 +23,7 @@ unused_qualifications = "deny"
 [lints.clippy]
 alloc_instead_of_core = "deny"
 doc_markdown = "deny"
+inline_always = "deny"
 large_stack_arrays = "deny"
 missing_panics_doc = "deny"
 std_instead_of_alloc = "deny"

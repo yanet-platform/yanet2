@@ -91,14 +91,14 @@ impl<'g> Graph<'g> {
     /// this contract by creating the context only over a root that covers
     /// the whole mapping and by handing safe code references only into
     /// published graphs of that mapping.
-    #[inline(always)]
+    #[inline]
     pub const unsafe fn new(root: ShmRoot) -> Self {
         Self { root, _brand: PhantomData }
     }
 
     /// The token's provenance root.
     #[doc(hidden)]
-    #[inline(always)]
+    #[inline]
     pub const fn root(self) -> ShmRoot {
         self.root
     }
@@ -115,7 +115,7 @@ pub trait Resolve<'g> {
 }
 
 impl<'g> Resolve<'g> for Graph<'g> {
-    #[inline(always)]
+    #[inline]
     fn graph(&self) -> Graph<'g> {
         *self
     }

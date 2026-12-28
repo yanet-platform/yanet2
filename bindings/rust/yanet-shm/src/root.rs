@@ -30,20 +30,20 @@ impl ShmRoot {
     /// let root = ShmRoot::from_mapping(NonNull::dangling());
     /// assert_eq!(root.ptr::<u8>(128).addr(), 128);
     /// ```
-    #[inline(always)]
+    #[inline]
     pub const fn from_mapping(base: NonNull<u8>) -> Self {
         Self { base }
     }
 
     /// Pointer with root provenance at an absolute address.
-    #[inline(always)]
+    #[inline]
     pub fn ptr<T>(self, addr: usize) -> *mut T {
         self.base.as_ptr().with_addr(addr).cast()
     }
 
     /// Pointer with root provenance at `slot_addr + offset`, the target of
     /// a self-relative slot at `slot_addr` storing `offset`.
-    #[inline(always)]
+    #[inline]
     pub fn rel<T>(self, slot_addr: usize, offset: isize) -> *mut T {
         self.ptr(slot_addr.wrapping_add_signed(offset))
     }

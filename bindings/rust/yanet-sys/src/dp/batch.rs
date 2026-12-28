@@ -238,7 +238,7 @@ impl<'d> DeviceRef<'d> {
 
     /// Wraps a present target of the running context. C uses `u16::MAX` for
     /// a device absent from the generation.
-    #[inline(always)]
+    #[inline]
     pub(super) fn new(target: &'d DeviceTarget, input: bool) -> Option<Self> {
         (target.id() != u16::MAX).then_some(Self { target, input, _brand: PhantomData })
     }
@@ -281,7 +281,7 @@ unsafe extern "C" {
 
 impl<'id> Batch<'id> {
     /// Wraps the exclusively attached front of one handler call.
-    #[inline(always)]
+    #[inline]
     pub(super) fn new(front: &'id mut PacketFront, ectx: &'id ModuleEctx, worker: WorkerRef<'id>) -> Self {
         Self {
             front,
@@ -302,7 +302,7 @@ impl<'id> Batch<'id> {
     /// [`Packet::prepend`]. Its metadata starts zeroed, so its headers count
     /// as unparsed.
     #[doc(alias = "worker_packet_alloc")]
-    #[inline(always)]
+    #[inline]
     pub fn alloc(&mut self) -> Option<Packet<'id>> {
         // SAFETY: the call's worker (constructor contract).
         let raw = NonNull::new(unsafe { worker_packet_alloc(self.worker.as_ptr()) })?;
@@ -346,7 +346,7 @@ impl<'id> Batch<'id> {
     /// }
     /// ```
     #[doc(alias = "worker_clone_packet")]
-    #[inline(always)]
+    #[inline]
     pub fn clone(&mut self, packet: &mut Packet<'id>) -> Option<Packet<'id>> {
         // SAFETY: the call's worker and context (constructor contract), the
         // context frozen (attach: frozen); the source is an owned packet of
@@ -369,7 +369,7 @@ impl<'id> Batch<'id> {
     /// a dropped one is counted. An input packet is dropped instead, so that
     /// every input has its verdict (module: drain).
     #[doc(alias = "worker_packet_free")]
-    #[inline(always)]
+    #[inline]
     pub fn free(&mut self, packet: Packet<'id>) {
         // SAFETY: an owned packet of this batch is on no list and
         // exclusively ours (only taking, allocating and copying create one,
@@ -387,7 +387,7 @@ impl<'id> Batch<'id> {
     /// Core tracks this in yanet2 #3078 (keep a front's input counters in
     /// step with its input list).
     #[doc(alias = "packet_front_pass")]
-    #[inline(always)]
+    #[inline]
     pub fn pass_all(&mut self) {
         let PacketFront(front) = &mut *self.front;
         // SAFETY: attach: packet. Both lists and their packets belong to this
@@ -425,7 +425,7 @@ impl<'id> Batch<'id> {
     ///     }
     /// }
     /// ```
-    #[inline(always)]
+    #[inline]
     pub fn peek(&self) -> impl Iterator<Item = &PacketMeta> {
         let view = |raw: *mut bindings::packet| {
             // SAFETY: an input packet of the borrowed batch is valid and
@@ -443,7 +443,7 @@ impl<'id> Batch<'id> {
     /// Not an `Iterator`: adaptors would keep the batch borrowed while the
     /// handler disposes of the packets they yield.
     #[allow(clippy::should_implement_trait)]
-    #[inline(always)]
+    #[inline]
     pub fn next(&mut self) -> Option<Packet<'id>> {
         let PacketFront(front) = &mut *self.front;
         // SAFETY: the front and its packets are exclusively this call's
@@ -457,25 +457,25 @@ impl<'id> Batch<'id> {
     }
 
     /// Passes the packet to the next pipeline stage.
-    #[inline(always)]
+    #[inline]
     pub fn pass(&mut self, packet: Packet<'id>) {
         self.dispose(packet, Verdict::Pass);
     }
 
     /// Drops the packet.
-    #[inline(always)]
+    #[inline]
     pub fn drop(&mut self, packet: Packet<'id>) {
         self.dispose(packet, Verdict::Drop);
     }
 
     /// Routes the packet to a device of the running generation.
-    #[inline(always)]
+    #[inline]
     pub fn redirect(&mut self, packet: Packet<'id>, device: DeviceRef<'id>) {
         self.dispose(packet, Verdict::Redirect(device));
     }
 
     /// Applies a verdict to the packet.
-    #[inline(always)]
+    #[inline]
     pub fn dispose(&mut self, packet: Packet<'id>, verdict: Verdict<'id>) {
         let raw = packet.raw.as_ptr();
         let PacketFront(front) = &mut *self.front;
@@ -515,6 +515,10 @@ impl<'id> Batch<'id> {
 
     /// Runs the closure on every remaining input packet and applies the
     /// verdict it returns.
+    #[expect(
+        clippy::inline_always,
+        reason = "every closure has one call site, and across a call each packet would load what the closure borrows again"
+    )]
     #[inline(always)]
     pub fn dispatch(&mut self, mut decide: impl FnMut(&mut Packet<'id>) -> Verdict<'id>) {
         while let Some(mut packet) = self.next() {
@@ -530,7 +534,7 @@ impl<'id> Batch<'id> {
 /// # Safety
 ///
 /// The list must be valid and exclusively owned with its packets.
-#[inline(always)]
+#[inline]
 unsafe fn pop(list: *mut bindings::packet_list) -> *mut bindings::packet {
     // SAFETY: guaranteed by the caller.
     unsafe {
@@ -552,7 +556,7 @@ unsafe fn pop(list: *mut bindings::packet_list) -> *mut bindings::packet {
 /// # Safety
 ///
 /// The list and the packet must be valid and exclusively owned.
-#[inline(always)]
+#[inline]
 unsafe fn push(list: *mut bindings::packet_list, packet: *mut bindings::packet) {
     // SAFETY: guaranteed by the caller.
     unsafe {
@@ -573,7 +577,7 @@ unsafe fn push(list: *mut bindings::packet_list, packet: *mut bindings::packet) 
 /// # Safety
 ///
 /// Both lists must be valid and exclusively owned with their packets.
-#[inline(always)]
+#[inline]
 unsafe fn concat(dst: *mut bindings::packet_list, src: *mut bindings::packet_list) {
     // SAFETY: guaranteed by the caller.
     unsafe {
@@ -602,7 +606,7 @@ unsafe fn concat(dst: *mut bindings::packet_list, src: *mut bindings::packet_lis
 ///
 /// The mbuf must be the valid mbuf of an exclusively owned packet whose
 /// descriptor shares the buffer.
-#[inline(always)]
+#[inline]
 unsafe fn grow_front(mbuf: *mut bindings::rte_mbuf, len: u16) -> bool {
     // SAFETY: guaranteed by the caller.
     unsafe {
@@ -622,7 +626,7 @@ unsafe fn grow_front(mbuf: *mut bindings::rte_mbuf, len: u16) -> bool {
 /// # Safety
 ///
 /// The mbuf must be valid.
-#[inline(always)]
+#[inline]
 unsafe fn segment(mbuf: *mut bindings::rte_mbuf) -> (*mut u8, usize) {
     // SAFETY: guaranteed by the caller.
     unsafe {
@@ -639,7 +643,7 @@ unsafe fn segment(mbuf: *mut bindings::rte_mbuf) -> (*mut u8, usize) {
 /// # Safety
 ///
 /// The chain must be valid, its segments' bytes unwritten while `'a` lasts.
-#[inline(always)]
+#[inline]
 unsafe fn segments<'a>(mbuf: *mut bindings::rte_mbuf) -> impl Iterator<Item = &'a [u8]> {
     core::iter::successors(NonNull::new(mbuf), |segment| {
         // SAFETY: a segment of a valid chain (caller contract).
@@ -659,7 +663,7 @@ unsafe fn segments<'a>(mbuf: *mut bindings::rte_mbuf) -> impl Iterator<Item = &'
 
 /// Reports whether the parser found a header: an unparsed one is all zero,
 /// as an allocated packet's are.
-#[inline(always)]
+#[inline]
 fn parsed(type_: u16, offset: u16) -> bool {
     type_ != 0 || offset != 0
 }
@@ -670,7 +674,7 @@ fn parsed(type_: u16, offset: u16) -> bool {
 /// # Safety
 ///
 /// The packet must be valid and exclusively owned.
-#[inline(always)]
+#[inline]
 unsafe fn move_parsed(packet: *mut bindings::packet, from: usize, shift: impl Fn(u16) -> u16) {
     // SAFETY: guaranteed by the caller.
     unsafe {
@@ -691,7 +695,7 @@ unsafe fn move_parsed(packet: *mut bindings::packet, from: usize, shift: impl Fn
 /// # Safety
 ///
 /// The packet must be valid and exclusively owned.
-#[inline(always)]
+#[inline]
 unsafe fn clear_parse(packet: *mut bindings::packet) {
     // SAFETY: guaranteed by the caller.
     unsafe {
@@ -705,7 +709,7 @@ unsafe fn clear_parse(packet: *mut bindings::packet) {
 }
 
 /// Maps the C result of a tunnel routine: zero is success.
-#[inline(always)]
+#[inline]
 fn check(result: core::ffi::c_int) -> Result<(), TunnelError> {
     if result == 0 { Ok(()) } else { Err(TunnelError) }
 }
@@ -713,7 +717,7 @@ fn check(result: core::ffi::c_int) -> Result<(), TunnelError> {
 impl Deref for Packet<'_> {
     type Target = PacketMeta;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &PacketMeta {
         // SAFETY: an owned packet's descriptor is valid and initialised and
         // exclusively ours for the call (attach: packet), and the
@@ -726,7 +730,7 @@ impl Deref for Packet<'_> {
 
 impl<'id> Packet<'id> {
     /// Mutable bytes of the first segment of the frame.
-    #[inline(always)]
+    #[inline]
     pub fn data_mut(&mut self) -> &mut [u8] {
         // SAFETY: the packet and its mbuf are exclusively ours for the call,
         // with no shared or cloned data reachable (attach: packet); the first
@@ -881,7 +885,7 @@ impl<'id> Packet<'id> {
     }
 
     /// Inserts bytes as the insertion names them; see [`Packet::insert`].
-    #[inline(always)]
+    #[inline]
     fn insert_as<R>(
         &mut self,
         at: usize,
@@ -913,7 +917,7 @@ impl<'id> Packet<'id> {
     /// it move with their bytes. The caller has checked the packet is
     /// single-segment and `at` lies in the frame; the headers' contents are
     /// its to keep. A length neither room takes leaves the packet unchanged.
-    #[inline(always)]
+    #[inline]
     fn move_for_insert(&mut self, at: usize, len16: u16) -> Result<(), ResizeError> {
         let (len, data_len) = (usize::from(len16), self.data().len());
         let raw = self.raw.as_ptr();
@@ -1014,7 +1018,7 @@ impl<'id> Packet<'id> {
     /// header's start nor a byte the parser vouches for, and the network
     /// header stays behind the Ethernet header; the headers' contents are its
     /// to keep.
-    #[inline(always)]
+    #[inline]
     fn move_for_remove(&mut self, at: usize, len16: u16) {
         let (len, data_len) = (usize::from(len16), self.data().len());
         let end = at + len;
@@ -1340,7 +1344,7 @@ impl<'id> Packet<'id> {
     /// network offset is no later than the end of the frame (attach: packet).
     /// They move the transport offset unconditionally, which would make an
     /// unparsed one look parsed.
-    #[inline(always)]
+    #[inline]
     fn prepend_at_network(
         &mut self,
         encap: impl FnOnce(*mut bindings::packet) -> core::ffi::c_int,
@@ -1410,7 +1414,7 @@ impl<'id> Packet<'id> {
 impl PacketMeta {
     /// Bytes of the first segment of the frame, which holds the parsed
     /// headers; a chained frame goes on in further segments.
-    #[inline(always)]
+    #[inline]
     pub fn data(&self) -> &[u8] {
         let Self(packet) = self;
         // SAFETY: a descriptor is reached only through a shared borrow of
@@ -1426,7 +1430,7 @@ impl PacketMeta {
     /// Bytes of the frame segment by segment, in order: the first segment,
     /// as [`PacketMeta::data`] holds it, then those a chained packet goes on
     /// in.
-    #[inline(always)]
+    #[inline]
     pub fn segments(&self) -> impl Iterator<Item = &[u8]> {
         let Self(packet) = self;
         // SAFETY: as for the first segment, for every segment of the chain.
@@ -1436,7 +1440,7 @@ impl PacketMeta {
     /// Length of the frame across its segments: the mbuf's packet length,
     /// as C's `rte_pktmbuf_pkt_len` reads it.
     #[doc(alias = "rte_pktmbuf_pkt_len")]
-    #[inline(always)]
+    #[inline]
     pub fn frame_len(&self) -> usize {
         let Self(packet) = self;
         // SAFETY: as for the first segment.
@@ -1445,27 +1449,27 @@ impl PacketMeta {
 
     /// VLAN ID recorded in packet metadata, in host order. Zero can mean
     /// either an untagged frame or a priority tag with VLAN ID zero.
-    #[inline(always)]
+    #[inline]
     pub fn vlan(&self) -> u16 {
         let Self(packet) = self;
         packet.vlan
     }
 
     /// Ether type of the network header the parser found, host order.
-    #[inline(always)]
+    #[inline]
     pub fn network_type(&self) -> u16 {
         let Self(packet) = self;
         u16::from_be(packet.network_header.type_)
     }
 
     /// Offset of the network header from the start of the frame.
-    #[inline(always)]
+    #[inline]
     pub fn network_offset(&self) -> u16 {
         let Self(packet) = self;
         packet.network_header.offset
     }
 
-    #[inline(always)]
+    #[inline]
     fn header_bytes<H>(&self, offset: u16) -> Option<&[u8]> {
         let start = usize::from(offset);
         self.data().get(start..start + size_of::<H>())
@@ -1475,7 +1479,7 @@ impl PacketMeta {
     /// in the first segment.
     ///
     /// The version and declared lengths on the wire are not checked.
-    #[inline(always)]
+    #[inline]
     pub fn ip_header(&self) -> Option<IpHeader<'_>> {
         let offset = self.network_offset();
         match self.network_type() {
@@ -1497,7 +1501,7 @@ impl PacketMeta {
     /// byte and the unavailable mark in bit 8.
     ///
     /// Read it through the protocol and availability accessors.
-    #[inline(always)]
+    #[inline]
     pub fn transport_type(&self) -> u16 {
         let Self(packet) = self;
         packet.transport_header.type_
@@ -1508,7 +1512,7 @@ impl PacketMeta {
     /// inside a non-initial fragment (`packet_transport_protocol`,
     /// lib/dataplane/packet/packet.h).
     #[doc(alias = "packet_transport_protocol")]
-    #[inline(always)]
+    #[inline]
     pub fn transport_protocol(&self) -> u8 {
         (self.transport_type() & 0xff) as u8
     }
@@ -1520,7 +1524,7 @@ impl PacketMeta {
     /// A true result does not guarantee readable bytes; callers check
     /// lengths.
     #[doc(alias = "packet_transport_header_available")]
-    #[inline(always)]
+    #[inline]
     pub fn transport_header_available(&self) -> bool {
         u32::from(self.transport_type()) & bindings::PACKET_TRANSPORT_HEADER_UNAVAILABLE == 0
     }
@@ -1531,14 +1535,14 @@ impl PacketMeta {
     /// The scale is the parser's and differs by the parsed family: IPv4
     /// counts 8-byte units, IPv6 keeps its header field with the flag bits
     /// cleared, which is bytes. A tunnel operation leaves it as parsed.
-    #[inline(always)]
+    #[inline]
     pub fn fragment_offset(&self) -> u16 {
         let Self(packet) = self;
         packet.fragment_offset
     }
 
     /// Offset of the transport header from the start of the frame.
-    #[inline(always)]
+    #[inline]
     pub fn transport_offset(&self) -> u16 {
         let Self(packet) = self;
         packet.transport_header.offset
@@ -1546,7 +1550,7 @@ impl PacketMeta {
 
     /// Borrows the fixed TCP header if tagged as available and present in
     /// the first segment, regardless of the declared data offset.
-    #[inline(always)]
+    #[inline]
     pub fn tcp_header(&self) -> Option<&TcpHeader> {
         if self.transport_protocol() != IPPROTO_TCP || !self.transport_header_available() {
             return None;
@@ -1558,7 +1562,7 @@ impl PacketMeta {
 
     /// Borrows the ports of an available TCP or UDP header. Only the first
     /// four bytes need to fit in the first segment.
-    #[inline(always)]
+    #[inline]
     pub fn ports(&self) -> Option<&Ports> {
         if !matches!(self.transport_protocol(), IPPROTO_TCP | IPPROTO_UDP) || !self.transport_header_available() {
             return None;
@@ -1573,7 +1577,7 @@ impl PacketMeta {
     /// ports.
     ///
     /// A tunnel operation leaves it as parsed.
-    #[inline(always)]
+    #[inline]
     pub fn hash(&self) -> u32 {
         let Self(packet) = self;
         packet.hash
@@ -1585,14 +1589,14 @@ impl PacketMeta {
     ///
     /// The fragment offset is zero for a first fragment and an unfragmented
     /// packet alike; this tells them apart.
-    #[inline(always)]
+    #[inline]
     pub fn is_fragment(&self) -> bool {
         let Self(packet) = self;
         packet.flags & (1 << bindings::packet_flag_PACKET_FLAG_FRAGMENTED) != 0
     }
 
     /// Whether the packet's mbuf continues in further segments.
-    #[inline(always)]
+    #[inline]
     fn chained(&self) -> bool {
         let Self(packet) = self;
         // SAFETY: as for the first segment.
@@ -1605,7 +1609,7 @@ impl PacketMeta {
     /// That is (attach: packet) the start of a parsed network or transport
     /// header, the fixed IPv4 or IPv6 header and an available TCP or UDP
     /// header.
-    #[inline(always)]
+    #[inline]
     fn parsed_end(&self) -> usize {
         self.parsed_spans()
             .iter()
@@ -1618,7 +1622,7 @@ impl PacketMeta {
     /// What the parser found, as the resize bookkeeping reads it: the
     /// network header's type and offset, the protocol and offset of an
     /// available transport header, and whether the packet is a fragment.
-    #[inline(always)]
+    #[inline]
     fn parsed(&self) -> Parsed {
         let Self(packet) = self;
         let transport = packet.transport_header;
@@ -1636,7 +1640,7 @@ impl PacketMeta {
     ///
     /// The parser vouches (attach: packet) for the fixed IPv4 or IPv6 header
     /// and an available TCP or UDP header, and for no bytes of other headers.
-    #[inline(always)]
+    #[inline]
     fn parsed_spans(&self) -> [Option<(usize, usize)>; 2] {
         let Self(packet) = self;
         let (network, transport) = (packet.network_header, packet.transport_header);
