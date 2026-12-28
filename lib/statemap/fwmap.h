@@ -1025,19 +1025,16 @@ struct fwmap_entry_discovery {
 };
 
 static inline struct fwmap_entry_discovery
-fwmap_entry_discover(
-	fwmap_t *map, uint64_t now, const void *key, rwlock_t **lock
+fwmap_entry_discover_hashed(
+	fwmap_t *map,
+	uint64_t now,
+	const void *key,
+	uint32_t hash,
+	rwlock_t **lock
 ) {
-	fwmap_hash_fn_t hash_fn =
-		(fwmap_hash_fn_t)fwmap_func_registry[map->hash_fn_id];
 	fwmap_key_equal_fn_t key_equal_fn =
 		(fwmap_key_equal_fn_t)fwmap_func_registry[map->key_equal_fn_id];
 
-	uint64_t hash64 = hash_fn(key, map->key_size, map->hash_seed);
-	uint32_t hash = (uint32_t)hash64;
-	// uint32_t sec_hash = (uint32_t)(hash64 >> 32);
-	// Use primary hash or secondary hash (fallback to avoid zero).
-	// hash = hash ? hash : sec_hash;
 	uint16_t sig = hash >> 16;
 	sig = sig ? sig : 1;
 
@@ -1108,6 +1105,16 @@ stop_lookup:
 		.slot = vacant_slot,
 		.sig = sig,
 	};
+}
+
+static inline struct fwmap_entry_discovery
+fwmap_entry_discover(
+	fwmap_t *map, uint64_t now, const void *key, rwlock_t **lock
+) {
+	fwmap_hash_fn_t hash_fn =
+		(fwmap_hash_fn_t)fwmap_func_registry[map->hash_fn_id];
+	uint32_t hash = hash_fn(key, map->key_size, map->hash_seed);
+	return fwmap_entry_discover_hashed(map, now, key, hash, lock);
 }
 
 static inline fwmap_entry_t

@@ -75,6 +75,8 @@ struct l3s_write {
 	fwmap_t *back;
 	rwlock_t *front_lock;
 	rwlock_t *back_lock;
+	uint32_t front_hash;
+	uint32_t back_hash;
 	const struct l3s_key *key;
 	struct fwmap_entry_discovery entry;
 	struct l3s_value *previous;
@@ -92,9 +94,9 @@ l3s_release(struct l3s_write *write) {
 }
 
 static inline rwlock_t *
-l3s_lock(fwmap_t *layer, const struct l3s_key *key) {
-	uint32_t index = fwmap_hash_fnv1a(key, sizeof(*key), layer->hash_seed) &
-			 layer->index_mask;
+l3s_lock(fwmap_t *layer, const struct l3s_key *key, uint32_t *hash) {
+	*hash = fwmap_hash_fnv1a(key, sizeof(*key), layer->hash_seed);
+	uint32_t index = *hash & layer->index_mask;
 	fwmap_bucket_t **chunks = ADDR_OF(&layer->buckets);
 	fwmap_bucket_t *chunk =
 		ADDR_OF(&chunks[index >> layer->buckets_chunk_shift]);
@@ -122,11 +124,14 @@ l3s_begin(
 	write->key = key;
 	write->front = ATOMIC_ADDR_OF(&table->head);
 	if (!write->front ||
-	    !(write->front_lock = l3s_lock(write->front, key))) {
+	    !(write->front_lock =
+		      l3s_lock(write->front, key, &write->front_hash))) {
 		return false;
 	}
 	write->back = ATOMIC_ADDR_OF(&write->front->next);
-	if (write->back && !(write->back_lock = l3s_lock(write->back, key))) {
+	if (write->back &&
+	    !(write->back_lock =
+		      l3s_lock(write->back, key, &write->back_hash))) {
 		return false;
 	}
 	return ATOMIC_ADDR_OF(&table->head) == write->front &&
@@ -135,11 +140,12 @@ l3s_begin(
 
 static inline const struct l3s_value *
 l3s_discover(struct l3s_write *write, uint64_t now) {
-	write->entry =
-		fwmap_entry_discover(write->front, now, write->key, NULL);
+	write->entry = fwmap_entry_discover_hashed(
+		write->front, now, write->key, write->front_hash, NULL
+	);
 	if (write->back) {
-		struct fwmap_entry_discovery old = fwmap_entry_discover(
-			write->back, now, write->key, NULL
+		struct fwmap_entry_discovery old = fwmap_entry_discover_hashed(
+			write->back, now, write->key, write->back_hash, NULL
 		);
 		if (old.matched) {
 			write->older = (struct l3s_value *)fwmap_get_value(
