@@ -224,11 +224,36 @@ func (m *RouteService) ShowFIB(
 	}
 
 	ipv4Only, ipv6Only := req.Ipv4Only(), req.Ipv6Only()
-	builder := routefb.NewFIBBuilder(len(fib.Entries), len(fib.Hosts))
-	for _, entry := range fib.Entries {
-		if ipv4Only && entry.AddressFamily != routeshm.AddressFamilyIPv4 || ipv6Only && entry.AddressFamily != routeshm.AddressFamilyIPv6 {
+	skipEntry := func(idx int) bool {
+		family := fib.Entries[idx].AddressFamily
+		return ipv4Only && family != routeshm.AddressFamilyIPv4 ||
+			ipv6Only && family != routeshm.AddressFamilyIPv6
+	}
+	skipHost := func(idx int) bool {
+		address := fib.Hosts[idx].Address
+		return ipv4Only && !address.Is4() || ipv6Only && address.Is4()
+	}
+
+	// Reserve space only for rows that will appear in the response.
+	entries, hosts := len(fib.Entries), len(fib.Hosts)
+	if ipv4Only || ipv6Only {
+		for idx := range fib.Entries {
+			if skipEntry(idx) {
+				entries--
+			}
+		}
+		for idx := range fib.Hosts {
+			if skipHost(idx) {
+				hosts--
+			}
+		}
+	}
+	builder := routefb.NewFIBBuilder(entries, hosts)
+	for idx := range fib.Entries {
+		if skipEntry(idx) {
 			continue
 		}
+		entry := &fib.Entries[idx]
 		for _, nexthop := range entry.Nexthops {
 			builder.AddNexthop(hardwareRoute(nexthop), nexthop.Counter)
 		}
@@ -236,10 +261,11 @@ func (m *RouteService) ShowFIB(
 			return nil, status.Errorf(codes.Internal, "failed to build IP range from FIB entry: %v", err)
 		}
 	}
-	for _, host := range fib.Hosts {
-		if ipv4Only && !host.Address.Is4() || ipv6Only && host.Address.Is4() {
+	for idx := range fib.Hosts {
+		if skipHost(idx) {
 			continue
 		}
+		host := &fib.Hosts[idx]
 		builder.AddHost(host.Address, hardwareRoute(host.Nexthop))
 	}
 	return builder.FinishShow(name), nil

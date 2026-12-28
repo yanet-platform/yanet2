@@ -1589,6 +1589,39 @@ func Test_RouteService_ShowFIB_MapsNotFoundAndRendersDumpedEntries(t *testing.T)
 	require.Empty(t, host.Nexthop(&hop).Counter(), "only the route carries the shared counter")
 }
 
+// Benchmark_RouteService_ShowFIB_ExcludedFamily measures the bytes allocated
+// for the same empty response as the number of excluded ranges grows.
+func Benchmark_RouteService_ShowFIB_ExcludedFamily(b *testing.B) {
+	builder := flatbuffers.NewBuilder(0)
+	builder.Finish((&routefb.ShowFIBRequestT{Name: "cfg", Ipv6Only: true}).Pack(builder))
+	request := routefb.GetRootAsShowFIBRequest(builder.FinishedBytes(), 0)
+	for _, count := range []int{0, 1024} {
+		b.Run(fmt.Sprintf("%d_IPv4_ranges", count), func(b *testing.B) {
+			backend := newFakeBackend()
+			backend.seedRestart("cfg", nil)
+			entries := make([]routeshm.FIBEntry, count)
+			address := netip.MustParseAddr("192.0.2.1")
+			for idx := range entries {
+				entries[idx] = routeshm.FIBEntry{
+					AddressFamily: routeshm.AddressFamilyIPv4,
+					PrefixFrom:    address,
+					PrefixTo:      address,
+				}
+				address = address.Next()
+			}
+			backend.dumpEntries["cfg"] = entries
+			service := route.NewRouteService(backend)
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := service.ShowFIB(ctx, request); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // testHost builds a directly connected host at the address, reached
 // through an uncounted nexthop on the device.
 func testHost(address, device string) *routefb.FIBHostT {
