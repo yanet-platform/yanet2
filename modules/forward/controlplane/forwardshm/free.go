@@ -39,6 +39,7 @@ func configOf(module *layout.CpModule) *layout.ForwardModuleConfig {
 // the same walk.
 func destroy(config *layout.ForwardModuleConfig) {
 	context := &config.CpModule.Entity.MemoryContext
+	shmalloc.FreeArray(context, unsafe.Slice(config.Paths.Get(), config.PathCount))
 	if targets := config.Targets.Get(); targets != nil {
 		shmalloc.ContextFree(context, unsafe.Pointer(targets), targetSize*uintptr(config.TargetCount))
 		config.Targets.Set(nil)

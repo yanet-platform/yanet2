@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <errno.h>
+#include <stdbool.h>
 #include <string.h>
 
 #include <rte_ether.h>
@@ -31,6 +33,11 @@ struct forward_family {
 	uint32_t count;
 };
 
+static inline uint32_t
+forward_first(uint32_t l2, uint32_t family) {
+	return family < l2 ? family : l2;
+}
+
 /*
  * Folds the rules of one family into the rules of the batch.
  *
@@ -53,9 +60,7 @@ forward_merge_family(
 			family->net_classes[idx]
 		);
 		uint32_t *action = &actions[family->positions[idx]];
-		if (rule < *action) {
-			*action = rule;
-		}
+		*action = forward_first(*action, rule);
 	}
 }
 
@@ -118,25 +123,53 @@ forward_route_run(
 	}
 }
 
-static void
-forward_handle_packets(
-	struct dp_worker *dp_worker,
-	struct module_ectx *module_ectx,
-	struct packet_front *packet_front
-) {
-	(void)dp_worker;
+// For a single core class and a single IPv6 source class both rows
+// are fixed. The fallback wins unless an earlier IPv6 rule matches.
+struct forward_dst6 {
+	struct classify_net6_roots dst;
+	const uint32_t *pairs;
+	const uint32_t *rules;
+	uint32_t fallback;
+};
 
+// Only the selected handler reads this context's private buffer.
+union forward_plan {
+	struct forward_prepared full;
+	struct forward_dst6 dst6;
+	struct forward_target *constant;
+};
+
+static inline uint32_t
+forward_lookup_dst6(
+	const struct forward_dst6 *plan, struct packet **packets, uint32_t idx
+) {
+	if (packets[idx]->network_header.type !=
+	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
+		return plan->fallback;
+	}
+	uint32_t dst = classify_net6_lookup_addr(
+		&plan->dst, fwd_packet_net6_dst(packets, idx)
+	);
+	return forward_first(plan->fallback, plan->rules[plan->pairs[dst]]);
+}
+
+// Each entry point supplies a compile-time path. Only families that
+// need address lookups get scratch arrays and a separate merge pass.
+static inline __attribute__((always_inline)) void
+forward_process(
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front,
+	enum forward_path path
+) {
 	struct forward_module_config *forward_config = container_of(
 		module_ectx->abs_cp_module,
 		struct forward_module_config,
 		cp_module
 	);
-
-	// The core classes by VLAN id were kept for this context by the
-	// execution-context commit.
-	const struct forward_prepared *prepared =
-		module_ectx->abs_module_prepared;
-	const uint32_t *core_by_vlan = prepared->core_by_vlan;
+	const union forward_plan *plan = module_ectx->abs_module_prepared;
+	const struct forward_prepared *prepared = &plan->full;
+	const bool net4 = path == FORWARD_BOTH || path == FORWARD_NET4;
+	const bool net6 = path == FORWARD_BOTH || path == FORWARD_NET6;
 
 	// The scratch holds one fixed batch of the input front.
 	//
@@ -159,17 +192,37 @@ forward_handle_packets(
 	while ((count = packet_front_dequeue_input(
 			packet_front, packets, FORWARD_HANDLE_MAX_BATCH
 		)) != 0) {
+		if (path == FORWARD_CONSTANT) {
+			forward_route_run(
+				module_ectx,
+				packet_front,
+				plan->constant,
+				packets,
+				count
+			);
+			continue;
+		}
+
 		family4.count = 0;
 		family6.count = 0;
-
 		for (uint32_t idx = 0; idx < count; ++idx) {
-			struct packet *packet = packets[idx];
+			if (path == FORWARD_DST6) {
+				actions[idx] = forward_lookup_dst6(
+					&plan->dst6, packets, idx
+				);
+				continue;
+			}
 
-			const uint32_t core_class = core_by_vlan[packet->vlan];
+			struct packet *packet = packets[idx];
+			const uint32_t core_class =
+				prepared->core_by_vlan[packet->vlan];
 			actions[idx] = vline_get(
 				&forward_config->filter_vlan.rule_map,
 				core_class
 			);
+			if (path == FORWARD_L2) {
+				continue;
+			}
 
 			// The family filters share the core classification:
 			// each keeps the core class of its packets to combine
@@ -177,9 +230,25 @@ forward_handle_packets(
 			struct forward_family *family = NULL;
 			if (packet->network_header.type ==
 			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
+				if (!net4) {
+					actions[idx] = forward_first(
+						actions[idx],
+						prepared->root4_joint
+							.base[core_class]
+					);
+					continue;
+				}
 				family = &family4;
 			} else if (packet->network_header.type ==
 				   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
+				if (!net6) {
+					actions[idx] = forward_first(
+						actions[idx],
+						prepared->root6_joint
+							.base[core_class]
+					);
+					continue;
+				}
 				family = &family6;
 			}
 			if (family == NULL) {
@@ -192,7 +261,7 @@ forward_handle_packets(
 			++family->count;
 		}
 
-		if (family4.count != 0) {
+		if (net4 && family4.count != 0) {
 			fwd_classify_net4(
 				prepared,
 				(const struct packet **)family4.packets,
@@ -204,7 +273,7 @@ forward_handle_packets(
 			);
 		}
 
-		if (family6.count != 0) {
+		if (net6 && family6.count != 0) {
 			fwd_classify_net6(
 				prepared,
 				(const struct packet **)family6.packets,
@@ -244,39 +313,98 @@ forward_handle_packets(
 	}
 }
 
+#define FORWARD_HANDLER(name, path)                                            \
+	static void name(                                                      \
+		struct dp_worker *worker,                                      \
+		struct module_ectx *ctx,                                       \
+		struct packet_front *front                                     \
+	) {                                                                    \
+		(void)worker;                                                  \
+		forward_process(ctx, front, path);                             \
+	}
+
+FORWARD_HANDLER(forward_handle_packets, FORWARD_BOTH)
+FORWARD_HANDLER(forward_handle_net4, FORWARD_NET4)
+FORWARD_HANDLER(forward_handle_net6, FORWARD_NET6)
+FORWARD_HANDLER(forward_handle_no_networks, FORWARD_NO_NETWORKS)
+FORWARD_HANDLER(forward_handle_l2, FORWARD_L2)
+FORWARD_HANDLER(forward_handle_dst6, FORWARD_DST6)
+FORWARD_HANDLER(forward_handle_constant, FORWARD_CONSTANT)
+
+#undef FORWARD_HANDLER
+
 struct forward_module {
 	struct module module;
 };
 
-/*
- * Fills the context's private buffer: the roots of the network trees, the
- * rows of the joints and the core classes of the context. The latter are the
- * row of the core joint of its device class, one class per VLAN id, so the
- * handler reads the core class of a packet with a single load.
- *
- * The device class is one for the whole context, so the commit reads it
- * once and keeps its row. A module that was never updated holds no
- * classifier and keeps no row, as its trees keep no roots. The module's
- * commit has checked every tree and table by then, so none can refuse the
- * context.
- */
+static const module_handler forward_handlers[] = {
+	[FORWARD_CONSTANT] = forward_handle_constant,
+	[FORWARD_L2] = forward_handle_l2,
+	[FORWARD_DST6] = forward_handle_dst6,
+	[FORWARD_NO_NETWORKS] = forward_handle_no_networks,
+	[FORWARD_NET4] = forward_handle_net4,
+	[FORWARD_NET6] = forward_handle_net6,
+	[FORWARD_BOTH] = forward_handle_packets,
+};
+
+// Only the dataplane can bind a path to process-local addresses.
 static int
 forward_module_commit_ectx(
-	struct module_ectx *module_ectx, struct cp_module *cp_module
+	struct module_ectx *ctx, struct cp_module *cp_module
 ) {
-	// An absent buffer belongs to a context that was given none; the
-	// module declares its size, so every context of the dataplane has
-	// one.
-	struct forward_prepared *prepared = module_ectx->abs_module_prepared;
-	if (prepared == NULL) {
-		return 0;
+	union forward_plan *plan = ctx->abs_module_prepared;
+	if (plan == NULL) {
+		return -EINVAL;
 	}
-
 	struct forward_module_config *config = container_of(
 		cp_module, struct forward_module_config, cp_module
 	);
-	const struct fwd_classifier_net4 *net4 = &config->classifier_net4;
+	const struct fwd_classifier_core *core = &config->classifier_core;
+	uint32_t device =
+		fwd_lookup_device(&core->dev_attr, ctx->module_device_id);
+	if (device >= config->path_count) {
+		return -EINVAL;
+	}
+	enum forward_path path = ADDR_OF_NONNULL(&config->paths)[device];
+	ctx->handler = forward_handlers[path];
+
+	const struct value_rows rows = value_table_rows(&core->joint);
+	const uint32_t *classes = value_rows_row(&rows, device);
+	// Only the selected row must index the decoder and both roots.
+	uint32_t highest = 0;
+	for (uint32_t vlan = 0; vlan < FORWARD_VLAN_COUNT; ++vlan) {
+		highest = classes[vlan] > highest ? classes[vlan] : highest;
+	}
+	if (highest >= config->filter_vlan.rule_map.size) {
+		return -EINVAL;
+	}
 	const struct fwd_classifier_net6 *net6 = &config->classifier_net6;
+	if (path == FORWARD_CONSTANT || path == FORWARD_DST6) {
+		uint32_t rule =
+			vline_get(&config->filter_vlan.rule_map, classes[0]);
+		if (path == FORWARD_CONSTANT) {
+			plan->constant =
+				rule == CLASSIFY_RULE_INVALID
+					? NULL
+					: ADDR_OF_NONNULL(&config->targets) +
+						  rule;
+		} else {
+			const struct value_rows root =
+				value_table_rows(&config->filter_ip6.root_joint
+				);
+			plan->dst6 = (struct forward_dst6){
+				.dst = classify_net6_roots_of(&net6->dst_attr),
+				.pairs = value_table_rows(&net6->joint).base,
+				.rules = value_rows_row(&root, classes[0]),
+				.fallback = rule,
+			};
+		}
+		return 0;
+	}
+
+	const struct fwd_classifier_net4 *net4 = &config->classifier_net4;
+	struct forward_prepared *prepared = &plan->full;
+	prepared->core_by_vlan = classes;
 	prepared->src4 = classify_net4_root_of(&net4->src_attr);
 	prepared->dst4 = classify_net4_root_of(&net4->dst_attr);
 	prepared->src6 = classify_net6_roots_of(&net6->src_attr);
@@ -287,18 +415,6 @@ forward_module_commit_ectx(
 		value_table_rows(&config->filter_ip4.root_joint);
 	prepared->root6_joint =
 		value_table_rows(&config->filter_ip6.root_joint);
-
-	const struct fwd_classifier_core *core = &config->classifier_core;
-	const struct value_rows core_joint = value_table_rows(&core->joint);
-	if (core_joint.base == NULL) {
-		prepared->core_by_vlan = NULL;
-		return 0;
-	}
-
-	const uint32_t dev_class = fwd_lookup_device(
-		&core->dev_attr, module_ectx->module_device_id
-	);
-	prepared->core_by_vlan = value_rows_row(&core_joint, dev_class);
 	return 0;
 }
 
@@ -321,10 +437,52 @@ forward_module_commit(
 		&config->filter_ip6.root_joint,
 	};
 	for (size_t idx = 0; idx < sizeof(joints) / sizeof(joints[0]); ++idx) {
+		if (joints[idx]->v_dim == 0 || joints[idx]->h_dim == 0) {
+			return -EINVAL;
+		}
 		int rc = value_table_check(joints[idx]);
 		if (rc != 0) {
 			return rc;
 		}
+	}
+	// The builder joins each root to the same core stage as the L2
+	// decoder. A row is indexed by raw VLAN, not by VLAN class.
+	const struct fwd_classifier_core *core = &config->classifier_core;
+	const struct vline *rules = &config->filter_vlan.rule_map;
+	if (core->joint.h_dim != FORWARD_VLAN_COUNT ||
+	    core->dev_attr.line.size == 0 ||
+	    core->dev_attr.line.values == NULL || rules->values == NULL ||
+	    config->target_count == 0 || config->targets == NULL ||
+	    config->path_count != core->joint.v_dim || config->paths == NULL ||
+	    config->filter_ip4.root_joint.v_dim != rules->size ||
+	    config->filter_ip6.root_joint.v_dim != rules->size) {
+		return -EINVAL;
+	}
+	// Validate shared indices once per item, not once per worker.
+	const enum forward_path *paths = ADDR_OF_NONNULL(&config->paths);
+	for (uint32_t idx = 0; idx < config->path_count; ++idx) {
+		if ((unsigned)paths[idx] >= RTE_DIM(forward_handlers)) {
+			return -EINVAL;
+		}
+	}
+	const uint32_t *targets = ADDR_OF_NONNULL(&rules->values);
+	for (uint32_t idx = 0; idx < rules->size; ++idx) {
+		if (targets[idx] != CLASSIFY_RULE_INVALID &&
+		    targets[idx] >= config->target_count) {
+			return -EINVAL;
+		}
+	}
+	// The builder emits a tree even for an absent family. The shared
+	// storage checks alone also accept an empty tree.
+	const struct fwd_classifier_net4 *net4 = &config->classifier_net4;
+	const struct fwd_classifier_net6 *net6 = &config->classifier_net6;
+	if (net4->src_attr.lpm.pages.elem_len == 0 ||
+	    net4->dst_attr.lpm.pages.elem_len == 0 ||
+	    net6->src_attr.hi.pages.elem_len == 0 ||
+	    net6->src_attr.lo.pages.elem_len == 0 ||
+	    net6->dst_attr.hi.pages.elem_len == 0 ||
+	    net6->dst_attr.lo.pages.elem_len == 0) {
+		return -EINVAL;
 	}
 	int rc = classify_net4_check(&config->classifier_net4.src_attr);
 	if (rc != 0) {
@@ -364,7 +522,7 @@ new_module_forward() {
 	module->module.handler = forward_handle_packets;
 	module->module.commit_handler = forward_module_commit;
 	module->module.commit_ectx_handler = forward_module_commit_ectx;
-	module->module.prepared_size = sizeof(struct forward_prepared);
+	module->module.prepared_size = sizeof(union forward_plan);
 
 	return &module->module;
 }

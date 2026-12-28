@@ -25,6 +25,21 @@ struct forward_target {
 	uint8_t mode;
 };
 
+// The control plane selects one packet path per device class.
+enum forward_path {
+	FORWARD_CONSTANT,
+	FORWARD_L2,
+	FORWARD_DST6,
+	FORWARD_NO_NETWORKS,
+	FORWARD_NET4,
+	FORWARD_NET6,
+	FORWARD_BOTH,
+};
+
+_Static_assert(
+	sizeof(enum forward_path) == sizeof(uint32_t), "forward path width"
+);
+
 /*
  * The core class of every VLAN id for the device class of one execution
  * context, the roots of the network trees and the rows of the joints,
@@ -115,4 +130,7 @@ struct forward_module_config {
 
 	uint64_t target_count;
 	struct forward_target *targets;
+
+	uint32_t path_count;
+	enum forward_path *paths;
 };
