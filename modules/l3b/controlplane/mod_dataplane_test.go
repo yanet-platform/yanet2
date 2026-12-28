@@ -541,7 +541,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		// A new SYN replaces even a live pin. Its explicit zero overrides the common lifetime.
 		sendTCP(layers.TCP{SYN: true}, 0)
 		expires := sendTCP(layers.TCP{ACK: true}, 321)
-		require.NoError(t, dataplane.SetTime(time.UnixMilli(int64(expires))))
+		setWorkerMillis(t, dataplane, expires)
 		require.Zero(t, deadline())
 		t.Logf("%s: SYN 0 replaced live FIN 765, established 321 expired without traffic", family.name)
 	}

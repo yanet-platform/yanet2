@@ -31,6 +31,7 @@ func prependSessionFront(t *testing.T, table *layout.L3bSessionTableObject) *lay
 		ValueSize:            back.ValueSize,
 		WorkerCount:          back.WorkerCount,
 		IndexSize:            128,
+		HashSeed:             back.HashSeed ^ 1 | 2,
 		ExtraBucketCount:     8,
 		PromoteValueFunction: layout.FwmapPromoteValueKeepOld,
 	}))
@@ -54,7 +55,8 @@ func Test_L3B_SuppressedBackAfterReuse(t *testing.T) {
 	}
 	forward := func(packet []byte, now uint64, real byte) {
 		t.Helper()
-		result, err := dataplane.TimedSegmentedRound(0, 0, []uint64{now, now}, nil, [][]byte{packet})
+		setWorkerMillis(t, dataplane, now)
+		result, err := dataplane.TimedSegmentedRound(0, 0, []uint64{}, nil, [][]byte{packet})
 		require.NoError(t, err)
 		require.Empty(t, result.Drop)
 		require.Len(t, result.Output, 1)

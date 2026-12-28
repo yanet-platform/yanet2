@@ -105,11 +105,11 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 
 	now := func() uint64 {
 		t.Helper()
-		millis, err := objectshm.MonotonicMillis()
+		millis, err := objectshm.WorkerMillis(dataplane.Instance())
 		require.NoError(t, err)
 		return millis
 	}
-	domain, err := objectshm.ClockDomain()
+	domain, err := objectshm.SessionClockDomain(dataplane.Instance())
 	require.NoError(t, err)
 	withTable := func(visit func(*layout.L3bSessionTableObject)) {
 		t.Helper()
@@ -168,6 +168,7 @@ func Test_L3BModule_ListSessionsThroughGateway(t *testing.T) {
 		require.LessOrEqual(t, page.NowMs, now())
 		return page
 	}
+	require.Contains(t, domain, "YANET_WORKER:")
 	first := read(nil, 1)
 	require.Equal(t, []byte(domain), first.ClockDomain)
 	require.False(t, first.Complete)

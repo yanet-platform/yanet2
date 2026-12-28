@@ -106,7 +106,7 @@ func checkLateBudget(t *testing.T, phase string) {
 	clone := reverseICMPClone(t, message, local, peer)
 	spend := func(now uint64) {
 		t.Helper()
-		result, err := dataplane.TimedSegmentedRound(0, 0, []uint64{now, now}, nil, [][]byte{message})
+		result, err := dataplane.TimedSegmentedRound(0, 0, []uint64{now}, nil, [][]byte{message})
 		require.NoError(t, err)
 		require.Equal(t, [][]byte{clone}, result.Output)
 	}

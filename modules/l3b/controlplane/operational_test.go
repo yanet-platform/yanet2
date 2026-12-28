@@ -4,6 +4,7 @@ package l3b_test
 
 import (
 	"bytes"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -15,7 +16,7 @@ import (
 
 // Test_OperationalInputs checks assignment fencing and independent topology tokens over gRPC.
 func Test_OperationalInputs(t *testing.T) {
-	_, client := sessionGateway(t)
+	dataplane, client := sessionGateway(t)
 	ctx := t.Context()
 	prepare := func(kind pb.Kind, name string) []byte {
 		t.Helper()
@@ -54,6 +55,35 @@ func Test_OperationalInputs(t *testing.T) {
 		require.Nil(t, response.Results[1].Error)
 		require.Len(t, response.Results[1].Targets, 1)
 		return response.Results[1].Targets[0]
+	}
+	// Refused conversions leave the old generation and input token available for retry.
+	original := dataplane.Instance().Cp.CpConfigGen.Load()
+	for _, tc := range []struct{ worker, until uint64 }{
+		{0, now + 60000},
+		{4_000_000_000_000, math.MaxUint64},
+		{4_000_000_000_000, now + 15_000_000_000_000},
+	} {
+		setWorkerMillis(t, dataplane, tc.worker)
+		request := operationalBatch(ref, created.CreatedReals, now+60000, 12, 1)
+		targets := request.Groups[0].Targets
+		targets[0].ValidUntilMs = &tc.until
+		if tc.worker == 0 {
+			targets[1].Enabled = new(false)
+			targets[1].ValidUntilMs = new(uint64(0))
+		}
+		resp, err := pb.Call(ctx, client.BatchUpdateRealServerState, request)
+		require.NoError(t, err)
+		require.NotNil(t, resp.Results[0].Error, "worker=%d until=%d", tc.worker, tc.until)
+		require.EqualValues(t, codes.Unavailable, resp.Results[0].Error.Code)
+		require.Len(t, resp.Results[0].Targets, 2)
+		for _, result := range resp.Results[0].Targets {
+			require.True(t, result.NotApplied)
+			require.Empty(t, result.Token)
+		}
+		require.Same(t, original, dataplane.Instance().Cp.CpConfigGen.Load())
+		current, err := pb.Call(ctx, client.ListRealServerStates, &pb.ListRealServerStatesRequestT{Vs: ref})
+		require.NoError(t, err)
+		require.ElementsMatch(t, created.CreatedReals, current.States)
 	}
 	token := apply().Token
 	require.Len(t, token, 32)

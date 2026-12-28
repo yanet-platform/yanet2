@@ -6,7 +6,6 @@ import (
 	"hash/crc32"
 	"strings"
 	"testing"
-	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
@@ -66,9 +65,8 @@ func Test_ModulePublisher_DrainBack(t *testing.T) {
 	}
 	require.NotNil(t, table)
 	old := table.Table.Head.Load()
-	now, err := objectshm.MonotonicMillis()
-	require.NoError(t, err)
-	old.Counters(1)[0].MaxDeadline = now + 500
+	setWorkerMillis(t, dataplane, 1000)
+	old.Counters(1)[0].MaxDeadline = 1500
 	request := &pb.ResizeVirtualServiceSessionsRequestT{Name: name, ExpectedToken: created.Accepted.Token, NewSlots: new(uint32(128))}
 	before := owner.FreeSize()
 	refuse = true
@@ -93,10 +91,7 @@ func Test_ModulePublisher_DrainBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pb.CleanupPhaseExpiry, draining.Page.VsState.Cleanup.Phase)
 	require.Equal(t, draining.Page.VsState.Publication, draining.Page.VsState.Cleanup.Provenance)
-	require.Eventually(t, func() bool {
-		now, err := objectshm.MonotonicMillis()
-		return err == nil && now >= old.Counters(1)[0].MaxDeadline
-	}, 2*time.Second, 10*time.Millisecond)
+	setWorkerMillis(t, dataplane, old.Counters(1)[0].MaxDeadline)
 	refuse = true
 	require.Error(t, publisher.ReclaimSessions(ctx))
 	require.Same(t, old, front.Next.Load())

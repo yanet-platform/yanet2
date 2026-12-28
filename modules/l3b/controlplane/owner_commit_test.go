@@ -4,6 +4,7 @@ package l3b_test
 
 import (
 	"net/netip"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -57,10 +58,10 @@ func Test_L3B_OwnerCommit_Pause(t *testing.T) {
 			service := ownerCommitPipeline(t, dataplane, owner, sessionConfig(), vip, layers.IPProtocolTCP)
 			require.NoError(t, service.UpdateRing([]uint32{1}))
 			frames := [2][]byte{request, request}
-			samples := [2][]uint64{{1001, 1003}, nil}
+			samples := [2][]uint64{}
 			if name == "panic" {
 				require.PanicsWithValue(t, "paused", func() {
-					dataplane.PausedRoundPair(0, frames, samples, 2, func() { panic("paused") })
+					dataplane.PausedRoundPair(0, frames, samples, nativetest.RoundCheckpoint, func() { panic("paused") })
 				})
 				// Shutdown also checks the client packet zone balance.
 				count, err := dataplane.PoolCount()
@@ -72,7 +73,7 @@ func Test_L3B_OwnerCommit_Pause(t *testing.T) {
 			generation, err := instance.Pin()
 			require.NoError(t, err)
 			defer generation.Release()
-			results, err := dataplane.PausedRoundPair(0, frames, samples, 2, func() {
+			results, err := dataplane.PausedRoundPair(0, frames, samples, nativetest.RoundCheckpoint, func() {
 				time.Sleep(2300 * time.Millisecond)
 				_, err := agent.Attach(instance, "l3b", 16<<20)
 				require.NoError(t, err)
@@ -92,6 +93,9 @@ func checkOwnerCommit(t *testing.T, protocol layers.IPProtocol, operation, attac
 	require.NoError(t, err)
 	config := sessionConfig()
 	config.SessionTimeouts.Other = 12345
+	if attachment == "unrelated" {
+		config.RealServers[0].EligibleUntilMs = 61000
+	}
 	client := netip.MustParseAddr("198.51.100.7")
 	vip := netip.MustParseAddr("192.0.2.20")
 	router := netip.MustParseAddr("203.0.113.9")
@@ -108,7 +112,8 @@ func checkOwnerCommit(t *testing.T, protocol layers.IPProtocol, operation, attac
 		require.Equal(t, frame[14:], result.Output[0][34:])
 	}
 	if operation != "insert" {
-		seed, err := dataplane.TimedSegmentedRound(0, 0, []uint64{990, 1000}, nil, [][]byte{request})
+		setWorkerMillis(t, dataplane, 1000)
+		seed, err := dataplane.TimedSegmentedRound(0, 0, []uint64{}, nil, [][]byte{request})
 		require.NoError(t, err)
 		forward(seed, request, 1)
 	}
@@ -116,10 +121,11 @@ func checkOwnerCommit(t *testing.T, protocol layers.IPProtocol, operation, attac
 	if operation == "rebind" {
 		require.NoError(t, service.SetRealServerState(0, false))
 	}
-	frame, clock := request, []uint64{1001, 1003}
+	setWorkerMillis(t, dataplane, 1003)
+	frame := request
 	deadline := uint64(61003)
 	if operation == "reverse" {
-		frame, clock = message, []uint64{1001, 1002, 1003}
+		frame = message
 		deadline = 1003 + 12345
 	}
 	selected := byte(1)
@@ -152,13 +158,19 @@ func checkOwnerCommit(t *testing.T, protocol layers.IPProtocol, operation, attac
 			require.Equal(t, config.RealServers[0].Incarnation, before.Incarnation)
 		}
 
-		// Worker one contends for the same key before its first clock read.
+		// Worker one contends for the same key while worker zero holds the bucket.
 		// The helper signals only after that round finishes with worker zero paused.
 		results, pairErr := dataplane.PausedRoundPair(
-			0, [2][]byte{frame, request}, [2][]uint64{clock, nil}, uint32(len(clock)), func() {
+			0, [2][]byte{frame, request}, [2][]uint64{}, nativetest.RoundCheckpoint, func() {
 				// Worker one has accounted for its drop while worker zero is still in the packet path.
 				require.Equal(t, [2]uint64{1, uint64(len(request))}, nativeServiceAmounts(t, instance, "pins", "session_read"))
 				require.Zero(t, nativeServiceAmounts(t, instance, "pins", "revalidation"))
+				if attachment == "unrelated" {
+					// The other worker reaches both expiry boundaries while
+					// worker zero is paused between encapsulation and commit.
+					workers := unsafe.Slice(instance.Dp.Workers.Get(), 2)
+					atomic.StoreUint64(&workers[1].Get().CurrentTime, 61000*1_000_000)
+				}
 				successor, err = agent.Attach(instance, attachment, 16<<20)
 				require.NoError(t, err)
 				require.Equal(t, publisher.Pid, successor.Agent.Pid)
@@ -225,10 +237,8 @@ func checkOwnerCommit(t *testing.T, protocol layers.IPProtocol, operation, attac
 	require.NotNil(t, shared.Entity.Agent.Get())
 	table := (*layout.L3bSessionTableObject)(unsafe.Pointer(shared))
 	require.Same(t, table, (*layout.L3bVirtualServiceObject)(unsafe.Pointer(virtual)).VirtualService.SessionTable.Get())
-	for idx := range clock {
-		clock[idx] += 10
-	}
-	resumed, err := dataplane.TimedSegmentedRound(1, 0, clock, nil, [][]byte{frame})
+	setWorkerMillis(t, dataplane, 1013)
+	resumed, err := dataplane.TimedSegmentedRound(1, 0, []uint64{}, nil, [][]byte{frame})
 	require.NoError(t, err)
 	forward(resumed, frame, selected)
 	// The new descriptor must include both workers' events exactly once across takeover.

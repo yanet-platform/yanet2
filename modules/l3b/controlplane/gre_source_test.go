@@ -292,7 +292,7 @@ func tunnelAccounting(t *testing.T, ctx context.Context, client *pb.L3bServiceCl
 		require.Equal(t, "vs", string(groups[0].SemanticId))
 		require.Equal(t, "module", string(groups[2].SemanticId))
 		require.Equal(t, "module:reasons", string(groups[3].SemanticId))
-		for idx, width := range []int{19, 15, 3, 48} {
+		for idx, width := range []int{18, 14, 3, 47} {
 			group := groups[idx]
 			require.Equal(t, pb.AvailabilityAvailable, group.Availability)
 			require.NotEmpty(t, group.AccumulationId)
