@@ -2,7 +2,9 @@
 
 #include "config.h"
 
-#include "objects/l3b/dataplane/clock.h"
+#ifdef YANET_DATAPLANE_UT
+#include "lib/dataplane_ut/dataplane_ut.h"
+#endif
 #include <string.h>
 
 #include <netinet/ip_icmp.h>
@@ -827,7 +829,6 @@ enum l3b_outcome {
 	L3B_SESSION_COPY,
 	L3B_SESSION_REBIND,
 	L3B_REVALIDATION,
-	L3B_REPREPARATION,
 	L3B_REVERSE_EXPIRED,
 	L3B_RING_EMPTY,
 	L3B_SELECTOR_FAILURE,
@@ -1217,10 +1218,15 @@ l3b_schedule(
 	return l3b_real_ring_select(virtual_service, value, real_index);
 }
 
+struct l3b_round {
+	uint64_t worker;
+	uint64_t now_ms;
+};
+
 // Only report a real after resolving its full key and incarnation.
 static inline enum l3b_outcome
 l3b_virtual_service_process(
-	struct dp_worker *dp_worker,
+	struct l3b_round round,
 	struct virtual_service *virtual_service,
 	const struct l3b_virtual_service_prepared *roots,
 	struct packet *packet,
@@ -1258,10 +1264,7 @@ l3b_virtual_service_process(
 			return L3B_SESSION_READ;
 		}
 	}
-	uint64_t now;
-	if (!l3b_now_ms(&now)) {
-		return L3B_DEADLINE;
-	}
+	const uint64_t now = round.now_ms;
 	const struct l3s_value *pinned =
 		stateless && !reverse ? NULL : l3s_discover(&write, now);
 	if (reverse && !pinned) {
@@ -1288,58 +1291,28 @@ l3b_virtual_service_process(
 		}
 	}
 
-	// Retain the inner descriptor for one bounded retry if a hit expires.
-	struct packet inner = *packet;
-	uint64_t ttl = l3b_session_ttl(virtual_service, packet);
-	for (unsigned attempt = 0; attempt < 2; attempt++) {
-		if (real_index == UINT32_MAX) {
-			int result = l3b_schedule(
-				virtual_service,
-				packet,
-				&key,
-				dp_worker->idx,
-				&real_index
-			);
-			if (result) {
-				return result;
-			}
-		}
-		*selected = real_index;
-		if (!l3b_real_is_ready(virtual_service, real_index, now)) {
-			return L3B_REAL_DISABLED;
-		}
-		int result = l3b_real_server_process(
-			virtual_service, &real_servers[real_index], packet
+	if (!hit) {
+		int result = l3b_schedule(
+			virtual_service, packet, &key, round.worker, &real_index
 		);
 		if (result) {
 			return result;
 		}
-		if (!l3b_now_ms(&now)) {
-			return L3B_DEADLINE;
-		}
-		if (!hit || pinned->expires_at > now) {
-			break;
-		}
-		if (reverse) {
-			return L3B_REVERSE_EXPIRED;
-		}
-		// Encapsulation moved L2 into the prepend area and left inner
-		// IP intact.
-		struct rte_mbuf *mbuf = packet_to_mbuf(packet);
-		uint16_t size = packet->data_len - inner.data_len;
-		uint8_t *start = rte_pktmbuf_mtod(mbuf, uint8_t *);
-		if (!rte_pktmbuf_adj(mbuf, size)) {
-			return L3B_REPREPARATION;
-		}
-		memmove(start + size, start, inner.network_header.offset);
-		memcpy(start + size + inner.network_header.offset - 2,
-		       &inner.network_header.type,
-		       2);
-		*packet = inner;
-		*selected = real_index = UINT32_MAX;
-		hit = false;
-		pinned = NULL;
 	}
+	*selected = real_index;
+	if (!hit && !l3b_real_is_ready(virtual_service, real_index, now)) {
+		return L3B_REAL_DISABLED;
+	}
+	uint64_t ttl = l3b_session_ttl(virtual_service, packet);
+	int result = l3b_real_server_process(
+		virtual_service, &real_servers[real_index], packet
+	);
+	if (result) {
+		return result;
+	}
+#ifdef YANET_DATAPLANE_UT
+	dataplane_ut_checkpoint();
+#endif
 	if (!l3b_real_is_ready(virtual_service, real_index, now)) {
 		return L3B_REVALIDATION;
 	}
@@ -1354,8 +1327,8 @@ l3b_virtual_service_process(
 		}
 		struct l3s_value next;
 		l3b_session_value_of_real(&real_servers[real_index], &next);
-		if (!l3s_commit(&write, dp_worker->idx, now, ttl, &next)) {
-			if (initial || !pinned || pinned->expires_at <= now) {
+		if (!l3s_commit(&write, round.worker, now, ttl, &next)) {
+			if (initial || !pinned) {
 				return L3B_SESSION_INSERT;
 			}
 			if (!hit) {

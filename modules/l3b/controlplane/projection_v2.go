@@ -16,7 +16,7 @@ import (
 
 // The accepted export owns the state. This immutable index is local to one attachment.
 type virtualView struct {
-	Inputs                     map[string]*pb.RealServerStateT
+	Inputs                     map[string]realInput
 	Export                     []byte
 	record                     *layout.L3bVirtualServiceObject
 	Incarnation, Revision      [32]byte
@@ -56,7 +56,7 @@ func (m *ModulePublisher) virtualView(generation *zone.Generation, name string) 
 	return view, record, nil
 }
 
-func (m *ModulePublisher) projectVirtual(service *pb.VirtualServiceT, slots uint32, states []pb.AcceptedRealT, inputs map[string]*pb.RealServerStateT) (*virtualView, error) {
+func (m *ModulePublisher) projectVirtual(service *pb.VirtualServiceT, slots uint32, states []pb.AcceptedRealT, inputs map[string]realInput, now uint64) (*virtualView, error) {
 	byKey, err := identity.IndexRealStates(states)
 	if err != nil || len(byKey) != len(service.Reals.Members) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted real states")
@@ -66,45 +66,40 @@ func (m *ModulePublisher) projectVirtual(service *pb.VirtualServiceT, slots uint
 	if inputs == nil && m.views[service.Name] != nil {
 		inputs = m.views[service.Name].Inputs
 	}
-	view.Inputs = make(map[string]*pb.RealServerStateT, len(states))
+	view.Inputs = make(map[string]realInput, len(states))
 	for _, member := range service.Reals.Members {
 		state := byKey[identity.Endpoint(member.Key)]
 		if state == nil {
 			return nil, status.Error(codes.Unavailable, "missing accepted real")
 		}
 		id := string(state.Real.Incarnation)
-		row := inputs[id]
+		input := inputs[id]
+		row := input.State
 		if row == nil || !bytes.Equal(row.AssignmentId, member.AssignmentId) {
+			input.WorkerDeadline = 0
 			row = &pb.RealServerStateT{Real: state.Real, AdminEnabled: *state.AdminEnabled, Weight: state.ConfiguredWeight, AssignmentId: member.AssignmentId, Token: identity.NewToken()}
 		} else if row.AdminEnabled != *state.AdminEnabled {
 			row = pb.Clone(row, pb.GetRootAsRealServerState)
 			row.AdminEnabled = *state.AdminEnabled
 		}
-		view.Inputs[id] = row
+		input.State = row
+		view.Inputs[id] = input
 		state.ConfiguredWeight = row.Weight
 	}
-	return view.Project(service, byKey)
+	return view.Project(service, byKey, now)
 }
 
-func (m *virtualView) Project(service *pb.VirtualServiceT, byKey map[identity.EndpointKey]*pb.AcceptedRealT) (*virtualView, error) {
+func (m *virtualView) Project(service *pb.VirtualServiceT, byKey map[identity.EndpointKey]*pb.AcceptedRealT, now uint64) (*virtualView, error) {
 	states := m.States
-	now, err := objectshm.MonotonicMillis()
-	if err != nil {
-		return nil, publicationError(err)
-	}
 	positions := make(map[*pb.AcceptedRealT]int, len(states))
 	for idx := range states {
 		state := &states[idx]
 		positions[state] = idx
-		var deadline uint64
-		if row := m.Inputs[string(state.Real.Incarnation)]; row != nil && row.Enabled && row.ValidUntilMs > now {
-			deadline = row.ValidUntilMs
-		}
+		deadline := m.Inputs[string(state.Real.Incarnation)].WorkerDeadline
 		m.deadlines[idx] = deadline
-		if deadline == 0 || !*state.AdminEnabled || state.ConfiguredWeight == 0 {
+		if !m.eligible(idx, now) {
 			continue
 		}
-		// Selection lasts until the last expiry. The first expiry changes WLC input.
 		m.selectionUntil = max(m.selectionUntil, deadline)
 		if m.inputUntil == 0 || deadline < m.inputUntil {
 			m.inputUntil = deadline

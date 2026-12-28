@@ -21,8 +21,17 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
-// ClockDomain distinguishes boots and Linux time namespaces.
+// ClockDomain identifies the operator and distributor budget clock.
 func ClockDomain() (string, error) {
+	return clockDomain("CLOCK_BOOTTIME")
+}
+
+// SessionClockDomain identifies the instance's TSC-derived worker time.
+func SessionClockDomain(instance *zone.Instance) (string, error) {
+	return clockDomain(fmt.Sprintf("YANET_WORKER:%d", instance.Dp.InstanceIdx))
+}
+
+func clockDomain(name string) (string, error) {
 	namespace, err := os.Readlink("/proc/self/ns/time")
 	if err != nil {
 		return "", err
@@ -35,10 +44,20 @@ func ClockDomain() (string, error) {
 	if len(identity) != 36 || namespace == "" {
 		return "", fmt.Errorf("invalid Linux clock identity")
 	}
-	return "CLOCK_BOOTTIME:" + identity + ":" + namespace, nil
+	return name + ":" + identity + ":" + namespace, nil
 }
 
-// MonotonicMillis counts time spent suspended, just like the workers.
+// WorkerMillis reads the latest published round, including submillisecond time
+// that rounds down to zero.
+func WorkerMillis(instance *zone.Instance) (uint64, error) {
+	nanoseconds, ok := instance.CurrentTime()
+	if !ok {
+		return 0, errors.New("worker time unavailable")
+	}
+	return nanoseconds / 1_000_000, nil
+}
+
+// MonotonicMillis reads Linux boot time, including time spent suspended.
 func MonotonicMillis() (uint64, error) {
 	var now unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &now); err != nil {
@@ -116,7 +135,7 @@ func (m *VirtualService) ReadSessions(instance *zone.Instance, cursor uint64, li
 	if m.object == nil {
 		return nil, 0, 0, fmt.Errorf("virtual service is freed")
 	}
-	now, err := MonotonicMillis()
+	now, err := WorkerMillis(instance)
 	if err != nil {
 		return nil, 0, 0, err
 	}

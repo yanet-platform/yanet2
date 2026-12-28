@@ -536,7 +536,7 @@ func checkVirtualService(t *testing.T, ctx context.Context, client *pb.L3bServic
 		require.NoError(t, err)
 		boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 		require.NoError(t, err)
-		require.Equal(t, "CLOCK_BOOTTIME:"+strings.TrimSpace(string(boot))+":"+namespace, string(page.ClockDomain))
+		require.Equal(t, "YANET_WORKER:0:"+strings.TrimSpace(string(boot))+":"+namespace, string(page.ClockDomain))
 		require.NotEmpty(t, page.ChainId)
 	}
 	read := func() *pb.SnapshotPageT {

@@ -55,11 +55,11 @@ func (m *adaptiveState) MatchesInput(view *virtualView, now uint64) bool {
 	return view.AcceptsInput(m.input, now)
 }
 
-func (m *adaptiveState) CheckDeadline() error {
+func (m *adaptiveState) CheckDeadline(instance *zone.Instance) error {
 	if m.until == 0 {
 		return nil
 	}
-	now, err := objectshm.MonotonicMillis()
+	now, err := objectshm.WorkerMillis(instance)
 	if err != nil {
 		return err
 	}
@@ -79,7 +79,7 @@ func (m *virtualView) wlcInput(now uint64) [32]byte {
 	encoded := binary.BigEndian.AppendUint32(nil, power)
 	// The export sorts states by their full keys.
 	for idx, state := range m.States {
-		if *state.AdminEnabled && state.ConfiguredWeight != 0 && m.deadlines[idx] > now {
+		if m.eligible(idx, now) {
 			encoded = append(encoded, selectorIdentity(state.Real)...)
 			encoded = binary.BigEndian.AppendUint32(encoded, state.ConfiguredWeight)
 		}
@@ -425,7 +425,7 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 	if view.Scheduler() != pb.SchedulerWlc {
 		return nil
 	}
-	now, err := objectshm.MonotonicMillis()
+	now, err := objectshm.WorkerMillis(m.owner.Instance)
 	if err != nil {
 		return err
 	}
@@ -495,7 +495,7 @@ func (m *ModulePublisher) recompute(ctx context.Context, name string) error {
 		return sampleErr
 	}
 	prior.Pending = nil
-	now, err = objectshm.MonotonicMillis()
+	now, err = objectshm.WorkerMillis(m.owner.Instance)
 	if err != nil {
 		return err
 	}
@@ -545,7 +545,9 @@ func (m *sampleContext) Cohort() []byte { return m.cohort }
 
 func (m *virtualView) Scheduler() pb.Scheduler { return m.scheduler }
 
-func (m *virtualView) InputExpired(now uint64) bool { return m.inputUntil != 0 && now >= m.inputUntil }
+func (m *virtualView) InputExpired(now uint64) bool {
+	return m.inputUntil != 0 && now >= m.inputUntil
+}
 
 func (m *virtualView) InputAt(now uint64) [32]byte {
 	if m.InputExpired(now) {
@@ -558,7 +560,7 @@ func (m *virtualView) Calculate(counts []big.Int, now uint64) (*wlc.Result, erro
 	eligible := make([]wlc.Real, 0, len(m.order))
 	for idx, position := range m.order {
 		state := m.States[position]
-		if *state.AdminEnabled && m.deadlines[position] > now && state.ConfiguredWeight > 0 {
+		if m.eligible(position, now) {
 			eligible = append(eligible, wlc.Real{Identity: selectorIdentity(state.Real), Weight: state.ConfiguredWeight, Count: &counts[idx]})
 		}
 	}
@@ -621,7 +623,7 @@ func (m *ModulePublisher) confirm(ctx context.Context, attempt *sampleContext, n
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := next.CheckDeadline(); err != nil {
+	if err := next.CheckDeadline(m.owner.Instance); err != nil {
 		return err
 	}
 	m.adaptive[name] = next

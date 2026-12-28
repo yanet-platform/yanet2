@@ -587,7 +587,7 @@ type recordCandidate struct {
 }
 
 type virtualUpdate struct {
-	Inputs  map[string]*pb.RealServerStateT
+	Inputs  map[string]realInput
 	Grant   []byte
 	Sample  *adaptiveState
 	Attempt *sampleContext
@@ -704,7 +704,11 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 	if buildErr != nil {
 		return nil, buildErr
 	}
-	view, buildErr := m.projectVirtual(service, slots, states, update.Inputs)
+	now, buildErr := objectshm.WorkerMillis(m.owner.Instance)
+	if buildErr != nil {
+		return nil, publicationError(buildErr)
+	}
+	view, buildErr := m.projectVirtual(service, slots, states, update.Inputs, now)
 	if buildErr != nil {
 		return nil, buildErr
 	}
@@ -723,9 +727,10 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 		if adaptive == nil {
 			prior := m.adaptive[name]
 			if prior != nil && prior.HasInput(input) {
-				if err := prior.CheckDeadline(); err == nil {
+				checkPrior := func() error { return prior.CheckDeadline(m.owner.Instance) }
+				if err := checkPrior(); err == nil {
 					adaptive = prior
-					candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(prior.CheckDeadline))
+					candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(checkPrior))
 				} else if !errors.Is(err, errIncomplete) {
 					return nil, publicationError(err)
 				}
@@ -735,10 +740,12 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 			}
 		}
 	}
-	identities, weights := view.SelectorWeights(&config, adaptive)
+	identities, weights := view.SelectorWeights(&config, adaptive, now)
 	if adaptive != nil {
 		adaptive = adaptive.WithDeadline(until)
-		candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(adaptive.CheckDeadline))
+		candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(func() error {
+			return adaptive.CheckDeadline(m.owner.Instance)
+		}))
 	}
 	rollback := func(object *layout.CpObject, label string) {
 		if err == nil {

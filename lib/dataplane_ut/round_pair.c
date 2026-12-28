@@ -115,7 +115,9 @@ dataplane_ut_run_pair(
 		const struct dataplane_ut_lane *lane = &lanes[idx];
 		if (!lane->input.first || lane->input.first->next ||
 		    !worker_rx_admits(packet_to_mbuf(lane->input.first)) ||
-		    !lane->script || lane->gate > lane->script[0]) {
+		    !lane->script ||
+		    (lane->gate != DATAPLANE_UT_CHECKPOINT &&
+		     lane->gate > lane->script[0])) {
 			return -EINVAL;
 		}
 	}

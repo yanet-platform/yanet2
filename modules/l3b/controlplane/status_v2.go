@@ -489,13 +489,18 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	if occupied := atomic.LoadUint32(&front.KeyCursor); occupied <= slots {
 		runtime.FrontOccupiedSlots = &occupied
 	}
-	var retireAfter uint64
+	now, clockErr := objectshm.WorkerMillis(m.owner.Instance)
 	if back := front.Next.Load(); back != nil {
 		runtime.BackSlots = new(back.IndexSize)
 		runtime.Cleanup = &pb.CleanupStatusT{Availability: pb.AvailabilityUnavailable}
 		dp := m.owner.Instance.Dp
-		if adoption == pb.AdoptionAdopted && validSessionLayers(table, front, dp.WorkerCount, slots) {
-			retireAfter = statemap.MaxDeadline(back)
+		if clockErr == nil && adoption == pb.AdoptionAdopted &&
+			validSessionLayers(table, front, dp.WorkerCount, slots) && statemap.MaxDeadline(back) > now {
+			runtime.Cleanup = &pb.CleanupStatusT{
+				Availability: pb.AvailabilityAvailable,
+				Phase:        pb.CleanupPhaseExpiry,
+				Provenance:   publication,
+			}
 		}
 	} else if table.Table.Stale.Load() != nil {
 		phase := pb.CleanupPhaseReaderSafety
@@ -506,17 +511,6 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 		runtime.Cleanup = &pb.CleanupStatusT{
 			Availability: pb.AvailabilityAvailable,
 			Phase:        phase,
-			Provenance:   publication,
-		}
-	}
-	now, err := objectshm.MonotonicMillis()
-	if err != nil {
-		return nil, publicationError(err)
-	}
-	if retireAfter > now {
-		runtime.Cleanup = &pb.CleanupStatusT{
-			Availability: pb.AvailabilityAvailable,
-			Phase:        pb.CleanupPhaseExpiry,
 			Provenance:   publication,
 		}
 	}
@@ -531,12 +525,12 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 		published = nil
 	}
 	result := published
-	if result != nil && (result.Pending != nil || !result.MatchesInput(view, now) ||
+	if result != nil && (clockErr != nil || result.Pending != nil || !result.MatchesInput(view, now) ||
 		adoption == pb.AdoptionUnavailable || !validSessionLayers(table, front, m.owner.Instance.Dp.WorkerCount, slots) ||
 		sampleIndex(generation.Gen, object, nil) == 0 || !result.MatchesCohort(cohort)) {
 		result = nil
 	}
-	result.SetReadiness(runtime, view.SelectionActive(now), adoption)
+	result.SetReadiness(runtime, clockErr == nil && view.SelectionActive(now), adoption)
 	stateHeld = false
 	m.state.Release(1)
 	left := m.policy.CounterCells
@@ -556,6 +550,10 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 			break
 		}
 		row := view.RealStatus(end, now, publication, published)
+		if clockErr != nil {
+			row.Health = pb.AvailabilityUnavailable
+			row.HealthEligible, row.EffectiveEnabled, row.SelectorWeight, row.DeadlineMs = nil, nil, nil, nil
+		}
 		group := source.Real(row.Real)
 		used += statusField(pb.Size(row)) + statusField(pb.Size(group))
 		if !m.statusFits(used, end+1, total) {
@@ -581,7 +579,7 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 func (m *virtualView) Geometry() (uint32, int) { return m.slots, len(m.States) }
 
 func (m *virtualView) AcceptsInput(input [32]byte, now uint64) bool {
-	return m.input == input && (m.inputUntil == 0 || now < m.inputUntil)
+	return m.input == input && !m.InputExpired(now)
 }
 
 func (m *virtualView) SelectionActive(now uint64) bool { return m.selectionUntil > now }
@@ -606,8 +604,7 @@ func (m *virtualView) StatusPage(name string, accepted *pb.AcceptedVersionT, pub
 
 func (m *virtualView) RealStatus(idx int, now uint64, publication []byte, result *adaptiveState) *pb.RealRuntimeT {
 	state := m.States[idx]
-	deadline := m.deadlines[idx]
-	healthy := deadline > now
+	healthy := m.deadlines[idx] > now
 	enabled := healthy && *state.AdminEnabled
 	weight := uint32(0)
 	if enabled {
@@ -622,7 +619,7 @@ func (m *virtualView) RealStatus(idx int, now uint64, publication []byte, result
 		}
 	}
 	if healthy {
-		row.DeadlineMs = &deadline
+		row.DeadlineMs = new(m.Inputs[string(state.Real.Incarnation)].State.ValidUntilMs)
 	}
 	return row
 }

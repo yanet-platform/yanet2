@@ -66,7 +66,7 @@ struct real_server {
 	uint8_t incarnation[32];
 	// Across the array these positions index reals in incarnation order.
 	uint32_t by_incarnation;
-	// Earliest required observation or stream expiry, CLOCK_BOOTTIME ms.
+	// Health lease expiry in worker milliseconds.
 	uint64_t eligible_until_ms;
 };
 
