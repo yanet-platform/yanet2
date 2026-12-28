@@ -152,13 +152,52 @@ func Test_L3B_Traffic(t *testing.T) {
 		require.Equal(t, pb.AdoptionNotApplicable, adoption.Page.Adoption)
 	}
 	paired := step == "enable-pair" || step == "remove-pinned"
+	// A continuation pins the accepted version, but can observe a newer publication.
+	fetchStatus := func() (*pb.GetVirtualServiceStatusResponseT, error) {
+		request := &pb.GetVirtualServiceStatusRequestT{Name: name, Limit: 1}
+		var result *pb.GetVirtualServiceStatusResponseT
+		for range 3 {
+			reply, err := pb.Call(ctx, client.GetVirtualServiceStatus, request)
+			if err != nil {
+				return reply, err
+			}
+			page := reply.Page
+			if page == nil || page.Vs == nil || page.Vs.Name != name || page.VsState == nil || page.End == nil {
+				return nil, errors.New("invalid virtual service status page")
+			}
+			if result == nil {
+				result = reply
+				request.Incarnation = page.Vs.Incarnation
+			} else {
+				first := result.Page
+				if !pb.Equal(first.Vs, page.Vs) || !pb.Equal(first.Parent, page.Parent) ||
+					!slices.Equal(first.AcceptedToken, page.AcceptedToken) {
+					return nil, errors.New("virtual service changed between status pages")
+				}
+				if !slices.Equal(first.VsState.Publication, page.VsState.Publication) {
+					return nil, pb.ErrPublicationChanged
+				}
+				first.Reals = append(first.Reals, page.Reals...)
+				first.Groups = append(first.Groups, page.Groups...)
+				first.End = page.End
+			}
+			next := page.End.NextCursor
+			if page.End.Complete != (len(next) == 0) || !page.End.Complete && slices.Equal(request.Cursor, next) {
+				return nil, errors.New("invalid virtual service status cursor")
+			}
+			if page.End.Complete {
+				return result, nil
+			}
+			request.Cursor = next
+		}
+		return nil, errors.New("status exceeds one service page and two real pages")
+	}
 	readStatus := func() *pb.GetVirtualServiceStatusResponseT {
 		t.Helper()
-		request := &pb.GetVirtualServiceStatusRequestT{Name: name}
-		reply, err := pb.Call(ctx, client.GetVirtualServiceStatus, request)
+		reply, err := fetchStatus()
 		for retries := 2; retries > 0 && errors.Is(err, pb.ErrPublicationChanged); retries-- {
 			require.Nil(t, reply)
-			reply, err = pb.Call(ctx, client.GetVirtualServiceStatus, request)
+			reply, err = fetchStatus()
 		}
 		require.NoError(t, err)
 		return reply
@@ -460,7 +499,7 @@ func Test_L3B_Traffic(t *testing.T) {
 		t.Helper()
 		var observed *pb.VsStatusPageT
 		require.Eventually(t, func() bool {
-			result, err := pb.Call(ctx, client.GetVirtualServiceStatus, &pb.GetVirtualServiceStatusRequestT{Name: name})
+			result, err := fetchStatus()
 			if err != nil {
 				return false
 			}
@@ -523,8 +562,24 @@ func Test_L3B_Traffic(t *testing.T) {
 		require.True(t, state.Reals[0].AdminEnabled)
 	}
 	if step == "enable" || step == "enable-pair" || step == "disable" || name == "tcp6" {
-		rows, err := pb.Call(ctx, client.ListRealServerStates, &pb.ListRealServerStatesRequestT{Vs: state.Vs})
+		request := &pb.ListRealServerStatesRequestT{Vs: state.Vs, Limit: 1}
+		rows, err := pb.Call(ctx, client.ListRealServerStates, request)
 		require.NoError(t, err)
+		require.NotNil(t, rows.End)
+		require.Len(t, rows.States, 1)
+		for !rows.End.Complete {
+			require.Less(t, len(rows.States), len(state.Reals))
+			require.NotEmpty(t, rows.End.NextCursor)
+			require.NotEqual(t, request.Cursor, rows.End.NextCursor)
+			request.Cursor = rows.End.NextCursor
+			page, err := pb.Call(ctx, client.ListRealServerStates, request)
+			require.NoError(t, err)
+			require.NotNil(t, page.End)
+			require.Len(t, page.States, 1)
+			rows.States = append(rows.States, page.States...)
+			rows.End = page.End
+		}
+		require.Empty(t, rows.End.NextCursor)
 		require.Len(t, rows.States, len(state.Reals))
 		group := &pb.BatchUpdateRealServerStateGroupT{Vs: state.Vs}
 		now, err := objectshm.MonotonicMillis()
