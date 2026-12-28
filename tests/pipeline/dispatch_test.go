@@ -297,8 +297,8 @@ func TestZeroWeightDeviceEntryDropsAllPackets(t *testing.T) {
 // the device's output stage via a forward rule, so reaching egress proves the
 // fast path delivered the whole batch intact. The input entry point is not
 // allowed to transmit directly: only packets routed to the output stage survive.
-// Accordingly the function input counter must equal the number of packets handed
-// in.
+// The empty output pipeline must count the forwarded packets and bytes on
+// both sides, without charging the input pipeline's redirect to the output.
 func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	const configName = "sp-dev-acl"
 	const forwardName = configName + "-fwd"
@@ -347,6 +347,17 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	byName := nativetest.SingleValueCounters(counters)
 	require.Equal(t, uint64(packetCount), byName["input"],
 		"single-pipeline device dispatch must deliver every packet to the pipeline")
+
+	egress := nativetest.ValueCounters(h.Counters(t, []zone.CounterTag{
+		{Key: "device", Value: "port0"},
+		{Key: "pipeline", Value: "dummy"},
+		{Key: "kind", Value: "pipeline"},
+	}, nil))
+	want := []uint64{packetCount, uint64(packetCount * len(pkts[0].Data()))}
+	require.Equal(t, want, egress["input"])
+	require.Equal(t, want, egress["output"])
+	require.Equal(t, []uint64{0, 0}, egress["reschedule"])
+	require.Equal(t, []uint64{0, 0}, egress["drop"])
 }
 
 // TestEmptyPipelineDeviceDropsAllPackets verifies that a device entry with no

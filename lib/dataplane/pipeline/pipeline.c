@@ -282,10 +282,8 @@ pipeline_ectx_process(
 // Run the entry's only pipeline.
 //
 // With a single pipeline every packet maps to pipeline 0, so the per-packet
-// hash demux is skipped: the whole list is moved to a front of this call in
-// one step. The pipeline still runs on a front of its own, so drops
-// accumulated by the device handler stay hidden from its functions, matching
-// the isolation the per-pipeline demux provided.
+// hash demux is skipped. A nonempty pipeline still runs on a front of its
+// own so the device handler's drops stay hidden from its functions.
 static inline void
 device_entry_ectx_dispatch_single(
 	struct dp_worker *dp_worker,
@@ -293,6 +291,20 @@ device_entry_ectx_dispatch_single(
 	struct packet_front *packet_front
 ) {
 	struct pipeline_ectx *pipeline_ectx = entry_ectx->abs_pipeline;
+
+	// With no functions to isolate, leave the output in place. Earlier
+	// drops and redirects belong to the device, not to this pipeline.
+	if (pipeline_ectx->length == 0) {
+		uint64_t packets = packet_front_output_count(packet_front);
+		uint64_t bytes = packet_front_output_bytes(packet_front);
+		counter_add_packets_bytes(
+			pipeline_ectx->abs_counter_packet_in, packets, bytes
+		);
+		counter_add_packets_bytes(
+			pipeline_ectx->abs_counter_packet_out, packets, bytes
+		);
+		return;
+	}
 
 	struct packet_front stage;
 	packet_front_init(&stage);
