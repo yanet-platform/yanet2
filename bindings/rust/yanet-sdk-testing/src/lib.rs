@@ -129,7 +129,7 @@ impl View<'_> {
 }
 
 impl<'g> Resolve<'g> for View<'g> {
-    #[inline(always)]
+    #[inline]
     fn graph(&self) -> Graph<'g> {
         self.graph
     }

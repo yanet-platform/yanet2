@@ -800,7 +800,7 @@ where
 
 /// The big-endian word at an offset of bytes that hold it; zero past them,
 /// which the callers' length checks rule out.
-#[inline(always)]
+#[inline]
 fn be16(bytes: &[u8], at: usize) -> u16 {
     bytes
         .get(at..)
@@ -809,7 +809,7 @@ fn be16(bytes: &[u8], at: usize) -> u16 {
 }
 
 /// The big-endian double word at an offset, as [`be16`] reads a word.
-#[inline(always)]
+#[inline]
 fn be32(bytes: &[u8], at: usize) -> u32 {
     bytes
         .get(at..)

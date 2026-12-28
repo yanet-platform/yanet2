@@ -32,12 +32,12 @@ pub struct RelPtr<T> {
 
 impl<T> RelPtr<T> {
     /// Stored offset; the target is the slot address plus the offset.
-    #[inline(always)]
+    #[inline]
     pub fn offset(&self) -> isize {
         self.offset
     }
 
-    #[inline(always)]
+    #[inline]
     fn target<'g>(&'g self, cx: &impl Resolve<'g>) -> *const T {
         let slot = core::ptr::from_ref(self).addr();
         let ptr = cx.graph().root().rel::<T>(slot, self.offset);

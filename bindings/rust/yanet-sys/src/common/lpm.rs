@@ -163,7 +163,7 @@ pub trait LpmKey<const K: usize> {
 impl<const K: usize> LpmKey<K> for [u8; K] {
     type Octets = Self;
 
-    #[inline(always)]
+    #[inline]
     fn into_octets(self) -> Self {
         self
     }
@@ -172,7 +172,7 @@ impl<const K: usize> LpmKey<K> for [u8; K] {
 impl<'a, const K: usize> LpmKey<K> for &'a [u8; K] {
     type Octets = &'a [u8; K];
 
-    #[inline(always)]
+    #[inline]
     fn into_octets(self) -> &'a [u8; K] {
         self
     }
@@ -181,7 +181,7 @@ impl<'a, const K: usize> LpmKey<K> for &'a [u8; K] {
 impl<'a, const K: usize> LpmKey<K> for &'a mut [u8; K] {
     type Octets = &'a [u8; K];
 
-    #[inline(always)]
+    #[inline]
     fn into_octets(self) -> &'a [u8; K] {
         self
     }
@@ -190,7 +190,7 @@ impl<'a, const K: usize> LpmKey<K> for &'a mut [u8; K] {
 impl LpmKey<4> for Ipv4Addr {
     type Octets = [u8; 4];
 
-    #[inline(always)]
+    #[inline]
     fn into_octets(self) -> [u8; 4] {
         self.octets()
     }
@@ -199,7 +199,7 @@ impl LpmKey<4> for Ipv4Addr {
 impl LpmKey<16> for Ipv6Addr {
     type Octets = [u8; 16];
 
-    #[inline(always)]
+    #[inline]
     fn into_octets(self) -> [u8; 16] {
         self.octets()
     }

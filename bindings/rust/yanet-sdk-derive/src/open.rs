@@ -580,13 +580,13 @@ pub fn expand(input: &DeriveInput, derive: Derive) -> syn::Result<TokenStream> {
         unsafe impl #impl_generics #private::Open for #prepared #ty_generics #where_clause {
             type Opened<#a> = #name #opened_generics where Self: #a;
 
-            #[inline(always)]
+            #[inline]
             unsafe fn open<#a>(&#a mut self) -> Self::Opened<#a> {
                 let #prepared { #(#bindings,)* } = self;
                 #construct
             }
 
-            #[inline(always)]
+            #[inline]
             fn claims(&self, claim: &mut dyn ::core::ops::FnMut(usize, usize)) {
                 #(#claims)*
             }

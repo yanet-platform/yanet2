@@ -234,7 +234,7 @@ where
 {
     type Prepared<'p> = WorkerSlice<'p, T>;
 
-    #[inline(always)]
+    #[inline]
     unsafe fn prepare<'p>(record: *const Self, _: &impl PrepareCx<'p>) -> Result<WorkerSlice<'p, T>, Refusal> {
         // SAFETY: the caller's contract, for the record's descriptor.
         let (region, len) = unsafe { Self::lend(record) }?;
@@ -378,7 +378,7 @@ impl<T> WorkerSlice<'_, T> {
     /// brand and that no other worker reaches. A region of no values is at a
     /// dangling, aligned address.
     #[doc(hidden)]
-    #[inline(always)]
+    #[inline]
     pub unsafe fn region(region: NonNull<T>, len: usize) -> Self {
         Self {
             region,
@@ -394,13 +394,13 @@ where
     T: Copy + ShmLayout,
 {
     /// Number of values.
-    #[inline(always)]
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
     /// Whether the run holds no values.
-    #[inline(always)]
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -419,7 +419,7 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerSlice<'_, T> {
     where
         Self: 'a;
 
-    #[inline(always)]
+    #[inline]
     unsafe fn open(&mut self) -> &mut [T] {
         // SAFETY: a prepare step made the handle for its context's worker, so
         // the values are the call's worker's: as many as the handle's length,
@@ -433,7 +433,7 @@ unsafe impl<T: Copy + ShmLayout> Open for WorkerSlice<'_, T> {
         unsafe { core::slice::from_raw_parts_mut(self.region.as_ptr(), self.len) }
     }
 
-    #[inline(always)]
+    #[inline]
     fn claims(&self, claim: &mut dyn FnMut(usize, usize)) {
         if self.len == 0 {
             return;
