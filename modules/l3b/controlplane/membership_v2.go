@@ -15,10 +15,11 @@ import (
 )
 
 func (m *ModulePublisher) inventoryIndex(kind pb.Kind, parent *pb.ObjectRefT) *nameInventory {
-	scope := inventoryScope{kind: kind}
+	var incarnation string
 	if parent != nil {
-		scope.parent = string(parent.Incarnation)
+		incarnation = string(parent.Incarnation)
 	}
+	scope := inventoryScope{kind: kind, parent: incarnation}
 	if m.inventories[scope] == nil {
 		m.inventories[scope] = &nameInventory{Revision: identity.NewToken()}
 	}
