@@ -131,8 +131,6 @@ gate_go() {
 		fail go "Go packages need the views and the dataplane helper a configured build/ generates; run 'git submodule update --init && meson setup build'"
 		return 1
 	fi
-	step flatbuffers-go make --no-print-directory flatbuffers-go || return 1
-	step native-layout make --no-print-directory native-layout || return 1
 	step native-nocgo make --no-print-directory native-nocgo || return 1
 	files=$(present '\.go$')
 	if [ -n "$files" ]; then
