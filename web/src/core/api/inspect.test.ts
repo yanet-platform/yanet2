@@ -86,20 +86,21 @@ describe('Dataplane inspection', () => {
 });
 
 describe('Shared-memory inventory', () => {
-    it('keeps named configurations of the requested module type in inventory order', async () => {
+    it('keeps BOM-prefixed and space-padded names distinct in inventory order', async () => {
         const builder = new Builder();
         const acl = builder.createString('acl');
         const configs = fb.InstanceInfo.createCpConfigsVector(builder, [
-            fb.CPConfigInfo.createCPConfigInfo(builder, acl, builder.createString('acl1'), 0n),
-            fb.CPConfigInfo.createCPConfigInfo(builder, builder.createString('route'), builder.createString('r0'), 0n),
+            fb.CPConfigInfo.createCPConfigInfo(builder, acl, builder.createString('acl'), 0n),
+            fb.CPConfigInfo.createCPConfigInfo(builder, acl, builder.createString('\uFEFFacl'), 0n),
+            fb.CPConfigInfo.createCPConfigInfo(builder, acl, builder.createString(' acl '), 0n),
+            fb.CPConfigInfo.createCPConfigInfo(builder, builder.createString('\uFEFFacl'), builder.createString('foreign'), 0n),
             fb.CPConfigInfo.createCPConfigInfo(builder, acl, builder.createString(''), 0n),
             fb.CPConfigInfo.createCPConfigInfo(builder, acl, 0, 0n),
-            fb.CPConfigInfo.createCPConfigInfo(builder, acl, builder.createString('acl0'), 0n),
         ]);
         fb.InstanceInfo.startInstanceInfo(builder);
         fb.InstanceInfo.addCpConfigs(builder, configs);
         reply(builder, fb.InstanceInfo.endInstanceInfo(builder));
-        await expect(inventoryConfigNames('acl')).resolves.toEqual(['acl1', 'acl0']);
+        await expect(inventoryConfigNames('acl')).resolves.toEqual(['acl', '\uFEFFacl', ' acl ']);
     });
 
     it('returns an empty list when the instance is absent', async () => {

@@ -1093,9 +1093,8 @@ const MapNameField: React.FC<MapNameFieldProps> = ({
     onCreate,
     onDeleteRequest,
 }) => {
-    const trimmed = value.trim();
     const stashSizeError = isValidStashSizeInput(stashSize) ? undefined : 'a byte count';
-    const knownKind = trimmed !== '' ? mapKinds.get(trimmed) : undefined;
+    const knownKind = value !== '' ? mapKinds.get(value) : undefined;
     const exists = knownKind === kind;
     const existsOtherKind = knownKind !== undefined && knownKind !== kind;
     // How the titles name the map of another kind that holds the name,
@@ -1114,20 +1113,20 @@ const MapNameField: React.FC<MapNameFieldProps> = ({
     const managed = knownKind === MapKind.V4 || knownKind === MapKind.V6
         ? "beside that family's field"
         : 'with yanet-cli-fwstatemap';
-    const createTitle = trimmed === ''
+    const createTitle = value === ''
         ? 'Type a map name to create it'
         : existsOtherKind
-            ? `Name "${trimmed}" is already used by ${heldAs}`
+            ? `Name "${value}" is already used by ${heldAs}`
             : exists
-                ? `Map "${trimmed}" already exists`
-                : `Create map "${trimmed}" with default sizing`;
-    const deleteTitle = trimmed === ''
+                ? `Map "${value}" already exists`
+                : `Create map "${value}" with default sizing`;
+    const deleteTitle = value === ''
         ? 'Enter the name of an existing map'
         : existsOtherKind
-            ? `Map "${trimmed}" is ${heldAs}; manage it ${managed}`
+            ? `Map "${value}" is ${heldAs}; manage it ${managed}`
             : exists
-                ? `Delete map "${trimmed}"`
-                : `No map named "${trimmed}" exists`;
+                ? `Delete map "${value}"`
+                : `No map named "${value}" exists`;
 
     return (
         <div className="fwstate-map-field">
@@ -1171,8 +1170,8 @@ const MapNameField: React.FC<MapNameFieldProps> = ({
                         className="yn-table-action-btn"
                         title={createTitle}
                         aria-label={createTitle}
-                        disabled={busy || trimmed === '' || knownKind !== undefined || !isValidStashSizeInput(stashSize)}
-                        onClick={() => onCreate(trimmed, kind, parseStashSizeInput(stashSize))}
+                        disabled={busy || value === '' || knownKind !== undefined || !isValidStashSizeInput(stashSize)}
+                        onClick={() => onCreate(value, kind, parseStashSizeInput(stashSize))}
                     >
                         <Icon data={Plus} size={16} />
                     </button>
@@ -1182,7 +1181,7 @@ const MapNameField: React.FC<MapNameFieldProps> = ({
                         title={deleteTitle}
                         aria-label={deleteTitle}
                         disabled={busy || !exists}
-                        onClick={() => onDeleteRequest(trimmed, kind)}
+                        onClick={() => onDeleteRequest(value, kind)}
                     >
                         <TrashIcon />
                     </button>
@@ -1525,8 +1524,8 @@ const FWStatePage: React.FC = () => {
         const durationFields = [current.tcpSynAck, current.tcpSyn, current.tcpFin, current.tcp, current.udp, current.defaultTimeout];
         const configuredEndpoints = current.endpoints.filter(isDraftEndpointConfigured);
         const configuredListeners = current.listeners.filter(isDraftListenerConfigured);
-        if (currentServerMapNames?.v4 && !current.mapNameV4.trim()) return false;
-        if (currentServerMapNames?.v6 && !current.mapNameV6.trim()) return false;
+        if (currentServerMapNames?.v4 && current.mapNameV4 === '') return false;
+        if (currentServerMapNames?.v6 && current.mapNameV6 === '') return false;
         if (configuredEndpoints.some((endpoint) => (
             !isValidEndpointSourceAddress(endpoint.src) ||
             !isValidSyncAddress(endpoint.dst) ||
@@ -1577,8 +1576,8 @@ const FWStatePage: React.FC = () => {
         try {
             await API.fwstate.updateConfig({
                 name: requestName,
-                map_name_v4: current.mapNameV4.trim(),
-                map_name_v6: current.mapNameV6.trim(),
+                map_name_v4: current.mapNameV4,
+                map_name_v6: current.mapNameV6,
                 sync_config: syncConfig,
             });
             toaster.success('fwstate-save', `Config "${requestName}" saved.`);
@@ -1803,8 +1802,8 @@ const FWStatePage: React.FC = () => {
     }
 
     const configurationTab = current && (() => {
-        const mapNameV4Error = currentServerMapNames?.v4 && !current.mapNameV4.trim() ? 'Linked map cannot be cleared' : undefined;
-        const mapNameV6Error = currentServerMapNames?.v6 && !current.mapNameV6.trim() ? 'Linked map cannot be cleared' : undefined;
+        const mapNameV4Error = currentServerMapNames?.v4 && current.mapNameV4 === '' ? 'Linked map cannot be cleared' : undefined;
+        const mapNameV6Error = currentServerMapNames?.v6 && current.mapNameV6 === '' ? 'Linked map cannot be cleared' : undefined;
         const endpointErrors = current.endpoints.map((endpoint) => {
             if (!isDraftEndpointConfigured(endpoint)) return {};
             return {
