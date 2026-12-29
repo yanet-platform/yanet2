@@ -20,6 +20,15 @@
 // VLAN identifiers are 12 bits wide.
 #define FORWARD_VLAN_COUNT 4096
 
+// Limit the two decision tables to 2 KiB per execution context.
+// Higher core classes use the full network lookup.
+#define FORWARD_PREPARED_CLASSES 128
+
+struct forward_decision {
+	uint32_t rule;
+	uint8_t final;
+};
+
 struct forward_target {
 	uint64_t device_id;
 	uint64_t counter_id;
@@ -36,6 +45,8 @@ struct forward_target {
  */
 struct forward_prepared {
 	uint32_t core_by_vlan[FORWARD_VLAN_COUNT];
+	struct forward_decision ipv4[FORWARD_PREPARED_CLASSES];
+	struct forward_decision ipv6[FORWARD_PREPARED_CLASSES];
 };
 
 /*

@@ -145,8 +145,8 @@ forward_handle_packets(
 	// of the input list stays listed for the next iteration.
 	struct packet *packets[FORWARD_HANDLE_MAX_BATCH];
 
-	// The rule of every packet of the batch: the l2 rule it starts
-	// with, kept down to the rule of its family.
+	// Only unresolved packets need their L2 rule compared with a network
+	// match.
 	uint32_t actions[FORWARD_HANDLE_MAX_BATCH];
 
 	struct forward_family family4;
@@ -164,26 +164,35 @@ forward_handle_packets(
 
 			const uint32_t core_class =
 				prepared->core_by_vlan[packet->vlan];
-			actions[idx] = vline_get(
-				&forward_config->filter_vlan.rule_map,
-				core_class
-			);
-
-			// The family filters share the core classification:
-			// each keeps the core class of its packets to combine
-			// with the network pair classes.
-			struct forward_family *family = NULL;
+			const struct forward_decision *decisions;
+			struct forward_family *family;
 			if (packet->network_header.type ==
 			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
 				family = &family4;
+				decisions = prepared->ipv4;
 			} else if (packet->network_header.type ==
 				   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
 				family = &family6;
-			}
-			if (family == NULL) {
+				decisions = prepared->ipv6;
+			} else {
+				actions[idx] = vline_get(
+					&forward_config->filter_vlan.rule_map,
+					core_class
+				);
 				continue;
 			}
 
+			if (core_class < FORWARD_PREPARED_CLASSES) {
+				actions[idx] = decisions[core_class].rule;
+				if (decisions[core_class].final) {
+					continue;
+				}
+			} else {
+				actions[idx] = vline_get(
+					&forward_config->filter_vlan.rule_map,
+					core_class
+				);
+			}
 			family->packets[family->count] = packet;
 			family->positions[family->count] = idx;
 			family->core_classes[family->count] = core_class;
@@ -250,6 +259,21 @@ struct forward_module {
 	struct module module;
 };
 
+// Skip address lookup when every network class yields the same first
+// match after accounting for L2 rules, including a uniform miss.
+static struct forward_decision
+forward_decide(const struct value_table *rows, uint32_t core, uint32_t line) {
+	const uint32_t *row = value_table_get_ptr(rows, core, 0);
+	const uint32_t first = row[0] < line ? row[0] : line;
+	for (uint32_t idx = 1; idx < rows->h_dim; ++idx) {
+		const uint32_t rule = row[idx] < line ? row[idx] : line;
+		if (rule != first) {
+			return (struct forward_decision){.rule = line};
+		}
+	}
+	return (struct forward_decision){.rule = first, .final = 1};
+}
+
 /*
  * Resolves the core classes of the context into its private buffer: one
  * class per VLAN id, so the handler reads the core class of a packet
@@ -288,6 +312,18 @@ forward_module_commit_ectx(
 			&core->joint,
 			dev_class,
 			fwd_lookup_vlan(&core->vlan_attr, vlan)
+		);
+	}
+	struct vline *line = &config->filter_vlan.rule_map;
+	for (uint32_t idx = 0;
+	     idx < line->size && idx < FORWARD_PREPARED_CLASSES;
+	     ++idx) {
+		uint32_t rule = vline_get(line, idx);
+		prepared->ipv4[idx] = forward_decide(
+			&config->filter_ip4.root_joint, idx, rule
+		);
+		prepared->ipv6[idx] = forward_decide(
+			&config->filter_ip6.root_joint, idx, rule
 		);
 	}
 }

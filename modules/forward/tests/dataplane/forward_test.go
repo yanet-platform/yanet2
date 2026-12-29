@@ -862,3 +862,50 @@ func Test_ForwardHandle_LoopingPacketsDropOnceTheirBudgetIsSpent(t *testing.T) {
 		"pass": {1, uint64(len(passing))},
 	})
 }
+
+// Test_ForwardHandle_FamilySpecificWinners verifies that a wildcard IPv4
+// winner leaves an earlier IPv6 exception and the non-IP fallback intact.
+func Test_ForwardHandle_FamilySpecificWinners(t *testing.T) {
+	harness, _ := newForwardHarness(t,
+		src6Rule("exception", "2001:db8:1::/48"),
+		src4Rule("ipv4", "0.0.0.0/0"),
+		outRule("fallback"),
+		dst4Rule("shadowed", "192.0.2.0/24"),
+	)
+	ipv4 := icmp4(t, "10.0.0.1", "192.0.2.1", 1)
+	exception := udp6(t, 0, "2001:db8:1::1", "2001:db8::1", 2)
+	other := udp6(t, 0, "2001:db8:2::1", "2001:db8::1", 3)
+	request := arp(t, 0)
+	frames := [][]byte{other, ipv4, exception, request, ipv4, other}
+	result := segmentedRound(t, harness, singleSegments(frames)...)
+	require.Equal(t, frames, result.Output)
+	requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{
+		"exception": {1, uint64(len(exception))},
+		"ipv4":      {2, uint64(2 * len(ipv4))},
+		"fallback":  {3, uint64(2*len(other) + len(request))},
+		"shadowed":  {},
+	})
+}
+
+// Test_ForwardHandle_ManyVlanClasses verifies that classes beyond the
+// prepared decisions still resolve both the exception and the line rule.
+func Test_ForwardHandle_ManyVlanClasses(t *testing.T) {
+	rules := []cforward.ForwardRule{src6Rule("exception", "2001:db8:1::/48")}
+	var frames [][]byte
+	var fallbackBytes, exceptionBytes uint64
+	for vlan := uint16(1); vlan <= 150; vlan++ {
+		rules = append(rules, vlanRule("fallback", vlan, vlan))
+		fallback := udp6(t, vlan, "2001:db8:2::1", "2001:db8::1", 1)
+		exception := udp6(t, vlan, "2001:db8:1::1", "2001:db8::1", 2)
+		frames = append(frames, fallback, exception)
+		fallbackBytes += uint64(len(fallback))
+		exceptionBytes += uint64(len(exception))
+	}
+	harness, _ := newForwardHarness(t, rules...)
+	result := segmentedRound(t, harness, singleSegments(frames)...)
+	require.Equal(t, frames, result.Output)
+	requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{
+		"exception": {150, exceptionBytes},
+		"fallback":  {150, fallbackBytes},
+	})
+}
