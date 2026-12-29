@@ -3,9 +3,6 @@ package bundle
 import (
 	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
-	trafgen "github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
-	vlan "github.com/yanet-platform/yanet2/devices/vlan/controlplane"
-	vxlan "github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	blackhole "github.com/yanet-platform/yanet2/modules/blackhole/controlplane"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
@@ -49,11 +46,10 @@ type ModulesConfig struct {
 	// L3B is the configuration for the l3b module.
 	L3B xcfg.Optional[l3b.Config] `yaml:"l3b"`
 	// Blackhole is the configuration for the blackhole module.
-	Blackhole xcfg.Optional[blackhole.Config] `yaml:"blackhole"`
-	// Vlan configures the VLAN rewrite module independently of the VLAN device.
-	Vlan    xcfg.Optional[vlanmodule.Config]    `yaml:"vlan"`
-	Trafgen xcfg.Optional[trafgenmodule.Config] `yaml:"trafgen"`
-	Vxlan   xcfg.Optional[vxlanmodule.Config]   `yaml:"vxlan"`
+	Blackhole xcfg.Optional[blackhole.Config]     `yaml:"blackhole"`
+	Vlan      xcfg.Optional[vlanmodule.Config]    `yaml:"vlan"`
+	Trafgen   xcfg.Optional[trafgenmodule.Config] `yaml:"trafgen"`
+	Vxlan     xcfg.Optional[vxlanmodule.Config]   `yaml:"vxlan"`
 	// Unrdup is the configuration for the unrdup module.
 	Unrdup xcfg.Optional[unrdup.Config] `yaml:"unrdup"`
 }
@@ -62,10 +58,4 @@ type ModulesConfig struct {
 type DevicesConfig struct {
 	// Plain is the configuration for the plain device.
 	Plain xcfg.Optional[plain.Config] `yaml:"plain"`
-	// Vlan is the configuration for the vlan device.
-	Vlan xcfg.Optional[vlan.Config] `yaml:"vlan"`
-	// Trafgen is the configuration for the traffic generator device.
-	Trafgen xcfg.Optional[trafgen.Config] `yaml:"trafgen"`
-	// Vxlan is the configuration for the vxlan device.
-	Vxlan xcfg.Optional[vxlan.Config] `yaml:"vxlan"`
 }

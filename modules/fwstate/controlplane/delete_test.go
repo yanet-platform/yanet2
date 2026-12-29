@@ -50,7 +50,6 @@ func newDeleteTestHarness(
 		CPMemory:    uint64(deleteTestCPMemory),
 		Devices:     []string{"port0"},
 		Modules:     modules,
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), agentName, uint64(deleteTestAgentMem))

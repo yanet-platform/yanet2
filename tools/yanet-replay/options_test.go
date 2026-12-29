@@ -30,7 +30,7 @@ var (
 	flagModules = flag.String("modules", "acl,forward,route",
 		"comma separated module types to load when no snapshot names them")
 	flagAdapters = flag.String("adapters", "plain",
-		"comma separated device types to load when no snapshot names them: plain, vlan, vxlan, trafgen")
+		"device services to start without a snapshot (plain)")
 	flagCPMemory = flag.String("cp-memory", "",
 		"control plane zone of the harness, such as 8GB; unset takes the size the capture implies")
 	flagReset = flag.String("reset", "auto",

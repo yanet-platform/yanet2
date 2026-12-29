@@ -34,7 +34,6 @@ func newCleanupDataplane(t *testing.T) *cleanupDataplane {
 		Devices:     []string{"port0"},
 		Modules:     []string{pdumpshm.ModuleType, "forward"},
 		ObjectTypes: []string{ringshm.ObjectType},
-		DeviceTypes: []string{"plain"},
 	})}
 }
 

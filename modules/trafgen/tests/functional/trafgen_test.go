@@ -24,14 +24,13 @@ import (
 func setupTrafgen(t testing.TB, settings *trafgenfb.SettingsT) (*nativetest.Dataplane, *trafgen.TrafgenService) {
 	t.Helper()
 	harness := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    64 << 20,
-		DPMemory:    4 << 20,
-		Workers:     2,
-		Devices:     []string{"port0"},
-		Modules:     []string{"trafgen", "forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: 64 << 20,
+		DPMemory: 4 << 20,
+		Workers:  2,
+		Devices:  []string{"port0"},
+		Modules:  []string{"trafgen", "forward"},
 	})
-	owner, err := agent.Attach(harness.Instance(), "trafgen-module", 8<<20)
+	owner, err := agent.Attach(harness.Instance(), "trafgen", 8<<20)
 	require.NoError(t, err)
 	deliver := cpconfig.WithDelivery(harness.Deliver)
 	service := trafgen.NewTrafgenService(trafgen.NewBackend(owner, deliver))

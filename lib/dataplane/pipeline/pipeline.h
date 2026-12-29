@@ -8,7 +8,7 @@ struct packet_front;
 
 struct device_entry_ectx;
 
-// Run the handler of a device entry, then its pipelines, over the front.
+// Distribute the front across the weighted pipelines of a device entry.
 void
 device_entry_ectx_process(
 	struct dp_worker *dp_worker,

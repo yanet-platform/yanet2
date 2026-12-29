@@ -48,7 +48,7 @@ dataplane_exe_deps = [
   lib_logging_dep,
   libdpdk_dep,
   lib_dataplane_dep,
-] + dataplane_module_deps + dataplane_object_deps + dataplane_device_deps
+] + dataplane_module_deps + dataplane_object_deps
 
 executable(
   'yanet-dataplane',

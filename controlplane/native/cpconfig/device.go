@@ -119,11 +119,9 @@ func CheckDevice(deviceType string, config DeviceConfig) error {
 // initDevice prepares a device header of a configuration already checked.
 func initDevice(device *layout.CpDevice, owner *agent.Agent, deviceType string, config DeviceConfig) error {
 	*device = layout.CpDevice{}
-	index, ok := lookupDataplaneDevice(owner.Instance.Dp, deviceType)
-	if !ok {
+	if deviceType != "plain" {
 		return fmt.Errorf("%w: device type %q not found in dataplane config", ErrUnknownType, deviceType)
 	}
-	device.DpDeviceIdx = index
 	shm.CopyString(device.Type[:], deviceType)
 	shm.CopyString(device.Name[:], config.Name)
 
@@ -361,15 +359,4 @@ func requireCountersInARow(device *layout.CpDevice) error {
 		}
 	}
 	return nil
-}
-
-// lookupDataplaneDevice returns the index of the dataplane's device type
-// of that name.
-func lookupDataplaneDevice(dp *layout.DpConfig, name string) (uint64, bool) {
-	for idx, device := range registry.Slice(dp.DpDevices.Get(), dp.DeviceCount) {
-		if shm.Equal(device.Name[:], name) {
-			return uint64(idx), true
-		}
-	}
-	return 0, false
 }

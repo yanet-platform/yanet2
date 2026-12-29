@@ -41,8 +41,4 @@ func TestDefaultControlplaneConfig_StartsIntendedSet(t *testing.T) {
 	require.NotNil(t, cfg.Modules.Blackhole.Unwrap())
 
 	require.NotNil(t, cfg.Devices.Plain.Unwrap())
-	require.NotNil(t, cfg.Devices.Vlan.Unwrap())
-	// Trafgen is deliberately absent from the harness config, matching the
-	// shipped default: the harness never relied on it.
-	require.Nil(t, cfg.Devices.Trafgen.Unwrap())
 }

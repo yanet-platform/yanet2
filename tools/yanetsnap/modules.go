@@ -2,9 +2,6 @@ package yanetsnap
 
 import (
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
-	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
@@ -17,7 +14,10 @@ import (
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/modules/trafgen/controlplane/trafgenfb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/modules/vlan/controlplane/vlanfb/v1"
+	vxlanfb "github.com/yanet-platform/yanet2/modules/vxlan/controlplane/vxlanfb/v1"
 )
 
 // The replay positions of the module types. A config links the objects and
@@ -30,6 +30,9 @@ const (
 	orderRouteMPLS = 31
 	orderDecap     = 40
 	orderDSCP      = 41
+	orderVLAN      = 42
+	orderVXLAN     = 43
+	orderTrafgen   = 44
 	orderForward   = 50
 	orderMirror    = 60
 	orderNAT64     = 70
@@ -64,6 +67,10 @@ func (m Module) ReadMethod() string {
 
 // moduleKinds lists the module types recognized by the snapshot tools.
 var moduleKinds = Modules{
+	"vlan":    {Service: vlanfb.VlanService_ServiceDesc.ServiceName, Order: orderVLAN, FlatBuffers: vlanModule{}},
+	"vxlan":   {Service: vxlanfb.VxlanService_ServiceDesc.ServiceName, Order: orderVXLAN, FlatBuffers: vxlanModule{}},
+	"trafgen": {Service: trafgenfb.TrafgenService_ServiceDesc.ServiceName, Order: orderTrafgen, FlatBuffers: trafgenModule{}},
+
 	"acl": {
 		Service:     aclfb.ACLService_ServiceDesc.ServiceName,
 		Order:       orderACL,
@@ -145,23 +152,5 @@ var deviceKinds = map[string]deviceKind{
 		Service:     plainfb.DevicePlainService_ServiceDesc.ServiceName,
 		Method:      "ShowDevice",
 		FlatBuffers: plainDevice{},
-	},
-	"vlan": {
-		Service:     vlanfb.DeviceVlanService_ServiceDesc.ServiceName,
-		Method:      "ShowDevice",
-		FlatBuffers: vlanDevice{},
-	},
-	"vxlan": {
-		Service:     vxlanfb.DeviceVxlanService_ServiceDesc.ServiceName,
-		Method:      "GetDevice",
-		FlatBuffers: vxlanDevice{},
-	},
-	// A generator keeps its pipelines, its frames and its rate apart: the
-	// write binds the pipelines, and two reads return the frames and the
-	// rate.
-	"trafgen": {
-		Service:     trafgenfb.TrafgenService_ServiceDesc.ServiceName,
-		Method:      "ShowConfig",
-		FlatBuffers: generatorDevice{},
 	},
 }

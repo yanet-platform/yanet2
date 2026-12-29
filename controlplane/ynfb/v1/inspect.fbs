@@ -108,4 +108,6 @@ table DeviceInfo {
   output_pipelines:[common.commonfb.v1.DevicePipeline];
   /// Device registry index.
   index:uint;
+  /// True when the device has no backing port.
+  logical:bool;
 }

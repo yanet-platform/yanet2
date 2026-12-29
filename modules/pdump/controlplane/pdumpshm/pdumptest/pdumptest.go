@@ -72,13 +72,12 @@ type Capture struct {
 }
 
 // NewCapture starts a dataplane of the configuration with the pdump
-// module, the ring object, the plain device type and the capture's device
+// module, the ring object and the capture's device
 // added, and attaches the agent "capture".
 func NewCapture(t testing.TB, config nativetest.Config) *Capture {
 	t.Helper()
 	config.Modules = append(config.Modules, pdumpshm.ModuleType)
 	config.ObjectTypes = append(config.ObjectTypes, ringshm.ObjectType)
-	config.DeviceTypes = append(config.DeviceTypes, "plain")
 	config.Devices = append([]string{Device}, config.Devices...)
 	dataplane := nativetest.NewDataplane(t, config)
 	owner, err := agent.Attach(dataplane.Instance(), "capture", uint64(4*datasize.MB))

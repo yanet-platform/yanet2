@@ -21,10 +21,9 @@ import (
 func newStageHarness(t *testing.T) (*nativetest.Dataplane, *agent.Agent) {
 	t.Helper()
 	harness := nativetest.NewDataplane(t, nativetest.Config{
-		Workers:     2,
-		Devices:     []string{"port0"},
-		DeviceTypes: []string{"plain"},
-		Modules:     []string{"forward"},
+		Workers: 2,
+		Devices: []string{"port0"},
+		Modules: []string{"forward"},
 	})
 	owner := harness.AttachAgent(t, "stages", uint64(16*datasize.MB))
 	require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{Name: "wire"}))

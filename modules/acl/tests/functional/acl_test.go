@@ -92,12 +92,11 @@ func setupACLHarnessSized(
 	tb.Helper()
 
 	cfg := nativetest.Config{
-		CPMemory:    uint64(cpMemory),
-		DPMemory:    uint64(aclDPSize),
-		Workers:     1,
-		Devices:     devices,
-		Modules:     []string{"acl", "forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(cpMemory),
+		DPMemory: uint64(aclDPSize),
+		Workers:  1,
+		Devices:  devices,
+		Modules:  []string{"acl", "forward"},
 	}
 	h := nativetest.NewDataplane(tb, cfg)
 	agent := h.AttachAgent(tb, "acl-test", uint64(agentMemory))

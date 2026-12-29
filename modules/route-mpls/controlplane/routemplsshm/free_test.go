@@ -60,9 +60,8 @@ func Test_FreeConfig_RefusesHeldConfig(t *testing.T) {
 // is longer than its extents hold.
 func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Devices:     []string{"port0"},
-		Modules:     []string{"route_mpls"},
-		DeviceTypes: []string{"plain"},
+		Devices: []string{"port0"},
+		Modules: []string{"route_mpls"},
 	})
 	owner := dataplane.AttachAgent(t, "owner", uint64(8*datasize.MB))
 	// Only IPv6 networks longer than 64 bits fill the table that joins the

@@ -136,11 +136,10 @@ yanet_rootdir = include_directories('.')
 # Modules will populate this with their fuzzing targets
 fuzzing_targets = {}
 
-# The modules, objects and devices built into the dataplane executable: each
+# The modules and objects built into the dataplane executable: each
 # one appends the dependency that links and registers it.
 dataplane_module_deps = []
 dataplane_object_deps = []
-dataplane_device_deps = []
 
 yanet_dpdk_platform = get_option('dpdk_platform')
 libdpdk_default_options = [
@@ -356,10 +355,9 @@ if not dataplane_only
 endif
 subdir('common')
 subdir('lib')
-subdir('devices')
 subdir('objects')
 subdir('modules')
-# Tests that link modules and devices.
+# Tests that link modules.
 subdir('lib/dataplane_ut/tests')
 if not dataplane_only
   subdir('lib/controlplane/tests')

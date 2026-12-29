@@ -316,8 +316,6 @@ main(void) {
 		.device_count = 1,
 		.modules = NULL,
 		.module_count = 0,
-		.devices_to_load = (const char *[]){"plain"},
-		.devices_to_load_count = 1,
 	};
 
 	int rc = run_with_harness(&cfg, run_deferred_destroy_reclaims_test);

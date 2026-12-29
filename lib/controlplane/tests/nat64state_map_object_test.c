@@ -414,7 +414,6 @@ main(void) {
 	log_enable_name("debug");
 
 	const char *port_names[] = {"01:00.0"};
-	const char *devs_to_load[] = {"plain"};
 	const char *objs_to_load[] = {FWSTATE_MAP_NAT64_OBJECT_TYPE};
 
 	struct dataplane_ut_config cfg = {
@@ -425,8 +424,6 @@ main(void) {
 		.device_count = 1,
 		.modules = NULL,
 		.module_count = 0,
-		.devices_to_load = devs_to_load,
-		.devices_to_load_count = 1,
 		.objects_to_load = objs_to_load,
 		.objects_to_load_count = 1,
 	};

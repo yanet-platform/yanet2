@@ -2584,43 +2584,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "yanet-cli-device-trafgen"
-version = "0.8.0"
-dependencies = [
- "clap",
- "clap_complete",
- "flatbuffers 26.12.11",
- "tonic",
- "yanet-cli",
- "yanet-cli-device-client",
-]
-
-[[package]]
-name = "yanet-cli-device-vlan"
-version = "0.8.0"
-dependencies = [
- "clap",
- "clap_complete",
- "flatbuffers 26.12.11",
- "tonic",
- "yanet-cli",
- "yanet-cli-device-client",
-]
-
-[[package]]
-name = "yanet-cli-device-vxlan"
-version = "0.8.0"
-dependencies = [
- "clap",
- "clap_complete",
- "flatbuffers 26.12.11",
- "netip",
- "tonic",
- "yanet-cli",
- "yanet-cli-device-client",
-]
-
-[[package]]
 name = "yanet-cli-dscp"
 version = "0.8.0"
 dependencies = [
@@ -2973,6 +2936,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "yanet-cli-trafgen"
+version = "0.8.0"
+dependencies = [
+ "clap",
+ "clap_complete",
+ "flatbuffers 26.12.11",
+ "serde",
+ "serde_yaml",
+ "tonic",
+ "yanet-cli",
+ "yanet-cli-build",
+]
+
+[[package]]
 name = "yanet-cli-unrdup"
 version = "0.8.0"
 dependencies = [
@@ -2982,6 +2959,34 @@ dependencies = [
  "netip",
  "serde",
  "serde_json",
+ "serde_yaml",
+ "tonic",
+ "yanet-cli",
+ "yanet-cli-build",
+]
+
+[[package]]
+name = "yanet-cli-vlan"
+version = "0.8.0"
+dependencies = [
+ "clap",
+ "clap_complete",
+ "flatbuffers 26.12.11",
+ "serde",
+ "serde_yaml",
+ "tonic",
+ "yanet-cli",
+ "yanet-cli-build",
+]
+
+[[package]]
+name = "yanet-cli-vxlan"
+version = "0.8.0"
+dependencies = [
+ "clap",
+ "clap_complete",
+ "flatbuffers 26.12.11",
+ "serde",
  "serde_yaml",
  "tonic",
  "yanet-cli",

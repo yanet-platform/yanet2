@@ -89,12 +89,11 @@ func setupACLBackend(
 
 	modules := append([]string{"acl"}, extraModules...)
 	cfg := nativetest.Config{
-		CPMemory:    uint64(dispatchCPSize),
-		DPMemory:    uint64(dispatchDPSize),
-		Workers:     1,
-		Devices:     []string{"port0"},
-		Modules:     modules,
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(dispatchCPSize),
+		DPMemory: uint64(dispatchDPSize),
+		Workers:  1,
+		Devices:  []string{"port0"},
+		Modules:  modules,
 	}
 	h := nativetest.NewDataplane(t, cfg)
 	agent := h.AttachAgent(t, agentName, uint64(dispatchMemSize))

@@ -490,10 +490,9 @@ func publishRaceDevice(owner *agent.Agent, deliver cpconfig.UpdateOption, name s
 // crash, a sanitizer report or a walk finding no race device.
 func Test_Instance_Pin_RacesPublications(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(64 * datasize.MB),
-		Workers:     2,
-		Devices:     []string{"port0"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(64 * datasize.MB),
+		Workers:  2,
+		Devices:  []string{"port0"},
 	})
 	instance := dataplane.Instance()
 	deliver := cpconfig.WithDelivery(dataplane.Deliver)

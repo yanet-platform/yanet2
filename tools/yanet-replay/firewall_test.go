@@ -31,8 +31,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclsnapshot"
@@ -41,6 +39,9 @@ import (
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/hwroute"
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/modules/trafgen/controlplane/trafgenfb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/modules/vlan/controlplane/vlanfb/v1"
+	vxlanfb "github.com/yanet-platform/yanet2/modules/vxlan/controlplane/vxlanfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
@@ -181,6 +182,29 @@ func Test_Replay_Restore_ClearsAMapLinkTheSnapshotHasNone(t *testing.T) {
 		yanetsnap.CompareOptions{Messages: true}))
 }
 
+// Test_Replay_SnapshotRoundTrip_VXLAN verifies that a replay preserves
+// the tunnel endpoints, encapsulation direction and full VNI.
+func Test_Replay_SnapshotRoundTrip_VXLAN(t *testing.T) {
+	ctx := t.Context()
+	original := newInstance(t, makePlan([]string{"port0"}, []string{"vxlan"}, []string{"plain"}, nil, func(string) uint64 { return 8 << 20 }, 0), "")
+	tunnel := &vxlanfb.SettingsT{
+		Encapsulate: true, Vni: 0xffffff, DstPort: 4789,
+		SrcMac: "02:00:00:00:00:01", DstMac: "02:00:00:00:00:02",
+		SrcIp: "192.0.2.1", DstIp: "192.0.2.2",
+	}
+	client := vxlanfb.NewVxlanServiceClient(original.Connection())
+	_, err := client.UpdateConfig(ctx, vxlanfb.NewUpdateConfigRequest("edge", tunnel))
+	require.NoError(t, err)
+	snapshot := captureOf(t, ctx, original)
+	target := newInstance(t, planHarness(snapshot, nil, 0), "")
+	report, err := snapshot.Restore(ctx, target.Connection(), yanetsnap.RestoreOptions{})
+	require.NoError(t, err)
+	require.Empty(t, report.Unsupported)
+	restored, err := vxlanfb.NewVxlanServiceClient(target.Connection()).ShowConfig(ctx, vxlanfb.NewShowConfigRequest("edge"))
+	require.NoError(t, err)
+	require.Equal(t, tunnel, restored.Settings(nil).UnPack())
+}
+
 // Test_Replay_SnapshotRoundTrip_Generator verifies that a generator replays
 // with its pipelines, its frames and its rate, and that it then runs as it
 // did on the captured box; the capture passes stop it, since its frames
@@ -192,36 +216,26 @@ func Test_Replay_SnapshotRoundTrip_Generator(t *testing.T) {
 		taggedFrame(t, 100, "10.1.2.3", "192.0.2.2", layers.IPProtocolUDP, 40000, 53, tcpFlags{}),
 	}
 	original := newInstance(t, makePlan(
-		[]string{"port0"}, nil, []string{"plain", "trafgen"}, nil,
-		func(string) uint64 { return 0 }, 0,
+		[]string{"port0"}, []string{"trafgen"}, []string{"plain"}, nil,
+		func(string) uint64 { return 8 << 20 }, 0,
 	), "")
-	pipelines := ynfb.NewPipelineServiceClient(original.Connection())
-	_, err := pipelines.Update(ctx, ynfb.NewUpdatePipelineRequest("gen", nil))
-	require.NoError(t, err)
-	generators := trafgenfb.NewTrafgenServiceClient(original.Connection())
-	_, err = generators.UpdateDevice(ctx, trafgenfb.NewUpdateDeviceRequest("tg0", &commonfb.DeviceT{
-		Input: []*commonfb.DevicePipelineT{{Name: "gen", Weight: 1}},
+	conn := original.Connection()
+	generators := trafgenfb.NewTrafgenServiceClient(conn)
+	_, err := generators.UpdateConfig(ctx, trafgenfb.NewUpdateConfigRequest("tg0", &trafgenfb.SettingsT{
+		RatePps: 1000,
+		Data:    bytes.Join(frames, nil),
+		Lengths: []uint32{uint32(len(frames[0])), uint32(len(frames[1]))},
 	}))
 	require.NoError(t, err)
-	_, err = generators.UploadPcap(ctx, trafgenfb.NewUploadPcapRequest("tg0", captureBytes(t, frames)))
+	_, err = ynfb.NewFunctionServiceClient(conn).Update(ctx, xgrpc.WrapFlatBuffer[ynfb.UpdateFunctionRequest](firewallFunction("generate", &commonfb.ModuleIdT{Type: "trafgen", Name: "tg0"}).Table().Bytes))
 	require.NoError(t, err)
-	_, err = generators.SetRate(ctx, trafgenfb.NewSetRateRequest("tg0", 1000))
+	_, err = ynfb.NewPipelineServiceClient(conn).Update(ctx, ynfb.NewUpdatePipelineRequest("gen", []string{"generate"}))
 	require.NoError(t, err)
-
+	_, err = plainfb.NewDevicePlainServiceClient(conn).UpdateDevice(ctx, plainfb.NewUpdateDevicePlainRequest("port0", &commonfb.DeviceT{Input: []*commonfb.DevicePipelineT{{Name: "gen", Weight: 1}}}))
+	require.NoError(t, err)
 	snapshot := captureOf(t, ctx, original)
-	captured := snapshot.Frames["tg0"]
-	require.NotNil(t, captured)
-	require.Equal(t, len(frames), captured.PacketsLength())
-	var packet trafgenfb.Packet
-	for idx, frame := range frames {
-		require.True(t, captured.Packets(&packet, idx))
-		require.Equal(t, frame, packet.DataBytes())
-	}
 
 	replayed := newInstance(t, planHarness(snapshot, nil, 0), "")
-	// The second replay meets a target that holds the frames of the
-	// generator: the capture holds frames too, so they replace them and
-	// the generator is not refused.
 	for range 2 {
 		report, err := snapshot.Restore(ctx, replayed.Connection(), yanetsnap.RestoreOptions{})
 		require.NoError(t, err)
@@ -250,7 +264,6 @@ func Test_Replay_SnapshotRoundTrip_Generator(t *testing.T) {
 
 	var output bytes.Buffer
 	silenceGenerators(t, snapshot, replayed.Connection(), &output)
-	require.Equal(t, uint64(1000), snapshot.GeneratorRate("tg0"))
 	require.Zero(t, emitted(start.Add(4*time.Millisecond)))
 	require.Equal(t, "generator tg0 stopped for the capture: its frames would run beside those of the capture\n",
 		output.String())
@@ -415,21 +428,6 @@ func writeSnapshot(t *testing.T, instance *ynfb.InspectResponseT, entries ...sna
 	return snapshot
 }
 
-// captureBytes returns the frames as a capture file of the classic format,
-// the form a generator loads.
-func captureBytes(t *testing.T, frames [][]byte) []byte {
-	t.Helper()
-
-	var file bytes.Buffer
-	writer := pcapgo.NewWriter(&file)
-	require.NoError(t, writer.WriteFileHeader(65535, layers.LinkTypeEthernet))
-	for _, frame := range frames {
-		info := gopacket.CaptureInfo{Timestamp: time.Unix(0, 0), CaptureLength: len(frame), Length: len(frame)}
-		require.NoError(t, writer.WritePacket(info, frame))
-	}
-	return file.Bytes()
-}
-
 // mustReadInstance returns the registries a gateway of the test serves.
 func mustReadInstance(t *testing.T, ctx context.Context, firewall *instance) *ynfb.InstanceInfo {
 	t.Helper()
@@ -451,7 +449,7 @@ func Test_Replay_BenchmarkWindows(t *testing.T) {
 	captured := readReplayCapture(t, firewall, nil, options)
 	frames, refused := buildable(firewall.dataplane, captured.Frames)
 	windows := benchWindows(frames, options.Batch, options.Windows)
-	// The router rewrites the frames it forwards and the device of VLAN
+	// The router rewrites the frames it forwards and the output pipeline of VLAN
 	// 200 strips a tag, so the rounds recycle the packets only under both
 	// resets.
 	reset, err := neededReset(firewall.dataplane, windows, resetPayload)
@@ -549,20 +547,18 @@ func Test_ReplayCapture_SplitsBurstsByCaptureTime(t *testing.T) {
 	require.Equal(t, 3, outcome.Bursts)
 }
 
-// Test_NeedsPayloadReset_ReadsTheDevices verifies that a device whose
-// handler rewrites a packet, by a tag or an encapsulation, selects the
-// payload reset as a rewriting module does, and that a port and a
-// generator alone do not.
-func Test_NeedsPayloadReset_ReadsTheDevices(t *testing.T) {
+// Test_NeedsPayloadReset_RewritingModules verifies that only modules that
+// change the frame trigger payload restoration between benchmark rounds.
+func Test_NeedsPayloadReset_RewritingModules(t *testing.T) {
 	cases := []struct {
 		name    string
 		devices []string
 		modules []string
 		want    bool
 	}{
-		{name: "a port and a generator", devices: []string{"plain", "trafgen"}},
-		{name: "a device of a VLAN", devices: []string{"plain", "vlan"}, want: true},
-		{name: "an overlay device", devices: []string{"plain", "vxlan"}, want: true},
+		{name: "a port and a generator", devices: []string{"plain"}, modules: []string{"trafgen"}},
+		{name: "VLAN rewrite", modules: []string{"vlan"}, want: true},
+		{name: "VXLAN encapsulation", modules: []string{"vxlan"}, want: true},
 		{name: "a rewriting module", devices: []string{"plain"}, modules: []string{"nat64"}, want: true},
 	}
 	for _, tc := range cases {
@@ -602,69 +598,6 @@ func Test_ReadCapture_LimitStopsBeforeWhatFollows(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, frames, 2)
 	require.Empty(t, skipped)
-}
-
-// Test_Replay_Restore_RefusesAGeneratorHoldingFrames verifies that a
-// generator the target loaded with frames of its own is not replayed as
-// captured with no frames: the write keeps the frames of the target, which
-// would then run at the captured rate beside the frames of a capture.
-func Test_Replay_Restore_RefusesAGeneratorHoldingFrames(t *testing.T) {
-	ctx := t.Context()
-	plan := func() harnessPlan {
-		return makePlan(
-			[]string{"port0"}, nil, []string{"plain", "trafgen"}, nil,
-			func(string) uint64 { return 0 }, 0,
-		)
-	}
-	// The capture holds a generator bound to a pipeline, of a rate and of no frame.
-	original := newInstance(t, plan(), "")
-	_, err := ynfb.NewPipelineServiceClient(original.Connection()).Update(ctx, ynfb.NewUpdatePipelineRequest("gen", nil))
-	require.NoError(t, err)
-	originalGenerators := trafgenfb.NewTrafgenServiceClient(original.Connection())
-	_, err = originalGenerators.UpdateDevice(ctx, trafgenfb.NewUpdateDeviceRequest("tg0", &commonfb.DeviceT{
-		Input: []*commonfb.DevicePipelineT{{Name: "gen", Weight: 1}},
-	}))
-	require.NoError(t, err)
-	_, err = originalGenerators.SetRate(ctx, trafgenfb.NewSetRateRequest("tg0", 1000))
-	require.NoError(t, err)
-	snapshot := captureOf(t, ctx, original)
-
-	// The target loaded the generator with frames of its own.
-	target := newInstance(t, plan(), "")
-	generators := trafgenfb.NewTrafgenServiceClient(target.Connection())
-	_, err = generators.UpdateDevice(ctx, trafgenfb.NewUpdateDeviceRequest("tg0", nil))
-	require.NoError(t, err)
-	frames := [][]byte{
-		taggedFrame(t, 100, "10.1.2.3", "192.0.2.1", layers.IPProtocolUDP, 40000, 53, tcpFlags{}),
-	}
-	_, err = generators.UploadPcap(ctx, trafgenfb.NewUploadPcapRequest("tg0", captureBytes(t, frames)))
-	require.NoError(t, err)
-
-	report, err := snapshot.Restore(ctx, target.Connection(), yanetsnap.RestoreOptions{})
-
-	require.Error(t, err)
-	require.Len(t, report.Failures, 1)
-	require.Equal(t, "trafgen/tg0", report.Failures[0].Object)
-	require.ErrorContains(t, errors.New(report.Failures[0].Err),
-		"the target holds frames of the generator and the capture holds none; delete the device before the replay")
-	held, err := generators.ShowPackets(ctx, trafgenfb.NewShowPacketsRequest("tg0"))
-	require.NoError(t, err)
-	require.Equal(t, len(frames), held.PacketsLength())
-	var packet trafgenfb.Packet
-	require.True(t, held.Packets(&packet, 0))
-	require.Equal(t, frames[0], packet.DataBytes())
-	config, err := generators.ShowConfig(ctx, trafgenfb.NewShowConfigRequest("tg0"))
-	require.NoError(t, err)
-	require.Zero(t, config.RatePps())
-	live, err := yanetsnap.ReadInstance(ctx, target.Connection())
-	require.NoError(t, err)
-	for device := range live.AllDevices() {
-		if string(device.Type()) == "trafgen" && string(device.Name()) == "tg0" {
-			require.Zero(t, device.InputPipelinesLength(), "the guard left the generator unbound")
-			return
-		}
-	}
-	t.Fatal("generator missing after refused replay")
 }
 
 // Test_PlanHarness_TurnsTheNexthopCountersOffWhereTheCaptureHeldNone
@@ -784,11 +717,11 @@ func Test_Replay_AutomaticIngress_FollowsTheCapturedName(t *testing.T) {
 		Assignments: []*ynfb.WorkerAssignmentT{{DeviceId: 2, QueueId: 0, Weight: 1}},
 	}}}
 	builder.Finish(workers.Pack(builder))
-	// The capture numbers a device of a VLAN first and the polled port
+	// The capture numbers VLAN rewrite first and the polled port
 	// last; the replay numbers its ports first.
 	snapshot := &yanetsnap.Snapshot{
 		Instance: snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{
-			{Type: "vlan", Name: "vlan100", Index: 0},
+			{Type: "plain", Logical: true, Name: "vlan100", Index: 0},
 			{Type: "plain", Name: "port0", Index: 1},
 			{Type: "plain", Name: "port1", Index: 2},
 		}}),
@@ -797,14 +730,14 @@ func Test_Replay_AutomaticIngress_FollowsTheCapturedName(t *testing.T) {
 	registry := []zone.Device{
 		{Type: "plain", Name: "port0", Index: 0},
 		{Type: "plain", Name: "port1", Index: 1},
-		{Type: "vlan", Name: "vlan100", Index: 2},
+		{Type: "plain", Logical: true, Name: "vlan100", Index: 2},
 	}
 
 	require.Equal(t, "port1", automaticIngress(snapshot, registry))
 }
 
 // Test_Replay_AssignIngress_RefusesDeviceWithoutPort verifies that a
-// capture is placed on a port alone: a VLAN device, which a forward rule
+// capture is placed on a port alone: a logical device, which a forward rule
 // reaches, and a name the configuration does not hold both refuse to take
 // the packets.
 func Test_Replay_AssignIngress_RefusesDeviceWithoutPort(t *testing.T) {
@@ -823,7 +756,7 @@ func Test_Replay_AssignIngress_RefusesDeviceWithoutPort(t *testing.T) {
 		{
 			name:      "device no port backs",
 			ingress:   "vlan100",
-			wantError: "device vlan100 is a vlan device, which does not receive",
+			wantError: "device vlan100 has no backing port",
 		},
 		{
 			name:      "unknown device",
@@ -860,14 +793,14 @@ func newFirewall(t *testing.T, objects ...string) *instance {
 // firewallPlan is the plan of the stateful firewall of two VLANs the tests
 // seed.
 //
-// The VLAN devices are created by the seed itself: a port of their name
+// The logical devices are created by the seed itself: a port of their name
 // would collide with them.
 func firewallPlan(objects ...string) harnessPlan {
 	return makePlan(
 		[]string{"port0"},
-		[]string{"acl", "fwstate", "forward", "route"},
-		[]string{"plain", "vlan"},
-		append(objectsOf([]string{"acl", "fwstate", "forward", "route"}), objects...),
+		[]string{"acl", "fwstate", "forward", "route", "vlan"},
+		[]string{"plain"},
+		append(objectsOf([]string{"acl", "fwstate", "forward", "route", "vlan"}), objects...),
 		func(string) uint64 { return 64 << 20 },
 		0,
 	)
@@ -977,10 +910,13 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 	}}))
 	require.NoError(t, err)
 
+	_, err = vlanfb.NewVlanServiceClient(connection).UpdateConfig(ctx, vlanfb.NewUpdateConfigRequest("strip", 0))
+	require.NoError(t, err)
 	functions := ynfb.NewFunctionServiceClient(connection)
 	for _, request := range []*ynfb.UpdateFunctionRequest{
 		firewallFunction("fn:classify", &commonfb.ModuleIdT{Type: "forward", Name: "split"}),
 		firewallFunction("fn:untag", &commonfb.ModuleIdT{Type: "forward", Name: "untag"}),
+		firewallFunction("fn:strip", &commonfb.ModuleIdT{Type: "vlan", Name: "strip"}),
 		firewallFunction("fn:acl", &commonfb.ModuleIdT{Type: "acl", Name: "acl0"}, &commonfb.ModuleIdT{Type: "fwstate", Name: "fw0"}),
 		firewallFunction("fn:route", &commonfb.ModuleIdT{Type: "route", Name: "route0"}),
 	} {
@@ -995,22 +931,23 @@ func seedFirewall(ctx context.Context, t *testing.T, connection grpc.ClientConnI
 		ynfb.NewUpdatePipelineRequest("in", []string{"fn:acl", "fn:route"}),
 		ynfb.NewUpdatePipelineRequest("bypass", nil),
 		ynfb.NewUpdatePipelineRequest("egress", nil),
+		ynfb.NewUpdatePipelineRequest("strip", []string{"fn:strip"}),
 	} {
 		_, err := pipelines.Update(ctx, request)
 		require.NoError(t, err)
 	}
 
-	vlans := vlanfb.NewDeviceVlanServiceClient(connection)
-	for _, request := range []*xgrpc.FlatBuffer[vlanfb.UpdateDeviceVlanRequest]{
-		vlanfb.NewUpdateDeviceVlanRequest("vlan100", &commonfb.DeviceT{
+	devices := plainfb.NewDevicePlainServiceClient(connection)
+	for _, request := range []*xgrpc.FlatBuffer[plainfb.UpdateDevicePlainRequest]{
+		plainfb.NewUpdateDevicePlainRequest("vlan100", &commonfb.DeviceT{
 			Input: []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}},
-		}, 100),
-		vlanfb.NewUpdateDeviceVlanRequest("vlan200", &commonfb.DeviceT{
+		}),
+		plainfb.NewUpdateDevicePlainRequest("vlan200", &commonfb.DeviceT{
 			Input:  []*commonfb.DevicePipelineT{{Name: "untag", Weight: 1}},
-			Output: []*commonfb.DevicePipelineT{{Name: "egress", Weight: 1}},
-		}, 0),
+			Output: []*commonfb.DevicePipelineT{{Name: "strip", Weight: 1}},
+		}),
 	} {
-		_, err := vlans.UpdateDevice(ctx, request)
+		_, err := devices.UpdateDevice(ctx, request)
 		require.NoError(t, err)
 	}
 

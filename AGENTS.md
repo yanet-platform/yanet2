@@ -31,7 +31,7 @@ make fuzz [MODULE=<name>]
 
 - `dataplane/` — DPDK binary (`main.c`, `config.c`, `dpdk.c`, `worker.c`, `drivers/`).
 - `controlplane/` — `gateway/`, `builtin/`, `native/` (shm), `configstore/`, `ynfb/` (schemas), `yncp/`, `cmd/yncp-director`.
-- `modules/` — packet-processing modules; `devices/` — device adapters (`plain`, `vlan`, `trafgen`, `vxlan`), same layout.
+- `modules/` — packet-processing modules; `devices/` — plain device adapter, same layout.
 - `operators/` — `pipeline`, `route` (`cmd/`, `internal/`, `operatorfb/`, `cli/`), `generic`, `bird-adapter`, `neighbour-sidecar`, `neighbours` (web only here).
 - `lib/` — C support libs (`controlplane`, `dataplane`, `dataplane_ut`, `classify`, `fwstate`, …); `api/` — public C API headers; `bindings/rust/` — Rust module SDK (own workspace).
 - `common/` — `go/`, `rust/`, `commonfb/`, `filterfb/`, C headers (`lpm.h`, `hash.h`, `memory*.h`).
@@ -52,7 +52,7 @@ modules/<name>/
   [internal/]
 ```
 
-Active modules: `route, acl, l3b, blackhole, forward, decap, nat64, nat64s, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. L3B object builders live under `objects/l3b/controlplane/`; their layouts and type registration live in `modules/l3b/dataplane/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
+Active modules: `vlan, vxlan, trafgen, route, acl, l3b, blackhole, forward, decap, nat64, nat64s, fwstate, dscp, pdump, route-mpls, mirror, unrdup`. L3B object builders live under `objects/l3b/controlplane/`; their layouts and type registration live in `modules/l3b/dataplane/`. Dataplane symbols are exported via meson `--require-defined=new_module_<name>`.
 
 Shared-memory pattern: `modulebase.NewNativeBase` agent → `<name>shm.NewConfig` builds the config without cgo → `cpconfig.UpdateModules` publishes it; the dataplane reads it atomically. Exported Go APIs whose arguments index C arrays (device IDs, queue/worker indices) validate the range in Go. Multi-extent `shm.VSlice` elements hold no pointers, except self-relative ones into the same slice written through `sdk.MapVSlice`.
 

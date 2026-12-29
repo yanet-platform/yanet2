@@ -42,7 +42,7 @@ import (
 func nativeDataplane(t *testing.T) *nativetest.Dataplane {
 	t.Helper()
 	return nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory: uint64(128 * datasize.MB), Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
+		CPMemory: uint64(128 * datasize.MB), Devices: []string{"port0"},
 		Modules: []string{"l3b", "forward"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
 	})
 }

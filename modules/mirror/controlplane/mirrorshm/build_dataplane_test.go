@@ -39,10 +39,9 @@ type mirrorDataplane struct {
 func newMirrorDataplane(t testing.TB) *mirrorDataplane {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(128 * datasize.MB),
-		Devices:     devices,
-		Modules:     []string{"mirror"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(128 * datasize.MB),
+		Devices:  devices,
+		Modules:  []string{"mirror"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "owner", uint64(32*datasize.MB))
 	require.NoError(t, err)

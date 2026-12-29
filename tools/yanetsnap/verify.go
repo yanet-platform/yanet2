@@ -11,7 +11,6 @@ import (
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 )
 
 // ReadInstance reads the registries a gateway serves now: the modules,
@@ -159,8 +158,8 @@ type CompareOptions struct {
 // listing of the maps and of the rings names them. An object one side does
 // not hold is reported, and so is one whose read failed, since nothing
 // then vouches for what it holds. With messages on, each object is
-// compared by what a read returns: a device and a generator by their whole
-// messages, the frames of a generator included, and a map by its kind and
+// compared by what a read returns: a device by its bindings
+// and a module by its configuration, and a map by its kind and
 // its sizing. The prefixes of a config of multipoint labels are compared
 // whatever their order, as two reads of one config may spell them in
 // another order, the nexthops of each in theirs. An object the target
@@ -187,7 +186,6 @@ func Compare(expected, actual *Snapshot, options CompareOptions) []string {
 	// A device one instance lacks is reported once, by its bindings.
 	both := devicesInBoth(expected, actual)
 	compareObjects("device", indexDeviceMessages(expected, both), indexDeviceMessages(actual, both), BinaryConfig.Equal, options, note)
-	compareObjects("frames", indexFrames(expected, both), indexFrames(actual, both), equalFrames, options, note)
 
 	compareRead("fwstate map", indexMaps(expected, options.Messages), indexMaps(actual, options.Messages), note)
 	compareRead("ring", indexRings(expected), indexRings(actual), note)
@@ -378,21 +376,6 @@ func indexDeviceMessages(snapshot *Snapshot, devices map[string]bool) map[string
 	return indexCaptured(messages, snapshot.Devices)
 }
 
-// indexFrames holds the frames each generator returned, by device and for
-// the devices given alone; the capture holds none for a generator whose
-// frames it missed.
-func indexFrames(snapshot *Snapshot, devices map[string]bool) map[string]*trafgenfb.ShowPacketsResponse {
-	messages := map[string]*trafgenfb.ShowPacketsResponse{}
-	for info := range snapshot.Instance.AllDevices() {
-		deviceType, name := string(info.Type()), string(info.Name())
-		key := deviceType + "/" + name
-		if deviceType == "trafgen" && devices[key] {
-			messages[key] = snapshot.Frames[name]
-		}
-	}
-	return messages
-}
-
 // indexMaps describes each map the capture named by its kind and, with
 // messages on, by the sizing its statistics return, which is what a
 // replay recreates. The worker count and the stash size are not read back
@@ -469,8 +452,12 @@ func indexDevices(snapshot *Snapshot) map[string]string {
 }
 
 func describeBindings(info ynfb.DeviceInfo) string {
+	prefix := ""
+	if info.Logical() {
+		prefix = "logical "
+	}
 	return fmt.Sprintf(
-		"in [%s] out [%s]",
+		"%sin [%s] out [%s]", prefix,
 		describePipelines(info.AllInputPipelines()),
 		describePipelines(info.AllOutputPipelines()),
 	)

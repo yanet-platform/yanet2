@@ -21,8 +21,8 @@ func Test_ShippedDefaultConfig_NoUnknownKeys(t *testing.T) {
 }
 
 // Test_ShippedDefaultConfig_LoadsIntendedEnabledSet asserts that the shipped
-// default config starts all eleven bundled modules plus the plain, vlan and
-// vxlan devices, leaves trafgen disabled, and sets an explicit gateway
+// default config starts the bundled modules and the plain device,
+// leaves trafgen disabled, and sets an explicit gateway
 // instance.
 func Test_ShippedDefaultConfig_LoadsIntendedEnabledSet(t *testing.T) {
 	cfg, err := xcfg.LoadConfig[yncp.Config]("../etc/yanet2/controlplane.d/default.yaml")
@@ -41,9 +41,9 @@ func Test_ShippedDefaultConfig_LoadsIntendedEnabledSet(t *testing.T) {
 	require.NotNil(t, cfg.Modules.Unrdup.Unwrap())
 
 	require.NotNil(t, cfg.Devices.Plain.Unwrap())
-	require.NotNil(t, cfg.Devices.Vlan.Unwrap())
-	require.NotNil(t, cfg.Devices.Vxlan.Unwrap())
-	require.Nil(t, cfg.Devices.Trafgen.Unwrap())
+	require.NotNil(t, cfg.Modules.Vlan.Unwrap())
+	require.NotNil(t, cfg.Modules.Vxlan.Unwrap())
+	require.Nil(t, cfg.Modules.Trafgen.Unwrap())
 
 	require.NoError(t, cfg.Gateway.InstanceID.Validate())
 	require.Equal(t, uint32(0), cfg.Gateway.InstanceID.Unwrap())
@@ -69,8 +69,8 @@ func Test_ShippedDefaultConfig_OmittedBackendEndpointsUseEphemeralPorts(t *testi
 		"ACL module":        config.Modules.ACL.Unwrap().Endpoint.Unwrap(),
 		"blackhole module":  config.Modules.Blackhole.Unwrap().Endpoint.Unwrap(),
 		"plain device":      config.Devices.Plain.Unwrap().Endpoint.Unwrap(),
-		"VLAN device":       config.Devices.Vlan.Unwrap().Endpoint.Unwrap(),
-		"VXLAN device":      config.Devices.Vxlan.Unwrap().Endpoint.Unwrap(),
+		"VLAN module":       config.Modules.Vlan.Unwrap().Endpoint.Unwrap(),
+		"VXLAN module":      config.Modules.Vxlan.Unwrap().Endpoint.Unwrap(),
 	}
 	for name, endpoint := range endpoints {
 		t.Run(name, func(t *testing.T) {

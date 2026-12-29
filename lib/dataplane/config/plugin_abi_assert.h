@@ -24,10 +24,6 @@ _Static_assert(
 	"struct module size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct device) == 128,
-	"struct device size changed, bump YANET_MODULE_ABI_VERSION"
-);
-_Static_assert(
 	sizeof(struct dp_config) == 1448,
 	"struct dp_config size changed, bump YANET_MODULE_ABI_VERSION"
 );
@@ -83,20 +79,20 @@ _Static_assert(
 	"line"
 );
 _Static_assert(
-	sizeof(struct device_entry_ectx) == 152,
+	sizeof(struct device_entry_ectx) == 128,
 	"struct device_entry_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 // What the worker reads of a device entry of one pipeline ends within
 // two cache lines; what follows is the control plane's. An entry of
 // several pipelines reads its hash map behind them.
 _Static_assert(
-	offsetof(struct device_entry_ectx, device_ectx) <=
+	offsetof(struct device_entry_ectx, pipeline) <=
 		2 * YANET_CACHE_LINE_SIZE,
 	"the worker's part of struct device_entry_ectx grew past two cache "
 	"lines"
 );
 _Static_assert(
-	sizeof(struct device_ectx) == 88,
+	sizeof(struct device_ectx) == 72,
 	"struct device_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(

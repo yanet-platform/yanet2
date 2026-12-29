@@ -54,7 +54,6 @@ func setupL3bHarness(
 	h := nativetest.NewDataplane(t, nativetest.Config{
 		Devices:     []string{deviceName},
 		Modules:     []string{"l3b", "forward"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
 	})
 

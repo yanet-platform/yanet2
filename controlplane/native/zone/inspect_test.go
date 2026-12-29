@@ -283,8 +283,8 @@ func Test_Generation_Devices_ReportsPublishedInRegistryOrder(t *testing.T) {
 			Output: []zone.DevicePipeline{{Name: "dummy", Weight: 1}},
 		},
 		{
-			Type:   "plain",
-			Name:   "virt",
+			Type: "plain",
+			Name: "virt", Logical: true,
 			Index:  1,
 			Input:  []zone.DevicePipeline{{Name: "drop", Weight: 2}, {Name: "dummy", Weight: 3}},
 			Output: []zone.DevicePipeline{},

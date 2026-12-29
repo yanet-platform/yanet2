@@ -1243,7 +1243,6 @@ func Test_DeleteModule_LinkingModulePublishesGeneration(t *testing.T) {
 	memory := newFixture(t, nativetest.Config{
 		Devices:     []string{"port0"},
 		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"ring"},
 	})
 	object := newObject(t, memory, memory.owner.Agent, "events", "hits")

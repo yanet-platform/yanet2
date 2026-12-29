@@ -203,6 +203,7 @@ func packDevice(builder *flatbuffers.Builder, device zone.Device) flatbuffers.UO
 	ynfb.DeviceInfoAddInputPipelines(builder, input)
 	ynfb.DeviceInfoAddOutputPipelines(builder, output)
 	ynfb.DeviceInfoAddIndex(builder, uint32(device.Index))
+	ynfb.DeviceInfoAddLogical(builder, device.Logical)
 	return ynfb.DeviceInfoEnd(builder)
 }
 

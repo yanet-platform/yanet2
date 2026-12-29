@@ -4,7 +4,6 @@ smoke_test = executable(
   dependencies: [
     lib_dataplane_ut_timed_dep,
     lib_logging_dep,
-    lib_dev_plain_dp_dep,
     lib_agent_cp_dep,
     libdpdk_test_dep,
   ],
@@ -32,7 +31,6 @@ entry_deadline_test = executable(
   dependencies: [
     lib_dataplane_ut_dep,
     lib_blackhole_dp_dep,
-    lib_dev_plain_dp_dep,
     libdpdk_test_dep,
   ],
   include_directories: yanet_rootdir,
@@ -45,7 +43,6 @@ zero_weight_test = executable(
   dependencies: [
     lib_dataplane_ut_dep,
     lib_blackhole_dp_dep,
-    lib_dev_plain_dp_dep,
     libdpdk_test_dep,
   ],
   include_directories: yanet_rootdir,

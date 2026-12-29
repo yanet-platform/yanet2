@@ -11,10 +11,7 @@ import (
 	trafgenfb "github.com/yanet-platform/yanet2/modules/trafgen/controlplane/trafgenfb/v1"
 )
 
-const (
-	moduleName = "trafgen"
-	agentName  = "trafgen-module"
-)
+const moduleName = "trafgen"
 
 type Option = modulebase.Option
 
@@ -33,9 +30,9 @@ type TrafgenModule struct {
 	*modulebase.Base
 }
 
-// NewTrafgenModule uses a separate agent from the traffic generator device.
+// NewTrafgenModule registers the trafgen configuration service.
 func NewTrafgenModule(cfg *Config, options ...Option) (*TrafgenModule, error) {
-	base, err := modulebase.NewNativeBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, moduleName, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}

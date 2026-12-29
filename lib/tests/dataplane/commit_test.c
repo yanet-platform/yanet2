@@ -37,7 +37,6 @@
 
 // Invocation counters shared by the counting handlers.
 static uint64_t commit_test_module_runs;
-static uint64_t commit_test_device_runs;
 
 static int
 commit_test_module_count(
@@ -46,21 +45,6 @@ commit_test_module_count(
 	(void)dp_config;
 	(void)cp_module;
 	commit_test_module_runs += 1;
-	return 0;
-}
-
-static bool refuse_device;
-
-static int
-commit_test_device_count(
-	struct dp_config *dp_config, struct cp_device *cp_device
-) {
-	(void)dp_config;
-	(void)cp_device;
-	if (refuse_device) {
-		return -EPERM;
-	}
-	commit_test_device_runs += 1;
 	return 0;
 }
 
@@ -157,36 +141,12 @@ commit_test_add_module(
 	return ret;
 }
 
-// Appends a dataplane device slot to the config and registers a
-// device config in the generation pointing at it.
 static int
-commit_test_add_device(
-	struct dp_config *cfg,
-	struct cp_config_gen *gen,
-	struct cp_device *cp_device,
-	device_commit_handler commit_handler
-) {
-	struct dp_device *dp_devices = ADDR_OF(&cfg->dp_devices);
-	if (mem_array_expand_exp(
-		    &cfg->memory_context,
-		    (void **)&dp_devices,
-		    sizeof(*dp_devices),
-		    &cfg->device_count
-	    )) {
-		return -1;
-	}
-	SET_OFFSET_OF(&cfg->dp_devices, dp_devices);
-
+commit_test_add_device(struct cp_config_gen *gen, struct cp_device *cp_device) {
 	memset(cp_device, 0, sizeof(*cp_device));
 	registry_item_init(&cp_device->entity.config_item);
 	snprintf(cp_device->type, sizeof(cp_device->type), "%s", "test");
 	snprintf(cp_device->name, sizeof(cp_device->name), "%s", "d0");
-	cp_device->dp_device_idx = cfg->device_count - 1;
-
-	struct dp_device *dp_device =
-		ADDR_OF(&cfg->dp_devices) + cp_device->dp_device_idx;
-	*dp_device = (struct dp_device){.commit_handler = commit_handler};
-
 	int ret = registry_insert(
 		&gen->device_registry.entity_registry.registry,
 		NULL,
@@ -284,7 +244,6 @@ commit_test_context(
 	SET_OFFSET_OF(&path->slot, &path->device);
 	SET_OFFSET_OF(&path->device.cp_device, device);
 	SET_OFFSET_OF(&path->device.input_pipelines, entry);
-	SET_OFFSET_OF(&entry->device_ectx, &path->device);
 	entry->pipeline_count = 1;
 	SET_OFFSET_OF(&entry->pipeline, &path->pipeline);
 	path->pipeline.length = 1;
@@ -353,12 +312,7 @@ test_context_lifecycle(void) {
 		),
 		"module"
 	);
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(
-			dp, &unused, &device, commit_test_device_count
-		),
-		"device"
-	);
+	TEST_ASSERT_SUCCESS(commit_test_add_device(&unused, &device), "device");
 	// The module lists one slice, on a dataplane with no attached storage.
 	uint64_t blocks[2] = {0};
 	struct shm_vmap_extent extents[2] = {0};
@@ -374,23 +328,23 @@ test_context_lifecycle(void) {
 	ops->commit_ectx_handler = count_context;
 	ops->release_ectx_handler = release_context;
 	ops->release_handler = release_item;
-	commit_test_module_runs = commit_test_device_runs = item_releases =
-		context_releases = 0;
+	commit_test_module_runs = item_releases = context_releases = 0;
 	TEST_ASSERT_SUCCESS(
 		dp_config_deliver_gen(dp, &unused), "unused delivery"
 	);
 	TEST_ASSERT_EQUAL(commit_test_module_runs, 0, "unused module");
-	TEST_ASSERT_EQUAL(commit_test_device_runs, 0, "unused device");
+	TEST_ASSERT_EQUAL(device.entity.dp_refcnt, 0, "unused device");
 	TEST_ASSERT_SUCCESS(commit_test_gen_init(dp, &first, 2), "first");
 	TEST_ASSERT_SUCCESS(
 		commit_test_context(dp, &first, &module, &device),
 		"first context"
 	);
-	refuse_device = true;
+	extents[0].extent_count = 2;
+	SET_OFFSET_OF(&device.entity.vmaps.first, &slice);
 	TEST_ASSERT_EQUAL(
-		dp_config_deliver_gen(dp, &first), -EPERM, "device refusal"
+		dp_config_deliver_gen(dp, &first), -EINVAL, "device refusal"
 	);
-	refuse_device = false;
+	SET_OFFSET_OF(&device.entity.vmaps.first, NULL);
 	TEST_ASSERT_EQUAL(
 		device.entity.dp_refcnt, 0, "refused device retained"
 	);
@@ -409,7 +363,6 @@ test_context_lifecycle(void) {
 	);
 	TEST_ASSERT_NULL(slice.abs_view, "address of a refused slice");
 	extents[0].extent_count = 1;
-	commit_test_device_runs = 0;
 	TEST_ASSERT_SUCCESS(dp_config_deliver_gen(dp, &first), "activation");
 	dp_config_wait_for_gen(dp, &first);
 	TEST_ASSERT(slice.abs_view == &blocks[0], "address of a single block");
@@ -432,7 +385,9 @@ test_context_lifecycle(void) {
 		commit_test_module_runs, 1, "retained module recommitted"
 	);
 	TEST_ASSERT_EQUAL(
-		commit_test_device_runs, 1, "retained device recommitted"
+		device.entity.dp_refcnt,
+		1,
+		"retired generation retained the device"
 	);
 	TEST_ASSERT_EQUAL(context_releases, 1, "old context release");
 	TEST_ASSERT_SUCCESS(
@@ -844,9 +799,7 @@ commit_test_vmap_release_order(bool worker0_first) {
 	struct cp_config cp = {0};
 	SET_OFFSET_OF(&cfg->cp_config, &cp);
 	struct cp_device device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(cfg, &gen1, &device, NULL), "device"
-	);
+	TEST_ASSERT_SUCCESS(commit_test_add_device(&gen1, &device), "device");
 	struct config_gen_ectx *roots[2];
 	for (int i = 0; i < 2; i++) {
 		TEST_ASSERT_SUCCESS(
@@ -1022,9 +975,7 @@ test_vmap_replacement_mounts_beside_replaced(void) {
 	SET_OFFSET_OF(&modules[0].entity.vmaps.first, &descs[0]);
 
 	struct cp_device device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(cfg, &gen1, &device, NULL), "device"
-	);
+	TEST_ASSERT_SUCCESS(commit_test_add_device(&gen1, &device), "device");
 	TEST_ASSERT_SUCCESS(
 		commit_test_context(cfg, &gen1, &modules[0], &device),
 		"original context"
@@ -1170,9 +1121,7 @@ test_vmap_mmap_failure_refuses_with_errno(void) {
 	SET_OFFSET_OF(&descs[1].back, &descs[0].next);
 
 	struct cp_device device;
-	TEST_ASSERT_SUCCESS(
-		commit_test_add_device(cfg, &gen1, &device, NULL), "device"
-	);
+	TEST_ASSERT_SUCCESS(commit_test_add_device(&gen1, &device), "device");
 	TEST_ASSERT_SUCCESS(
 		commit_test_context(cfg, &gen1, &cp_module, &device), "context"
 	);

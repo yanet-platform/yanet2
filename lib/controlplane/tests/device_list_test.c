@@ -788,15 +788,12 @@ typedef int (*device_list_scenario)(struct yanet_shm *shm);
 static int
 run_device_list_scenario(const char *name, device_list_scenario scenario) {
 	const char *port_names[] = {"01:00.0"};
-	const char *devices_to_load[] = {"plain"};
 	struct dataplane_ut_config config = {
 		.cp_memory = 1u << 25,
 		.dp_memory = 1u << 20,
 		.worker_count = 1,
 		.devices = port_names,
 		.device_count = 1,
-		.devices_to_load = devices_to_load,
-		.devices_to_load_count = 1,
 	};
 
 	struct dataplane_ut *ut = dataplane_ut_new(&config);

@@ -61,12 +61,11 @@ func newNAT64HarnessWithWorkers(t testing.TB, workers uint64, modules ...string)
 	t.Helper()
 
 	h := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(nat64CPSize),
-		DPMemory:    uint64(nat64DPSize),
-		Workers:     int(workers),
-		Devices:     []string{"port0"},
-		Modules:     append([]string{"nat64", "forward"}, modules...),
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(nat64CPSize),
+		DPMemory: uint64(nat64DPSize),
+		Workers:  int(workers),
+		Devices:  []string{"port0"},
+		Modules:  append([]string{"nat64", "forward"}, modules...),
 	})
 
 	agent := h.AttachAgent(t, "nat64-func-test", uint64(nat64MemSize))

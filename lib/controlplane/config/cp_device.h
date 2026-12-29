@@ -35,8 +35,6 @@ struct cp_device {
 	char type[CP_DEVICE_TYPE_LEN];
 	char name[CP_DEVICE_NAME_LEN];
 
-	uint64_t dp_device_idx;
-
 	struct counter_registry counter_registry;
 
 	struct cp_device_entry *input_pipelines;

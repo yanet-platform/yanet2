@@ -24,12 +24,11 @@ func setupACLFWStateHarness(tb testing.TB) (*nativetest.Dataplane, *nativeagent.
 	tb.Helper()
 
 	cfg := nativetest.Config{
-		CPMemory:    uint64(aclCPSize),
-		DPMemory:    uint64(aclDPSize),
-		Workers:     1,
-		Devices:     []string{"port0"},
-		Modules:     []string{"acl", "forward", "fwstate"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(aclCPSize),
+		DPMemory: uint64(aclDPSize),
+		Workers:  1,
+		Devices:  []string{"port0"},
+		Modules:  []string{"acl", "forward", "fwstate"},
 	}
 	h := nativetest.NewDataplane(tb, cfg)
 	agent := h.AttachAgent(tb, "acl", uint64(aclMemSize))

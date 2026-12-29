@@ -47,7 +47,6 @@ func newStateDataplane(t *testing.T) *stateDataplane {
 		CPMemory:    uint64(128 * datasize.MB),
 		Devices:     []string{"port0"},
 		Modules:     []string{"acl", "fwstate"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	})
 	instance := dataplane.Instance()

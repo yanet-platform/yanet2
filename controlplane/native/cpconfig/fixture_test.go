@@ -53,10 +53,9 @@ func (m *publishedFixture) deliver() cpconfig.UpdateOption {
 func newPublishedFixture(t testing.TB) *publishedFixture {
 	t.Helper()
 	memory := newFixture(t, nativetest.Config{
-		Workers:     2,
-		Devices:     []string{"port0"},
-		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
+		Workers: 2,
+		Devices: []string{"port0"},
+		Modules: []string{"blackhole"},
 	})
 	modules := []*layout.CpModule{newBlackhole(t, memory, "a"), newBlackhole(t, memory, "b"), newBlackhole(t, memory, "c")}
 	require.NoError(t, updateModules(t, memory, modules...))
@@ -84,10 +83,9 @@ func newPublishedFixture(t testing.TB) *publishedFixture {
 func newRichFixture(t testing.TB) *publishedFixture {
 	t.Helper()
 	memory := newFixture(t, nativetest.Config{
-		Workers:     2,
-		Devices:     []string{"port0", "port1"},
-		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
+		Workers: 2,
+		Devices: []string{"port0", "port1"},
+		Modules: []string{"blackhole"},
 		// Ring loads second, so its type resolves to a nonzero index.
 		ObjectTypes: []string{"fwstate_map_v4", "ring"},
 	})
@@ -159,9 +157,8 @@ var fixtures = []struct {
 func newWeightedFixture(t testing.TB) *publishedFixture {
 	t.Helper()
 	memory := newFixture(t, nativetest.Config{
-		Devices:     []string{"port0"},
-		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
+		Devices: []string{"port0"},
+		Modules: []string{"blackhole"},
 	})
 	require.NoError(t, updateModules(t, memory, newBlackhole(t, memory, "a")))
 	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
@@ -191,9 +188,8 @@ func newWeightedFixture(t testing.TB) *publishedFixture {
 func newSplitFixture(t testing.TB) *publishedFixture {
 	t.Helper()
 	memory := newFixture(t, nativetest.Config{
-		Devices:     []string{"port0"},
-		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
+		Devices: []string{"port0"},
+		Modules: []string{"blackhole"},
 	})
 	require.NoError(t, updateModules(t, memory,
 		newBlackhole(t, memory, "a"),
@@ -233,7 +229,6 @@ func newObjectsFixture(t testing.TB, count int) *publishedFixture {
 	memory := newFixture(t, nativetest.Config{
 		Devices:     []string{"port0"},
 		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"ring"},
 	})
 	names := make([]string, count)

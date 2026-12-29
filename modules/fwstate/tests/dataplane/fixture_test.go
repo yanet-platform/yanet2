@@ -68,7 +68,6 @@ func newHarnessAgent(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agent) {
 		Workers:     2,
 		Devices:     []string{"port0", "port1", "port2"},
 		Modules:     []string{"fwstate"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	},
 	)

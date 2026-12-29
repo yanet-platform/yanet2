@@ -43,12 +43,11 @@ func newAgent(t *testing.T, name string) *testAgent {
 	t.Helper()
 
 	h := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(cpMemory),
-		DPMemory:    uint64(dpMemory),
-		Workers:     1,
-		Devices:     []string{"port0"},
-		Modules:     []string{"acl"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(cpMemory),
+		DPMemory: uint64(dpMemory),
+		Workers:  1,
+		Devices:  []string{"port0"},
+		Modules:  []string{"acl"},
 	})
 	owner := h.AttachAgent(t, name, uint64(agentMemory))
 	return &testAgent{

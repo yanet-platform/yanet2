@@ -62,9 +62,8 @@ func Test_FreeConfig_RefusesHeldConfig(t *testing.T) {
 // is longer than its extents hold.
 func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Devices:     []string{"port0"},
-		Modules:     []string{"dscp"},
-		DeviceTypes: []string{"plain"},
+		Devices: []string{"port0"},
+		Modules: []string{"dscp"},
 	})
 	owner := dataplane.AttachAgent(t, "owner", uint64(8*datasize.MB))
 	module, err := dscpshm.NewConfig(owner, "dscp0", fullConfig())

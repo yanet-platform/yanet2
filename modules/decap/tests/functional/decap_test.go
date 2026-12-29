@@ -54,7 +54,6 @@ func setupDecapHarnessWithLimit(
 		PacketRecircLimit: packetRecircLimit,
 		Devices:           []string{"port0"},
 		Modules:           []string{"decap", "forward"},
-		DeviceTypes:       []string{"plain"},
 	})
 	owner, err := agent.Attach(harness.Instance(), "decap-test", uint64(decapMemSize))
 	require.NoError(t, err)

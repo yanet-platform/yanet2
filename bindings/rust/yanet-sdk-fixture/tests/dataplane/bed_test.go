@@ -53,7 +53,6 @@ func newBed(t *testing.T, adjust ...func(*nativetest.Config)) *bed {
 		Workers:     workerCount,
 		Devices:     []string{"port0"},
 		Modules:     []string{"fixture", "tally", "fib", "assign", "hosts", "stash", "sweep", "replica", "peek"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{sdkfixture.StateType, sdkfixture.ShelfType},
 		PluginDir:   sdkfixture.PluginDir,
 		// The fixture forgets packets on purpose and keeps none beyond a round.

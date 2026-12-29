@@ -185,7 +185,7 @@ export const IsoScene3D: React.FC<IsoScene3DProps> = ({
             return {
                 id: name,
                 name,
-                kind: device.type() === 'vlan' ? 'vlan' : 'plain',
+                kind: device.logical() ? 'logical' : 'plain',
                 pipeIn: device.inputPipelinesLength() ? device.inputPipelines(0)!.name() ?? undefined : undefined,
                 pipeOut: device.outputPipelinesLength() ? device.outputPipelines(0)!.name() ?? undefined : undefined,
             };
@@ -457,20 +457,20 @@ export const IsoScene3D: React.FC<IsoScene3DProps> = ({
         const Z0 = 0;
 
         const plainDevs = structuralDevices.filter((d) => d.kind === 'plain');
-        const vlanDevs = structuralDevices.filter((d) => d.kind === 'vlan');
+        const logicalDevs = structuralDevices.filter((d) => d.kind === 'logical');
         const devW = 26;
         const devD = 14;
         const devH = 7;
         const colSpan = (numPipes - 1) * LANE_SPACING + LANE_HALF_W * 2;
         const devGap = Math.max(1, Math.min(4, (colSpan - plainDevs.length * devD) / Math.max(1, plainDevs.length - 1)));
-        const vlanGap = Math.max(1, Math.min(4, (colSpan - vlanDevs.length * devD) / Math.max(1, vlanDevs.length - 1)));
+        const logicalGap = Math.max(1, Math.min(4, (colSpan - logicalDevs.length * devD) / Math.max(1, logicalDevs.length - 1)));
 
-        const devicePositions: Record<string, { x: number; z: number; kind: 'plain' | 'vlan' }> = {};
+        const devicePositions: Record<string, { x: number; z: number; kind: 'plain' | 'logical' }> = {};
         plainDevs.forEach((d, i) => {
             devicePositions[d.id] = { x: -140, z: Z0 + i * (devD + devGap), kind: 'plain' };
         });
-        vlanDevs.forEach((d, i) => {
-            devicePositions[d.id] = { x: -90, z: Z0 + i * (devD + vlanGap), kind: 'vlan' };
+        logicalDevs.forEach((d, i) => {
+            devicePositions[d.id] = { x: -90, z: Z0 + i * (devD + logicalGap), kind: 'logical' };
         });
 
         const pipeZ = structuralPipelines.map((_, i) => Z0 + i * LANE_SPACING);
@@ -482,7 +482,7 @@ export const IsoScene3D: React.FC<IsoScene3DProps> = ({
         structuralDevices.forEach((d) => {
             const pos = devicePositions[d.id];
             if (!pos) return;
-            const isVlan = d.kind === 'vlan';
+            const isLogical = d.kind === 'logical';
             const color = 0x1d1b18;
             const edgeColor = 0x3a3731;
             const mesh = makeBox(devW, devH, devD, color, 0.95);
@@ -494,7 +494,7 @@ export const IsoScene3D: React.FC<IsoScene3DProps> = ({
                 id: d.id,
                 baseColor: color,
                 edgeColor,
-                isVlan,
+                isLogical,
             };
             pickGroup.add(mesh);
             deviceMeshes[d.id] = mesh;
@@ -767,9 +767,9 @@ export const IsoScene3D: React.FC<IsoScene3DProps> = ({
             Object.entries(deviceMeshes).forEach(([id, mesh]) => {
                 const liveDev = live.devicesById.get(id);
                 const active = liveDev?.status === 'ok' && (liveDev?.rxPps ?? 0) > 0;
-                const isVlan = (mesh.userData as { isVlan?: boolean }).isVlan ?? false;
-                const color = active ? (isVlan ? 0x4a607a : 0x70533a) : 0x1d1b18;
-                const edgeColor = active ? (isVlan ? 0x88a8c4 : 0xFFC061) : 0x3a3731;
+                const isLogical = (mesh.userData as { isLogical?: boolean }).isLogical ?? false;
+                const color = active ? (isLogical ? 0x4a607a : 0x70533a) : 0x1d1b18;
+                const edgeColor = active ? (isLogical ? 0x88a8c4 : 0xFFC061) : 0x3a3731;
                 const mat = mesh.material as THREE.MeshLambertMaterial;
                 mat.color.setHex(color);
                 ((mesh.userData.edges as THREE.LineSegments).material as THREE.LineBasicMaterial)

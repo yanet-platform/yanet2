@@ -50,7 +50,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
-	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/modules/trafgen/controlplane/trafgenfb/v1"
 	"github.com/yanet-platform/yanet2/tools/internal/snaptest"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
 )
@@ -115,15 +115,21 @@ func silenceGenerators(
 	tb.Helper()
 
 	client := trafgenfb.NewTrafgenServiceClient(connection)
-	for info := range snapshot.Instance.AllDevices() {
-		if string(info.Type()) != "trafgen" {
+	for _, info := range snapshot.Configs {
+		if info.Type != "trafgen" {
 			continue
 		}
-		name := string(info.Name())
-		if snapshot.GeneratorRate(name) == 0 {
+		name := info.Name
+		current, err := client.ShowConfig(tb.Context(), trafgenfb.NewShowConfigRequest(name))
+		if err != nil {
+			tb.Fatal(err)
+		}
+		settings := current.Settings(nil).UnPack()
+		if settings.RatePps == 0 {
 			continue
 		}
-		if _, err := client.SetRate(tb.Context(), trafgenfb.NewSetRateRequest(name, 0)); err != nil {
+		settings.RatePps = 0
+		if _, err := client.UpdateConfig(tb.Context(), trafgenfb.NewUpdateConfigRequest(name, settings)); err != nil {
 			tb.Fatalf("stop the generator %s: %v", name, err)
 		}
 		fmt.Fprintf(output, "generator %s stopped for the capture: its frames would run beside those of the capture\n", name)
@@ -159,6 +165,9 @@ func reproduce(tb testing.TB, options replayOptions, output io.Writer) (*instanc
 		// comparison leaves it out.
 		captured := map[string]bool{}
 		for info := range snapshot.Instance.AllDevices() {
+			if info.Logical() && slices.Contains(plan.Ports, string(info.Name())) {
+				tb.Fatal(fmt.Errorf("port %s conflicts with a captured logical device", info.Name()))
+			}
 			if string(info.Type()) == "plain" {
 				captured[string(info.Name())] = true
 			}
@@ -602,6 +611,31 @@ func Test_Replay_AddsAPortTheCaptureLacks(t *testing.T) {
 	}
 }
 
+// Test_Reproduce_RejectsLogicalPortCollision verifies that neither a requested
+// port nor the fallback port can give a captured logical device a physical exit.
+func Test_Reproduce_RejectsLogicalPortCollision(t *testing.T) {
+	for _, tc := range []struct {
+		name, device, ports string
+	}{
+		{name: "explicit port conflicts with a logical device", device: "tenant0", ports: "tenant0"},
+		{name: "fallback port conflicts with a logical device", device: "port0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := writeSnapshot(t, &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
+				Devices: []*ynfb.DeviceInfoT{{Type: "plain", Name: tc.device, Logical: true}},
+			}}, unboundPort)
+			failed := &refusedTB{TB: t, message: "the replay was not refused"}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				reproduce(failed, replayOptions{Snapshot: snapshot.Dir, Devices: tc.ports, Verify: true}, io.Discard)
+			}()
+			<-done
+			require.Equal(t, "port "+tc.device+" conflicts with a captured logical device", failed.message)
+		})
+	}
+}
+
 // Test_Reproduce_RefusesASnapshotThatMissesAnObject verifies that the
 // replay refuses a snapshot that misses an object of the configuration,
 // before it creates a dataplane, and lists what the capture missed.
@@ -957,10 +991,10 @@ func assignIngress(
 		if info.Name != name {
 			continue
 		}
-		if info.Type != "plain" {
+		if info.Logical || info.Type != "plain" {
 			return nil, "", fmt.Errorf(
-				"device %s is a %s device, which does not receive: a config reaches it through a forward rule from a port",
-				name, info.Type,
+				"device %s has no backing port: a config reaches it through a forward rule from a port",
+				name,
 			)
 		}
 		for idx := range frames {
@@ -983,7 +1017,7 @@ func assignIngress(
 func automaticIngress(snapshot *yanetsnap.Snapshot, registry []zone.Device) string {
 	captured := map[uint32]string{}
 	for info := range snapshot.Instance.AllDevices() {
-		if string(info.Type()) == "plain" {
+		if string(info.Type()) == "plain" && !info.Logical() {
 			captured[info.Index()] = string(info.Name())
 		}
 	}
@@ -1002,7 +1036,7 @@ func automaticIngress(snapshot *yanetsnap.Snapshot, registry []zone.Device) stri
 	}
 	var ports []string
 	for info := range snapshot.Instance.AllDevices() {
-		if string(info.Type()) == "plain" {
+		if string(info.Type()) == "plain" && !info.Logical() {
 			ports = append(ports, string(info.Name()))
 		}
 	}
@@ -1010,7 +1044,7 @@ func automaticIngress(snapshot *yanetsnap.Snapshot, registry []zone.Device) stri
 		return ports[0]
 	}
 	for info := range snapshot.Instance.AllDevices() {
-		if string(info.Type()) == "plain" && info.InputPipelinesLength() > 0 {
+		if string(info.Type()) == "plain" && !info.Logical() && info.InputPipelinesLength() > 0 {
 			return string(info.Name())
 		}
 	}
@@ -1176,14 +1210,10 @@ func writeCounters(prefix string, instance *zone.Instance, captured *ynfb.Instan
 
 // rewritingModules are the module types that change the bytes of a packet
 // in place, so a benchmark over them restores the payload between rounds.
-var rewritingModules = []string{"route", "route-mpls", "nat64", "nat64s", "decap", "dscp"}
-
-// rewritingDevices are the device types whose handler changes the bytes of
-// a packet, by an encapsulation or a tag.
-var rewritingDevices = []string{"vlan", "vxlan"}
+var rewritingModules = []string{"route", "route-mpls", "nat64", "nat64s", "decap", "dscp", "vlan", "vxlan"}
 
 // needsPayloadReset reports whether anything of the instance rewrites a
-// packet: a module a function runs, or a device its traffic passes.
+// packet: a module a function runs.
 func needsPayloadReset(instance *ynfb.InstanceInfo) bool {
 	for function := range instance.AllFunctions() {
 		for chain := range function.AllChains() {
@@ -1192,11 +1222,6 @@ func needsPayloadReset(instance *ynfb.InstanceInfo) bool {
 					return true
 				}
 			}
-		}
-	}
-	for device := range instance.AllDevices() {
-		if slices.Contains(rewritingDevices, string(device.Type())) {
-			return true
 		}
 	}
 	return false

@@ -15,14 +15,14 @@ export interface DeviceTileProps {
 
 /** Single device card in the DeviceWall grid. */
 export const DeviceTile: React.FC<DeviceTileProps> = ({ device, name, rateRow, absRow, trend }) => {
-    const kind = device.type() === 'plain' ? 'plain' : 'vlan';
+    const kind = device.logical() ? 'logical' : 'plain';
 
     const status = useMemo((): 'ok' | 'idle' => {
         if (!absRow) return 'idle';
         return absRow.inputRx.packets > 0 || absRow.outputTx.packets > 0 ? 'ok' : 'idle';
     }, [absRow]);
 
-    const accentColor = kind === 'vlan' ? 'var(--iv-link)' : 'var(--iv-accent)';
+    const accentColor = kind === 'logical' ? 'var(--iv-link)' : 'var(--iv-accent)';
     const borderColor = status === 'ok' ? accentColor : 'var(--iv-dim)';
 
     return (
@@ -32,7 +32,7 @@ export const DeviceTile: React.FC<DeviceTileProps> = ({ device, name, rateRow, a
         >
             <div className="iv-device-tile__header">
                 <span style={{ color: accentColor, display: 'flex', alignItems: 'center' }}>
-                    {kind === 'vlan' ? <IconTag size={11} /> : <IconPort size={11} />}
+                    {kind === 'logical' ? <IconTag size={11} /> : <IconPort size={11} />}
                 </span>
                 <span className="iv-device-tile__name">{name}</span>
                 <span
@@ -48,7 +48,7 @@ export const DeviceTile: React.FC<DeviceTileProps> = ({ device, name, rateRow, a
                 data={trend}
                 w={132}
                 h={16}
-                color={kind === 'vlan' ? 'var(--iv-link)' : 'var(--iv-accent)'}
+                color={kind === 'logical' ? 'var(--iv-link)' : 'var(--iv-accent)'}
                 fill
                 responsive
             />

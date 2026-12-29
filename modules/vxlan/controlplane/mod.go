@@ -11,10 +11,7 @@ import (
 	vxlanfb "github.com/yanet-platform/yanet2/modules/vxlan/controlplane/vxlanfb/v1"
 )
 
-const (
-	moduleName = "vxlan"
-	agentName  = "vxlan-module"
-)
+const moduleName = "vxlan"
 
 type Option = modulebase.Option
 
@@ -33,9 +30,9 @@ type VxlanModule struct {
 	*modulebase.Base
 }
 
-// NewVxlanModule attaches separately so the legacy VXLAN device can coexist.
+// NewVxlanModule registers the vxlan configuration service.
 func NewVxlanModule(cfg *Config, options ...Option) (*VxlanModule, error) {
-	base, err := modulebase.NewNativeBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, moduleName, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}

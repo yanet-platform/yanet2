@@ -298,9 +298,8 @@ func Test_UpdatePipelines_DataplaneRunsGoTopology(t *testing.T) {
 // every frame.
 func Test_UpdatePipelines_DataplaneRunsEveryStageOfSeveral(t *testing.T) {
 	memory := newFixture(t, nativetest.Config{
-		Devices:     []string{"port0"},
-		Modules:     []string{"blackhole", "decap"},
-		DeviceTypes: []string{"plain"},
+		Devices: []string{"port0"},
+		Modules: []string{"blackhole", "decap"},
 	})
 	strip, err := decapshm.NewConfig(
 		memory.owner, "strip", []netip.Prefix{netip.MustParsePrefix("2001:db8::2/128")},

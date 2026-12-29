@@ -310,7 +310,6 @@ func setupFullView(tb testing.TB) *fullViewState {
 		Workers:     1,
 		Devices:     []string{"port0"},
 		Modules:     []string{"route"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{fibObjectType},
 	})
 	agent := h.AttachAgent(tb, fullViewName, uint64(768*datasize.MB))

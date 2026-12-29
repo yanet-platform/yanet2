@@ -10,7 +10,7 @@ import (
 
 // FuzzVXLAN starts with valid tunnels so mutations also exercise inner parsing.
 func FuzzVXLAN(f *testing.F) {
-	harness, service := setupVXLAN(f, encapsulation())
+	harness, service, _ := setupVXLAN(f, encapsulation())
 	seeds, err := harness.Round(0, 0, frames()...)
 	require.NoError(f, err)
 	require.NotEmpty(f, seeds.Output)

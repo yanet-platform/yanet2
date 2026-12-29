@@ -60,7 +60,6 @@ func setupMirrorHarnessWithLimit(
 		PacketRecircLimit: packetRecircLimit,
 		Devices:           devices,
 		Modules:           []string{"mirror", "forward"},
-		DeviceTypes:       []string{"plain"},
 	}
 	h := nativetest.NewDataplane(t, config)
 	agent := h.AttachAgent(t, "mir-test", uint64(mirMemSize))

@@ -114,12 +114,11 @@ func newHarness(t testing.TB, withDecap ...bool) (*nativetest.Dataplane, *native
 		modules = []string{"decap", "unrdup", "forward"}
 	}
 	harness := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(unrdupCPSize),
-		DPMemory:    uint64(unrdupDPSize),
-		Workers:     1,
-		Devices:     []string{deviceName},
-		Modules:     modules,
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(unrdupCPSize),
+		DPMemory: uint64(unrdupDPSize),
+		Workers:  1,
+		Devices:  []string{deviceName},
+		Modules:  modules,
 	})
 
 	agent := harness.AttachAgent(t, "unrdup-test", uint64(unrdupMemSize))

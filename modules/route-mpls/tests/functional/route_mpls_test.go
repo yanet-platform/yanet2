@@ -462,7 +462,6 @@ func newAgent(t *testing.T, recircLimit uint16) (*nativetest.Dataplane, *nativea
 		PacketRecircLimit: recircLimit,
 		Devices:           []string{mplsDevice},
 		Modules:           []string{"route_mpls", "forward"},
-		DeviceTypes:       []string{"plain"},
 	}
 	harness := nativetest.NewDataplane(t, config)
 

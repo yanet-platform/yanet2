@@ -259,10 +259,9 @@ func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *mirror.Mirro
 	t.Helper()
 
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(64 * datasize.MB),
-		Devices:     []string{"port0"},
-		Modules:     []string{"mirror"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(64 * datasize.MB),
+		Devices:  []string{"port0"},
+		Modules:  []string{"mirror"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "mirror", uint64(agentMemory))
 	require.NoError(t, err)

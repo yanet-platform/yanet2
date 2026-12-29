@@ -50,9 +50,6 @@ CLI_MODULES := \
 	blackhole \
 	decap \
 	device-plain \
-	device-vlan \
-	device-vxlan \
-	device-trafgen \
 	dscp \
 	fwstate \
 	fwstatemap \
@@ -65,6 +62,9 @@ CLI_MODULES := \
 	pdump \
 	ring \
 	unrdup \
+	vlan \
+	vxlan \
+	trafgen \
 	operator-neighbour \
 	operator-pipeline \
 	operator-route
@@ -279,10 +279,7 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./modules/route/controlplane/... \
 	./modules/route-mpls/controlplane/... \
 	./modules/unrdup/controlplane/... \
-	./devices/plain/controlplane/... \
-	./devices/vlan/controlplane/... \
-	./devices/vxlan/controlplane/... \
-	./devices/trafgen/controlplane/...
+	./devices/plain/controlplane/...
 
 # Include suites containing only test files in native test runs.
 NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
@@ -305,8 +302,7 @@ NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
 	./modules/vlan/tests/functional/... \
 	./modules/trafgen/tests/functional/... \
 	./modules/vxlan/tests/functional/... \
-	./modules/dscp/tests/functional/... \
-	./devices/vxlan/tests/functional/...
+	./modules/dscp/tests/functional/...
 
 # Builds native packages and compiles their test suites without cgo, and
 # refuses any Go file importing C.

@@ -22,12 +22,11 @@ import (
 // arena must be reclaimed despite the abandoned handle.
 func Test_Restart_WithoutRelease_ReclaimsSupersededAgents(t *testing.T) {
 	harness := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(datasize.MB * 16),
-		DPMemory:    uint64(datasize.MB * 4),
-		Workers:     1,
-		Devices:     []string{"port0"},
-		Modules:     []string{"decap"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(datasize.MB * 16),
+		DPMemory: uint64(datasize.MB * 4),
+		Workers:  1,
+		Devices:  []string{"port0"},
+		Modules:  []string{"decap"},
 	})
 	instance := harness.Instance()
 	const agentName = "decap-restart"

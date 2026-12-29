@@ -23,30 +23,6 @@ pub mod plain {
     };
 }
 
-/// Traffic generator RPCs.
-pub mod trafgen {
-    pub use crate::wire::{
-        devices::trafgen::controlplane::trafgenfb::v_1 as fb, trafgen_service_client::TrafgenServiceClient,
-        trafgen_service_server::SERVICE_NAME,
-    };
-}
-
-/// VLAN device RPCs.
-pub mod vlan {
-    pub use crate::wire::{
-        device_vlan_service_client::DeviceVlanServiceClient, device_vlan_service_server::SERVICE_NAME,
-        devices::vlan::controlplane::vlanfb::v_1 as fb,
-    };
-}
-
-/// VXLAN device RPCs.
-pub mod vxlan {
-    pub use crate::wire::{
-        device_vxlan_service_client::DeviceVxlanServiceClient, device_vxlan_service_server::SERVICE_NAME,
-        devices::vxlan::controlplane::vxlanfb::v_1 as fb,
-    };
-}
-
 use self::wire::{controlplane::ynfb::v_1 as fb, device_service_client::DeviceServiceClient};
 
 /// Shares compression settings across interactive and completion requests.
@@ -100,7 +76,7 @@ mod tests {
     #[test]
     fn test_device_json_and_completion_keep_registry_order_and_exact_names() {
         let mut builder = FlatBufferBuilder::new();
-        let ids = [("plain", "port", 0), ("vlan", "\u{feff}port", 9)].map(|(kind, name, index)| {
+        let ids = [("plain", "port", 0), ("other", "\u{feff}port", 9)].map(|(kind, name, index)| {
             let type_ = Some(builder.create_string(kind));
             let name = Some(builder.create_string(name));
             fb::DeviceId::create(&mut builder, &fb::DeviceIdArgs { type_, name, index })
@@ -113,12 +89,12 @@ mod tests {
         assert_eq!(
             json!({"ids":[
                 {"type":"plain","name":"port","index":0},
-                {"type":"vlan","name":"\u{feff}port","index":9}
+                {"type":"other","name":"\u{feff}port","index":9}
             ]}),
             serde_json::to_value(response).unwrap()
         );
         assert_eq!(vec!["port", "\u{feff}port"], names(response, None));
-        assert_eq!(vec!["\u{feff}port"], names(response, Some("vlan")));
+        assert_eq!(vec!["\u{feff}port"], names(response, Some("other")));
     }
 
     #[test]
@@ -142,56 +118,6 @@ mod tests {
         let response = flatbuffers::root::<ShowDevicePlainResponse>(builder.finished_data()).unwrap();
         assert_eq!(
             json!({"device":{"input":[],"output":[]}}),
-            serde_json::to_value(response).unwrap()
-        );
-    }
-
-    /// Verifies that absent vectors serialize as empty arrays and VID zero is
-    /// preserved.
-    #[test]
-    fn test_vlan_json_keeps_empty_directions() {
-        use crate::vlan::fb::{ShowDeviceVlanResponse, ShowDeviceVlanResponseArgs};
-
-        let mut builder = FlatBufferBuilder::new();
-        let device = common::Device::create(&mut builder, &common::DeviceArgs::default());
-        let root = ShowDeviceVlanResponse::create(
-            &mut builder,
-            &ShowDeviceVlanResponseArgs { device: Some(device), vlan: 0 },
-        );
-        builder.finish_minimal(root);
-        let response = flatbuffers::root::<ShowDeviceVlanResponse>(builder.finished_data()).unwrap();
-        assert_eq!(
-            json!({"device":{"input":[],"output":[]},"vlan":0}),
-            serde_json::to_value(response).unwrap()
-        );
-    }
-
-    /// Verifies that a tunnel with no binding table keeps a null device and
-    /// that the default VNI is visible to JSON consumers.
-    #[test]
-    fn test_vxlan_json_preserves_absent_device_and_zero_vni() {
-        use crate::vxlan::fb::{GetDeviceVxlanResponse, GetDeviceVxlanResponseArgs};
-
-        let mut builder = FlatBufferBuilder::new();
-        let args = GetDeviceVxlanResponseArgs {
-            name: Some(builder.create_string("tun0")),
-            device: None,
-            vni: 0,
-            dst_port: 4789,
-            src_mac: Some(builder.create_string("02:00:00:00:00:01")),
-            dst_mac: Some(builder.create_string("02:00:00:00:00:02")),
-            src_ip: Some(builder.create_string("10.0.0.1")),
-            dst_ip: Some(builder.create_string("10.0.0.2")),
-        };
-        let root = GetDeviceVxlanResponse::create(&mut builder, &args);
-        builder.finish_minimal(root);
-        let response = flatbuffers::root::<GetDeviceVxlanResponse>(builder.finished_data()).unwrap();
-        assert_eq!(
-            json!({
-                "name":"tun0", "device":null, "vni":0, "dst_port":4789,
-                "src_mac":"02:00:00:00:00:01", "dst_mac":"02:00:00:00:00:02",
-                "src_ip":"10.0.0.1", "dst_ip":"10.0.0.2",
-            }),
             serde_json::to_value(response).unwrap()
         );
     }

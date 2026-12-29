@@ -92,8 +92,10 @@ type Pipeline struct {
 // Device is a device a generation publishes, with the pipelines its input
 // and output entries run, in order.
 type Device struct {
-	Type string `json:"type"`
-	Name string `json:"name"`
+	// Logical devices have no backing port in the dataplane topology.
+	Logical bool   `json:"logical"`
+	Type    string `json:"type"`
+	Name    string `json:"name"`
 	// Index is the device's slot in the generation's device registry.
 	Index  uint64           `json:"index"`
 	Input  []DevicePipeline `json:"input"`
@@ -319,15 +321,24 @@ func (m *Generation) Devices() []Device {
 	if m.Gen == nil {
 		return nil
 	}
+	topology := &m.Gen.DpConfig.Get().DpTopology
+	ports := make(map[string]struct{}, topology.DeviceCount)
+	backing := registry.Slice(topology.Devices.Get(), topology.DeviceCount)
+	for idx := range backing {
+		ports[shm.String(backing[idx].DeviceName[:])] = struct{}{}
+	}
 	var devices []Device
 	for idx, item := range registry.Items(&m.Gen.DeviceRegistry.EntityRegistry.Registry) {
 		device := registry.Container[layout.CpDevice](item, 0)
+		name := shm.String(device.Name[:])
+		_, backed := ports[name]
 		devices = append(devices, Device{
-			Type:   shm.String(device.Type[:]),
-			Name:   shm.String(device.Name[:]),
-			Index:  idx,
-			Input:  devicePipelines(device.InputPipelines.Get()),
-			Output: devicePipelines(device.OutputPipelines.Get()),
+			Logical: !backed,
+			Type:    shm.String(device.Type[:]),
+			Name:    name,
+			Index:   idx,
+			Input:   devicePipelines(device.InputPipelines.Get()),
+			Output:  devicePipelines(device.OutputPipelines.Get()),
 		})
 	}
 	return devices

@@ -1,7 +1,6 @@
 import { useMemo } from 'react';
 import type { InstanceInfo } from '@yanet/core/api/inspect';
 import { useDeviceCounters } from '@yanet/core/hooks';
-import { deviceTypeManifest } from '@yanet/core/registry';
 import { computeAgentUsage, computeMemoryTotals } from '../inspect/utils';
 
 /** Shared data preamble for dashboard and inspect InstanceCard components. */
@@ -14,7 +13,7 @@ export const useInstanceData = (instance: InstanceInfo) => {
             const name = device.name() ?? `device-${idx}`;
             deviceNames.push(name);
             // Stacked devices also count on their parents. Count each packet once.
-            if (deviceTypeManifest(device.type() ?? '')?.trafficSource) sourceDeviceNames.add(name);
+            if (!device.logical()) sourceDeviceNames.add(name);
         }
         return { deviceNames, sourceDeviceNames };
     }, [instance]);

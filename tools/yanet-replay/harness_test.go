@@ -44,7 +44,7 @@ type harnessPlan struct {
 	Ports []string
 	// Loaders are the names the harness loads the module types under.
 	Loaders []string
-	// Adapters are the device types loaded.
+	// Adapters names the device control plane services to start.
 	Adapters []string
 	// Objects are the object types loaded.
 	Objects []string
@@ -67,7 +67,7 @@ type harnessPlan struct {
 // planHarness derives the shared memory of the harness from a snapshot,
 // with the ports added on the command line.
 //
-// The ports of the harness are the plain devices of the capture, in the
+// The ports of the harness are the backed devices of the capture, in the
 // order of the registry: the dataplane creates a plain device per port,
 // named as the port, and the bootstrap generation of the harness does the
 // same. The replay creates every other device of the capture from its
@@ -87,7 +87,7 @@ func planHarness(
 	var ports, moduleTypes, adapters []string
 	for _, info := range infos {
 		deviceType, name := string(info.Type()), string(info.Name())
-		if deviceType == "plain" && !slices.Contains(ports, name) {
+		if deviceType == "plain" && !info.Logical() && !slices.Contains(ports, name) {
 			ports = append(ports, name)
 		}
 		if !slices.Contains(adapters, deviceType) {
@@ -209,15 +209,13 @@ func makePlan(
 	plan.Objects = slices.Clone(objects)
 	plan.Rings = slices.Contains(objects, "ring")
 
-	// The plain adapter is always loaded: the dataplane types every device
-	// of the topology plain. A device type this tool has no control plane
-	// for is left out and noted: its devices cannot be created, and the
-	// comparison after the replay reports them missing.
+	// Every topology port needs the plain device service. The comparison
+	// reports missing devices for any unsupported service.
 	if !slices.Contains(adapters, "plain") {
 		adapters = append([]string{"plain"}, adapters...)
 	}
 	for _, adapter := range adapters {
-		if !inProcessType(adapter) {
+		if adapter != "plain" {
 			plan.Notes = append(plan.Notes, fmt.Sprintf(
 				"device type %s has no control plane in this tool: its devices are not replayed", adapter,
 			))
@@ -316,7 +314,6 @@ func startDataplane(tb testing.TB, plan harnessPlan) *nativetest.Dataplane {
 		Workers:     1,
 		Devices:     plan.Ports,
 		Modules:     plan.Loaders,
-		DeviceTypes: plan.Adapters,
 		ObjectTypes: plan.Objects,
 	})
 }

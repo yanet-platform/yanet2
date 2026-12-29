@@ -64,14 +64,6 @@ backing_test_cp_config_init(
 	);
 	SET_OFFSET_OF(&cp_config->dp_config, cfg);
 
-	struct dp_device *dp_devices = (struct dp_device *)memory_balloc(
-		&cfg->memory_context, sizeof(struct dp_device)
-	);
-	TEST_ASSERT_NOT_NULL(dp_devices, "dp_devices alloc failed");
-	memset(dp_devices, 0, sizeof(struct dp_device));
-	SET_OFFSET_OF(&cfg->dp_devices, dp_devices);
-	cfg->device_count = 1;
-
 	return TEST_SUCCESS;
 }
 
@@ -90,7 +82,6 @@ backing_test_add_device(
 	registry_item_init(&cp_device->entity.config_item);
 	snprintf(cp_device->type, sizeof(cp_device->type), "%s", "test");
 	snprintf(cp_device->name, sizeof(cp_device->name), "%s", name);
-	cp_device->dp_device_idx = 0;
 	memory_context_init(
 		&cp_device->entity.memory_context,
 		name,

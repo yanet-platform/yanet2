@@ -486,7 +486,6 @@ main(void) {
 
 	const char *port_names[] = {"01:00.0"};
 	const char *mods_to_load[] = {"blackhole"};
-	const char *devs_to_load[] = {"plain"};
 
 	struct dataplane_ut_config cfg = {
 		.cp_memory = 1u << 26,
@@ -496,8 +495,6 @@ main(void) {
 		.device_count = 1,
 		.modules = mods_to_load,
 		.module_count = 1,
-		.devices_to_load = devs_to_load,
-		.devices_to_load_count = 1,
 	};
 
 	struct dataplane_ut *ut = dataplane_ut_new(&cfg);

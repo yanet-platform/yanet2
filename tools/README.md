@@ -98,16 +98,12 @@ including duplicates.
 
 The device and gateway registries are stored as `devices.fb` and `services.fb`
 for inspection only. Replay uses `instance.fb` for registry order and
-per-device files for configuration. Plain and VLAN devices store the
-binary `ShowDevice` response. Replay combines the name from the manifest
-with the captured pipeline bindings and, for VLAN devices, the VLAN ID.
-For VXLAN the `GetDevice` response already contains the name, pipeline
-bindings and tunnel settings. Replay checks the name against the manifest
-and sends the verified bytes unchanged. Capture VXLAN devices before
-restarting the control plane, which keeps tunnel settings in memory.
-For Trafgen, capture both the `ShowConfig` and `ShowPackets` responses.
-Replay reads the bindings from `instance.fb`, uploads the captured
-frames in order and sets the rate last.
+per-device files for configuration. Each plain device stores its
+pipeline bindings in the binary `ShowDevice` response. The manifest
+supplies the device name. Inspection records whether a port backs it.
+
+VLAN, VXLAN and trafgen store module configurations. The trafgen
+configuration includes the rate, frame lengths and packet bytes.
 
 ACL, Blackhole, Forward, Mirror and UNRDUP store the binary `ShowConfig`
 response. Replay checks the configuration name against the manifest and
@@ -166,10 +162,10 @@ configs/forward/<name>.fb           configs/fwstate/<name>.fb
 configs/mirror/<name>.fb            configs/nat64/<name>.fb
 configs/pdump/<name>.fb             configs/route-mpls/<name>.fb
 configs/route/<name>.fb             configs/unrdup/<name>.fb
+configs/vlan/<name>.fb              configs/vxlan/<name>.fb
+configs/trafgen/<name>.fb
 functions/<name>.fb                 pipelines/<name>.fb
-devices/plain/<name>.fb             devices/vlan/<name>.fb
-devices/vxlan/<name>.fb             devices/trafgen/<name>.fb
-frames/trafgen/<name>.fb
+devices/plain/<name>.fb
 objects/fwstatemap/<name>.fb        objects/ring/<name>.fb
 ```
 
@@ -191,10 +187,7 @@ the snapshot does not is left alone. A map or a ring the target holds
 under a captured name is kept when it is the captured one and refused
 when it differs, since configs link it. A ring an earlier control plane
 left published is replaced instead, since the ring service manages only
-the rings it created. A traffic generator takes its pipelines, then its
-frames, then its rate; a generator the target loaded with frames where
-the capture holds none is refused before anything of it is written, since
-nothing empties it short of deleting its device.
+the rings it created. A generator replaces its rate and frames together.
 
 With `--keep-going` a write that fails does not stop the replay: every
 object is attempted and every failure is reported.
@@ -226,13 +219,13 @@ What stays out is the port itself. The replay follows the dataplane:
 - A packet enters on a port, as a batch a worker polled does, and lands
   on the plain device of the port's name. `-ingress PORT` names the port;
   `auto`, the default, takes the port the captured workers poll.
-- Any other device, a VLAN or a VXLAN one, is reached through a forward
+- A logical device is reached through a forward
   rule from a port and hands its traffic to a port the same way. A device
   that no port backs drops what its pipelines finish.
 - An entry with no pipeline drops every packet it is handed.
 - A device may not bind one pipeline as its input and as its output.
 
-The ports of the harness are the plain devices of the capture; `-devices`
+The ports of the harness are the backed devices of the capture. `-devices`
 adds ports, for a capture of fewer ports than a scenario needs. An added
 port binds no pipeline and is left out of the comparison with the
 snapshot.
@@ -241,7 +234,7 @@ Without a snapshot the tool starts an empty dataplane of the module and
 device types asked for and serves it until interrupted:
 
 ```bash
-tools/yanet-replay.sh --serve 127.0.0.1:8080 -devices port0 -modules acl,forward,route -adapters plain,vlan
+tools/yanet-replay.sh --serve 127.0.0.1:8080 -devices port0 -modules acl,forward,route -adapters plain
 ```
 
 The regular clients and the Rust CLIs then configure it as they configure

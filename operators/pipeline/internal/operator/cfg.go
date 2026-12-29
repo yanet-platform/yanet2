@@ -81,10 +81,6 @@ func (m *Config) Validate() error {
 func validateDevice(device DeviceConfig, pipelineNames map[string]struct{}) error {
 	switch device.Kind {
 	case DeviceKindPlain:
-	case DeviceKindVlan:
-		if device.VLAN > maxVlanID {
-			return fmt.Errorf("vlan %d must be in range 0..%d", device.VLAN, maxVlanID)
-		}
 	default:
 		return fmt.Errorf("unknown kind %q", device.Kind)
 	}

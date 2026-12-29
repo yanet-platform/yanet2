@@ -358,15 +358,12 @@ check_snapshot_reads(
 static int
 run_allocation_test(size_t workers, struct measurement *measured) {
 	const char *ports[] = {"port0"};
-	const char *types[] = {"plain"};
 	struct dataplane_ut_config config = {
 		.cp_memory = 32u << 20,
 		.dp_memory = 4u << 20,
 		.worker_count = workers,
 		.devices = ports,
 		.device_count = 1,
-		.devices_to_load = types,
-		.devices_to_load_count = 1,
 	};
 	struct dataplane_ut *harness = dataplane_ut_new(&config);
 	TEST_ASSERT_NOT_NULL(harness, "start allocation fixture");

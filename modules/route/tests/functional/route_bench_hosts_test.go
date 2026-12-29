@@ -84,7 +84,6 @@ func runRouteHostsBench(b *testing.B, family routeHostsFamily, hostCount, direct
 		Workers:     1,
 		Devices:     []string{"port0"},
 		Modules:     []string{"route"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{fibObjectType},
 	})
 	agent := h.AttachAgent(b, "r-bench-hosts", uint64(128*datasize.MB))

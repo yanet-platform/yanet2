@@ -2595,7 +2595,6 @@ main(void) {
 		"01:00.0", full_port_name, overlong_port_name
 	};
 	const char *mods_to_load[] = {"blackhole"};
-	const char *devs_to_load[] = {"plain"};
 	const char *objs_to_load[] = {"test"};
 
 	struct dataplane_ut_config cfg = {
@@ -2606,8 +2605,6 @@ main(void) {
 		.device_count = 3,
 		.modules = mods_to_load,
 		.module_count = 1,
-		.devices_to_load = devs_to_load,
-		.devices_to_load_count = 1,
 		.objects_to_load = objs_to_load,
 		.objects_to_load_count = 1,
 	};

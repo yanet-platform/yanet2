@@ -106,7 +106,6 @@ func setupRouteHarnessWithLimit(
 		PacketRecircLimit: packetRecircLimit,
 		Devices:           devices,
 		Modules:           []string{"route"},
-		DeviceTypes:       []string{"plain"},
 		ObjectTypes:       []string{fibObjectType},
 	}
 	h := nativetest.NewDataplane(tb, config)

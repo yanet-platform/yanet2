@@ -99,10 +99,9 @@ type Config struct {
 	DPMemory uint64
 	// Devices names the dataplane's devices, in index order.
 	Devices []string
-	// Modules, DeviceTypes and ObjectTypes are the types the dataplane
+	// Modules and ObjectTypes are the types the dataplane
 	// loads.
 	Modules     []string
-	DeviceTypes []string
 	ObjectTypes []string
 	// PluginDir is the directory scanned for plugins providing any of
 	// those types.
@@ -385,7 +384,6 @@ func (m *Dataplane) startHarness(options *Config) error {
 		Devices: scratch.Strings(options.Devices), DeviceCount: uint64(len(options.Devices)),
 		Modules: scratch.Strings(options.Modules), ModuleCount: uint64(len(options.Modules)),
 		PluginDir:     scratch.String(options.PluginDir),
-		DevicesToLoad: scratch.Strings(options.DeviceTypes), DevicesToLoadCount: uint64(len(options.DeviceTypes)),
 		ObjectsToLoad: scratch.Strings(options.ObjectTypes), ObjectsToLoadCount: uint64(len(options.ObjectTypes)),
 		Workers:         sliceAddress(m, workers),
 		Storage:         shm.Local(m.helperBase),

@@ -1,6 +1,7 @@
 package yanetsnap_test
 
 import (
+	"context"
 	"net/netip"
 	"testing"
 
@@ -8,7 +9,7 @@ import (
 
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
+	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
 	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
@@ -17,30 +18,28 @@ import (
 )
 
 // capturedSnapshot is a snapshot of a small configuration as a capture
-// holds it: a device of a VLAN, a generator with its frames and a state
+// holds it: two plain devices and a state
 // table, each beside the message its read returned.
 //
 // Every call builds its own messages, so a test may change one side of a
 // comparison without touching the other.
 func capturedSnapshot(t *testing.T) *yanetsnap.Snapshot {
 	t.Helper()
-	generator := generatorSnapshot(t, 1000, 1, 2)
 	return &yanetsnap.Snapshot{
 		Instance: snaptest.Instance(&ynfb.InstanceInfoT{
 			DpModules: []*ynfb.DPModuleInfoT{{Name: "route-mpls"}},
 			Devices: []*ynfb.DeviceInfoT{
 				{
-					Type: "vlan", Name: "vlan100", Index: 0,
+					Type: "plain", Name: "port0", Index: 0,
 					InputPipelines: []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}},
 				},
 				{
-					Type: "trafgen", Name: "tg0", Index: 1,
+					Type: "plain", Name: "port1", Index: 1,
 					InputPipelines: []*commonfb.DevicePipelineT{{Name: "gen", Weight: 1}},
 				},
 			},
 		}),
-		Devices: []yanetsnap.Config{vlanSnapshot(t, 100).Devices[0], generator.Devices[0]},
-		Frames:  generator.Frames,
+		Devices: []yanetsnap.Config{portConfig(t, "port0", 1), portConfig(t, "port1", 1)},
 		Maps: []yanetsnap.Map{{
 			Name:  "fw4",
 			Kind:  fwstatemapfb.KindV4,
@@ -49,20 +48,15 @@ func capturedSnapshot(t *testing.T) *yanetsnap.Snapshot {
 	}
 }
 
-// generatorSnapshot loads one generator with a single-byte frame for each value.
-func generatorSnapshot(t *testing.T, rate uint64, data ...byte) *yanetsnap.Snapshot {
+func portConfig(t *testing.T, name string, weight uint64) yanetsnap.Config {
 	t.Helper()
-	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{
-		Devices: []*ynfb.DeviceInfoT{{Type: "trafgen", Name: "tg0"}},
-	}}
-	return writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
-		config := &trafgenfb.ShowConfigResponseT{RatePps: rate, FrameCount: uint32(len(data)), TotalBytes: uint64(len(data))}
-		frames := &trafgenfb.ShowPacketsResponseT{}
-		for _, value := range data {
-			frames.Packets = append(frames.Packets, &trafgenfb.PacketT{Data: []byte{value}})
-		}
-		writeGenerator(t, writer, "tg0", config, frames)
+	instance := &ynfb.InspectResponseT{InstanceInfo: &ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{{Type: "plain", Name: name}}}}
+	snapshot := writeSnapshot(t, instance, func(writer *yanetsnap.Writer) {
+		require.NoError(t, writer.ReadFlatBuffer(t.Context(), yanetsnap.Entry{Kind: yanetsnap.KindDevice, Type: "plain", Name: name, Path: yanetsnap.ObjectPath(yanetsnap.KindDevice, "plain", name), Service: plainfb.DevicePlainService_ServiceDesc.ServiceName, Method: "ShowDevice"}, func(context.Context) ([]byte, error) {
+			return snaptest.Plain(&commonfb.DeviceT{Input: []*commonfb.DevicePipelineT{{Name: "in", Weight: weight}}}), nil
+		}))
 	})
+	return snapshot.Devices[0]
 }
 
 // compare reports how two snapshots differ with the messages on or off.
@@ -72,11 +66,11 @@ func compare(expected, actual *yanetsnap.Snapshot, messages bool) []string {
 
 // Test_Compare_ReportsWhatDiffers verifies that the comparison of whole
 // messages reports every difference a read can show, where names and
-// bindings show none of them: another VLAN of a device, another rate or
-// other frames of a generator, and another sizing of a table. A message
+// bindings show none of them: a different binding in the stored response
+// or a different table size. A message
 // one side does not hold is a difference of its own.
 func Test_Compare_ReportsWhatDiffers(t *testing.T) {
-	changedVLAN := vlanSnapshot(t, 999).Devices[0]
+	changedBinding := portConfig(t, "port0", 2)
 	cases := []struct {
 		name     string
 		messages bool
@@ -84,35 +78,19 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 		want     []string
 	}{
 		{
-			name:     "another VLAN of the device",
+			name:     "another weight in the device response",
 			messages: true,
 			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				actual.Devices[0] = changedVLAN
+				actual.Devices[0] = changedBinding
 			},
-			want: []string{"device vlan/vlan100 differs"},
+			want: []string{"device plain/port0 differs"},
 		},
 		{
-			name: "another VLAN of the device, names and bindings alone",
+			name: "another weight in the device response, names and bindings alone",
 			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				actual.Devices[0] = changedVLAN
+				actual.Devices[0] = changedBinding
 			},
 			want: []string{},
-		},
-		{
-			name:     "another rate of the generator",
-			messages: true,
-			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				actual.Devices[1] = generatorSnapshot(t, 0, 1, 2).Devices[0]
-			},
-			want: []string{"device trafgen/tg0 differs"},
-		},
-		{
-			name:     "other frames of the generator",
-			messages: true,
-			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
-				actual.Frames = generatorSnapshot(t, 1000, 2, 1).Frames
-			},
-			want: []string{"frames trafgen/tg0 differs"},
 		},
 		{
 			name:     "another sizing of the table",
@@ -135,7 +113,7 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 			change: func(expected, _ *yanetsnap.Snapshot) {
 				expected.Devices[0].Binary = nil
 			},
-			want: []string{"device vlan/vlan100 was not captured"},
+			want: []string{"device plain/port0 was not captured"},
 		},
 		{
 			name:     "a read the target refused",
@@ -143,7 +121,7 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 			change: func(_ *yanetsnap.Snapshot, actual *yanetsnap.Snapshot) {
 				actual.Devices[0].Binary = nil
 			},
-			want: []string{"device vlan/vlan100 could not be read from the target"},
+			want: []string{"device plain/port0 could not be read from the target"},
 		},
 	}
 	for _, tc := range cases {
@@ -162,23 +140,15 @@ func Test_Compare_ReportsWhatDiffers(t *testing.T) {
 func Test_Compare_ReportsADeviceOneInstanceLacksOnce(t *testing.T) {
 	expected, actual := capturedSnapshot(t), capturedSnapshot(t)
 
-	// The target holds neither the device of the VLAN nor its messages.
+	// The target holds neither the first port nor its messages.
 	instance := actual.Instance.UnPack()
 	instance.Devices = instance.Devices[1:]
 	actual.Instance = snaptest.Instance(instance)
 	actual.Devices = actual.Devices[1:]
 
-	require.Equal(t, []string{"device vlan/vlan100 is missing"}, compare(expected, actual, true))
-	require.Equal(t, []string{"device vlan/vlan100 is not in the snapshot"}, compare(actual, expected, true))
+	require.Equal(t, []string{"device plain/port0 is missing"}, compare(expected, actual, true))
+	require.Equal(t, []string{"device plain/port0 is not in the snapshot"}, compare(actual, expected, true))
 
-	// A generator goes the same way, its frames included.
-	expected, actual = capturedSnapshot(t), capturedSnapshot(t)
-	instance = actual.Instance.UnPack()
-	instance.Devices = instance.Devices[:1]
-	actual.Instance = snaptest.Instance(instance)
-	actual.Devices = actual.Devices[:1]
-	actual.Frames = nil
-	require.Equal(t, []string{"device trafgen/tg0 is missing"}, compare(expected, actual, true))
 }
 
 // Test_Compare_NamesWhatTheRegistriesHold verifies that an object the
@@ -423,10 +393,10 @@ func Test_Compare_Except_LeavesObjectsOut(t *testing.T) {
 // and by the type and the bindings of those both hold.
 func Test_CompareRegistries_ReportsDeviceDifferences(t *testing.T) {
 	bound := &ynfb.DeviceInfoT{
-		Type: "vlan", Name: "vlan100",
+		Type: "plain", Name: "port0",
 		InputPipelines: []*commonfb.DevicePipelineT{{Name: "in", Weight: 1}},
 	}
-	expected := snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{bound, {Type: "plain", Name: "port0"}}})
+	expected := snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{bound, {Type: "plain", Name: "port1"}}})
 	cases := []struct {
 		name   string
 		device *ynfb.DeviceInfoT
@@ -440,20 +410,24 @@ func Test_CompareRegistries_ReportsDeviceDifferences(t *testing.T) {
 		{
 			name: "other weight",
 			device: &ynfb.DeviceInfoT{
-				Type: "vlan", Name: "vlan100",
+				Type: "plain", Name: "port0",
 				InputPipelines: []*commonfb.DevicePipelineT{{Name: "in", Weight: 2}},
 			},
-			want: []string{"device vlan/vlan100 differs: snapshot vlan in [in:1] out [], target vlan in [in:2] out []"},
+			want: []string{"device plain/port0 differs: snapshot plain in [in:1] out [], target plain in [in:2] out []"},
 		},
 		{
+			name:   "no physical backing",
+			device: &ynfb.DeviceInfoT{Type: "plain", Name: "port0", Logical: true, InputPipelines: bound.InputPipelines},
+			want:   []string{"device plain/port0 differs: snapshot plain in [in:1] out [], target plain logical in [in:1] out []"},
+		}, {
 			name:   "other type",
-			device: &ynfb.DeviceInfoT{Type: "vxlan", Name: "vlan100"},
-			want:   []string{"device vlan/vlan100 differs: snapshot vlan in [in:1] out [], target vxlan in [] out []"},
+			device: &ynfb.DeviceInfoT{Type: "other", Name: "port0"},
+			want:   []string{"device plain/port0 differs: snapshot plain in [in:1] out [], target other in [] out []"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			actual := snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{tc.device, {Type: "plain", Name: "port0"}}})
+			actual := snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{tc.device, {Type: "plain", Name: "port1"}}})
 			require.Equal(t, tc.want, yanetsnap.CompareRegistries(expected, actual, nil))
 		})
 	}
@@ -461,8 +435,8 @@ func Test_CompareRegistries_ReportsDeviceDifferences(t *testing.T) {
 	// A device one instance lacks is reported by the instance that holds
 	// it, whichever side that is.
 	onlyBound := snaptest.Instance(&ynfb.InstanceInfoT{Devices: []*ynfb.DeviceInfoT{bound}})
-	require.Equal(t, []string{"device plain/port0 is missing"},
+	require.Equal(t, []string{"device plain/port1 is missing"},
 		yanetsnap.CompareRegistries(expected, onlyBound, nil))
-	require.Equal(t, []string{"device plain/port0 is not in the snapshot"},
+	require.Equal(t, []string{"device plain/port1 is not in the snapshot"},
 		yanetsnap.CompareRegistries(onlyBound, expected, nil))
 }
