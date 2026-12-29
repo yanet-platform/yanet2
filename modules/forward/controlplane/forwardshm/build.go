@@ -125,16 +125,40 @@ func compileRules(config *layout.ForwardModuleConfig, rules []ForwardRule) error
 	if err != nil {
 		return fmt.Errorf("build the forward core: %w", err)
 	}
-	if err := core.Decode(set.L2, &config.FilterVlan.RuleMap, context, "l2:rules"); err != nil {
-		return fmt.Errorf("init filter_vlan: %w", err)
-	}
-	if err := buildNet4(config, set, core); err != nil {
+	nets4, err := buildNet4(config, set)
+	if err != nil {
 		return fmt.Errorf("init filter_ip4: %w", err)
 	}
-	if err := buildNet6(config, set, core); err != nil {
+	nets6, err := buildNet6(config, set)
+	if err != nil {
 		return fmt.Errorf("init filter_ip6: %w", err)
 	}
-	return nil
+	tree, err := classify.CompileTree([]classify.TreeNode{
+		{Parent: -1, Stage: core, Ends: ruleIndices(set.L2)},
+		{Parent: 0, Stage: nets4, Ends: ruleIndices(set.Has4)},
+		{Parent: 0, Stage: nets6, Ends: ruleIndices(set.Has6)},
+	})
+	if err != nil {
+		return fmt.Errorf("compile forward tree: %w", err)
+	}
+	if err := tree.CommitRoot(&config.FilterVlan.RuleMap, context, "l2:rules"); err != nil {
+		return fmt.Errorf("init filter_vlan: %w", err)
+	}
+	return tree.CommitPaths(&config.CpModule.Entity,
+		classify.TreePath{Kind: 1, Root: &config.FilterIp4.RootJoint, Name: "ip4:root_joint:table"},
+		classify.TreePath{Kind: 2, Root: &config.FilterIp6.RootJoint, Name: "ip6:root_joint:table"},
+	)
+}
+
+// ruleIndices keeps original rule numbers across family projections.
+func ruleIndices(members []bool) []uint32 {
+	var indices []uint32
+	for idx, member := range members {
+		if member {
+			indices = append(indices, uint32(idx))
+		}
+	}
+	return indices
 }
 
 // buildTargets writes the target of every rule and returns the indexes of
@@ -291,64 +315,42 @@ func buildCore(config *layout.ForwardModuleConfig, set *ruleset) (*classify.Stag
 	return device.Stage().Join(vlan.PointStage(), &classifier.Joint, &config.CpModule.Entity, "l2:joint")
 }
 
-// buildNet4 builds the IPv4 network pair over the IPv4 rules, joins it
-// onto the core into the IPv4 filter's root and decodes the root in
-// place: a lookup of the root yields the rule.
-//
-// The core spans the rules of every projection and the pair only the
-// IPv4 ones, so a rule absent from either side keeps no class of the
-// root: the rules only another projection holds never reach the filter.
-func buildNet4(config *layout.ForwardModuleConfig, set *ruleset, core *classify.Stage) error {
+// buildNet4 returns the local network classes before device and VLAN selection.
+func buildNet4(config *layout.ForwardModuleConfig, set *ruleset) (*classify.Stage, error) {
 	classifier := &config.ClassifierNet4
 	src, err := classify.CompileNet4(set.Net4s(set.Has4, func(item *rule) []netip.Prefix { return item.Src4 }))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := src.Commit(&classifier.SrcAttr, &config.CpModule.Entity, "ip4:net4_src"); err != nil {
-		return err
+		return nil, err
 	}
 	dst, err := classify.CompileNet4(set.Net4s(set.Has4, func(item *rule) []netip.Prefix { return item.Dst4 }))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := dst.Commit(&classifier.DstAttr, &config.CpModule.Entity, "ip4:net4_dst"); err != nil {
-		return err
+		return nil, err
 	}
-	nets, err := src.Stage().Join(dst.Stage(), &classifier.Joint, &config.CpModule.Entity, "ip4:nets_joint")
-	if err != nil {
-		return err
-	}
-	root, err := core.Join(nets, &config.FilterIp4.RootJoint, &config.CpModule.Entity, "ip4:root_joint")
-	if err != nil {
-		return err
-	}
-	return root.DecodeJoint(set.Has4, &config.FilterIp4.RootJoint)
+	return src.Stage().Join(dst.Stage(), &classifier.Joint, &config.CpModule.Entity, "ip4:nets_joint")
 }
 
-// buildNet6 builds the IPv6 filter in the shape of the IPv4 one.
-func buildNet6(config *layout.ForwardModuleConfig, set *ruleset, core *classify.Stage) error {
+// buildNet6 returns the corresponding IPv6 network classes.
+func buildNet6(config *layout.ForwardModuleConfig, set *ruleset) (*classify.Stage, error) {
 	classifier := &config.ClassifierNet6
 	src, err := classify.CompileNet6(
 		set.Net6s(set.Has6, func(item *rule) []classify.Net6Network { return item.Src6 }),
 		&classifier.SrcAttr, &config.CpModule.Entity, "ip6:net6_src",
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	dst, err := classify.CompileNet6(
 		set.Net6s(set.Has6, func(item *rule) []classify.Net6Network { return item.Dst6 }),
 		&classifier.DstAttr, &config.CpModule.Entity, "ip6:net6_dst",
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	nets, err := src.Stage().Join(dst.Stage(), &classifier.Joint, &config.CpModule.Entity, "ip6:nets_joint")
-	if err != nil {
-		return err
-	}
-	root, err := core.Join(nets, &config.FilterIp6.RootJoint, &config.CpModule.Entity, "ip6:root_joint")
-	if err != nil {
-		return err
-	}
-	return root.DecodeJoint(set.Has6, &config.FilterIp6.RootJoint)
+	return src.Stage().Join(dst.Stage(), &classifier.Joint, &config.CpModule.Entity, "ip6:nets_joint")
 }

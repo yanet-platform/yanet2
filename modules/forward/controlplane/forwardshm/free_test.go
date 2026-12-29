@@ -57,15 +57,12 @@ func Test_FreeConfig_RefusesHeldConfig(t *testing.T) {
 	require.Equal(t, free, shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator), "the agent's free bytes")
 }
 
-// Test_FreeConfig_SplitTablesGiveBackEveryByte verifies that a published
-// configuration whose value tables split into several extents frees after
-// its delete, giving its agent back every byte.
+// Test_FreeConfig_SplitTablesGiveBackEveryByte verifies that deleting
+// a published configuration releases every extent of both IPv6 tables.
 //
-// Each rule takes a VLAN and an IPv6 network pair of its own, so the IPv6
-// network and root joints hold a row and a column more than the rules.
-// The rules are the square root of the page the dataplane maps slices at,
-// 64 for 4 KiB, so the cells of each joint take five pages, which split
-// into four and one rather than take a block of eight.
+// Distinct VLANs and address pairs give each rule a continuation row.
+// With 64 rules and 4 KiB pages, the extra network class and the root
+// map push both tables past four pages.
 func Test_FreeConfig_SplitTablesGiveBackEveryByte(t *testing.T) {
 	dataplane := newForwardDataplane(t)
 	instance := dataplane.Instance()
@@ -84,8 +81,8 @@ func Test_FreeConfig_SplitTablesGiveBackEveryByte(t *testing.T) {
 	module, err := forwardshm.NewConfig(dataplane.owner, "forward0", rules)
 	require.NoError(t, err)
 	config := configOf(module)
-	require.Greater(t, extentCount(&config.ClassifierNet6.Joint), 1, "IPv6 network joint extents")
-	require.Greater(t, extentCount(&config.FilterIp6.RootJoint), 1, "IPv6 root joint extents")
+	require.Greater(t, extentCount(&config.ClassifierNet6.Joint.Values), 1, "IPv6 network joint extents")
+	require.Greater(t, extentCount(&config.FilterIp6.RootJoint.Cells), 1, "IPv6 root joint extents")
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
 
 	require.NoError(t, cpconfig.DeleteModule(instance, "forward", "forward0", dataplane.deliver()))
@@ -94,8 +91,8 @@ func Test_FreeConfig_SplitTablesGiveBackEveryByte(t *testing.T) {
 }
 
 // extentCount returns how many extents the cells of a joint span.
-func extentCount(joint *layout.ValueTable) int {
-	return len((*shm.VSlice[uint32])(unsafe.Pointer(&joint.Values)).ExtentTable())
+func extentCount(cells *layout.ShmVmapDesc) int {
+	return len((*shm.VSlice[uint32])(unsafe.Pointer(cells)).ExtentTable())
 }
 
 // Test_FreeConfig_FreesOnlyItsOwnModule verifies that the forward free of
