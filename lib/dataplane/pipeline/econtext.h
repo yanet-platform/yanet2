@@ -526,12 +526,12 @@ struct device_entry_ectx {
 };
 
 struct device_ectx {
-	// The device's entries, as absolute addresses for the packet hot
-	// path.
+	// The device's entries, as absolute addresses for the worker.
 	//
 	// The publishing process copies them from the relative twins below
 	// before the context is released to workers; they are zero until
-	// then, and the packet hot path loads them directly.
+	// then. Receive loads the input entry for every batch. The output
+	// entry is read only when the worklists of a generation are built.
 	struct device_entry_ectx *abs_input_pipelines;
 	struct device_entry_ectx *abs_output_pipelines;
 	// The same device, as an absolute address for the packet hot path.

@@ -6,18 +6,12 @@ struct dp_config;
 struct dp_worker;
 struct packet_front;
 
-struct device_ectx;
+struct device_entry_ectx;
 
+// Run the handler of a device entry, then its pipelines, over the front.
 void
-device_ectx_process_input(
+device_entry_ectx_process(
 	struct dp_worker *dp_worker,
-	struct device_ectx *device_ectx,
-	struct packet_front *packet_front
-);
-
-void
-device_ectx_process_output(
-	struct dp_worker *dp_worker,
-	struct device_ectx *device_ectx,
+	struct device_entry_ectx *entry_ectx,
 	struct packet_front *packet_front
 );
