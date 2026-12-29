@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,16 +17,17 @@ import (
 	"github.com/yanet-platform/xnetip"
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
-	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
 	"github.com/yanet-platform/yanet2/controlplane/native/statemap"
+	"github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanshm"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/decap/controlplane/decapshm"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	moduleshm "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
+	"github.com/yanet-platform/yanet2/modules/mirror/controlplane/mirrorshm"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupconfig"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupshm"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
@@ -43,8 +45,7 @@ func reverseDeliveryPipeline(t *testing.T, config objectshm.VirtualServiceConfig
 func installReverseService(t *testing.T, dataplane *nativetest.Dataplane, config objectshm.VirtualServiceConfig, vip netip.Addr, protocol layers.IPProtocol, options ...func(*unrdupconfig.Service)) (*objectshm.VirtualService, *layout.L3bSessionTableObject) {
 	t.Helper()
 	instance := dataplane.Instance()
-	owner, err := agent.Attach(instance, "l3b", 32<<20)
-	require.NoError(t, err)
+	owner := dataplane.AttachAgent(t, "l3b", 32<<20)
 	table, err := objectshm.NewSessionTable(owner, "pins", 1, 64, 16)
 	require.NoError(t, err)
 	service, err := objectshm.NewVirtualService(owner, "pins", config, table)
@@ -633,20 +634,17 @@ func Test_L3B_ReverseCloneLabel(t *testing.T) {
 	_, message := reverseICMPFrames(t, netip.MustParseAddr("198.51.100.7"), vip, netip.MustParseAddr("203.0.113.9"), layers.IPProtocolUDP, 53001, 443)
 	want4 := reverseICMPClone(t, message, local4, peer4)
 	want6 := reverseICMPClone(t, message, local6, peer6)
-	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Workers: 1, CPMemory: 128 << 20,
-		Devices: []string{"port0", "port1"}, DeviceTypes: []string{"plain"},
-		Modules:     []string{"decap", "forward", "unrdup", "l3b"},
-		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"},
-	})
+	config := nativeWorkerConfig(1)
+	config.Devices = append(config.Devices, "port1")
+	config.Modules = append(config.Modules, "decap")
+	dataplane := nativetest.NewDataplane(t, config)
 	instance := dataplane.Instance()
 	delivery := cpconfig.WithDelivery(dataplane.Deliver)
 	_, table := installReverseService(t, dataplane, sessionConfig(), vip, layers.IPProtocolUDP, func(service *unrdupconfig.Service) {
 		service.Peers = []netip.Addr{peer4, peer6}
 		service.FanoutRate, service.FanoutBurst = 1, 8
 	})
-	topology, err := agent.Attach(instance, "topology", 32<<20)
-	require.NoError(t, err)
+	topology := dataplane.AttachAgent(t, "redirect", 32<<20)
 	strip, err := decapshm.NewConfig(topology, "strip", []netip.Prefix{netip.MustParsePrefix("2001:db8::2/128")})
 	require.NoError(t, err)
 	all := []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4}
@@ -654,25 +652,17 @@ func Test_L3B_ReverseCloneLabel(t *testing.T) {
 		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: forwardshm.ModeIn, Src4s: all, Dst4s: all},
 	})
 	require.NoError(t, err)
-	sink, err := forwardshm.NewConfig(topology, "sink", []forwardshm.ForwardRule{
-		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: forwardshm.ModeOut, Src4s: all, Dst4s: all},
-		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port0", Mode: forwardshm.ModeOut, Src6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6}, Dst6s: []xnetip.BiContiguous{filter.UnspecifiedIPv6}},
-	})
-	require.NoError(t, err)
-	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{strip, redirect, sink}, delivery))
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{strip, redirect}, delivery))
+	decap := cpconfig.ChainModuleConfig{Type: "decap", Name: "strip"}
+	nativePipeline(t, dataplane, decap, cpconfig.ChainModuleConfig{Type: "unrdup", Name: "reverse"})
 	dataplane.WireChain(t, "hop", "hop", []cpconfig.ChainModuleConfig{
-		{Type: "decap", Name: "strip"}, {Type: "forward", Name: "hop"},
+		decap, {Type: "forward", Name: "hop"},
 	})
-	dataplane.WireChain(t, "test", "test", []cpconfig.ChainModuleConfig{
-		{Type: "decap", Name: "strip"}, {Type: "unrdup", Name: "reverse"},
-		{Type: "l3b", Name: "test"}, {Type: "forward", Name: "sink"},
+	dataplane.UpdatePlainDevices(t, topology, cpconfig.DeviceConfig{
+		Name:   "port1",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "hop", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "out", Weight: 1}},
 	})
-	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{Name: "out"}))
-	output := []cpconfig.DevicePipelineConfig{{Name: "out", Weight: 1}}
-	dataplane.UpdatePlainDevices(t, topology,
-		cpconfig.DeviceConfig{Name: "port0", Input: []cpconfig.DevicePipelineConfig{{Name: "test", Weight: 1}}, Output: output},
-		cpconfig.DeviceConfig{Name: "port1", Input: []cpconfig.DevicePipelineConfig{{Name: "hop", Weight: 1}}, Output: output},
-	)
 	generation, err := instance.Pin()
 	require.NoError(t, err)
 	defer generation.Release()
@@ -775,6 +765,121 @@ func Test_L3B_ReverseACL(t *testing.T) {
 	require.Equal(t, [2]uint64{3, uint64(len(request) + 2*len(message))}, nativeServiceAmounts(t, dp.Instance(), "pins", "incoming"))
 }
 
+// Test_L3B_ReverseRedirect verifies that only the marked original can cross
+// a VLAN redirect and a second distributor without losing its destination.
+func Test_L3B_ReverseRedirect(t *testing.T) {
+	config := nativeWorkerConfig(1)
+	config.DeviceTypes = append(config.DeviceTypes, "vlan")
+	config.Modules = append(config.Modules, "mirror")
+	config.PacketRecircLimit = 9
+	dataplane := nativetest.NewDataplane(t, config)
+	vip := netip.MustParseAddr("192.0.2.20")
+	peer := netip.MustParseAddr("203.0.113.1")
+	settings := sessionConfig()
+	withPeer := func(projected *unrdupconfig.Service) {
+		projected.Peers = []netip.Addr{peer}
+	}
+	service, table := installReverseService(t, dataplane, settings, vip, layers.IPProtocolUDP, withPeer)
+	distributor := cpconfig.ChainModuleConfig{Type: "unrdup", Name: "reverse"}
+	nativePipeline(t, dataplane, distributor)
+	client := netip.MustParseAddr("198.51.100.7")
+	router := netip.MustParseAddr("203.0.113.9")
+	request, message := reverseICMPFrames(t, client, vip, router, layers.IPProtocolUDP, 53001, 443)
+	first, err := dataplane.Round(0, 0, request)
+	require.NoError(t, err)
+	require.Len(t, first.Output, 1)
+	require.NoError(t, service.UpdateRing([]uint32{1}))
+
+	owner := dataplane.AttachAgent(t, "redirect", 32<<20)
+	delivery := cpconfig.WithDelivery(dataplane.Deliver)
+	vlans := filter.VlanRanges{{To: 4095}}
+	hop, err := forwardshm.NewConfig(owner, "hop", []forwardshm.ForwardRule{
+		{VlanRanges: vlans, Target: "tag", Mode: forwardshm.ModeOut},
+	})
+	require.NoError(t, err)
+	mirror, err := mirrorshm.NewConfig(owner, "copy", []mirrorshm.MirrorRule{
+		{VlanRanges: vlans, Target: "tag", Mode: mirrorshm.ModeOut},
+	})
+	require.NoError(t, err)
+	other, err := moduleshm.NewConfig(owner, "other", []moduleshm.DestinationFilterRule{
+		{VirtualService: "pins", VIP: vip, Protocol: uint8(layers.IPProtocolUDP), Port: new(uint32(443))},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(owner.Instance, []*layout.CpModule{hop, mirror, other}, delivery))
+	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{Name: "deliver", Functions: []string{"test"}}))
+	device, err := vlanshm.NewDevice(owner, cpconfig.DeviceConfig{
+		Name:   "tag",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "out", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "deliver", Weight: 1}},
+	}, 7)
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(owner.Instance, []*layout.CpDevice{device}, delivery))
+	redirect := cpconfig.ChainModuleConfig{Type: "forward", Name: "hop"}
+	dataplane.WireChain(t, "test", "distribute", []cpconfig.ChainModuleConfig{distributor, redirect})
+	tagged := func(frame []byte) []byte {
+		return slices.Concat(frame[:12], []byte{0x81, 0, 0, 7}, frame[12:])
+	}
+
+	_, missed := reverseICMPFrames(t, client.Next(), vip, router, layers.IPProtocolUDP, 53001, 443)
+	tunnel := tagged(reverseICMPClone(t, missed, netip.MustParseAddr("203.0.113.2"), peer))
+	plain, err := dataplane.Round(0, 0, message, missed)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{missed}, plain.Drop)
+	require.Zero(t, plain.OutstandingMbufs)
+	require.Len(t, plain.Output, 2)
+	frame, peerFrame := plain.Output[0], plain.Output[1]
+	if slices.Equal(frame, tunnel) {
+		frame, peerFrame = peerFrame, frame
+	}
+	require.Equal(t, tunnel, peerFrame)
+	require.Len(t, frame, len(message)+24)
+	require.Equal(t, settings.RealServers[0].DestinationAddress.AsSlice(), frame[34:38])
+	require.Equal(t, message[14:], frame[38:])
+
+	dataplane.WireChain(t, "test", "distribute", []cpconfig.ChainModuleConfig{
+		distributor, {Type: "mirror", Name: "copy"}, redirect,
+	})
+	result, err := dataplane.Round(0, 0, message, missed)
+	require.NoError(t, err)
+	require.ElementsMatch(t, plain.Output, result.Output)
+	require.ElementsMatch(t, [][]byte{missed, tagged(message), tunnel}, result.Drop)
+	require.Zero(t, result.OutstandingMbufs)
+	requireReverseDrops(t, dataplane, "test", 2, len(tagged(message))+len(tunnel))
+
+	dataplane.WireChain(t, "test", "distribute", []cpconfig.ChainModuleConfig{distributor, redirect})
+	_, before, err := objectshm.ReadSlot(table.Table.Head.Load(), 0)
+	require.NoError(t, err)
+	reject := func(target string, headroom []uint16) {
+		t.Helper()
+		dataplane.WireChain(t, "deliver", "reject", []cpconfig.ChainModuleConfig{
+			distributor, {Type: "l3b", Name: target}, {Type: "forward", Name: "sink"},
+		})
+		result, err := dataplane.SegmentedRoundWithHeadroom(0, 0, headroom, [][]byte{message})
+		require.NoError(t, err)
+		require.Empty(t, result.Output)
+		require.Equal(t, [][]byte{tagged(message)}, result.Drop)
+		requireReverseDrops(t, dataplane, target, 1, len(tagged(message)))
+		_, after, err := objectshm.ReadSlot(table.Table.Head.Load(), 0)
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+	}
+	reject("other", nil)
+	reject("test", []uint16{19}) // The VLAN tag displaces the last proof byte.
+}
+
+// requireReverseDrops checks that the balancer accounts for each rejected handoff.
+func requireReverseDrops(t *testing.T, dataplane *nativetest.Dataplane, target string, packets, size int) {
+	t.Helper()
+	generation, err := dataplane.Instance().Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	balancer := generation.NamedModulePositions("l3b", target)
+	require.Len(t, balancer, 1)
+	for _, counter := range []string{"acquisition", "drop"} {
+		dataplane.RequireModuleCounter(t, balancer[0], counter, uint64(packets), uint64(size))
+	}
+}
+
 // Test_L3B_ReverseStrippedPeer rejects a peer copy after decap removes its envelope.
 func Test_L3B_ReverseStrippedPeer(t *testing.T) {
 	cfg := nativeWorkerConfig(1)
@@ -787,11 +892,15 @@ func Test_L3B_ReverseStrippedPeer(t *testing.T) {
 	strip, err := decapshm.NewConfig(owner, "strip", []netip.Prefix{netip.PrefixFrom(peer, 32)})
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(dp.Instance(), []*layout.CpModule{strip}, cpconfig.WithDelivery(dp.Deliver)))
-	nativePipeline(t, dp, cpconfig.ChainModuleConfig{Type: "unrdup", Name: "reverse"}, cpconfig.ChainModuleConfig{Type: "decap", Name: "strip"})
+	distributor := cpconfig.ChainModuleConfig{Type: "unrdup", Name: "reverse"}
+	nativePipeline(t, dp, distributor)
+	dp.WireChain(t, "test", "strip", []cpconfig.ChainModuleConfig{distributor, {Type: "decap", Name: "strip"}})
+	require.NoError(t, dp.UpdatePipeline(cpconfig.PipelineConfig{Name: "test", Functions: []string{"strip", "test"}}))
 	_, message := reverseICMPFrames(t, netip.MustParseAddr("198.51.100.7"), vip, netip.MustParseAddr("203.0.113.9"), layers.IPProtocolUDP, 53001, 443)
 	result, err := dp.Round(0, 0, message)
 	require.NoError(t, err)
 	require.Empty(t, result.Output)
 	require.Equal(t, [][]byte{message, message}, result.Drop)
 	require.Zero(t, table.Table.Head.Load().KeyCursor)
+	requireReverseDrops(t, dp, "test", 1, len(message))
 }
