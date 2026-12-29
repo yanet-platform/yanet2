@@ -1,6 +1,103 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ ${1:-} == live ]]; then
+    cd /tmp/yanet/l3b-demo
+    python3 - <<'PY'
+import fcntl
+import json
+import signal
+import subprocess
+
+import adapter
+import demo
+import live
+
+lock = open(live.__file__)
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+signal.signal(signal.SIGHUP, signal.default_int_handler)
+if live.TERMINAL_FENCE.exists():
+    live.release_terminal()
+
+for name, (vip, scheduler, _) in demo.ALL_VIPS.items():
+    mode = adapter.status(name)['vs_state']['wlc']['mode']
+    if mode != {'wrr': 1, 'hash': 2, 'wlc': 3}[scheduler]:
+        raise RuntimeError(f'{name}: expected {scheduler}, got scheduler {mode}')
+    adapter.wait(name, lambda rows: all(r.get('effective_enabled') and
+                                        int(r.get('deadline_ms', 0)) > demo.now() + 1000 for r in rows))
+    print('ready', name, demo.now(), flush=True)
+    batch = live.sample(vip)
+    print(name, json.dumps(batch), flush=True)
+    if batch['errors'] or sum(c > 0 for c in batch['counts']) < 2:
+        raise RuntimeError(f'{name}: expected multiple HTTP responders')
+
+def measure(label, first):
+    batch = live.sample()
+    print(label, json.dumps(batch), flush=True)
+    if batch['errors'] or bool(batch['counts'][0]) != first:
+        raise RuntimeError(f'{label}: unexpected WRR responses')
+    return batch['counts']
+
+
+try:
+    live.set_weights(live.WEIGHTED)
+    for name in demo.ALL_VIPS:
+        if name != live.SERVICE:
+            adapter.wait(name, lambda rows: all(row.get('configured_weight') == 1 and
+                                                row.get('effective_enabled') for row in rows))
+    counts = measure('weighted', True)
+    if any(not count or abs(count - 2 * weight) > max(1, weight // 3)
+           for count, weight in zip(counts, live.WEIGHTED, strict=True)):
+        raise RuntimeError('expected 10:5:3:1:1 WRR shares')
+    adapter.state(live.SERVICE, demo.REALS[0], False)
+    live.observed(live.SERVICE, 1, True)
+    measure('drained', False)
+    adapter.state(live.SERVICE, demo.REALS[0], True)
+    measure('enabled', True)
+    if live.fence('-C'):
+        raise RuntimeError('unexpected pre-existing probe rule')
+    try:
+        live.TERMINAL_FENCE.touch()
+        live.fence('-I')
+        live.observed(live.SERVICE, 1, False)
+        measure('probe down', False)
+    finally:
+        live.release_terminal()
+    live.observed(live.SERVICE, 1, True)
+    measure('probe restored', True)
+finally:
+    try:
+        adapter.state(live.SERVICE, demo.REALS[0], True)
+    finally:
+        live.set_weights(live.EQUAL)
+
+
+def check(up):
+    for name, (vip, _, _) in demo.ALL_VIPS.items():
+        adapter.wait(name, lambda rows: all(row.get('health_eligible') is up and
+                                           row.get('effective_enabled') is up and
+                                           (not up or int(row.get('deadline_ms', 0)) > demo.now() + 1000)
+                                           for row in rows), fresh=up)
+        batch = live.sample(vip)
+        print('checker traffic', up, name, json.dumps(batch), flush=True)
+        if (batch['invalid_http'] or batch['connect_timeouts'] != (0 if up else live.BATCH)
+                or batch['errors'] != (0 if up else live.BATCH)
+                or sum(batch['counts']) != (live.BATCH if up else 0)):
+            raise RuntimeError(f'{name}: unexpected traffic after checker transition')
+    print('checker eligible:', up, flush=True)
+
+try:
+    subprocess.run(['systemctl', 'stop', 'l3b-live-checker'], check=True)
+    check(False)
+finally:
+    subprocess.run(['systemctl', 'start', 'l3b-live-checker'], check=True)
+check(True)
+print(json.dumps(adapter.current()))
+PY
+    exit
+fi
+
 cli=/tmp/yanet/cli
 service=l3b-demo
 demo=/tmp/yanet/l3b-demo/demo.py
