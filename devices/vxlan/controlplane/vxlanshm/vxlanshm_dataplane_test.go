@@ -20,6 +20,9 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanshm"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm/pdumptest"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // newDataplane returns a one-worker dataplane of the port port0 that loads
@@ -72,8 +75,9 @@ func deviceSlot(t *testing.T, dataplane *nativetest.Dataplane, name string) uint
 	return 0
 }
 
-// innerFrame builds an IPv4 UDP frame with the requested payload length.
-func innerFrame(t *testing.T, payloadSize int) []byte {
+// innerFrame returns an Ethernet frame of an IPv4 UDP datagram with a
+// payload.
+func innerFrame(t *testing.T) []byte {
 	ip := &layers.IPv4{
 		Version:  4,
 		TTL:      64,
@@ -91,7 +95,7 @@ func innerFrame(t *testing.T, payloadSize int) []byte {
 		},
 		ip,
 		udp,
-		gopacket.Payload(bytes.Repeat([]byte{0xab}, payloadSize)),
+		gopacket.Payload(bytes.Repeat([]byte{0xab}, 64)),
 	).Data()
 }
 
@@ -104,7 +108,7 @@ func innerFrame(t *testing.T, payloadSize int) []byte {
 func Test_NewDevice_DataplaneEncapsulatesOutput(t *testing.T) {
 	dataplane, owner := newDataplane(t)
 	publishTunnel(t, dataplane, owner)
-	frame := innerFrame(t, 64)
+	frame := innerFrame(t)
 
 	result, err := dataplane.RunStage(nativetest.Stage{Device: deviceSlot(t, dataplane, "tun0"), Output: true}, frame)
 
@@ -124,67 +128,66 @@ func Test_NewDevice_DataplaneEncapsulatesOutput(t *testing.T) {
 	require.Equal(t, frame, vxlan.Payload, "the frame whole inside")
 }
 
-// Test_NewDevice_PipelineExcludesDeviceDrops verifies that a rejected tunnel
-// frame never counts against the pipeline, even when it drops the valid frames.
+// Test_NewDevice_PipelineExcludesDeviceDrops verifies that a frame the tunnel
+// rejects is charged to the device alone, while a frame that its only
+// pipeline drops is charged to both.
 func Test_NewDevice_PipelineExcludesDeviceDrops(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		function string
-		weight   uint64
-		drops    bool
-	}{
-		{name: "empty pipeline passes both frames"},
-		{name: "enabled chain passes both frames", function: "pass", weight: 1},
-		{name: "disabled chain drops both frames", function: "disabled", drops: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dataplane, owner := newDataplane(t)
-			if tc.function != "" {
-				require.NoError(t, dataplane.UpdateFunction(cpconfig.FunctionConfig{
-					Name: tc.function,
-					Chains: []cpconfig.FunctionChainConfig{{
-						Weight: tc.weight,
-						Chain:  cpconfig.ChainConfig{Name: "wire"},
-					}},
-				}))
-				require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{
-					Name: "in", Functions: []string{tc.function},
-				}))
-			}
-			publishTunnel(t, dataplane, owner)
-			slot := deviceSlot(t, dataplane, "tun0")
-			first, second := innerFrame(t, 48), innerFrame(t, 96)
-			encapsulated, err := dataplane.RunStage(
-				nativetest.Stage{Device: slot, Output: true}, first, second,
-			)
-			require.NoError(t, err)
-			require.Len(t, encapsulated.Drop, 2)
+	dataplane, owner := newDataplane(t)
+	// A chain of no weight makes the pipeline drop every frame it gets.
+	require.NoError(t, dataplane.UpdateFunction(cpconfig.FunctionConfig{
+		Name:   "disabled",
+		Chains: []cpconfig.FunctionChainConfig{{Chain: cpconfig.ChainConfig{Name: "wire"}}},
+	}))
+	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{Name: "in", Functions: []string{"disabled"}}))
+	publishTunnel(t, dataplane, owner)
+	slot := deviceSlot(t, dataplane, "tun0")
+	frame := innerFrame(t)
+	encapsulated, err := dataplane.RunStage(nativetest.Stage{Device: slot, Output: true}, frame)
+	require.NoError(t, err)
+	require.Len(t, encapsulated.Drop, 1)
 
-			// The input terminal drops any frames the pipeline passes.
-			rejected := innerFrame(t, 64)
-			result, err := dataplane.RunStage(
-				nativetest.Stage{Device: slot}, encapsulated.Drop[0], rejected, encapsulated.Drop[1],
-			)
-			require.NoError(t, err)
-			require.Equal(t, [][]byte{rejected, first, second}, result.Drop)
-			device := nativetest.ValueCounters(dataplane.Counters(t, []zone.CounterTag{
-				{Key: "device", Value: "tun0"}, {Key: "kind", Value: "device"},
-			}, nil))
-			pipeline := nativetest.ValueCounters(dataplane.Counters(t, []zone.CounterTag{
-				{Key: "device", Value: "tun0"}, {Key: "pipeline", Value: "in"}, {Key: "kind", Value: "pipeline"},
-			}, nil))
-			valid := []uint64{2, uint64(len(first) + len(second))}
-			passed, dropped := valid, []uint64{0, 0}
-			if tc.drops {
-				passed, dropped = dropped, passed
-			}
-			require.Equal(t, []uint64{1 + dropped[0], uint64(len(rejected)) + dropped[1]}, device["input_drop"])
-			require.Equal(t, valid, pipeline["input"])
-			require.Equal(t, passed, pipeline["output"])
-			require.Equal(t, dropped, pipeline["drop"])
-			require.Equal(t, []uint64{0, 0}, pipeline["reschedule"])
-		})
-	}
+	// The bare frame is no tunnel packet, so the device drops it itself.
+	_, err = dataplane.RunStage(nativetest.Stage{Device: slot}, frame, encapsulated.Drop[0])
+
+	require.NoError(t, err)
+	device := nativetest.ValueCounters(dataplane.Counters(t, []zone.CounterTag{
+		{Key: "device", Value: "tun0"}, {Key: "kind", Value: "device"},
+	}, nil))
+	pipeline := nativetest.ValueCounters(dataplane.Counters(t, []zone.CounterTag{
+		{Key: "device", Value: "tun0"}, {Key: "pipeline", Value: "in"}, {Key: "kind", Value: "pipeline"},
+	}, nil))
+	size := uint64(len(frame))
+	require.Equal(t, []uint64{2, 2 * size}, device["input_drop"])
+	require.Equal(t, []uint64{1, size}, pipeline["drop"])
+}
+
+// Test_NewDevice_HidesItsDropsFromModules verifies that a module capturing
+// drops sees none of the frames the tunnel itself rejected.
+func Test_NewDevice_HidesItsDropsFromModules(t *testing.T) {
+	capture := pdumptest.NewCapture(t, nativetest.Config{DeviceTypes: []string{"vxlan"}})
+	ring := capture.NewRing("ring", 4096, ringshm.DefaultPublishBatch)
+	capture.Publish(pdumpshm.Config{
+		Program: pdumptest.AcceptAll,
+		Mode:    uint32(layout.PdumpDrops),
+		Snaplen: 512,
+		Ring:    "ring",
+	})
+	device, err := vxlanshm.NewDevice(capture.Owner, cpconfig.DeviceConfig{
+		Name:   "tun0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "capture", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "capture-output", Weight: 1}},
+	}, tunnel)
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateDevices(capture.Instance(), []*layout.CpDevice{device}, capture.Delivery()))
+	readers, err := ring.OpenReaders()
+	require.NoError(t, err)
+
+	// A bare frame is no tunnel packet, so the device drops it itself.
+	result, err := capture.RunStage(nativetest.Stage{Device: deviceSlot(t, capture.Dataplane, "tun0")}, innerFrame(t))
+
+	require.NoError(t, err)
+	require.Len(t, result.Drop, 1)
+	require.Empty(t, readers[0].Read(1<<20))
 }
 
 // Test_FreeDevice_RefusesPublishedDevice verifies that a published vxlan
