@@ -641,12 +641,13 @@ classify_ip6_port(
 	family_batch_fill(&batch, &packet);
 	acl_classify_core6(core, core6_mid_row(core, module_device_id), &batch);
 
-	const struct vline no_vac_rules = {0};
-	struct acl_path_batch paths;
+	struct acl_path_batch paths = {
+		.packets = {&packet},
+		.core = {batch.core[0]},
+		.count = 1,
+	};
 	uint32_t rules[1] = {CLASSIFY_RULE_INVALID};
-	acl_classify_udp(
-		ports, &flt->root_joint, &no_vac_rules, &batch, &paths, rules
-	);
+	acl_classify_udp(ports, &flt->root_joint, &paths, rules);
 
 	free_packet(&packet);
 	return rules[0];

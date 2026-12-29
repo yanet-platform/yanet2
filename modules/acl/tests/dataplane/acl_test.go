@@ -1203,3 +1203,56 @@ func Test_AclHandle_TCPv6SegmentsTakeTheTCPPath(t *testing.T) {
 	require.Empty(t, result.Drop)
 	requireRuleCounters(t, harness, mainPath, 0, want)
 }
+
+// Test_AclHandle_MixedTransportWinners verifies that flags, ports and
+// network rules compete in first-match order.
+func Test_AclHandle_MixedTransportWinners(t *testing.T) {
+	https := src4Rule("https", "10.0.0.0/8")
+	https.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(6, filter.AnySubtype())}
+	https.DstPortRanges = filter.PortRanges{{From: 443, To: 443}}
+	syn := deny("syn")
+	anyFamily(&syn)
+	syn.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(6, filter.ExactSubtype(0x02))}
+	harness, _ := newAclHarness(t, src4Rule("network", "192.0.2.0/24"), https, syn, src4Rule("fallback", "0.0.0.0/0"))
+
+	const server = "203.0.113.1"
+	network := tcpSegment(t, 4, "192.0.2.1", server, 40000, 443, tcpSYN, 0)
+	rejected := tcpSegment(t, 4, "198.51.100.1", server, 40000, 443, tcpSYN, 1)
+	accepted := tcpSegment(t, 4, "10.0.0.1", server, 40000, 443, tcpSYN, 2)
+	fallback := tcpSegment(t, 4, "198.51.100.1", server, 40000, 443, tcpACK, 3)
+	frames := [][]byte{rejected, network, accepted, fallback}
+	result := segmentedRound(t, harness, singleSegments(frames)...)
+	requireOutput(t, [][]byte{network, accepted, fallback}, result.Output)
+	require.ElementsMatch(t, [][]byte{rejected}, result.Drop)
+	requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{
+		"network": charged(network), "https": charged(accepted),
+		"syn": charged(rejected), "fallback": charged(fallback),
+	})
+}
+
+// Test_AclHandle_SharedTransportRow verifies that a network rule shadows
+// a UDP port match only for its own source.
+func Test_AclHandle_SharedTransportRow(t *testing.T) {
+	restricted := deny("restricted")
+	anyFamily(&restricted)
+	restricted.ProtoRanges = filter.ProtoRanges{filter.NewProtoRange(17, filter.AnySubtype())}
+	restricted.DstPortRanges = filter.PortRanges{{From: 40053, To: 40053}}
+	harness, _ := newAclHarness(t,
+		src6Rule("unrelated", "2001:db8:ffff::/48"),
+		src6Rule("network", "2001:db8:1::/48"),
+		restricted,
+		protoRule("udp", 17),
+	)
+	const destination = "2001:db8::53"
+	allowed := udp6(t, "2001:db8:1::1", destination, 10100, 40053, 1)
+	blocked := udp6(t, "2001:db8:2::1", destination, 10100, 40053, 2)
+	other := udp6(t, "2001:db8:2::1", destination, 10100, 40054, 3)
+	frames := [][]byte{blocked, allowed, other, blocked, allowed}
+	result := segmentedRound(t, harness, singleSegments(frames)...)
+	requireOutput(t, [][]byte{allowed, other, allowed}, result.Output)
+	require.ElementsMatch(t, [][]byte{blocked, blocked}, result.Drop)
+	requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{
+		"unrelated": {}, "network": charged(allowed, allowed),
+		"restricted": charged(blocked, blocked), "udp": charged(other),
+	})
+}
