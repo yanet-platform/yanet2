@@ -4,7 +4,6 @@
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/pipeline/econtext.h"
-#include "lib/dataplane/pipeline/pipeline.h"
 #include "pipeline_round.h"
 
 // Run one device entry on a front of its own.
@@ -27,8 +26,6 @@ worker_run_entry(
 	struct device_entry_ectx *device_entry_ectx,
 	struct packet_front *packet_front
 ) {
-	struct device_ectx *device_ectx = device_entry_ectx->abs_device_ectx;
-
 	device_entry_ectx->deadline_ns = DEVICE_ENTRY_DEADLINE_NEVER;
 	struct device_entry_ectx *previous_entry =
 		config_gen_ectx->current_entry;
@@ -41,13 +38,12 @@ worker_run_entry(
 	packet_front_init(&active);
 	packet_front_take_inbox(&active, &device_entry_ectx->schedule);
 
-	bool landed = false;
+	device_entry_ectx->run(dp_worker, device_entry_ectx, &active);
 
+	bool landed = false;
 	if (device_entry_ectx->direction == device_entry_direction_input) {
-		device_ectx_process_input(dp_worker, device_ectx, &active);
 		packet_front_drop_output(&active);
 	} else {
-		device_ectx_process_output(dp_worker, device_ectx, &active);
 		landed = worker_entry_terminal_egress(
 			config_gen_ectx, device_entry_ectx, &active
 		);

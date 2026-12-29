@@ -352,9 +352,9 @@ struct pipeline_ectx {
 	// A device entry of several pipelines lists each packet on the
 	// pipeline its hash selects before any pipeline runs; the pipeline
 	// then takes its list onto the output side of a front of its own,
-	// where its first function finds the output of the entry. An entry of
-	// one pipeline hands its whole output over on that front, so the
-	// inbox stays empty.
+	// where its first function finds the output of the entry. When the
+	// only pipeline is enabled, it bypasses its inbox. Without functions
+	// it needs no separate front either.
 	struct packet_inbox schedule;
 
 	// The pipeline's only function, as an absolute address for the packet
@@ -428,6 +428,8 @@ enum device_entry_counter {
 // The values one counter of a device entry takes: packets and bytes.
 #define DEVICE_ENTRY_COUNTER_SIZE 2
 
+typedef void (*device_entry_runner)(struct dp_worker *, struct device_entry_ectx *, struct packet_front *);
+
 struct device_entry_ectx {
 	device_handler handler;
 
@@ -455,6 +457,9 @@ struct device_entry_ectx {
 	// The output-entry terminal resolves the entry's whole output
 	// through the egress backing table by this index.
 	uint16_t device_id;
+	// The sum of pipeline weights is bounded at 65535. Keeping it here
+	// leaves the entry and its trailing map in the same allocation class.
+	uint32_t pipeline_map_size;
 	// The owning device, as an absolute address for the packet hot
 	// path.
 	//
@@ -472,7 +477,9 @@ struct device_entry_ectx {
 	// the context is released to workers; it is zero until then.
 	struct counter_value_handle *counter_packet;
 	uint64_t pipeline_count;
-	uint64_t pipeline_map_size;
+
+	// Selected after all children of this entry have been resolved.
+	device_entry_runner run;
 
 	// The entry's only pipeline, as an absolute address for the packet
 	// hot path.

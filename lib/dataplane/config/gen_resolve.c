@@ -4,6 +4,7 @@
 #include <errno.h>
 
 #include "lib/dataplane/pipeline/econtext.h"
+#include "lib/dataplane/pipeline/pipeline.h"
 
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/vmap.h"
@@ -545,6 +546,7 @@ device_entry_ectx_resolve_absolutes(
 			++pos;
 		}
 	}
+	device_entry_ectx_prepare(entry_ectx);
 	return 0;
 }
 

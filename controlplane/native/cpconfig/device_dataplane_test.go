@@ -89,7 +89,7 @@ func Test_UpdateDevices_DataplaneRunsGoDevice(t *testing.T) {
 	require.Equal(t, uint64(40), pipelines[0].Weight)
 	require.Equal(t, uint64(1), device.OutputPipelines.Get().PipelineCount)
 	require.Same(t, device, deviceContext(t, memory, "port0").CpDevice.Get())
-	require.Equal(t, uint64(40), deviceContext(t, memory, "port0").InputPipelines.Get().PipelineMapSize)
+	require.Equal(t, uint32(40), deviceContext(t, memory, "port0").InputPipelines.Get().PipelineMapSize)
 
 	require.Len(t, handlePackets(t, memory, icmpPackets(t, 5)), 5, "the device's input pipeline drops every packet")
 	require.Equal(t, before+5, counterTotal(t, memory, "input_rx", deviceTags...), "device counters continue")
@@ -234,6 +234,8 @@ func Test_NewPlainDevice_AcceptsWeightBound(t *testing.T) {
 	device := newPlainDevice(t, memory.owner, "port0", 65535)
 
 	require.Equal(t, uint64(65535), device.InputPipelines.Get().Pipelines(1)[0].Weight)
+	require.NoError(t, updateDevices(t, memory, device))
+	require.Equal(t, uint32(65535), deviceContext(t, memory, "port0").InputPipelines.Get().PipelineMapSize)
 }
 
 // Test_UpdateDevices_RefusesMissingPipeline verifies that a device whose

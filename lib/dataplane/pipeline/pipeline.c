@@ -1,5 +1,7 @@
 #include "pipeline.h"
 
+#include <stdbool.h>
+
 #include "lib/dataplane/pipeline/econtext.h"
 
 #include "lib/controlplane/config/zone.h"
@@ -188,11 +190,14 @@ function_ectx_drain(
 	function_ectx_run_chains(dp_worker, function_ectx, packet_front);
 }
 
-static inline void
+// Keep the path constant down to the chain dispatch. Otherwise the compiler
+// can merge the runners back into one function with a runtime selector.
+static inline __attribute__((always_inline)) void
 function_ectx_process(
 	struct dp_worker *dp_worker,
 	struct function_ectx *function_ectx,
-	struct packet_front *packet_front
+	struct packet_front *packet_front,
+	bool single_chain
 ) {
 	uint64_t drop_count = packet_front_drop_count(packet_front);
 	uint64_t drop_bytes = packet_front_drop_bytes(packet_front);
@@ -206,9 +211,9 @@ function_ectx_process(
 		packet_front_output_bytes(packet_front)
 	);
 
-	if (function_ectx->chain_map_size == 0) {
+	if (!single_chain && function_ectx->chain_map_size == 0) {
 		function_ectx_drain(dp_worker, function_ectx, packet_front);
-	} else if (function_ectx->chain_count == 1) {
+	} else if (single_chain || function_ectx->chain_count == 1) {
 		function_ectx_run_single_chain(
 			dp_worker, function_ectx, packet_front
 		);
@@ -235,11 +240,19 @@ function_ectx_process(
 	);
 }
 
-static inline void
+enum entry_path {
+	entry_generic,
+	entry_empty,
+	entry_single,
+	entry_linear,
+};
+
+static inline __attribute__((always_inline)) void
 pipeline_ectx_process(
 	struct dp_worker *dp_worker,
 	struct pipeline_ectx *pipeline_ectx,
-	struct packet_front *packet_front
+	struct packet_front *packet_front,
+	enum entry_path path
 ) {
 	// Packets arrive in output list, count them before processing
 	counter_add_packets_bytes(
@@ -248,16 +261,21 @@ pipeline_ectx_process(
 		packet_front_output_bytes(packet_front)
 	);
 
-	if (pipeline_ectx->length == 1) {
+	if (path == entry_single ||
+	    (path == entry_generic && pipeline_ectx->length == 1)) {
 		function_ectx_process(
-			dp_worker, pipeline_ectx->abs_function, packet_front
+			dp_worker,
+			pipeline_ectx->abs_function,
+			packet_front,
+			path == entry_single
 		);
 	} else {
 		for (uint64_t idx = 0; idx < pipeline_ectx->length; ++idx) {
 			function_ectx_process(
 				dp_worker,
 				pipeline_ectx->abs_functions[idx],
-				packet_front
+				packet_front,
+				path == entry_linear
 			);
 		}
 	}
@@ -286,11 +304,12 @@ pipeline_ectx_process(
 // one step. The pipeline still runs on a front of its own, so drops
 // accumulated by the device handler stay hidden from its functions, matching
 // the isolation the per-pipeline demux provided.
-static inline void
+static inline __attribute__((always_inline)) void
 device_entry_ectx_dispatch_single(
 	struct dp_worker *dp_worker,
 	struct device_entry_ectx *entry_ectx,
-	struct packet_front *packet_front
+	struct packet_front *packet_front,
+	enum entry_path path
 ) {
 	struct pipeline_ectx *pipeline_ectx = entry_ectx->abs_pipeline;
 
@@ -298,7 +317,7 @@ device_entry_ectx_dispatch_single(
 	packet_front_init(&stage);
 	packet_front_take_output(&stage, packet_front);
 
-	pipeline_ectx_process(dp_worker, pipeline_ectx, &stage);
+	pipeline_ectx_process(dp_worker, pipeline_ectx, &stage, path);
 
 	packet_front_merge(packet_front, &stage);
 }
@@ -342,7 +361,9 @@ device_entry_ectx_dispatch_many(
 			&stage, &pipeline_ectx->schedule
 		);
 
-		pipeline_ectx_process(dp_worker, pipeline_ectx, &stage);
+		pipeline_ectx_process(
+			dp_worker, pipeline_ectx, &stage, entry_generic
+		);
 
 		packet_front_merge(packet_front, &stage);
 	}
@@ -370,32 +391,13 @@ device_entry_ectx_drain(
 	}
 }
 
-// Demultiplex the handler output across the entry's pipelines.
-static inline void
-device_entry_ectx_dispatch(
-	struct dp_worker *dp_worker,
-	struct device_entry_ectx *entry_ectx,
-	struct packet_front *packet_front
-) {
-	if (entry_ectx->pipeline_map_size == 0) {
-		device_entry_ectx_drain(dp_worker, entry_ectx, packet_front);
-	} else if (entry_ectx->pipeline_count == 1) {
-		device_entry_ectx_dispatch_single(
-			dp_worker, entry_ectx, packet_front
-		);
-	} else {
-		device_entry_ectx_dispatch_many(
-			dp_worker, entry_ectx, packet_front
-		);
-	}
-}
-
-static inline void
+// The runner supplies a constant path, including for deadline-only calls.
+static inline __attribute__((always_inline)) void
 device_ectx_process_entry(
 	struct dp_worker *dp_worker,
-	struct device_ectx *device_ectx,
 	struct device_entry_ectx *entry_ectx,
-	struct packet_front *packet_front
+	struct packet_front *packet_front,
+	enum entry_path path
 ) {
 	counter_add_packets_bytes(
 		device_entry_ectx_counter(entry_ectx, device_entry_counter_rx),
@@ -403,7 +405,9 @@ device_ectx_process_entry(
 		packet_front_input_bytes(packet_front)
 	);
 
-	entry_ectx->handler(dp_worker, device_ectx, packet_front);
+	entry_ectx->handler(
+		dp_worker, entry_ectx->abs_device_ectx, packet_front
+	);
 
 	counter_add_packets_bytes(
 		device_entry_ectx_counter(
@@ -413,7 +417,29 @@ device_ectx_process_entry(
 		packet_front_output_bytes(packet_front)
 	);
 
-	device_entry_ectx_dispatch(dp_worker, entry_ectx, packet_front);
+	if (path == entry_empty) {
+		// Only the handler's output crosses the pipeline boundary.
+		struct pipeline_ectx *pipeline = entry_ectx->abs_pipeline;
+		uint64_t count = packet_front_output_count(packet_front);
+		uint64_t bytes = packet_front_output_bytes(packet_front);
+		counter_add_packets_bytes(
+			pipeline->abs_counter_packet_in, count, bytes
+		);
+		counter_add_packets_bytes(
+			pipeline->abs_counter_packet_out, count, bytes
+		);
+	} else if (path == entry_generic &&
+		   entry_ectx->pipeline_map_size == 0) {
+		device_entry_ectx_drain(dp_worker, entry_ectx, packet_front);
+	} else if (path == entry_generic && entry_ectx->pipeline_count > 1) {
+		device_entry_ectx_dispatch_many(
+			dp_worker, entry_ectx, packet_front
+		);
+	} else {
+		device_entry_ectx_dispatch_single(
+			dp_worker, entry_ectx, packet_front, path
+		);
+	}
 
 	counter_add_packets_bytes(
 		device_entry_ectx_counter(entry_ectx, device_entry_counter_tx),
@@ -436,29 +462,62 @@ device_ectx_process_entry(
 	);
 }
 
-void
-device_ectx_process_input(
-	struct dp_worker *dp_worker,
-	struct device_ectx *device_ectx,
-	struct packet_front *packet_front
+static void
+run_generic(
+	struct dp_worker *worker,
+	struct device_entry_ectx *entry,
+	struct packet_front *front
 ) {
-	struct device_entry_ectx *entry_ectx = device_ectx->abs_input_pipelines;
+	device_ectx_process_entry(worker, entry, front, entry_generic);
+}
 
-	device_ectx_process_entry(
-		dp_worker, device_ectx, entry_ectx, packet_front
-	);
+static void
+run_empty(
+	struct dp_worker *worker,
+	struct device_entry_ectx *entry,
+	struct packet_front *front
+) {
+	device_ectx_process_entry(worker, entry, front, entry_empty);
+}
+
+static void
+run_single(
+	struct dp_worker *worker,
+	struct device_entry_ectx *entry,
+	struct packet_front *front
+) {
+	device_ectx_process_entry(worker, entry, front, entry_single);
+}
+
+static void
+run_linear(
+	struct dp_worker *worker,
+	struct device_entry_ectx *entry,
+	struct packet_front *front
+) {
+	device_ectx_process_entry(worker, entry, front, entry_linear);
 }
 
 void
-device_ectx_process_output(
-	struct dp_worker *dp_worker,
-	struct device_ectx *device_ectx,
-	struct packet_front *packet_front
-) {
-	struct device_entry_ectx *entry_ectx =
-		device_ectx->abs_output_pipelines;
+device_entry_ectx_prepare(struct device_entry_ectx *entry) {
+	// Even a zero-weight child must run on an empty front for deadlines.
+	entry->run = run_generic;
+	if (entry->pipeline_count != 1 || entry->pipeline_map_size == 0) {
+		return;
+	}
 
-	device_ectx_process_entry(
-		dp_worker, device_ectx, entry_ectx, packet_front
-	);
+	struct pipeline_ectx *pipeline = entry->abs_pipeline;
+	if (pipeline->length == 0) {
+		entry->run = run_empty;
+		return;
+	}
+
+	for (uint64_t idx = 0; idx < pipeline->length; ++idx) {
+		struct function_ectx *function = pipeline->abs_functions[idx];
+		if (function->chain_count != 1 ||
+		    function->chain_map_size == 0) {
+			return;
+		}
+	}
+	entry->run = pipeline->length == 1 ? run_single : run_linear;
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanshm"
 )
 
@@ -122,6 +123,35 @@ func Test_NewDevice_DataplaneEncapsulatesOutput(t *testing.T) {
 	vxlan := packet.Layer(layers.LayerTypeVXLAN).(*layers.VXLAN)
 	require.Equal(t, tunnel.VNI, vxlan.VNI)
 	require.Equal(t, frame, vxlan.Payload, "the frame whole inside")
+}
+
+// Test_Dispatch_EmptyPipelineExcludesDeviceDrops verifies that only the
+// decapsulated frame and its inner length reach the input pipeline.
+func Test_Dispatch_EmptyPipelineExcludesDeviceDrops(t *testing.T) {
+	dataplane, owner := newDataplane(t)
+	publishTunnel(t, dataplane, owner)
+	slot := deviceSlot(t, dataplane, "tun0")
+	frame := innerFrame(t)
+	encapsulated, err := dataplane.RunStage(nativetest.Stage{Device: slot, Output: true}, frame)
+	require.NoError(t, err)
+	require.Len(t, encapsulated.Drop, 1)
+
+	rejected := append(frame, 0)
+	result, err := dataplane.RunStage(nativetest.Stage{Device: slot}, rejected, encapsulated.Drop[0])
+	require.NoError(t, err)
+	require.Empty(t, result.Output)
+	require.ElementsMatch(t, [][]byte{rejected, frame}, result.Drop)
+	device := nativetest.ValueCounters(dataplane.Counters(t, []zone.CounterTag{
+		{Key: "device", Value: "tun0"}, {Key: "kind", Value: "device"},
+	}, nil))
+	pipeline := nativetest.ValueCounters(dataplane.Counters(t, []zone.CounterTag{
+		{Key: "device", Value: "tun0"}, {Key: "pipeline", Value: "in"}, {Key: "kind", Value: "pipeline"},
+	}, nil))
+	want := []uint64{1, uint64(len(frame))}
+	require.Equal(t, []uint64{1, uint64(len(rejected))}, device["input_drop"])
+	require.Equal(t, want, pipeline["input"])
+	require.Equal(t, want, pipeline["output"])
+	require.Equal(t, []uint64{0, 0}, pipeline["drop"])
 }
 
 // Test_FreeDevice_RefusesPublishedDevice verifies that a published vxlan

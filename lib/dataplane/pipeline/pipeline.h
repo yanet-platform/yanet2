@@ -1,23 +1,7 @@
 #pragma once
 
-#include <stdint.h>
+struct device_entry_ectx;
 
-struct dp_config;
-struct dp_worker;
-struct packet_front;
-
-struct device_ectx;
-
+// Bind the runner for one resolved entry before workers see the generation.
 void
-device_ectx_process_input(
-	struct dp_worker *dp_worker,
-	struct device_ectx *device_ectx,
-	struct packet_front *packet_front
-);
-
-void
-device_ectx_process_output(
-	struct dp_worker *dp_worker,
-	struct device_ectx *device_ectx,
-	struct packet_front *packet_front
-);
+device_entry_ectx_prepare(struct device_entry_ectx *entry);

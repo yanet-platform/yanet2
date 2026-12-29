@@ -1310,7 +1310,8 @@ device_entry_ectx_create(
 	device_entry_ectx->handler = handler;
 	// The map size lands before the arrays, so a failed array frees the
 	// entry at the size it was allocated with.
-	device_entry_ectx->pipeline_map_size = weight_sum;
+	_Static_assert(YANET_MAX_WEIGHT_SUM <= UINT32_MAX, "pipeline map size");
+	device_entry_ectx->pipeline_map_size = (uint32_t)weight_sum;
 
 	device_entry_ectx->pipeline_count = cp_device_entry->pipeline_count;
 

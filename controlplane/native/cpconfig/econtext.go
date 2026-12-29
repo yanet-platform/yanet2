@@ -316,7 +316,7 @@ func (m *build) entry(
 		}
 	}()
 	built.Handler = handler
-	built.PipelineMapSize = sum
+	built.PipelineMapSize = uint32(sum)
 	count := entry.PipelineCount
 	built.PipelineCount = count
 	if count == 0 {

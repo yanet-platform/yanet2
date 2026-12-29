@@ -207,7 +207,7 @@ func Test_UpdateModules_LinksObjectsAndDevices(t *testing.T) {
 	require.Equal(t, map[string]uint16{"port0": 0, "port1": 1, "virt": 0xffff}, ports)
 
 	input := devices["port0"].InputPipelines.Get()
-	require.Equal(t, uint64(3), input.PipelineMapSize, "drop at weight 2 and dummy at weight 1")
+	require.Equal(t, uint32(3), input.PipelineMapSize, "drop at weight 2 and dummy at weight 1")
 	require.Zero(t, devices["port0"].OutputPipelines.Get().PipelineCount, "no output pipelines")
 	drop := registry.EntryPipelines(input)[0].Get()
 	function := registry.PipelineFunctions(drop)[0].Get()

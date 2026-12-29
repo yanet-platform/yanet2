@@ -3,7 +3,6 @@ dependencies = [
   lib_counters_dep,
   lib_logging_dep,
   lib_errors_dep,
-  lib_pipeline_dp_dep,
   libdpdk_inc_dep,
 ]
 

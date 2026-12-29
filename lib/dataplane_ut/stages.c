@@ -7,7 +7,6 @@
 #include "dataplane_ut.inc.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/packet/data.h"
-#include "lib/dataplane/pipeline/pipeline.h"
 #include "lib/dataplane/pipeline/schedule.h"
 #include "lib/dataplane/worker/pipeline_ready.h"
 #include "lib/dataplane/worker/pipeline_round.h"
