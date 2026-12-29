@@ -1,0 +1,27 @@
+namespace modules.vlan.controlplane.vlanfb.v1;
+
+rpc_service VlanService {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  /// Create or replace the named configuration and publish it to the dataplane.
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  /// A pipeline that still references the configuration prevents deletion.
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table ShowConfigRequest { name:string; }
+
+table ShowConfigResponse { name:string; tci:ushort; }
+
+/// Zero removes the outer tag. A nonzero value writes the full 16-bit TCI.
+table UpdateConfigRequest { name:string; tci:ushort; }
+
+table UpdateConfigResponse {}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}

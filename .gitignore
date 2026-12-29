@@ -181,6 +181,7 @@ deploy/packages/
 !/modules/meson.build
 !/modules/acl/
 !/modules/blackhole/
+!/modules/vlan/
 !/modules/decap/
 !/modules/dscp/
 !/modules/forward/

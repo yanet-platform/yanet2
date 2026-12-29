@@ -26,6 +26,7 @@ import (
 	route_mpls "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
+	vlanmodule "github.com/yanet-platform/yanet2/modules/vlan/controlplane"
 )
 
 type serviceConstructor func() (gateway.Service, error)
@@ -235,6 +236,17 @@ func buildServices(
 					modulesCfg.Blackhole.Unwrap(),
 					blackhole.WithLog(log),
 					blackhole.WithReadyDeadline(opts.ReadyDeadline),
+				)
+			},
+		},
+		{
+			Name:       "vlan module",
+			Configured: modulesCfg.Vlan.Unwrap() != nil,
+			New: func() (gateway.Service, error) {
+				return vlanmodule.NewVlanModule(
+					modulesCfg.Vlan.Unwrap(),
+					vlanmodule.WithLog(log),
+					vlanmodule.WithReadyDeadline(opts.ReadyDeadline),
 				)
 			},
 		},
