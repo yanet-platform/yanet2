@@ -254,10 +254,9 @@ func TestSequentialSingleChainFunctions(t *testing.T) {
 // only input pipeline has weight 0 drops every packet instead of routing it to
 // the disabled pipeline.
 //
-// The pipeline is an allow-all ACL that would forward every packet if it ran,
-// so the drop is observable as an empty output. This is the device-entry analog
-// of the zero-weight function rule: a zero pipeline-map size must drop, not
-// dispatch.
+// The input terminal also drops packets that pass the ACL, so an empty output
+// does not prove the rule. The receive counter of the ACL shows that the
+// disabled pipeline saw no packet.
 func TestZeroWeightDeviceEntryDropsAllPackets(t *testing.T) {
 	const configName = "zw-dev-acl"
 
@@ -287,6 +286,7 @@ func TestZeroWeightDeviceEntryDropsAllPackets(t *testing.T) {
 		"zero-weight device entry must not forward any packet to output")
 	require.Len(t, result.Drop, packetCount,
 		"zero-weight device entry must drop all packets")
+	require.Zero(t, moduleCounterPackets(t, h, configName, configName, configName+"_chain", "acl", configName, "rx"))
 }
 
 // TestSinglePipelineDeviceForwardsAllPackets verifies that a device entry with a
@@ -298,7 +298,8 @@ func TestZeroWeightDeviceEntryDropsAllPackets(t *testing.T) {
 // fast path delivered the whole batch intact. The input entry point is not
 // allowed to transmit directly: only packets routed to the output stage survive.
 // Accordingly the function input counter must equal the number of packets handed
-// in.
+// in. The output pipeline is empty: the frames leave it whole and in order, and
+// it counts all their packets and bytes in and out.
 func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	const configName = "sp-dev-acl"
 	const forwardName = configName + "-fwd"
@@ -322,15 +323,16 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	})
 
 	const packetCount = 5
-	pkts := make([]gopacket.Packet, packetCount)
-	for idx := range packetCount {
-		pkts[idx] = dispatchUDPPacket(t)
+	frames := make([][]byte, packetCount)
+	var totalBytes uint64
+	for idx := range frames {
+		frames[idx] = append(dispatchUDPPacket(t).Data(), make([]byte, idx)...)
+		totalBytes += uint64(len(frames[idx]))
 	}
 
-	result, err := h.HandlePackets(pkts...)
+	result, err := h.Round(0, 0, frames...)
 	require.NoError(t, err)
-	require.Len(t, result.Output, packetCount,
-		"single-pipeline device must forward every packet to egress")
+	require.Equal(t, frames, result.Output, "the empty output pipeline preserves order and frame lengths")
 	require.Empty(t, result.Drop,
 		"single-pipeline device must not drop any packet")
 
@@ -347,6 +349,100 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	byName := nativetest.SingleValueCounters(counters)
 	require.Equal(t, uint64(packetCount), byName["input"],
 		"single-pipeline device dispatch must deliver every packet to the pipeline")
+
+	egress := nativetest.ValueCounters(h.Counters(t, []zone.CounterTag{
+		{Key: "device", Value: "port0"},
+		{Key: "pipeline", Value: "dummy"},
+		{Key: "kind", Value: "pipeline"},
+	}, nil))
+	want := []uint64{packetCount, totalBytes}
+	require.Equal(t, want, egress["input"])
+	require.Equal(t, want, egress["output"])
+	require.Equal(t, []uint64{0, 0}, egress["reschedule"])
+	require.Equal(t, []uint64{0, 0}, egress["drop"])
+}
+
+// Test_Dispatch_ReplacesOutputPath verifies that each generation follows
+// the new weights, even when only the last function changes.
+func Test_Dispatch_ReplacesOutputPath(t *testing.T) {
+	dataplane, owner, backend := setupACLBackend(t, "replace-output", "forward")
+	publishDemuxForwarder(t, dataplane, owner, "redirect")
+	publishMatchAllACL(t, dataplane, backend, "deny", aclshm.ActionDeny)
+	dataplane.WireInput(t, owner, "port0", "ingress", []cpconfig.ChainModuleConfig{
+		{Type: "forward", Name: "redirect"},
+	})
+
+	check := func(delivered int) {
+		t.Helper()
+		result, err := dataplane.HandlePackets(dispatchUDPPacket(t))
+		require.NoError(t, err)
+		require.Len(t, result.Output, delivered)
+		require.Len(t, result.Drop, 1-delivered)
+	}
+
+	check(1)
+	bind := func(output ...cpconfig.DevicePipelineConfig) {
+		t.Helper()
+		dataplane.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{
+			Name:   "port0",
+			Input:  []cpconfig.DevicePipelineConfig{{Name: "ingress", Weight: 1}},
+			Output: output,
+		})
+	}
+	disabled := cpconfig.DevicePipelineConfig{Name: "dummy", Weight: 0}
+	bind(disabled)
+	check(0)
+	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{Name: "empty"}))
+	enabled := cpconfig.DevicePipelineConfig{Name: "empty", Weight: 1}
+	bind(disabled, enabled)
+	check(1)
+	bind(enabled, disabled)
+	check(1)
+	require.Equal(t, uint64(2), countersOf(t, dataplane,
+		zone.CounterTag{Key: "device", Value: "port0"},
+		zone.CounterTag{Key: "pipeline", Value: "empty"},
+		zone.CounterTag{Key: "kind", Value: "pipeline"},
+	)["input"])
+
+	bind(cpconfig.DevicePipelineConfig{Name: "dummy", Weight: 1})
+	dataplane.WireChain(t, "dummy", "first", nil)
+	check(1)
+	last := cpconfig.FunctionConfig{Name: "last", Chains: []cpconfig.FunctionChainConfig{
+		{Weight: 3, Chain: cpconfig.ChainConfig{Name: "pass"}},
+	}}
+	require.NoError(t, dataplane.UpdateFunction(last))
+	require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{
+		Name: "dummy", Functions: []string{"first", "last"},
+	}))
+	check(1)
+	last.Chains[0].Weight = 0
+	require.NoError(t, dataplane.UpdateFunction(last))
+	check(0)
+	require.Equal(t, uint64(3), countersOf(t, dataplane,
+		zone.CounterTag{Key: "device", Value: "port0"},
+		zone.CounterTag{Key: "pipeline", Value: "dummy"},
+		zone.CounterTag{Key: "function", Value: "first"},
+		zone.CounterTag{Key: "kind", Value: "function"},
+	)["output"])
+	last.Chains[0].Weight = 1
+	require.NoError(t, dataplane.UpdateFunction(last))
+	check(1)
+
+	last.Chains = append(last.Chains, cpconfig.FunctionChainConfig{
+		Chain: cpconfig.ChainConfig{Name: "block", Modules: []cpconfig.ChainModuleConfig{{Type: "acl", Name: "deny"}}},
+	})
+	require.NoError(t, dataplane.UpdateFunction(last))
+	check(1)
+	last.Chains[0].Weight, last.Chains[1].Weight = 0, 1
+	require.NoError(t, dataplane.UpdateFunction(last))
+	check(0)
+	last.Chains[0].Weight = 3
+	require.NoError(t, dataplane.UpdateFunction(last))
+	result, err := dataplane.HandlePacketsWithHashes(demuxHashes, demuxBatch(t)...)
+	require.NoError(t, err)
+	require.Len(t, result.Output, 3)
+	require.Len(t, result.Drop, 2)
+	require.Equal(t, uint64(3), moduleCounterPackets(t, dataplane, "dummy", "last", "block", "acl", "deny", "rx"))
 }
 
 // TestEmptyPipelineDeviceDropsAllPackets verifies that a device entry with no
