@@ -358,12 +358,16 @@ l3b_handle_packets(
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
 		uint64_t input = rte_pktmbuf_pkt_len(packet_to_mbuf(packet));
 		uint64_t reason = rejection[packet_idx++];
+		bool drop = true;
 		if (packet->flags & (1u << PACKET_FLAG_PEER_TUNNEL)) {
 			packet->flags &= ~(1u << PACKET_FLAG_PEER_TUNNEL);
-			packet_front_output(packet_front, packet);
-			continue;
+			// The no-fanout mark survives decapsulation.
+			uint16_t protocol = packet->transport_header.type;
+			drop = protocol != IPPROTO_IPIP &&
+			       protocol != IPPROTO_IPV6;
+			reason = config->counter_acquisition;
+			goto finish;
 		}
-		bool drop = true;
 		if (reason != COUNTER_INVALID) {
 			goto finish;
 		}

@@ -276,8 +276,16 @@ their separate S7 attempts, not a global stop after the first failed peer.
   `not-owned` or `indeterminate`, never real identity or table memory.
   `owned` permits a separate handoff of the unchanged error to the same VS for
   reverse-session delivery to its enabled real; it is not a permanent delivery
-  guarantee across expiry or state changes. Disabled, removed or reincarnated
-  real hits counted-drop without rescheduling. Permitted delivery refreshes
+  guarantee across expiry or state changes.
+  Between distribution and L3B, ACLs may deny traffic, mirrors may copy it,
+  and redirects may cross pipelines within the usual credit limit. Only the
+  original marked packet retains its local handoff or outgoing peer bypass.
+  A mirror copy reaching L3B is dropped without retry or fanout.
+  Intervening stages must preserve the ICMP error, its quote, the saved
+  association in headroom and any outgoing peer envelope. Keep NAT64,
+  decapsulation and other semantic rewrites outside this interval.
+  Hits on disabled, removed or reincarnated reals counted-drop without
+  rescheduling. Permitted delivery refreshes
   to now plus `other`, unless OPS suppresses refresh for actual quoted UDP;
   mixed-VS TCP still refreshes. It creates no session,
   selects no new real, rebinds no affinity and revives no expired record.

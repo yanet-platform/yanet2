@@ -79,7 +79,6 @@ struct packet {
 	struct transport_header transport_header;
 };
 
-// Only the original packet on the same chain owns the saved quote.
 // Both bits together reject delivery without repeating fanout.
 static inline void
 packet_invalidate_quote(struct packet *packet) {
@@ -130,7 +129,6 @@ packet_recirc_try_redirect(struct packet *packet, uint16_t limit) {
 		return false;
 	}
 
-	packet_invalidate_quote(packet);
 	packet->recirc_remaining -= 1;
 	return true;
 }
