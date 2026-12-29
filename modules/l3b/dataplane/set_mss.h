@@ -114,7 +114,8 @@ set_mss_tcp(
 static inline enum set_mss_result
 set_mss_packet(struct packet *packet, uint16_t limit) {
 	if (packet->network_header.type !=
-	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
+		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6) ||
+	    packet_transport_protocol(packet) != IPPROTO_TCP) {
 		return MSS_OK;
 	}
 	// The shared IPv6 walk returns COUNTER_INVALID on success and a
