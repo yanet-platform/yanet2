@@ -75,8 +75,8 @@ func (m wideProbe) Packet(t *testing.T, payload int) gopacket.Packet {
 	return xpacket.LayersToPacket(t, &eth, &tag, &ip6, &icmp6, &echo, gopacket.Payload(make([]byte, payload)))
 }
 
-// jointShape is what the test reads of a value table: its dimensions and
-// the extents of its cells.
+// jointShape counts stored rows and columns, excluding the root map.
+// Extents cover the entire allocation, including any map.
 type jointShape struct {
 	VDim    uint32
 	HDim    uint32
@@ -94,11 +94,12 @@ func wideJoints(t *testing.T, h *nativetest.Dataplane) (jointShape, jointShape) 
 	require.NotNil(t, module)
 	offset := unsafe.Offsetof(layout.ForwardModuleConfig{}.CpModule)
 	config := (*layout.ForwardModuleConfig)(unsafe.Add(unsafe.Pointer(module), -int(offset)))
-	shape := func(table *layout.ValueTable) jointShape {
-		cells := (*shm.VSlice[uint32])(unsafe.Pointer(&table.Values))
-		return jointShape{VDim: table.VDim, HDim: table.HDim, Extents: len(cells.ExtentTable())}
+	shape := func(rows, columns uint32, descriptor *layout.ShmVmapDesc) jointShape {
+		cells := (*shm.VSlice[uint32])(unsafe.Pointer(descriptor))
+		return jointShape{VDim: rows, HDim: columns, Extents: len(cells.ExtentTable())}
 	}
-	return shape(&config.ClassifierNet6.Joint), shape(&config.FilterIp6.RootJoint)
+	nets, root := &config.ClassifierNet6.Joint, &config.FilterIp6.RootJoint
+	return shape(nets.VDim, nets.HDim, &nets.Values), shape(root.ClassCount, root.HDim, &root.Cells)
 }
 
 // wideRound is the count of probes the test sends at once. Each probe of
@@ -126,18 +127,13 @@ func wideCounters(t *testing.T, h *nativetest.Dataplane) map[string][2]uint64 {
 	return counters
 }
 
-// Test_Forward_ValueTablesPastOneBlock verifies that the IPv6 joints of
-// rules past one block's worth of cells build in several extents, and that
-// a packet classifies through them across the whole table.
+// Test_Forward_ValueTablesPastOneBlock verifies that IPv6 lookups and
+// counters remain correct across extent boundaries in both tables.
 //
-// Each rule takes a VLAN, a source and a destination of its own, so the
-// network joint holds a row and a column for each rule, and the root joint
-// a row for each VLAN and a column for each network class. Every rule is
-// probed, in rounds whose probes differ in length, and each round must
-// change the counter of each probed rule by exactly its probe and no other
-// counter. So a probe that read the cell of another rule fails, whatever
-// row an extent bound crosses. A probe whose source and destination belong
-// to different rules matches none.
+// Each rule has a distinct VLAN and address pair, so each requires a
+// continuation row. Probes of different lengths distinguish counters
+// even when the same packets would leave the device. A probe combining
+// addresses from different rules must miss.
 func Test_Forward_ValueTablesPastOneBlock(t *testing.T) {
 	rules := make([]forwardshm.ForwardRule, wideRuleCount)
 	for idx := range rules {

@@ -18,27 +18,20 @@
 #include "lib/dataplane/pipeline/pipeline.h"
 
 /*
- * The packets of one address family inside a batch, in batch order.
+ * Only packets that still need a network lookup enter a family batch.
  *
- * A family packet keeps the position it holds in the batch, so the rule
- * the family yields for it lands next to the rules of the other packets.
+ * Each continuation keeps its original position so its result can be
+ * interleaved with terminal decisions without reordering the packets.
  */
 struct forward_family {
 	struct packet *packets[FORWARD_HANDLE_MAX_BATCH];
 	uint32_t positions[FORWARD_HANDLE_MAX_BATCH];
-	uint32_t core_classes[FORWARD_HANDLE_MAX_BATCH];
+	uint32_t continuations[FORWARD_HANDLE_MAX_BATCH];
 	uint32_t net_classes[FORWARD_HANDLE_MAX_BATCH];
 	uint32_t count;
 };
 
-/*
- * Folds the rules of one family into the rules of the batch.
- *
- * The family root joint holds the rule of every core and network pair
- * class, so the family costs one lookup per packet. The rule of a
- * packet is the first of its l2 rule and its family rule; the invalid
- * rule never wins.
- */
+// Each continuation row already includes the inherited L2 winner.
 static inline void
 forward_merge_family(
 	const struct value_rows *root_joint,
@@ -47,15 +40,11 @@ forward_merge_family(
 ) {
 	const struct value_rows rows = *root_joint;
 	for (uint32_t idx = 0; idx < family->count; ++idx) {
-		const uint32_t rule = value_rows_get(
+		actions[family->positions[idx]] = value_rows_get(
 			&rows,
-			family->core_classes[idx],
+			family->continuations[idx],
 			family->net_classes[idx]
 		);
-		uint32_t *action = &actions[family->positions[idx]];
-		if (rule < *action) {
-			*action = rule;
-		}
 	}
 }
 
@@ -148,8 +137,7 @@ forward_handle_packets(
 	// of the input list stays listed for the next iteration.
 	struct packet *packets[FORWARD_HANDLE_MAX_BATCH];
 
-	// The rule of every packet of the batch: the l2 rule it starts
-	// with, kept down to the rule of its family.
+	// A terminal decision or a completed network lookup fills each slot.
 	uint32_t actions[FORWARD_HANDLE_MAX_BATCH];
 
 	struct forward_family family4;
@@ -165,30 +153,35 @@ forward_handle_packets(
 		for (uint32_t idx = 0; idx < count; ++idx) {
 			struct packet *packet = packets[idx];
 
-			const uint32_t core_class = core_by_vlan[packet->vlan];
-			actions[idx] = vline_get(
-				&forward_config->filter_vlan.rule_map,
-				core_class
-			);
-
-			// The family filters share the core classification:
-			// each keeps the core class of its packets to combine
-			// with the network pair classes.
-			struct forward_family *family = NULL;
+			const uint32_t core = core_by_vlan[packet->vlan];
+			struct forward_family *family;
+			uint32_t decision;
 			if (packet->network_header.type ==
 			    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
 				family = &family4;
+				decision = classify_tree_start(
+					&prepared->root4_joint, core
+				);
 			} else if (packet->network_header.type ==
 				   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
 				family = &family6;
+				decision = classify_tree_start(
+					&prepared->root6_joint, core
+				);
+			} else {
+				actions[idx] = vline_get(
+					&forward_config->filter_vlan.rule_map,
+					core
+				);
+				continue;
 			}
-			if (family == NULL) {
+			if (classify_tree_terminal(decision, &actions[idx])) {
 				continue;
 			}
 
 			family->packets[family->count] = packet;
 			family->positions[family->count] = idx;
-			family->core_classes[family->count] = core_class;
+			family->continuations[family->count] = decision;
 			++family->count;
 		}
 
@@ -200,7 +193,7 @@ forward_handle_packets(
 				family4.count
 			);
 			forward_merge_family(
-				&prepared->root4_joint, &family4, actions
+				&prepared->root4_joint.rows, &family4, actions
 			);
 		}
 
@@ -212,7 +205,7 @@ forward_handle_packets(
 				family6.count
 			);
 			forward_merge_family(
-				&prepared->root6_joint, &family6, actions
+				&prepared->root6_joint.rows, &family6, actions
 			);
 		}
 
@@ -283,10 +276,8 @@ forward_module_commit_ectx(
 	prepared->dst6 = classify_net6_roots_of(&net6->dst_attr);
 	prepared->nets4_joint = value_table_rows(&net4->joint);
 	prepared->nets6_joint = value_table_rows(&net6->joint);
-	prepared->root4_joint =
-		value_table_rows(&config->filter_ip4.root_joint);
-	prepared->root6_joint =
-		value_table_rows(&config->filter_ip6.root_joint);
+	prepared->root4_joint = rule_table_rows(&config->filter_ip4.root_joint);
+	prepared->root6_joint = rule_table_rows(&config->filter_ip6.root_joint);
 
 	const struct fwd_classifier_core *core = &config->classifier_core;
 	const struct value_rows core_joint = value_table_rows(&core->joint);
@@ -317,8 +308,6 @@ forward_module_commit(
 		&config->classifier_core.joint,
 		&config->classifier_net4.joint,
 		&config->classifier_net6.joint,
-		&config->filter_ip4.root_joint,
-		&config->filter_ip6.root_joint,
 	};
 	for (size_t idx = 0; idx < sizeof(joints) / sizeof(joints[0]); ++idx) {
 		int rc = value_table_check(joints[idx]);
@@ -326,7 +315,15 @@ forward_module_commit(
 			return rc;
 		}
 	}
-	int rc = classify_net4_check(&config->classifier_net4.src_attr);
+	int rc = rule_table_check(&config->filter_ip4.root_joint);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = rule_table_check(&config->filter_ip6.root_joint);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = classify_net4_check(&config->classifier_net4.src_attr);
 	if (rc != 0) {
 		return rc;
 	}

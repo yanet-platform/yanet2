@@ -5,6 +5,7 @@
 #include "lib/classify/classifiers/device.h"
 #include "lib/classify/classifiers/net4.h"
 #include "lib/classify/classifiers/net6.h"
+#include "lib/classify/rule_table.h"
 
 #include "lib/controlplane/config/cp_module.h"
 
@@ -42,8 +43,8 @@ struct forward_prepared {
 	struct classify_net6_roots dst6;
 	struct value_rows nets4_joint;
 	struct value_rows nets6_joint;
-	struct value_rows root4_joint;
-	struct value_rows root6_joint;
+	struct rule_rows root4_joint;
+	struct rule_rows root6_joint;
 };
 
 /*
@@ -73,23 +74,19 @@ struct fwd_classifier_net6 {
 	struct value_table joint;
 };
 
-/*
- * Final filters: the l2 decoder over the core classes, and the family
- * root joints joining the core classes with the network pair classes.
- *
- * A root joint is decoded in place: its entries hold the rules of their
- * classes, so a family needs no decoder line of its own.
- */
+// Non-IP packets resolve directly from the device and VLAN class.
 struct fwd_filter_vlan {
 	struct vline rule_map;
 };
 
+// Each family can settle the packet immediately or select a network
+// row that already accounts for earlier L2 matches.
 struct fwd_filter_ip4 {
-	struct value_table root_joint;
+	struct rule_table root_joint;
 };
 
 struct fwd_filter_ip6 {
-	struct value_table root_joint;
+	struct rule_table root_joint;
 };
 
 /*

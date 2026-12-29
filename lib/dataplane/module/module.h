@@ -143,7 +143,9 @@
 // 79: Plain devices pass packets directly to their pipelines. Device
 // descriptors lose the packet callbacks and their contexts lose the
 // back-references used only during those callbacks.
-#define YANET_MODULE_ABI_VERSION 79
+// 80: forward family roots are rule tables with tagged terminal decisions
+// and compact continuation rows.
+#define YANET_MODULE_ABI_VERSION 80
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

@@ -46,8 +46,8 @@ func destroy(config *layout.ForwardModuleConfig) {
 
 	classify.FreeDecode(&config.FilterVlan.RuleMap)
 
-	classify.FreeJoin(&config.FilterIp4.RootJoint)
-	classify.FreeJoin(&config.FilterIp6.RootJoint)
+	classify.FreeRuleTable(&config.FilterIp4.RootJoint)
+	classify.FreeRuleTable(&config.FilterIp6.RootJoint)
 
 	core := &config.ClassifierCore
 	classify.FreeDevice(&core.DevAttr)

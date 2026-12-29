@@ -357,3 +357,27 @@ func Test_NewConfig_CoreJointHoldsEveryVlanID(t *testing.T) {
 	require.EqualValues(t, 4096, core.Joint.HDim, "the columns of the core joint")
 	require.EqualValues(t, slices.Max(classifytest.Values(&core.DevAttr.Line))+1, core.Joint.VDim, "the rows of the core joint")
 }
+
+// Test_NewConfig_CompactFamilyDecisions verifies that IPv4 decisions
+// are terminal while all VLANs share one IPv6 continuation row.
+func Test_NewConfig_CompactFamilyDecisions(t *testing.T) {
+	config := newConfig(t, newOwner(), []forwardshm.ForwardRule{
+		{VlanRanges: filter.VlanRanges{{From: 1, To: 1}}, Target: "port1", Counter: "first", Src4s: any4, Dst4s: any4},
+		{VlanRanges: filter.VlanRanges{{From: 2, To: 2}}, Target: "port2", Counter: "second", Src4s: any4, Dst4s: any4},
+		{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port1", Counter: "clients", Src6s: clients6, Dst6s: any6},
+	})
+	core := classifytest.Table(&config.ClassifierCore.Joint)[0]
+	ip4, ip6 := &config.FilterIp4.RootJoint, &config.FilterIp6.RootJoint
+	const terminal uint32 = 1 << 31
+	v4 := classifytest.ClassMap(ip4)
+	require.Equal(t, terminal, v4[core[1]])
+	require.Equal(t, terminal|1, v4[core[2]])
+	require.Equal(t, ^uint32(0), v4[core[3]])
+	require.Zero(t, ip4.ClassCount)
+	require.EqualValues(t, ip4.VDim, ip4.Cells.ElemLen)
+
+	require.EqualValues(t, 1, ip6.ClassCount)
+	require.EqualValues(t, ip6.VDim+ip6.HDim, ip6.Cells.ElemLen)
+	require.Equal(t, make([]uint32, ip6.VDim), classifytest.ClassMap(ip6))
+	require.ElementsMatch(t, []uint32{2, ^uint32(0)}, classifytest.RuleTable(ip6)[0])
+}
