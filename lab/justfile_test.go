@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/yanet-platform/yanet2/lab"
 )
 
 func TestLabRecipePreservesArguments(t *testing.T) {
@@ -48,6 +50,12 @@ func TestLabRecipePreservesArguments(t *testing.T) {
 	}
 }
 
+func Test_FiveReals_LiveManifest(t *testing.T) {
+	if _, err := lab.LoadManifest("scenarios/l3b-five-reals/live.yaml"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Test_FiveReals_Walkthrough verifies that incomplete measurements fail the demo.
 func Test_FiveReals_Walkthrough(t *testing.T) {
 	for _, tool := range []string{"python3", "bash", "jq"} {
@@ -75,7 +83,7 @@ import demo, json
 from unittest.mock import patch
 
 bindings = []
-def run(argv):
+def run(argv, *, timeout=None):
     binary, version, action, subcommand, *args = argv
     assert binary.endswith('/yanet-cli-l3b') and version == 'v2'
     if action == 'prepare-create':
@@ -93,6 +101,7 @@ def run(argv):
         with open(args[args.index('--file') + 1]) as f:
             data = json.load(f)
         if subcommand == 'set-real-state':
+            assert timeout is not None and 0 < timeout <= 10
             assert args[args.index('--expected-token') + 1] == 'fresh=='
             assert data['targets'] == [{'real': {'destination': '192.0.2.15', 'incarnation': 'fifth='}, 'enabled': False}]
         elif action == 'vs':

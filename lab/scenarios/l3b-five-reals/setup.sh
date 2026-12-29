@@ -12,6 +12,10 @@ namespace=l3b-reals
 vip=198.51.100.10
 vips6=(2001:db8:10::10 2001:db8:10::11)
 listeners6=(2001:db8:20::1 2001:db8:20::2)
+if [[ ${1:-} == live ]]; then
+    vips6+=(2001:db8:10::12)
+    listeners6+=(2001:db8:20::3)
+fi
 client6=2001:db8:1::14
 ip netns add "$namespace"
 sysctl -qw net.ipv4.tcp_tw_reuse=1
@@ -88,4 +92,40 @@ if [[ $(sysctl -n net.netfilter.nf_conntrack_max) -lt 65536 ]]; then
 fi
 if [[ $(ip netns exec "$namespace" sysctl -n net.ipv4.tcp_max_tw_buckets) -lt 65536 ]]; then
     ip netns exec "$namespace" sysctl -qw net.ipv4.tcp_max_tw_buckets=65536
+fi
+
+if [[ ${1:-} == live ]]; then
+    cd /run/l3b
+    for tool in yanet-l3b-operator yanet-l3b-healthchecker yanet-acl-operator acl-submit l3b-lab; do
+        install -m 700 "/mnt/yanet2/build/l3b-live/$tool" "$tool"
+    done
+    install -m 600 /mnt/yanet2/build/l3b-live/acl.yaml acl.yaml
+    ip link add probe-host type veth peer name probe-real netns "$namespace"
+    ip addr add 169.254.90.1/30 dev probe-host
+    ip link set probe-host up
+    ip -n "$namespace" addr add 169.254.90.2/30 dev probe-real
+    ip -n "$namespace" link set probe-real up
+    echo 'server: {endpoint: "169.254.90.2:8098"}' > checker.yaml
+    cat > operator.yaml <<'YAML'
+checker: "169.254.90.2:8098"
+delivery_allowance: 4s
+controlplane:
+  gateway: {name: local, endpoint: "[::1]:8080"}
+  module: l3b-demo
+YAML
+    cat > /run/systemd/system/l3b-live-checker.service <<'UNIT'
+[Service]
+Type=exec
+NetworkNamespacePath=/run/netns/l3b-reals
+ExecStart=/run/l3b/yanet-l3b-healthchecker --config /run/l3b/checker.yaml
+UNIT
+    systemctl daemon-reload
+    systemctl start l3b-live-checker
+    systemd-run --unit=l3b-live-acl --property=Type=exec -- \
+        /run/l3b/yanet-acl-operator --config /run/l3b/acl.yaml
+    systemd-run --unit=l3b-live-operator --property=Type=exec -- \
+        /run/l3b/yanet-l3b-operator --config /run/l3b/operator.yaml
+    systemd-run --unit=l3b-live-cleanup --on-active=10s --on-unit-active=10s --timer-property=AccuracySec=1s -- \
+        python3 /tmp/yanet/l3b-demo/web.py cleanup
+    systemctl show -p Id -p MainPID -p ExecStart l3b-live-{checker,operator,acl}
 fi

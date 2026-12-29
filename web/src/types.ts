@@ -7,6 +7,7 @@ export const PAGE_IDS = [
     'builtin/pipelines',
     'builtin/devices',
     'modules/forward',
+    ...(import.meta.env.DEV && import.meta.env.VITE_L3B_LAB ? ['modules/l3b-live'] as const : []),
     'modules/decap',
     'modules/acl',
     'modules/fwstate',

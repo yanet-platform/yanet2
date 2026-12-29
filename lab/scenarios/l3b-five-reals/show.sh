@@ -198,7 +198,7 @@ run_burst() {
     elapsed=$(jq -r '.elapsed' <<<"$result")
     mapfile -t LAST_COUNTS < <(jq -r '.counts[]' <<<"$result")
     LAST_TOTAL=$(jq -r '.total' <<<"$result")
-    printf '  %s%d fresh connections in %ss — 0 failed%s\n' \
+    LC_ALL=C printf '  %s%d fresh connections in %.2fs — 0 failed%s\n' \
         "$BOLD" "$rounds" "$elapsed" "$RESET"
 }
 

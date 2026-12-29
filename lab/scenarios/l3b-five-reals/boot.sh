@@ -87,4 +87,23 @@ permissions:
         - "/modules.l3b.controlplane.l3bfb.v2.L3bService/GetService"
         - "/modules.l3b.controlplane.l3bfb.v2.L3bService/GetServiceStatus"
 YAML
-cat
+if [[ ${1:-} == live ]]; then
+    touch operator-mode
+    sed -i '/^    - name: observers$/,+1 {
+        /permissions:$/a\        - "/modules.l3b.controlplane.l3bfb.v2.L3bService/BatchGetServicePolicies"
+    }' permissions.yaml
+    # Both operators use the guest loopback gateway.
+    cat >> permissions.yaml <<'YAML'
+        - "/controlplane.ynfb.v1.Gateway/Register"
+        - "/operators.acl.operatorfb.v1.ACLInputService/SubmitL3BPolicies"
+YAML
+    for method in ListRealServerStates BatchUpdateRealServerState PrepareCreate \
+        CreateVirtualService UpdateVirtualService RetireVirtualService DeleteVirtualService \
+        CreateModuleConfig UpdateModuleConfig CreateService UpdateService DeleteService \
+        BatchGetServicePolicies ApplyServicePolicy; do
+        printf '        - "/modules.l3b.controlplane.l3bfb.v2.L3bService/%s"\n' "$method" >> permissions.yaml
+    done
+    sed 's/session_default_slots: 65536/session_default_slots: 32768, admission_wait_ms: 1000/'
+else
+    cat
+fi
