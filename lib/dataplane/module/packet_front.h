@@ -307,21 +307,6 @@ packet_front_pass(struct packet_front *packet_front) {
 	packet_front->input_bytes = 0;
 }
 
-// Move the whole output list of src into dst, transferring the output
-// counters.
-//
-// Used by the single-pipeline fast path that schedules a front on a fresh
-// packet_front for a stage that reads output.
-static inline void
-packet_front_take_output(struct packet_front *dst, struct packet_front *src) {
-	packet_list_concat(&dst->output, &src->output);
-
-	dst->output_count = src->output_count;
-	dst->output_bytes = src->output_bytes;
-	src->output_count = 0;
-	src->output_bytes = 0;
-}
-
 // Move src's output list into dst's input, copying src's output counters to
 // dst's input counters.
 //

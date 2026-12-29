@@ -348,12 +348,19 @@ func TestSinglePipelineDeviceForwardsAllPackets(t *testing.T) {
 	require.Equal(t, uint64(packetCount), byName["input"],
 		"single-pipeline device dispatch must deliver every packet to the pipeline")
 
+	want := []uint64{packetCount, uint64(packetCount * len(pkts[0].Data()))}
+	ingress := nativetest.ValueCounters(h.Counters(t, []zone.CounterTag{
+		{Key: "device", Value: "port0"},
+		{Key: "pipeline", Value: configName},
+		{Key: "kind", Value: "pipeline"},
+	}, nil))
+	require.Equal(t, want, ingress["reschedule"])
+
 	egress := nativetest.ValueCounters(h.Counters(t, []zone.CounterTag{
 		{Key: "device", Value: "port0"},
 		{Key: "pipeline", Value: "dummy"},
 		{Key: "kind", Value: "pipeline"},
 	}, nil))
-	want := []uint64{packetCount, uint64(packetCount * len(pkts[0].Data()))}
 	require.Equal(t, want, egress["input"])
 	require.Equal(t, want, egress["output"])
 	require.Equal(t, []uint64{0, 0}, egress["reschedule"])
