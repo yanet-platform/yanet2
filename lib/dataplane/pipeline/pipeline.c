@@ -374,10 +374,9 @@ device_entry_ectx_dispatch(
 	}
 }
 
-static inline void
-device_ectx_process_entry(
+void
+device_entry_ectx_process(
 	struct dp_worker *dp_worker,
-	struct device_ectx *device_ectx,
 	struct device_entry_ectx *entry_ectx,
 	struct packet_front *packet_front
 ) {
@@ -387,7 +386,9 @@ device_ectx_process_entry(
 		packet_front_input_bytes(packet_front)
 	);
 
-	entry_ectx->handler(dp_worker, device_ectx, packet_front);
+	entry_ectx->handler(
+		dp_worker, entry_ectx->abs_device_ectx, packet_front
+	);
 
 	counter_add_packets_bytes(
 		device_entry_ectx_counter(
@@ -417,32 +418,5 @@ device_ectx_process_entry(
 		),
 		packet_front_reschedule_count(packet_front),
 		packet_front_reschedule_bytes(packet_front)
-	);
-}
-
-void
-device_ectx_process_input(
-	struct dp_worker *dp_worker,
-	struct device_ectx *device_ectx,
-	struct packet_front *packet_front
-) {
-	struct device_entry_ectx *entry_ectx = device_ectx->abs_input_pipelines;
-
-	device_ectx_process_entry(
-		dp_worker, device_ectx, entry_ectx, packet_front
-	);
-}
-
-void
-device_ectx_process_output(
-	struct dp_worker *dp_worker,
-	struct device_ectx *device_ectx,
-	struct packet_front *packet_front
-) {
-	struct device_entry_ectx *entry_ectx =
-		device_ectx->abs_output_pipelines;
-
-	device_ectx_process_entry(
-		dp_worker, device_ectx, entry_ectx, packet_front
 	);
 }
