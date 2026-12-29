@@ -79,7 +79,7 @@ Default to worktrees in `.claude/worktrees/` (Claude) or `.agent-state/worktrees
 - Never `git commit`/`--amend` unless the request asks for it; never `stash`/`checkout`/`reset`/`restore` to A/B a pre-existing state — read `git show HEAD:<path>` instead.
 - Subject: `feat|fix|refactor|perf|chore|docs|test|build|ci|style(<scope>)[!]: brief` — scope mandatory (lowercase, comma-separated), brief lowercase, no trailing period, no code-level detail. Enforced by the `commit-msg` hook and CI.
 - No `Co-Authored-By` / `Generated with` footers.
-- PR title = commit subject format. Body: bullets starting with a capital and ending with a period, `Closes #<n>.` when applicable, no `## Summary` header, no test-plan section.
+- PR title = commit subject format. English PR bodies follow [yanet-ship](.agents/skills/yanet-ship/SKILL.md#pr-description). Release PRs follow [yanet-release](.agents/skills/yanet-release/SKILL.md#rules) instead.
 - Mark breaking changes with `!`. Explain the break and migration in PRs and release notes. No cumulative upgrade log.
 - GitHub via `gh`: reads freely, writes (PRs, comments, issues) only when the task asks.
 

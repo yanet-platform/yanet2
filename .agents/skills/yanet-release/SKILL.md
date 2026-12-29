@@ -21,7 +21,7 @@ One run moves a release forward from wherever it stopped. `scripts/bump.sh` (nex
 - **Tags are immutable.** Nothing is tagged until the level is re-checked on the exact commit and the user has approved the final notes.
 - **Only origin counts.** The script reads tags with `git ls-remote`, so stale local tags do not change the version.
 - **Re-checks look only at new commits.** `next` prints `expect=`, the higher of the computed and the chosen version. Later re-checks pass it as `--expect E` and exit 5 only when commits merged since then call for more, so a level the user chose on purpose is never overruled.
-- Commit subject and PR title are `chore(release): bump version to X.Y.Z`. The PR body is an agreed exception to the bullets-only convention: one bullet, the `expect` marker, then the notes draft between markers:
+- Commit subject and PR title are `chore(release): bump version to X.Y.Z`. Instead of the standard PR sections, use one bullet, the `expect` marker, then the notes draft between markers:
 
   ```markdown
   - Bump all component versions to X.Y.Z.
