@@ -11,10 +11,56 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "classify.h"
 #include "rule_table.h"
+
+// Keep the entry encoded until the packet needs a terminal rule or
+// a continuation row. Only a terminal writes the result.
+static inline uint32_t
+classify_tree_start(const struct rule_rows *tree, uint32_t root) {
+	return tree->classes[root];
+}
+
+static inline bool
+classify_tree_terminal(uint32_t decision, uint32_t *rule) {
+	const uint32_t terminal = UINT32_C(1) << 31;
+	if (!(decision & terminal)) {
+		return false;
+	}
+	*rule = decision == CLASSIFY_RULE_INVALID ? decision
+						  : decision & ~terminal;
+	return true;
+}
+
+// A nonterminal entry of a three-stage root can bypass the child.
+// Check for a terminal first, since rule numbers also use bit 30.
+#define CLASSIFY_TREE_SKIP_CHILD (UINT32_C(1) << 30)
+
+static inline bool
+classify_tree_bypass(uint32_t decision) {
+	return decision & CLASSIFY_TREE_SKIP_CHILD;
+}
+
+static inline uint32_t
+classify_tree_leaf_row(uint32_t decision) {
+	return decision & ~CLASSIFY_TREE_SKIP_CHILD;
+}
+
+static inline uint32_t
+classify_tree_advance(
+	const struct rule_rows *tree, uint32_t row, uint32_t child
+) {
+	return value_rows_get(&tree->rows, row, child);
+}
+
+// Only bounded rows carry a final cell with their earliest winner.
+static inline uint32_t
+classify_tree_bound(const struct rule_rows *tree, uint32_t row) {
+	return value_rows_get(&tree->rows, row, tree->rows.h_dim - 1);
+}
 
 /*
  * Joins the classes of two classifier fields through one value table.
