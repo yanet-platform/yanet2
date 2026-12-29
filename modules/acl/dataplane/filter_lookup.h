@@ -513,25 +513,111 @@ acl_classify_plain(
 	}
 }
 
-// Fills the path batch with the packets of one protocol path out of a
-// family batch, in the order of the batch.
-static inline void
-acl_path_batch_fill(
-	const struct acl_family_batch *family,
-	uint8_t path,
-	struct acl_path_batch *paths
+struct acl_paths {
+	struct acl_path_batch tcp;
+	struct acl_path_batch udp;
+	struct acl_path_batch icmp;
+};
+
+struct acl_transport {
+	const struct acl_transport_plan *plan;
+	const struct acl_classifier_tcp *tcp;
+	const struct rule_rows *flags;
+	struct vline *udp;
+	uint32_t l2_rule;
+};
+
+// Different core classes can share a transport row while having
+// different plain winners. Compare against the current packet's winner.
+static inline bool
+acl_can_precede(
+	const struct acl_rule_bounds *bounds, uint32_t core, uint32_t winner
 ) {
-	uint32_t count = 0;
+	if (bounds->classes == NULL || winner == 0) {
+		return false;
+	}
+	uint32_t compact = bounds->classes[core];
+	return compact >= bounds->count || bounds->first[compact] < winner;
+}
+
+// Skip a transport lookup only when it cannot beat the current winner.
+// Later fragments have no transport path, even for an uncached row.
+static inline void
+acl_select_paths(
+	const struct acl_transport *transport,
+	const struct acl_family_batch *family,
+	struct acl_paths *paths,
+	uint32_t *rules
+) {
+	paths->tcp.count = 0;
+	paths->udp.count = 0;
+	paths->icmp.count = 0;
 	for (uint32_t idx = 0; idx < family->count; ++idx) {
-		if (family->path[idx] != path) {
+		uint32_t core = family->core[idx];
+		uint32_t *rule = &rules[family->at[idx]];
+		uint32_t winner =
+			*rule < transport->l2_rule ? *rule : transport->l2_rule;
+		struct acl_path_batch *path;
+		switch (family->path[idx]) {
+		case ACL_PATH_TCP:
+			if (acl_can_precede(
+				    &transport->plan->tcp, core, winner
+			    )) {
+				path = &paths->tcp;
+				break;
+			}
+			if (acl_can_precede(
+				    &transport->plan->flags, core, winner
+			    )) {
+				const struct packet *packet =
+					family->packets[idx];
+				uint32_t flags;
+				acl_lookup_tcp_flags(
+					&transport->tcp->flags_attr,
+					&packet,
+					&flags,
+					1
+				);
+				uint32_t candidate = rule_rows_get(
+					transport->flags, core, flags
+				);
+				if (candidate < *rule) {
+					*rule = candidate;
+				}
+			}
+			continue;
+		case ACL_PATH_UDP:
+			if (transport->udp->size != 0) {
+				uint32_t candidate =
+					vline_get(transport->udp, core);
+				if (candidate < winner) {
+					winner = candidate;
+					*rule = candidate;
+				}
+			}
+			if (!acl_can_precede(
+				    &transport->plan->udp, core, winner
+			    )) {
+				continue;
+			}
+			path = &paths->udp;
+			break;
+		case ACL_PATH_ICMP:
+			if (!acl_can_precede(
+				    &transport->plan->icmp, core, winner
+			    )) {
+				continue;
+			}
+			path = &paths->icmp;
+			break;
+		default:
 			continue;
 		}
-		paths->packets[count] = family->packets[idx];
-		paths->core[count] = family->core[idx];
-		paths->at[count] = family->at[idx];
-		++count;
+		uint32_t pos = path->count++;
+		path->packets[pos] = family->packets[idx];
+		path->core[pos] = core;
+		path->at[pos] = family->at[idx];
 	}
-	paths->count = count;
 }
 
 /*
@@ -552,34 +638,20 @@ acl_path_batch_merge(const struct acl_path_batch *paths, uint32_t *rules) {
 }
 
 /*
- * The protocol path dispatchers of the dataplane hot path.
+ * Resolve the remaining transport rules in first-match order.
  *
- * Every leaf routine is called by name over the packets of the path.
- *
- * The tcp path evaluates the ports pair and the flags leaf, joins the
- * flags classes onto the ports classes through the flags joint and
- * resolves the root joint over the result and the core classes. The udp
- * path resolves the root joint over the ports classes and the core
- * classes. The icmp path resolves the root joint over the type classes
- * and the core classes.
- *
- * The rules with both port sides vacuous resolve through the
- * without-ports decodings instead, merged by rule order at lookup time.
- * The tcp side keeps the flags constraint through its own joint over
- * the core classes; the udp side resolves on the core classes alone. A
- * ruleset without such rules leaves the table or the line empty and
- * skips the lookups.
+ * TCP combines ports and flags, UDP uses ports and ICMP uses type.
+ * When TCP ports still matter, the flags also select a candidate
+ * among rules without port restrictions.
  */
 static inline void
 acl_classify_tcp(
 	const struct acl_classifier_ports *ports,
 	const struct acl_classifier_tcp *tcp,
 	const struct acl_family_rows *rows,
-	const struct acl_family_batch *family,
 	struct acl_path_batch *paths,
 	uint32_t *rules
 ) {
-	acl_path_batch_fill(family, ACL_PATH_TCP, paths);
 	uint32_t count = paths->count;
 	if (count == 0) {
 		return;
@@ -639,12 +711,9 @@ static inline void
 acl_classify_udp(
 	const struct acl_classifier_ports *ports,
 	const struct acl_family_rows *rows,
-	const struct vline *vac_rule_map,
-	const struct acl_family_batch *family,
 	struct acl_path_batch *paths,
 	uint32_t *rules
 ) {
-	acl_path_batch_fill(family, ACL_PATH_UDP, paths);
 	uint32_t count = paths->count;
 	if (count == 0) {
 		return;
@@ -672,12 +741,6 @@ acl_classify_udp(
 		paths->rule,
 		count
 	);
-	if (vac_rule_map->size != 0) {
-		classify_resolve(
-			vac_rule_map, paths->core, paths->right, count
-		);
-		classify_results_min(paths->rule, paths->right, count);
-	}
 	acl_path_batch_merge(paths, rules);
 }
 
@@ -685,11 +748,9 @@ static inline void
 acl_classify_icmp(
 	const struct acl_classifier_icmp *icmp,
 	const struct acl_family_rows *rows,
-	const struct acl_family_batch *family,
 	struct acl_path_batch *paths,
 	uint32_t *rules
 ) {
-	acl_path_batch_fill(family, ACL_PATH_ICMP, paths);
 	uint32_t count = paths->count;
 	if (count == 0) {
 		return;

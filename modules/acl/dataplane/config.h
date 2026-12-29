@@ -56,6 +56,22 @@ struct acl_family_rows {
 	struct rule_rows icmp_root_joint;
 };
 
+// Bound the four sets of row minima to 16 KiB per address family.
+#define ACL_CACHED_ROWS 1024
+
+struct acl_rule_bounds {
+	const uint32_t *classes;
+	uint32_t count;
+	uint32_t first[ACL_CACHED_ROWS];
+};
+
+struct acl_transport_plan {
+	struct acl_rule_bounds tcp;
+	struct acl_rule_bounds flags;
+	struct acl_rule_bounds udp;
+	struct acl_rule_bounds icmp;
+};
+
 /*
  * Per-worker values for the packet hot path, derived once per module
  * execution context by the module's execution-context commit handler.
@@ -105,6 +121,8 @@ struct acl_prepared {
 	// The rows of each family's joints.
 	struct acl_family_rows rows4;
 	struct acl_family_rows rows6;
+	struct acl_transport_plan plan4;
+	struct acl_transport_plan plan6;
 };
 
 /*

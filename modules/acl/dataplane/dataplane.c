@@ -111,14 +111,14 @@ acl_handle_packets(
 	 *
 	 * The scratch holds one batch: the packets with the rule each family
 	 * filter resolves for them, the batches of the two address families
-	 * and the batch of the protocol path in progress.
+	 * and the unresolved packets of each transport path.
 	 */
 	struct packet *packets[ACL_HANDLE_MAX_BATCH];
 	uint32_t rules[ACL_HANDLE_MAX_BATCH];
 	uint8_t family_of[ACL_HANDLE_MAX_BATCH];
 	struct acl_family_batch ip4;
 	struct acl_family_batch ip6;
-	struct acl_path_batch paths;
+	struct acl_paths paths;
 
 	struct packet *packet;
 	uint32_t count;
@@ -180,27 +180,32 @@ acl_handle_packets(
 				&ip4,
 				rules
 			);
+			const struct acl_transport transport4 = {
+				.plan = &prepared->plan4,
+				.tcp = &acl_config->classifier_tcp4,
+				.flags = &prepared->rows4.tcp_vac_joint,
+				.udp = &acl_config->filter_ip4_udp.vac_rule_map,
+				.l2_rule = prepared->l2_rule,
+			};
+			acl_select_paths(&transport4, &ip4, &paths, rules);
 			acl_classify_tcp(
 				&acl_config->classifier_ports4,
 				&acl_config->classifier_tcp4,
 				&prepared->rows4,
-				&ip4,
-				&paths,
+				&paths.tcp,
 				rules
 			);
 			acl_classify_udp(
 				&acl_config->classifier_ports4,
 				&prepared->rows4,
-				&acl_config->filter_ip4_udp.vac_rule_map,
-				&ip4,
-				&paths,
+
+				&paths.udp,
 				rules
 			);
 			acl_classify_icmp(
 				&acl_config->classifier_icmp4,
 				&prepared->rows4,
-				&ip4,
-				&paths,
+				&paths.icmp,
 				rules
 			);
 		}
@@ -216,27 +221,32 @@ acl_handle_packets(
 				&ip6,
 				rules
 			);
+			const struct acl_transport transport6 = {
+				.plan = &prepared->plan6,
+				.tcp = &acl_config->classifier_tcp6,
+				.flags = &prepared->rows6.tcp_vac_joint,
+				.udp = &acl_config->filter_ip6_udp.vac_rule_map,
+				.l2_rule = prepared->l2_rule,
+			};
+			acl_select_paths(&transport6, &ip6, &paths, rules);
 			acl_classify_tcp(
 				&acl_config->classifier_ports6,
 				&acl_config->classifier_tcp6,
 				&prepared->rows6,
-				&ip6,
-				&paths,
+				&paths.tcp,
 				rules
 			);
 			acl_classify_udp(
 				&acl_config->classifier_ports6,
 				&prepared->rows6,
-				&acl_config->filter_ip6_udp.vac_rule_map,
-				&ip6,
-				&paths,
+
+				&paths.udp,
 				rules
 			);
 			acl_classify_icmp(
 				&acl_config->classifier_icmp6,
 				&prepared->rows6,
-				&ip6,
-				&paths,
+				&paths.icmp,
 				rules
 			);
 		}
@@ -250,10 +260,8 @@ acl_handle_packets(
 			//
 			// A rule without networks matches every packet of its
 			// devices regardless of the protocol family, so its
-			// rule is one for the whole context. Every family
-			// filter left the first rule of its own projection in
-			// the slot of the packet, so the first match is the
-			// smallest of them.
+			// rule is one for the whole context. Transport paths
+			// that cannot precede this rule may have been skipped.
 			uint32_t action = rules[idx];
 			if (prepared->l2_rule < action) {
 				action = prepared->l2_rule;
@@ -389,6 +397,38 @@ acl_handle_packets(
 				packet_front_drop(packet_front, packet);
 			}
 		}
+	}
+}
+
+// Cache the earliest rule that any transport value can select in a
+// compact row. An incomplete row cannot prove that a lookup is redundant.
+static void
+acl_prepare_bounds(struct acl_rule_bounds *bounds, struct rule_table *table) {
+	bounds->count = 0;
+	bounds->classes = NULL;
+	if (table->v_dim == 0) {
+		return;
+	}
+	const struct rule_rows rows = rule_table_rows(table);
+	bounds->classes = rows.classes;
+	// Limit preparation work per table, even for very wide port ranges.
+	uint32_t budget = 1u << 20;
+	for (uint32_t idx = 0;
+	     idx < table->class_count && idx < ACL_CACHED_ROWS;
+	     ++idx) {
+		if (table->h_dim > budget) {
+			break;
+		}
+		budget -= table->h_dim;
+		const uint32_t *row = value_rows_row(&rows.rows, idx);
+		uint32_t first = CLASSIFY_RULE_INVALID;
+		for (uint32_t col = 0; col < table->h_dim; ++col) {
+			if (row[col] < first) {
+				first = row[col];
+			}
+		}
+		bounds->first[idx] = first;
+		++bounds->count;
 	}
 }
 
@@ -570,6 +610,30 @@ acl_module_commit_ectx(
 			value_rows_get(&frag6, 0, fragment);
 	}
 
+	acl_prepare_bounds(
+		&prepared->plan4.tcp, &acl_config->filter_ip4_tcp.root_joint
+	);
+	acl_prepare_bounds(
+		&prepared->plan4.flags, &acl_config->filter_ip4_tcp.vac_joint
+	);
+	acl_prepare_bounds(
+		&prepared->plan4.udp, &acl_config->filter_ip4_udp.root_joint
+	);
+	acl_prepare_bounds(
+		&prepared->plan4.icmp, &acl_config->filter_ip4_icmp.root_joint
+	);
+	acl_prepare_bounds(
+		&prepared->plan6.tcp, &acl_config->filter_ip6_tcp.root_joint
+	);
+	acl_prepare_bounds(
+		&prepared->plan6.flags, &acl_config->filter_ip6_tcp.vac_joint
+	);
+	acl_prepare_bounds(
+		&prepared->plan6.udp, &acl_config->filter_ip6_udp.root_joint
+	);
+	acl_prepare_bounds(
+		&prepared->plan6.icmp, &acl_config->filter_ip6_icmp.root_joint
+	);
 	return 0;
 }
 
