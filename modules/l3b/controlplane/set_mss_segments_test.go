@@ -21,6 +21,9 @@ import (
 
 // Test_L3BModule_SetMSSSegments verifies that only accepted segments reach
 // the empty balancer, which counts every such packet as an unmatched drop.
+//
+// Unmatched drops apply to the table-driven TCP cases. The balancer
+// rejects the UDP fragment before service lookup.
 func Test_L3BModule_SetMSSSegments(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		Workers:     1,
