@@ -241,13 +241,6 @@ pipeline_ectx_process(
 	struct pipeline_ectx *pipeline_ectx,
 	struct packet_front *packet_front
 ) {
-	// The front may already include drops and redirects from the device.
-	// Only the increments belong to this pipeline.
-	uint64_t drop_count = packet_front_drop_count(packet_front);
-	uint64_t drop_bytes = packet_front_drop_bytes(packet_front);
-	uint64_t reschedule_count = packet_front_reschedule_count(packet_front);
-	uint64_t reschedule_bytes = packet_front_reschedule_bytes(packet_front);
-
 	counter_add_packets_bytes(
 		pipeline_ectx->abs_counter_packet_in,
 		packet_front_output_count(packet_front),
@@ -273,6 +266,24 @@ pipeline_ectx_process(
 		packet_front_output_count(packet_front),
 		packet_front_output_bytes(packet_front)
 	);
+}
+
+// The only pipeline runs on the device front, so drops and redirects
+// already on that front belong to the device alone.
+static inline void
+device_entry_ectx_dispatch_single(
+	struct dp_worker *dp_worker,
+	struct device_entry_ectx *entry_ectx,
+	struct packet_front *packet_front
+) {
+	struct pipeline_ectx *pipeline_ectx = entry_ectx->abs_pipeline;
+	uint64_t drop_count = packet_front_drop_count(packet_front);
+	uint64_t drop_bytes = packet_front_drop_bytes(packet_front);
+	uint64_t reschedule_count = packet_front_reschedule_count(packet_front);
+	uint64_t reschedule_bytes = packet_front_reschedule_bytes(packet_front);
+
+	pipeline_ectx_process(dp_worker, pipeline_ectx, packet_front);
+
 	counter_add_packets_bytes(
 		pipeline_ectx->abs_counter_packet_drop,
 		packet_front_drop_count(packet_front) - drop_count,
@@ -326,6 +337,16 @@ device_entry_ectx_dispatch_many(
 
 		pipeline_ectx_process(dp_worker, pipeline_ectx, &stage);
 
+		counter_add_packets_bytes(
+			pipeline_ectx->abs_counter_packet_drop,
+			packet_front_drop_count(&stage),
+			packet_front_drop_bytes(&stage)
+		);
+		counter_add_packets_bytes(
+			pipeline_ectx->abs_counter_packet_reschedule,
+			packet_front_reschedule_count(&stage),
+			packet_front_reschedule_bytes(&stage)
+		);
 		packet_front_merge(packet_front, &stage);
 	}
 }
@@ -362,8 +383,8 @@ device_entry_ectx_dispatch(
 	if (entry_ectx->pipeline_map_size == 0) {
 		device_entry_ectx_drain(dp_worker, entry_ectx, packet_front);
 	} else if (entry_ectx->pipeline_count == 1) {
-		pipeline_ectx_process(
-			dp_worker, entry_ectx->abs_pipeline, packet_front
+		device_entry_ectx_dispatch_single(
+			dp_worker, entry_ectx, packet_front
 		);
 	} else {
 		device_entry_ectx_dispatch_many(
