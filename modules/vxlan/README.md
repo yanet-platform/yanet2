@@ -15,7 +15,7 @@ fields plus `src_mac`, `dst_mac`, `src_ip` and `dst_ip`. Both IP addresses
 must be IPv4. The outer UDP source port derives from the inner flow hash.
 Place the module before the forwarding stage that sends the outer packet.
 
-A plain device selects its pipeline before the chain runs. For a single
-input pipeline, put termination first. Keep the VXLAN device when selecting
-among input pipelines by the inner hash. An in-chain rewrite cannot change
-a selection that already happened.
+To select among pipelines by the inner hash, bind a termination pipeline
+[first on the plain device](../../devices/plain/README.md) with
+`before_selection: true` and weight zero. Follow it with the weighted input
+pipelines. An ordinary in-chain rewrite still runs after selection.

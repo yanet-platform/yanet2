@@ -589,7 +589,9 @@ This changes the plugin ABI from 77 to 78 and the shared-memory ready
 layout from `0x001d` to `0x001e`. The host records in the route FIB object
 advance the layout to `0x001f` even with directly connected hosts disabled.
 The native code a pdump configuration keeps for its filter advances the
-layout to `0x0020`. Rebuild plugins and both planes, stop old processes and
+layout to `0x0020`. The device entry flag for running a pipeline before
+selection advances the layout to `0x0021`.
+Rebuild plugins and both planes, stop old processes and
 recreate shared memory before restarting them together.
 
 **One RPC can publish several generations.** For example, `UpdateFIB` may
@@ -604,7 +606,9 @@ round's generation. Received packets start at the device's **input entry**.
 The device also has an **output entry**. Both run a device handler and
 then [dispatch packets](../lib/dataplane/pipeline/pipeline.c):
 
-- An entry selects a **pipeline** by packet hash and weight.
+- An entry can run its [first pipeline](../devices/plain/README.md) once
+  before selection. The entry counter includes the result of that step.
+- The entry selects a **pipeline** by the resulting packet hash and weight.
 - A pipeline runs its **functions** in order.
 - Each function selects a **chain** by packet hash and weight.
 - A chain runs its **modules** in order. A module can pass a packet on,

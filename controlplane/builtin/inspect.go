@@ -207,6 +207,6 @@ func packDevice(builder *flatbuffers.Builder, device zone.Device) flatbuffers.UO
 }
 
 func packDevicePipeline(builder *flatbuffers.Builder, pipeline zone.DevicePipeline) flatbuffers.UOffsetT {
-	info := commonfb.DevicePipelineT{Name: pipeline.Name, Weight: pipeline.Weight}
+	info := commonfb.DevicePipelineT{Name: pipeline.Name, Weight: pipeline.Weight, BeforeSelection: pipeline.BeforeSelection}
 	return info.Pack(builder)
 }

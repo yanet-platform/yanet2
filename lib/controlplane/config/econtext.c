@@ -1313,6 +1313,7 @@ device_entry_ectx_create(
 	device_entry_ectx->pipeline_map_size = weight_sum;
 
 	device_entry_ectx->pipeline_count = cp_device_entry->pipeline_count;
+	device_entry_ectx->before_selection = cp_device_entry->before_selection;
 
 	if (!device_entry_ectx->pipeline_count) {
 		return device_entry_ectx;

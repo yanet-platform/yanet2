@@ -148,6 +148,7 @@ yanet_get_cp_pipeline_function_info_id(
 struct cp_device_pipeline_info {
 	char name[CP_PIPELINE_NAME_LEN];
 	uint64_t weight;
+	uint8_t before_selection;
 };
 
 struct cp_device_info {

@@ -115,7 +115,7 @@ func (m *DeviceVxlanService) GetDevice(
 func bindings(pipelines []cpconfig.DevicePipelineConfig) []*commonfb.DevicePipelineT {
 	bindings := make([]*commonfb.DevicePipelineT, len(pipelines))
 	for idx, pipeline := range pipelines {
-		bindings[idx] = &commonfb.DevicePipelineT{Name: pipeline.Name, Weight: pipeline.Weight}
+		bindings[idx] = &commonfb.DevicePipelineT{Name: pipeline.Name, Weight: pipeline.Weight, BeforeSelection: pipeline.BeforeSelection}
 	}
 	return bindings
 }

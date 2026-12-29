@@ -472,14 +472,10 @@ func describeChains(function ynfb.FunctionInfo) string {
 }
 
 func describePipelines(pipelines iter.Seq[commonfb.DevicePipeline]) string {
-	var names []string
-	for pipeline := range pipelines {
-		names = append(names, fmt.Sprintf("%s:%d", pipeline.Name(), pipeline.Weight()))
+	if names := yanetsnap.DescribePipelines(pipelines); names != "" {
+		return names
 	}
-	if len(names) == 0 {
-		return "-"
-	}
-	return strings.Join(names, ", ")
+	return "-"
 }
 
 func moduleTypeNames(instance *ynfb.InstanceInfo) []string {

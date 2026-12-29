@@ -26,6 +26,8 @@ struct cp_device_entry {
 	uint64_t counter_packet_drop;
 	uint64_t counter_packet_recirc_drop;
 	uint64_t counter_packet_reschedule;
+	// When set, the first pipeline runs once before the weighted split.
+	uint64_t before_selection;
 	uint64_t pipeline_count;
 	struct cp_device_pipeline pipelines[];
 };

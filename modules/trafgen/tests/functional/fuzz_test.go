@@ -13,7 +13,7 @@ import (
 // FuzzTrafgen checks that replay emits an unchanged frame or skips it without
 // retaining any packet buffers.
 func FuzzTrafgen(f *testing.F) {
-	harness, service := setupTrafgen(f, &trafgenfb.SettingsT{})
+	harness, service, _ := setupTrafgen(f, &trafgenfb.SettingsT{})
 	for _, frame := range frames() {
 		f.Add(frame)
 	}

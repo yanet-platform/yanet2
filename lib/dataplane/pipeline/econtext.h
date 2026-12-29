@@ -455,6 +455,9 @@ struct device_entry_ectx {
 	// The output-entry terminal resolves the entry's whole output
 	// through the egress backing table by this index.
 	uint16_t device_id;
+	// The first pipeline runs before weighted selection and has no map
+	// slots.
+	uint8_t before_selection;
 	// The owning device, as an absolute address for the packet hot
 	// path.
 	//
@@ -478,8 +481,8 @@ struct device_entry_ectx {
 	// hot path.
 	//
 	// Set when the entry has exactly one pipeline: the hash demux is
-	// skipped and no pointer array exists. A packet takes the pipeline
-	// when its weight is positive, and none does when the weight is zero.
+	// skipped and no pointer array exists. The pipeline receives packets
+	// if it runs before selection or has positive weight.
 	// NULL with any other pipeline count.
 	struct pipeline_ectx *abs_pipeline;
 

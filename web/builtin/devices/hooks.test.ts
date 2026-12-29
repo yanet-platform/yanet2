@@ -13,10 +13,10 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
-const mockInspect = (type: string) => {
+const mockInspect = (type: string, beforeSelection = false) => {
     const builder = new Builder();
-    const input = DevicePipeline.createDevicePipeline(builder, builder.createString('\uFEFFin'), 1n);
-    const output = DevicePipeline.createDevicePipeline(builder, builder.createString('\uFEFFout'), 2n);
+    const input = DevicePipeline.createDevicePipeline(builder, builder.createString('\uFEFFin'), 1n, false);
+    const output = DevicePipeline.createDevicePipeline(builder, builder.createString('\uFEFFout'), beforeSelection ? 0n : 2n, beforeSelection);
     const device = fb.DeviceInfo.createDeviceInfo(
         builder, builder.createString(type), builder.createString('\uFEFFport'),
         fb.DeviceInfo.createInputPipelinesVector(builder, [input]),
@@ -39,7 +39,7 @@ const vlanResponse = (id: number) => {
 
 describe('Device pipeline editor', () => {
     it('keeps leading U+FEFF in the device and both pipeline names when changing a weight', async () => {
-        mockInspect('plain');
+        mockInspect('plain', true);
         const update = vi.spyOn(API.devices, 'updatePlain').mockResolvedValue(undefined);
         vi.spyOn(toaster, 'success').mockImplementation(() => {});
 
@@ -56,7 +56,7 @@ describe('Device pipeline editor', () => {
             name: '\uFEFFport',
             device: {
                 input: [{ name: '\uFEFFin', weight: '3' }],
-                output: [{ name: '\uFEFFout', weight: '2' }],
+                output: [{ name: '\uFEFFout', weight: '0', beforeSelection: true }],
             },
         });
         expect(result.current.devices[0].inputPipelines[0].weight).toBe('3');

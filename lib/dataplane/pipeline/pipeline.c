@@ -241,8 +241,8 @@ pipeline_ectx_process(
 	struct pipeline_ectx *pipeline_ectx,
 	struct packet_front *packet_front
 ) {
-	// A sole pipeline runs on the device's own front. Count only what the
-	// pipeline itself drops or redirects, not what the device did before.
+	// Pipelines can share a front with earlier stages. Count only the
+	// drops and redirects added by this pipeline.
 	uint64_t drop_count = packet_front_drop_count(packet_front);
 	uint64_t drop_bytes = packet_front_drop_bytes(packet_front);
 
@@ -287,10 +287,10 @@ pipeline_ectx_process(
 	);
 }
 
-// Demultiplex the handler output across the entry's pipelines by hash.
+// Split the current output by hash, skipping any pipeline already run.
 //
-// Each pipeline is processed on a front of its own and the results are merged
-// back into the caller's front.
+// Each remaining pipeline gets its own front, even without packets, so
+// it can service deadlines before its results merge into the caller's front.
 static inline void
 device_entry_ectx_dispatch_many(
 	struct dp_worker *dp_worker,
@@ -313,7 +313,9 @@ device_entry_ectx_dispatch_many(
 	packet_front->output_count = 0;
 	packet_front->output_bytes = 0;
 
-	for (uint64_t idx = 0; idx < entry_ectx->pipeline_count; ++idx) {
+	for (uint64_t idx = entry_ectx->before_selection;
+	     idx < entry_ectx->pipeline_count;
+	     ++idx) {
 		struct pipeline_ectx *pipeline_ectx = pipelines[idx];
 
 		// The pipeline takes what the demux listed on it onto the
@@ -334,8 +336,8 @@ device_entry_ectx_dispatch_many(
 
 // Drain a device entry that has no routable pipeline.
 //
-// The unroutable output is dropped. If the entry has pipelines but they are all
-// zero-weight, they still run on empty fronts to service and re-arm deadlines.
+// Drop unroutable output. Any pipelines left after the initial stage
+// still run on empty fronts to service and re-arm deadlines.
 // Reusing the demux is safe once the output list is empty: its packet loop
 // never runs and the zero-sized pipeline map is never indexed. An entry
 // without pipelines has nothing to dispatch.
@@ -354,7 +356,8 @@ device_entry_ectx_drain(
 	}
 }
 
-// Demultiplex the handler output across the entry's pipelines.
+// A single weighted destination can reuse the current front when no
+// other pipeline needs an idle invocation.
 static inline void
 device_entry_ectx_dispatch(
 	struct dp_worker *dp_worker,
@@ -363,9 +366,14 @@ device_entry_ectx_dispatch(
 ) {
 	if (entry_ectx->pipeline_map_size == 0) {
 		device_entry_ectx_drain(dp_worker, entry_ectx, packet_front);
-	} else if (entry_ectx->pipeline_count == 1) {
+	} else if (entry_ectx->pipeline_count ==
+		   1 + (uint64_t)entry_ectx->before_selection) {
 		pipeline_ectx_process(
-			dp_worker, entry_ectx->abs_pipeline, packet_front
+			dp_worker,
+			entry_ectx->before_selection
+				? entry_ectx->abs_pipelines[1]
+				: entry_ectx->abs_pipeline,
+			packet_front
 		);
 	} else {
 		device_entry_ectx_dispatch_many(
@@ -388,6 +396,14 @@ device_ectx_process_entry(
 	);
 
 	entry_ectx->handler(dp_worker, device_ectx, packet_front);
+
+	// Run even on an empty front so a source can rearm its deadline.
+	// Weighted selection uses the packet hashes left by this pipeline.
+	if (entry_ectx->before_selection) {
+		pipeline_ectx_process(
+			dp_worker, entry_ectx->abs_pipelines[0], packet_front
+		);
+	}
 
 	counter_add_packets_bytes(
 		device_entry_ectx_counter(

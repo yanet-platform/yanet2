@@ -31,12 +31,14 @@ const pipelinesEqual = (a: LocalDevice, b: LocalDevice): boolean => {
     for (let idx = 0; idx < a.inputPipelines.length; idx++) {
         const pa = a.inputPipelines[idx];
         const pb = b.inputPipelines[idx];
-        if (pa.name !== pb.name || String(pa.weight) !== String(pb.weight)) return false;
+        if (pa.name !== pb.name || String(pa.weight) !== String(pb.weight)
+            || Boolean(pa.beforeSelection) !== Boolean(pb.beforeSelection)) return false;
     }
     for (let idx = 0; idx < a.outputPipelines.length; idx++) {
         const pa = a.outputPipelines[idx];
         const pb = b.outputPipelines[idx];
-        if (pa.name !== pb.name || String(pa.weight) !== String(pb.weight)) return false;
+        if (pa.name !== pb.name || String(pa.weight) !== String(pb.weight)
+            || Boolean(pa.beforeSelection) !== Boolean(pb.beforeSelection)) return false;
     }
     return true;
 };
@@ -56,11 +58,19 @@ const deviceInfoToLocal = (info: DeviceInfo): LocalDevice => {
         type: id.type,
         inputPipelines: Array.from({ length: info.inputPipelinesLength() }, (_, idx) => {
             const pipeline = info.inputPipelines(idx)!;
-            return { name: decodeString(pipeline.name(Encoding.UTF8_BYTES)), weight: pipeline.weight().toString() };
+            return {
+                name: decodeString(pipeline.name(Encoding.UTF8_BYTES)),
+                weight: pipeline.weight().toString(),
+                ...(pipeline.beforeSelection() && { beforeSelection: true }),
+            };
         }),
         outputPipelines: Array.from({ length: info.outputPipelinesLength() }, (_, idx) => {
             const pipeline = info.outputPipelines(idx)!;
-            return { name: decodeString(pipeline.name(Encoding.UTF8_BYTES)), weight: pipeline.weight().toString() };
+            return {
+                name: decodeString(pipeline.name(Encoding.UTF8_BYTES)),
+                weight: pipeline.weight().toString(),
+                ...(pipeline.beforeSelection() && { beforeSelection: true }),
+            };
         }),
         isNew: false,
         isDirty: false,

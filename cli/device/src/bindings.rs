@@ -13,6 +13,7 @@ use crate::wire::common::commonfb::v_1 as common;
 struct Binding {
     name: String,
     weight: u64,
+    before_selection: bool,
 }
 
 impl FromStr for Binding {
@@ -21,21 +22,34 @@ impl FromStr for Binding {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let (name, weight) = value
             .split_once(':')
-            .ok_or_else(|| format!("invalid pipeline format '{value}': expected 'name:weight'"))?;
+            .ok_or_else(|| format!("invalid pipeline format '{value}': expected 'name:weight' or 'name:before'"))?;
+        if weight == "before" {
+            return Ok(Self {
+                name: name.to_owned(),
+                weight: 0,
+                before_selection: true,
+            });
+        }
         let weight = weight
             .parse()
             .map_err(|err| format!("invalid weight in '{value}': {err}"))?;
-        Ok(Self { name: name.to_owned(), weight })
+        Ok(Self {
+            name: name.to_owned(),
+            weight,
+            before_selection: false,
+        })
     }
 }
 
 /// Ordered pipeline assignments for the two directions of a device.
 #[derive(Debug, Clone, Args)]
 pub struct Bindings {
-    /// Pipeline assignments in format "pipeline_name:weight".
+    /// Use NAME:WEIGHT. Optionally put NAME:before first to run before
+    /// selection.
     #[arg(long, short = 'i')]
     input: Vec<Binding>,
-    /// Pipeline assignments in format "pipeline_name:weight".
+    /// Use NAME:WEIGHT. Optionally put NAME:before first to run before
+    /// selection.
     #[arg(long, short = 'o')]
     output: Vec<Binding>,
 }
@@ -53,6 +67,7 @@ impl Bindings {
                         &common::DevicePipelineArgs {
                             name: Some(name),
                             weight: binding.weight,
+                            before_selection: binding.before_selection,
                         },
                     )
                 })
@@ -70,6 +85,7 @@ pub struct BindingRow<'a> {
     direction: &'static str,
     pipeline: &'a str,
     weight: u64,
+    before_selection: bool,
 }
 
 impl Tabled for BindingRow<'_> {
@@ -79,7 +95,11 @@ impl Tabled for BindingRow<'_> {
         vec![
             Cow::Borrowed(self.direction),
             Cow::Borrowed(self.pipeline),
-            Cow::Owned(self.weight.to_string()),
+            if self.before_selection {
+                Cow::Borrowed("before")
+            } else {
+                Cow::Owned(self.weight.to_string())
+            },
         ]
     }
 
@@ -93,7 +113,7 @@ impl Tabled for BindingRow<'_> {
 }
 
 /// Flattens a device's input and output pipeline bindings into rows sorted
-/// by direction, then pipeline name.
+/// by direction, with the pre-selection binding ahead of the sorted names.
 pub fn binding_rows(device: common::Device<'_>) -> Vec<BindingRow<'_>> {
     let mut rows = Vec::new();
     for (direction, bindings) in [("input", device.input()), ("output", device.output())] {
@@ -101,9 +121,10 @@ pub fn binding_rows(device: common::Device<'_>) -> Vec<BindingRow<'_>> {
             direction,
             pipeline: binding.name().unwrap_or_default(),
             weight: binding.weight(),
+            before_selection: binding.before_selection(),
         }));
     }
-    rows.sort_by_key(|row| (row.direction, row.pipeline));
+    rows.sort_by_key(|row| (row.direction, !row.before_selection, row.pipeline));
     rows
 }
 
@@ -134,5 +155,21 @@ mod tests {
             .map(|row| (row.direction, row.pipeline, row.weight))
             .collect();
         assert_eq!(vec![("input", "a", 1), ("input", "b", 2), ("output", "a", 3)], got);
+    }
+
+    /// Verifies that a disabled pipeline stays distinct from a pipeline that
+    /// runs first.
+    #[test]
+    fn test_before_selection() {
+        let cmd = Command::parse_from(["update", "-i", "tunnel:before", "-i", "off:0", "-o", "out:1"]);
+        let mut builder = FlatBufferBuilder::new();
+        let root = cmd.bindings.pack(&mut builder);
+        builder.finish(root, None);
+        let device = flatbuffers::root::<common::Device>(builder.finished_data()).unwrap();
+        let input = device.input().unwrap();
+        assert!(input.get(0).before_selection());
+        assert_eq!(0, input.get(0).weight());
+        assert!(!input.get(1).before_selection());
+        assert_eq!("tunnel", binding_rows(device)[0].pipeline);
     }
 }

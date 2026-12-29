@@ -36,6 +36,7 @@ type DeviceConfig struct {
 }
 
 type PipelineRefConfig struct {
-	Name   string `yaml:"name"`
-	Weight uint64 `yaml:"weight"`
+	BeforeSelection bool   `yaml:"before_selection,omitempty"`
+	Name            string `yaml:"name"`
+	Weight          uint64 `yaml:"weight"`
 }

@@ -92,3 +92,27 @@ func Test_VLAN_LiveRewrite(t *testing.T) {
 		publishTag(t, service, 0xa02a)
 	}
 }
+
+// Test_VLAN_OutputBeforeSelection verifies that the output entry removes
+// exactly one tag and drops the rewritten frame when no binding has weight.
+func Test_VLAN_OutputBeforeSelection(t *testing.T) {
+	harness, service, owner := setupVLAN(t)
+	publishTag(t, service, 0)
+	harness.WireChain(t, "send", "send", []cpconfig.ChainModuleConfig{{Type: "forward", Name: "sink"}})
+	harness.WireChain(t, "strip", "strip", []cpconfig.ChainModuleConfig{{Type: "vlan", Name: "tag"}})
+	device := cpconfig.DeviceConfig{Name: "port0", Input: []cpconfig.DevicePipelineConfig{{Name: "send", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "strip", BeforeSelection: true}, {Name: "dummy", Weight: 1}}}
+	harness.UpdatePlainDevices(t, owner, device)
+	frame := frames()[0]
+	tagged := bytes.Join([][]byte{frame[:12], {0x81, 0, 0, 77}, frame[12:]}, nil)
+	stacked := bytes.Join([][]byte{frame[:12], {0x81, 0, 0, 42}, tagged[12:]}, nil)
+	sent, err := harness.Round(0, 0, stacked)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{tagged}, sent.Output)
+	device.Output[1].Weight = 0
+	harness.UpdatePlainDevices(t, owner, device)
+	dropped, err := harness.Round(0, 0, stacked)
+	require.NoError(t, err)
+	require.Empty(t, dropped.Output)
+	require.Equal(t, [][]byte{tagged}, dropped.Drop)
+}

@@ -21,7 +21,7 @@ import (
 	trafgenfb "github.com/yanet-platform/yanet2/modules/trafgen/controlplane/trafgenfb/v1"
 )
 
-func setupTrafgen(t testing.TB, settings *trafgenfb.SettingsT) (*nativetest.Dataplane, *trafgen.TrafgenService) {
+func setupTrafgen(t testing.TB, settings *trafgenfb.SettingsT) (*nativetest.Dataplane, *trafgen.TrafgenService, *agent.Agent) {
 	t.Helper()
 	harness := nativetest.NewDataplane(t, nativetest.Config{
 		CPMemory:    64 << 20,
@@ -49,7 +49,7 @@ func setupTrafgen(t testing.TB, settings *trafgenfb.SettingsT) (*nativetest.Data
 		{Type: "trafgen", Name: "config"},
 		{Type: "forward", Name: "sink"},
 	})
-	return harness, service
+	return harness, service, owner
 }
 
 func frames() [][]byte {
@@ -70,7 +70,7 @@ func publish(t testing.TB, service *trafgen.TrafgenService, settings *trafgenfb.
 func Test_Trafgen_IdleWorkers(t *testing.T) {
 	packets := frames()[:2]
 	settings := &trafgenfb.SettingsT{RatePps: 1000, Data: bytes.Join(packets, nil), Lengths: []uint32{uint32(len(packets[0])), uint32(len(packets[1]))}}
-	harness, service := setupTrafgen(t, settings)
+	harness, service, _ := setupTrafgen(t, settings)
 	_, err := service.UpdateConfig(t.Context(), fbtest.Receive(trafgenfb.NewUpdateConfigRequest("config", &trafgenfb.SettingsT{Data: []byte{1}, Lengths: []uint32{2}})))
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	start := time.Unix(1700000000, 0)
@@ -95,4 +95,26 @@ func Test_Trafgen_IdleWorkers(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, packets[:1], result.Output)
 	}
+}
+
+// Test_Trafgen_BeforeSelection verifies that a source wakes an idle plain
+// device and feeds the selected pipeline without an incoming packet.
+func Test_Trafgen_BeforeSelection(t *testing.T) {
+	frame := frames()[0]
+	harness, _, owner := setupTrafgen(t, &trafgenfb.SettingsT{RatePps: 2000, Data: frame, Lengths: []uint32{uint32(len(frame))}})
+	harness.WireChain(t, "generate", "generate", []cpconfig.ChainModuleConfig{{Type: "trafgen", Name: "config"}})
+	harness.WireChain(t, "send", "send", []cpconfig.ChainModuleConfig{{Type: "forward", Name: "sink"}})
+	harness.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{Name: "port0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "generate", BeforeSelection: true}, {Name: "send", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}}})
+	start := time.Unix(1700000000, 0)
+	require.NoError(t, harness.SetTime(start))
+	initial, err := harness.Round(0, 0)
+	require.NoError(t, err)
+	require.Empty(t, initial.Output)
+	require.NoError(t, harness.SetTime(start.Add(time.Millisecond)))
+	emitted, err := harness.Round(0, 0)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{frame}, emitted.Output)
+	require.Empty(t, emitted.Drop)
 }

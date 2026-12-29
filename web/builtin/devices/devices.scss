@@ -1070,6 +1070,18 @@
         font-style: italic;
     }
 
+    .dv-pipe-before {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+        font-size: 12px;
+
+        input {
+            accent-color: var(--teal);
+        }
+    }
+
     .dv-pipe-row {
         display: grid;
         grid-template-columns: 1fr 56px 22px;

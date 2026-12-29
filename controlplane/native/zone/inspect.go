@@ -103,8 +103,9 @@ type Device struct {
 // DevicePipeline is a pipeline a device entry runs, with the weight its
 // packets are spread by.
 type DevicePipeline struct {
-	Name   string `json:"name"`
-	Weight uint64 `json:"weight"`
+	BeforeSelection bool   `json:"before_selection,omitempty"`
+	Name            string `json:"name"`
+	Weight          uint64 `json:"weight"`
 }
 
 // Agent is a control-plane agent registered in an instance; its pid,
@@ -339,8 +340,9 @@ func devicePipelines(entry *layout.CpDeviceEntry) []DevicePipeline {
 	weighted := make([]DevicePipeline, 0, len(pipelines))
 	for idx := range pipelines {
 		weighted = append(weighted, DevicePipeline{
-			Name:   shm.String(pipelines[idx].Name[:]),
-			Weight: pipelines[idx].Weight,
+			BeforeSelection: idx == 0 && entry.BeforeSelection != 0,
+			Name:            shm.String(pipelines[idx].Name[:]),
+			Weight:          pipelines[idx].Weight,
 		})
 	}
 	return weighted

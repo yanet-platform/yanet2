@@ -6,7 +6,7 @@ import (
 )
 
 // Validate checks each direction independently. An absent device clears
-// both directions. Zero weights disable individual bindings.
+// both directions. Zero weights exclude bindings from the hash map.
 func (m *Device) Validate() error {
 	if m == nil {
 		return nil
@@ -28,6 +28,9 @@ func validatePipelines(field string, count int, at func(*DevicePipeline, int) bo
 			}
 		}
 		weight := pipeline.Weight()
+		if pipeline.BeforeSelection() && (idx != 0 || weight != 0) {
+			return fmt.Errorf("%s[%d] must be first with zero weight to run before selection", field, idx)
+		}
 		if weight > math.MaxUint16 {
 			return fmt.Errorf("%s[%d].weight %d must be in range 0..%d", field, idx, weight, math.MaxUint16)
 		}

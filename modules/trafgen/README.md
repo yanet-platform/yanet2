@@ -18,6 +18,7 @@ the rate to zero to pause. Replacement restarts the cursors. Use a separate
 named configuration per independent stream because placements of the same
 configuration share a worker's cursor and budget.
 
-Generated frames continue in the current chain. Keep the traffic generator
-device when you need its PCAP upload RPCs or hash-based selection among
-multiple input pipelines before processing.
+To distribute generated frames among input pipelines, put the generator
+in its own [pipeline before selection](../../devices/plain/README.md).
+Otherwise generated frames continue in the current chain. Keep the device
+when you need its PCAP upload RPCs.

@@ -10,7 +10,7 @@ func deviceBindings(device DeviceConfig) *commonfb.DeviceT {
 	bindings := func(references []PipelineRefConfig) []*commonfb.DevicePipelineT {
 		pipelines := make([]*commonfb.DevicePipelineT, len(references))
 		for idx, reference := range references {
-			pipelines[idx] = &commonfb.DevicePipelineT{Name: reference.Name, Weight: reference.Weight}
+			pipelines[idx] = &commonfb.DevicePipelineT{Name: reference.Name, Weight: reference.Weight, BeforeSelection: reference.BeforeSelection}
 		}
 		return pipelines
 	}
@@ -22,7 +22,11 @@ func deviceBindings(device DeviceConfig) *commonfb.DeviceT {
 func devicePipelineRefStrings(refs []PipelineRefConfig) []string {
 	out := make([]string, len(refs))
 	for idx, r := range refs {
-		out[idx] = fmt.Sprintf("%s(weight=%d)", r.Name, r.Weight)
+		if r.BeforeSelection {
+			out[idx] = r.Name + "(before selection)"
+		} else {
+			out[idx] = fmt.Sprintf("%s(weight=%d)", r.Name, r.Weight)
+		}
 	}
 
 	return out

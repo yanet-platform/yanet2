@@ -471,15 +471,21 @@ func indexDevices(snapshot *Snapshot) map[string]string {
 func describeBindings(info ynfb.DeviceInfo) string {
 	return fmt.Sprintf(
 		"in [%s] out [%s]",
-		describePipelines(info.AllInputPipelines()),
-		describePipelines(info.AllOutputPipelines()),
+		DescribePipelines(info.AllInputPipelines()),
+		DescribePipelines(info.AllOutputPipelines()),
 	)
 }
 
-func describePipelines(pipelines iter.Seq[commonfb.DevicePipeline]) string {
+// DescribePipelines preserves the difference between a disabled binding
+// and one that runs before selection in both snapshot reports.
+func DescribePipelines(pipelines iter.Seq[commonfb.DevicePipeline]) string {
 	var names []string
 	for pipeline := range pipelines {
-		names = append(names, fmt.Sprintf("%s:%d", pipeline.Name(), pipeline.Weight()))
+		if pipeline.BeforeSelection() {
+			names = append(names, fmt.Sprintf("%s:before", pipeline.Name()))
+		} else {
+			names = append(names, fmt.Sprintf("%s:%d", pipeline.Name(), pipeline.Weight()))
+		}
 	}
 	return strings.Join(names, ", ")
 }

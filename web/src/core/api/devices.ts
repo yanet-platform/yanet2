@@ -22,6 +22,7 @@ export const deviceIdentity = (device: fb.DeviceInfo | fb.DeviceId) => ({
 });
 
 export interface DevicePipeline {
+    beforeSelection?: boolean;
     name?: string;
     // The editor keeps decimal text until the request is built.
     weight?: string | number;
@@ -67,9 +68,13 @@ const toPipelinePayload = ({ name, weight }: DevicePipeline) => {
 };
 
 export const packDevice = (builder: Builder, device: Device) => {
-    const binding = (pipeline: DevicePipeline) => {
+    const binding = (pipeline: DevicePipeline, index: number) => {
         const { name, weight } = toPipelinePayload(pipeline);
-        return common.DevicePipeline.createDevicePipeline(builder, builder.createString(name ?? ''), BigInt(weight ?? 0));
+        const before = pipeline.beforeSelection ?? false;
+        if (before && (index !== 0 || (weight ?? 0) !== 0)) {
+            throw new RangeError('A pipeline running before selection must be first and have zero weight');
+        }
+        return common.DevicePipeline.createDevicePipeline(builder, builder.createString(name ?? ''), BigInt(weight ?? 0), before);
     };
     const input = common.Device.createInputVector(builder, (device.input ?? []).map(binding));
     const output = common.Device.createOutputVector(builder, (device.output ?? []).map(binding));

@@ -18,8 +18,10 @@ import (
 // DevicePipelineConfig is a pipeline a device entry runs, with the weight
 // its packets are spread by.
 type DevicePipelineConfig struct {
-	Name   string
-	Weight uint64
+	// Only the first binding may run before selection, with zero weight.
+	BeforeSelection bool
+	Name            string
+	Weight          uint64
 }
 
 // DeviceConfig is a device: its name and the pipelines its input and
@@ -100,7 +102,10 @@ func CheckDevice(deviceType string, config DeviceConfig) error {
 		return err
 	}
 	for _, pipelines := range [][]DevicePipelineConfig{config.Input, config.Output} {
-		for _, pipeline := range pipelines {
+		for idx, pipeline := range pipelines {
+			if pipeline.BeforeSelection && (idx != 0 || pipeline.Weight != 0) {
+				return fmt.Errorf("%w: device %q: pipeline %q must be first with zero weight to run before selection", ErrInvalidInput, config.Name, pipeline.Name)
+			}
 			if pipeline.Weight > maxWeightSum {
 				return fmt.Errorf(
 					"%w: device %q: pipeline %q weighs %d, past %d",
@@ -181,6 +186,9 @@ func newDeviceEntry(context *layout.MemoryContext, pipelines []DevicePipelineCon
 		return nil, fmt.Errorf("allocate device entry: %w", errAgentMemory)
 	}
 	entry.PipelineCount = count
+	if count > 0 && pipelines[0].BeforeSelection {
+		entry.BeforeSelection = 1
+	}
 	named := entry.Pipelines(int(count))
 	for idx, pipeline := range pipelines {
 		shm.CopyString(named[idx].Name[:], pipeline.Name)

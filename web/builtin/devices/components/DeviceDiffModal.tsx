@@ -15,8 +15,8 @@ const toYaml = (device: LocalDevice): string => {
     const obj: Record<string, unknown> = {
         name: device.id.name || '',
         type: device.type,
-        input_pipelines: device.inputPipelines.map(p => ({ name: p.name || '', weight: p.weight ?? '0' })),
-        output_pipelines: device.outputPipelines.map(p => ({ name: p.name || '', weight: p.weight ?? '0' })),
+        input_pipelines: device.inputPipelines.map(p => ({ name: p.name || '', weight: p.weight ?? '0', ...(p.beforeSelection && { before_selection: true }) })),
+        output_pipelines: device.outputPipelines.map(p => ({ name: p.name || '', weight: p.weight ?? '0', ...(p.beforeSelection && { before_selection: true }) })),
         ...(deviceTypeManifest(device.type)?.diffYaml?.(device) ?? {}),
     };
     return dumpYamlDoc(obj);

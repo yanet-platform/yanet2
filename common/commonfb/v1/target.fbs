@@ -21,6 +21,8 @@ table Device {
 
 table DevicePipeline {
   name:string;
-  /// Zero disables the binding.
+  /// Zero disables weighted selection of this binding.
   weight:ulong;
+  /// Only the first binding may run before selection. Its weight must be zero.
+  before_selection:bool;
 }

@@ -114,7 +114,7 @@ func Test_DevicePlainService_ShowDevice_ReportsLiveBindings(t *testing.T) {
 
 	require.NoError(t, cpconfig.UpdatePipelines(
 		dataplane.Instance(),
-		[]cpconfig.PipelineConfig{{Name: "p-in"}, {Name: "p-out"}},
+		[]cpconfig.PipelineConfig{{Name: "p-in"}, {Name: "p-out"}, {Name: "before-in"}, {Name: "before-out"}},
 		cpconfig.WithDelivery(dataplane.Deliver),
 	))
 
@@ -124,6 +124,10 @@ func Test_DevicePlainService_ShowDevice_ReportsLiveBindings(t *testing.T) {
 		{
 			Input:  []*commonfb.DevicePipelineT{{Name: "p-in", Weight: 3}},
 			Output: []*commonfb.DevicePipelineT{{Name: "p-out", Weight: 1}},
+		},
+		{
+			Input:  []*commonfb.DevicePipelineT{{Name: "before-in", BeforeSelection: true}, {Name: "p-in", Weight: 65535}},
+			Output: []*commonfb.DevicePipelineT{{Name: "before-out", BeforeSelection: true}, {Name: "p-out", Weight: 1}},
 		},
 		{Output: []*commonfb.DevicePipelineT{{Name: "p-out", Weight: 5}}},
 		nil,
@@ -262,6 +266,20 @@ func Test_DevicePlainService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
 			agentMemory: 2 * datasize.MB,
 			device:      "d0",
 			pipelines:   []*commonfb.DevicePipelineT{{Name: "p0", Weight: 65536}},
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "weighted first stage",
+			agentMemory: 2 * datasize.MB,
+			device:      "d0",
+			pipelines:   []*commonfb.DevicePipelineT{{Name: "p0", BeforeSelection: true, Weight: 1}},
+			code:        codes.InvalidArgument,
+		},
+		{
+			name:        "misplaced first stage",
+			agentMemory: 2 * datasize.MB,
+			device:      "d0",
+			pipelines:   []*commonfb.DevicePipelineT{{Name: "p0", Weight: 1}, {Name: "p1", BeforeSelection: true}},
 			code:        codes.InvalidArgument,
 		},
 		{

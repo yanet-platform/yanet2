@@ -23,6 +23,12 @@ afterEach(() => {
 });
 
 describe('Device pipeline updates', () => {
+    it('rejects a weighted or misplaced pre-selection binding', () => {
+        const before = { name: 'decap', beforeSelection: true };
+        expect(() => packDevice(new Builder(), { input: [{ ...before, weight: 1 }] })).toThrow(RangeError);
+        expect(() => packDevice(new Builder(), { output: [{ name: 'out' }, before] })).toThrow(RangeError);
+    });
+
     it.each(['', ' ', 'bad', '1e2', '1.00000000000000001', '18446744073709551615', -1, 0.5, 65536, NaN])(
         'rejects invalid weight %j before serialization',
         weight => expect(() => packDevice(new Builder(), { output: [{ name: 'out', weight }] })).toThrow(RangeError),
@@ -38,7 +44,7 @@ describe('Plain device updates', () => {
             name: '\uFEFFport',
             device: {
                 input: [{ name: '\uFEFFin', weight: '65535' }, { name: 'off', weight: '0' }],
-                output: [{ name: 'out', weight: '7' }],
+                output: [{ name: 'tag', beforeSelection: true }, { name: 'out', weight: '7' }],
             },
         });
 
@@ -51,8 +57,11 @@ describe('Plain device updates', () => {
         expect(decodeString(device.input(0)!.name(Encoding.UTF8_BYTES))).toBe('\uFEFFin');
         expect(device.input(0)?.weight()).toBe(65535n);
         expect(device.input(1)?.weight()).toBe(0n);
-        expect(device.output(0)?.name()).toBe('out');
-        expect(device.output(0)?.weight()).toBe(7n);
+        expect(device.input(1)?.beforeSelection()).toBe(false);
+        expect(device.output(0)?.beforeSelection()).toBe(true);
+        expect(device.output(0)?.weight()).toBe(0n);
+        expect(device.output(1)?.name()).toBe('out');
+        expect(device.output(1)?.weight()).toBe(7n);
     });
 
     it('sends empty bindings and rejects a truncated acknowledgement', async () => {

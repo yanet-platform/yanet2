@@ -55,6 +55,20 @@ func Test_UpdateDevicePlainRequest_Validate(t *testing.T) {
 			output: []*commonfb.DevicePipelineT{{Name: "out", Weight: 65535}},
 		},
 		{
+			name:  "before selection with full weight budget",
+			input: []*commonfb.DevicePipelineT{{Name: "decap", BeforeSelection: true}, {Name: "in", Weight: 65535}},
+		},
+		{
+			name:    "weighted before selection",
+			input:   []*commonfb.DevicePipelineT{{Name: "decap", BeforeSelection: true, Weight: 1}},
+			message: "device: input[0] must be first with zero weight to run before selection",
+		},
+		{
+			name:    "second before selection",
+			output:  []*commonfb.DevicePipelineT{{Name: "out", Weight: 1}, {Name: "tag", BeforeSelection: true}},
+			message: "device: output[1] must be first with zero weight to run before selection",
+		},
+		{
 			name:    "weight beyond the range",
 			input:   []*commonfb.DevicePipelineT{{Weight: 65536}},
 			message: "device: input[0].weight 65536 must be in range 0..65535",

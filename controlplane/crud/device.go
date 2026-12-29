@@ -25,7 +25,7 @@ func devicePipelines(count int, at func(*commonfb.DevicePipeline, int) bool) []c
 	var binding commonfb.DevicePipeline
 	for idx := range pipelines {
 		at(&binding, idx)
-		pipelines[idx] = cpconfig.DevicePipelineConfig{Name: string(binding.Name()), Weight: binding.Weight()}
+		pipelines[idx] = cpconfig.DevicePipelineConfig{Name: string(binding.Name()), Weight: binding.Weight(), BeforeSelection: binding.BeforeSelection()}
 	}
 	return pipelines
 }
@@ -33,7 +33,7 @@ func devicePipelines(count int, at func(*commonfb.DevicePipeline, int) bool) []c
 func bindings(pipelines []zone.DevicePipeline) []*commonfb.DevicePipelineT {
 	bindings := make([]*commonfb.DevicePipelineT, len(pipelines))
 	for idx, pipeline := range pipelines {
-		bindings[idx] = &commonfb.DevicePipelineT{Name: pipeline.Name, Weight: pipeline.Weight}
+		bindings[idx] = &commonfb.DevicePipelineT{Name: pipeline.Name, Weight: pipeline.Weight, BeforeSelection: pipeline.BeforeSelection}
 	}
 	return bindings
 }

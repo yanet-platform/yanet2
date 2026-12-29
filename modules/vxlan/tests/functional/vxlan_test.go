@@ -21,7 +21,7 @@ import (
 	vxlanfb "github.com/yanet-platform/yanet2/modules/vxlan/controlplane/vxlanfb/v1"
 )
 
-func setupVXLAN(t testing.TB, settings *vxlanfb.SettingsT) (*nativetest.Dataplane, *vxlan.VxlanService) {
+func setupVXLAN(t testing.TB, settings *vxlanfb.SettingsT) (*nativetest.Dataplane, *vxlan.VxlanService, *agent.Agent) {
 	t.Helper()
 	harness := nativetest.NewDataplane(t, nativetest.Config{
 		CPMemory:    64 << 20,
@@ -49,7 +49,7 @@ func setupVXLAN(t testing.TB, settings *vxlanfb.SettingsT) (*nativetest.Dataplan
 		{Type: "vxlan", Name: "config"},
 		{Type: "forward", Name: "sink"},
 	})
-	return harness, service
+	return harness, service, owner
 }
 
 func frames() [][]byte {
@@ -68,7 +68,7 @@ func publish(t testing.TB, service *vxlan.VxlanService, settings *vxlanfb.Settin
 // Test_VXLAN_RoundTrip verifies that live direction changes recover the whole
 // inner frame and malformed or unrelated tunnels cannot reach the output.
 func Test_VXLAN_RoundTrip(t *testing.T) {
-	harness, service := setupVXLAN(t, encapsulation())
+	harness, service, _ := setupVXLAN(t, encapsulation())
 	inner := frames()
 	result, err := harness.Round(0, 0, inner...)
 	require.NoError(t, err)
@@ -105,7 +105,7 @@ func encapsulation() *vxlanfb.SettingsT {
 // Test_VXLAN_Headroom verifies that encapsulation drops an unchanged frame
 // one byte short of the required space and succeeds at the exact boundary.
 func Test_VXLAN_Headroom(t *testing.T) {
-	harness, _ := setupVXLAN(t, encapsulation())
+	harness, _, _ := setupVXLAN(t, encapsulation())
 	frame := frames()[0]
 	segments := [][]byte{frame}
 	result, err := harness.SegmentedRoundWithHeadroom(0, 0, []uint16{49, 50}, segments, segments)
@@ -116,4 +116,36 @@ func Test_VXLAN_Headroom(t *testing.T) {
 	require.Equal(t, frame, result.Output[0][50:])
 	require.Zero(t, result.OutputDescriptors[0].Headroom)
 	require.EqualValues(t, 49, result.DropDescriptors[0].Headroom)
+}
+
+// Test_VXLAN_InnerHashSelection verifies that a single outer flow reaches
+// the same two weighted destinations as the original inner frames.
+func Test_VXLAN_InnerHashSelection(t *testing.T) {
+	harness, service, owner := setupVXLAN(t, encapsulation())
+	inner := frames()
+	wrapped, err := harness.Round(0, 0, inner...)
+	require.NoError(t, err)
+	require.Len(t, wrapped.Output, len(inner))
+	for _, frame := range wrapped.Output {
+		// Outer UDP checksums are disabled. Fix the port to remove inner entropy.
+		binary.BigEndian.PutUint16(frame[34:36], 50000)
+	}
+	harness.WireChain(t, "send", "send", []cpconfig.ChainModuleConfig{{Type: "forward", Name: "sink"}})
+	require.NoError(t, harness.UpdatePipeline(cpconfig.PipelineConfig{Name: "discard"}))
+	device := cpconfig.DeviceConfig{Name: "port0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "send", Weight: 1}, {Name: "discard", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}}}
+	harness.UpdatePlainDevices(t, owner, device)
+	baseline, err := harness.Round(0, 0, inner...)
+	require.NoError(t, err)
+	require.NotEmpty(t, baseline.Output)
+	require.NotEmpty(t, baseline.Drop)
+	publish(t, service, &vxlanfb.SettingsT{Vni: 0xffffff, DstPort: 4789})
+	harness.WireChain(t, "terminate", "terminate", []cpconfig.ChainModuleConfig{{Type: "vxlan", Name: "config"}})
+	device.Input = append([]cpconfig.DevicePipelineConfig{{Name: "terminate", BeforeSelection: true}}, device.Input...)
+	harness.UpdatePlainDevices(t, owner, device)
+	actual, err := harness.Round(0, 0, wrapped.Output...)
+	require.NoError(t, err)
+	require.Equal(t, baseline.Output, actual.Output)
+	require.Equal(t, baseline.Drop, actual.Drop)
 }

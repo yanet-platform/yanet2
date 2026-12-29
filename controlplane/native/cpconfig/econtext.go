@@ -317,6 +317,7 @@ func (m *build) entry(
 	}()
 	built.Handler = handler
 	built.PipelineMapSize = sum
+	built.BeforeSelection = uint8(entry.BeforeSelection)
 	count := entry.PipelineCount
 	built.PipelineCount = count
 	if count == 0 {

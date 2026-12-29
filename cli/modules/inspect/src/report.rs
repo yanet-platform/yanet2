@@ -299,6 +299,9 @@ where
 {
     list(
         pipelines.into_iter().map(|pipeline| {
+            if pipeline.before_selection() {
+                return format!("{} (before selection)", name(pipeline.name().unwrap_or_default()));
+            }
             format!(
                 "{} (w={})",
                 name(pipeline.name().unwrap_or_default()),

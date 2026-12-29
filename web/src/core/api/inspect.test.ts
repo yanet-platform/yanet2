@@ -50,7 +50,7 @@ describe('Dataplane inspection', () => {
             builder, builder.createString('acl'), builder.createString('acl0'), value,
         );
         const configs = fb.InstanceInfo.createCpConfigsVector(builder, [config]);
-        const pipeline = DevicePipeline.createDevicePipeline(builder, builder.createString('p0'), value);
+        const pipeline = DevicePipeline.createDevicePipeline(builder, builder.createString('p0'), value, false);
         const inputs = fb.DeviceInfo.createInputPipelinesVector(builder, [pipeline]);
         const device = fb.DeviceInfo.createDeviceInfo(builder, 0, builder.createString('eth0'), inputs, 0, 7);
         const devices = fb.InstanceInfo.createDevicesVector(builder, [device]);

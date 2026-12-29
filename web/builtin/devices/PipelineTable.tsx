@@ -34,6 +34,12 @@ export const PipelineTable: React.FC<PipelineTableProps> = ({
         onChange(next);
     }, [pipelines, onChange]);
 
+    const toggleBeforeSelection = useCallback((enabled: boolean) => {
+        const [first, ...rest] = pipelines;
+        if (!first) return;
+        onChange([{ ...first, beforeSelection: enabled, weight: enabled ? '0' : '1' }, ...rest]);
+    }, [pipelines, onChange]);
+
     const handleRemove = useCallback((index: number) => {
         onChange(pipelines.filter((_, i) => i !== index));
     }, [pipelines, onChange]);
@@ -57,6 +63,16 @@ export const PipelineTable: React.FC<PipelineTableProps> = ({
                 </button>
             </div>
 
+            {pipelines.length > 0 && (
+                <label className="dv-pipe-before">
+                    <input
+                        type="checkbox"
+                        checked={pipelines[0]?.beforeSelection ?? false}
+                        onChange={event => toggleBeforeSelection(event.target.checked)}
+                    />
+                    Run the first pipeline before weighted selection
+                </label>
+            )}
             {pipelines.length === 0 ? (
                 <div className="dv-pipe-empty">No {pipelineLabel.toLowerCase()} pipelines attached.</div>
             ) : (
@@ -81,7 +97,8 @@ export const PipelineTable: React.FC<PipelineTableProps> = ({
                             className="dv-pipe-weight mono"
                             type="text"
                             inputMode="numeric"
-                            value={pipe.weight ?? '0'}
+                            disabled={pipe.beforeSelection}
+                            value={pipe.beforeSelection ? 'First' : pipe.weight ?? '0'}
                             onChange={e => handleWeightChange(idx, e.target.value)}
                         />
                         <button

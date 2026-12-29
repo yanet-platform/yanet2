@@ -90,7 +90,10 @@ func validateDevice(device DeviceConfig, pipelineNames map[string]struct{}) erro
 	}
 
 	for _, refs := range [][]PipelineRefConfig{device.Input, device.Output} {
-		for _, ref := range refs {
+		for idx, ref := range refs {
+			if ref.BeforeSelection && (idx != 0 || ref.Weight != 0) {
+				return fmt.Errorf("pipeline %q must be first with zero weight to run before selection", ref.Name)
+			}
 			if _, ok := pipelineNames[ref.Name]; !ok {
 				return fmt.Errorf("references undeclared pipeline %q", ref.Name)
 			}

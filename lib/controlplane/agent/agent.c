@@ -1384,6 +1384,8 @@ yanet_build_device_info(struct cp_device *device, uint64_t index) {
 			sizeof(device_info->pipelines[idx].name));
 		device_info->pipelines[idx].weight =
 			input->pipelines[idx].weight;
+		device_info->pipelines[idx].before_selection =
+			idx == 0 && input->before_selection;
 	}
 
 	for (uint64_t idx = 0; idx < output->pipeline_count; ++idx) {
@@ -1396,6 +1398,9 @@ yanet_build_device_info(struct cp_device *device, uint64_t index) {
 				       .name));
 		device_info->pipelines[device_info->input_count + idx].weight =
 			output->pipelines[idx].weight;
+		device_info->pipelines[device_info->input_count + idx]
+			.before_selection =
+			idx == 0 && output->before_selection;
 	}
 
 	return device_info;
