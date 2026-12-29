@@ -260,6 +260,7 @@ NATIVE_PACKAGES := ./controlplane/native/... ./controlplane/modulebase/... \
 	./controlplane/crud/... ./controlplane/configstore/... ./controlplane/cpobject/... \
 	./common/go/filter/... \
 	./modules/blackhole/controlplane/... \
+	./modules/vlan/controlplane/... \
 	./modules/decap/controlplane/... \
 	./modules/dscp/controlplane/... \
 	./modules/forward/controlplane/... \
@@ -299,6 +300,7 @@ NATIVE_TEST_PACKAGES := $(NATIVE_PACKAGES) \
 	./modules/fwstate/tests/dataplane/... \
 	./modules/decap/tests/functional/... \
 	./modules/blackhole/tests/functional/... \
+	./modules/vlan/tests/functional/... \
 	./modules/dscp/tests/functional/... \
 	./devices/vxlan/tests/functional/...
 

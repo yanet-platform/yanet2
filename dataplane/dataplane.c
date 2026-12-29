@@ -834,6 +834,7 @@ dataplane_init(
 			"fwstate",
 			"route_mpls",
 			"blackhole",
+			"vlan",
 			"l3b",
 			"mirror",
 			"unrdup",

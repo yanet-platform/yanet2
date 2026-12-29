@@ -12,6 +12,7 @@ subdir('nat64')
 subdir('nat64s')
 subdir('pdump')
 subdir('blackhole')
+subdir('vlan')
 subdir('unrdup')
 subdir('l3b')
 
