@@ -38,23 +38,23 @@ func (m *Stage) JoinRules(right *Stage, members []bool, table *layout.RuleTable,
 			len(m.ruleGroups), len(right.ruleGroups), len(members), ErrInvalidRule,
 		)
 	}
-	*table = layout.RuleTable{}
-	vDim, hDim := m.maxValue+1, right.maxValue+1
-	tableContext := shmalloc.AllocNode[layout.MemoryContext](&entity.MemoryContext, 0)
-	if tableContext == nil {
-		return fmt.Errorf("rule table %q of %d by %d: memory context: %w", name, vDim, hDim, shmalloc.ErrNoMemory)
-	}
-	build := sdk.ForEntity(entity).InitChild(tableContext, name)
-	table.MemoryContext.Set(tableContext)
-	table.VDim = vDim
-	table.HDim = hDim
-
 	painter := m.newRulePainter(right, members)
 	firstValues, classMap := painter.Number()
-	if err := commitRuleTable(build, table, painter, firstValues, classMap); err != nil {
-		FreeRuleTable(table)
-		return fmt.Errorf("rule table %q of %d by %d with %d stored rows: %w", name, vDim, hDim, len(firstValues), err)
+	cursor, err := initRuleRows(table, entity, name, right.maxValue+1, uint32(len(firstValues)), classMap)
+	if err != nil {
+		return err
 	}
+	rows := sliceRows(cursor, table.ClassCount, table.HDim)
+	var row ruleRow
+	for number, value := range firstValues {
+		row.Cells = rows[number]
+		for idx := range row.Cells {
+			row.Cells[idx] = InvalidRule
+		}
+		painter.Paint(value, &row)
+		row.Touched = row.Touched[:0]
+	}
+	commitSliceRows(cursor, rows)
 	return nil
 }
 
@@ -226,35 +226,31 @@ func valueBytes(values []uint32) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(values))), len(values)*4)
 }
 
-// commitRuleTable builds one virtual slice for the class map and a stored
-// row of each first value from the build context of the table's memory
-// context, copies the map in, and then paints the rows after it in place.
-//
-// A failure leaves the table without a slice for the caller to free.
-func commitRuleTable(build sdk.BuildContext, table *layout.RuleTable, painter *rulePainter, firstValues, classMap []uint32) error {
+// initRuleRows writes the class map and returns a cursor at the first
+// compact row. An all-terminal map has no rows.
+func initRuleRows(table *layout.RuleTable, entity *layout.CpEntity, name string, hDim, classCount uint32, classMap []uint32) (cellCursor, error) {
+	*table = layout.RuleTable{}
+	vDim := uint32(len(classMap))
+	tableContext := shmalloc.AllocNode[layout.MemoryContext](&entity.MemoryContext, 0)
+	if tableContext == nil {
+		return cellCursor{}, fmt.Errorf("rule table %q of %d by %d: memory context: %w", name, vDim, hDim, shmalloc.ErrNoMemory)
+	}
+	build := sdk.ForEntity(entity).InitChild(tableContext, name)
+	table.MemoryContext.Set(tableContext)
+	table.VDim = vDim
+	table.HDim = hDim
+
 	slice := cellSlice(&table.Cells)
-	classCount := uint32(len(firstValues))
-	if err := build.BuildZeroedVSlice(slice, uint64(len(classMap))+uint64(classCount)*uint64(table.HDim)); err != nil {
-		return err
+	if err := build.BuildZeroedVSlice(slice, uint64(vDim)+uint64(classCount)*uint64(hDim)); err != nil {
+		FreeRuleTable(table)
+		return cellCursor{}, fmt.Errorf("rule table %q of %d by %d with %d stored rows: %w", name, vDim, hDim, classCount, err)
 	}
 	table.ClassCount = classCount
-
 	cursor := newCellCursor(slice)
 	for len(classMap) > 0 {
 		classMap = classMap[copy(cursor.Next(len(classMap)), classMap):]
 	}
-	rows := sliceRows(cursor, classCount, table.HDim)
-	var row ruleRow
-	for number, value := range firstValues {
-		row.Cells = rows[number]
-		for idx := range row.Cells {
-			row.Cells[idx] = InvalidRule
-		}
-		painter.Paint(value, &row)
-		row.Touched = row.Touched[:0]
-	}
-	commitSliceRows(cursor, rows)
-	return nil
+	return cursor, nil
 }
 
 // FreeRuleTable releases what a join wrote into a rule table and zeroes

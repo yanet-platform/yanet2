@@ -192,3 +192,55 @@ func compactJoint(table *layout.ValueTable, outputs []uint32, ipv6 bool) ([]uint
 	sdk.TruncateVSlice(table.MemoryContext.Get(), cells, uint64(table.VDim)*uint64(table.HDim))
 	return vertical.Classes, horizontal.Classes
 }
+
+// ProjectColumns resolves a pair of joins from the context and right
+// class alone whenever all left classes yield the same result.
+//
+// Each context row starts with the number of direct answers. Each
+// following cell holds the common result for its column or an all-ones
+// sentinel when the lookup must continue through the original joins.
+func ProjectColumns(pairs, outer, table *layout.ValueTable, entity *layout.CpEntity, name string) error {
+	if pairs.VDim == 0 || pairs.HDim == none {
+		return ErrInvalidRule
+	}
+	rows, err := initValueTable(table, entity, leafName(name, "table"), outer.VDim, pairs.HDim+1)
+	if err != nil {
+		*table = layout.ValueTable{}
+		return err
+	}
+
+	projections := make([][]uint32, outer.VDim)
+	contexts := jointCursor(outer, nil)
+	for idx := range projections {
+		projections[idx] = contexts.Read(int(outer.HDim))
+	}
+	cursor := jointCursor(pairs, nil)
+	// Only changes in a column can disprove a direct answer. Compare
+	// adjacent rows before projecting through each context.
+	var previous []uint32
+	for left := range pairs.VDim {
+		values := cursor.Read(int(pairs.HDim))
+		for right, pair := range values {
+			if pair >= outer.HDim {
+				FreeJoin(table)
+				return ErrInvalidRule
+			}
+			if left != 0 && previous[right] == pair {
+				continue
+			}
+			for idx, row := range rows {
+				answer := &row[right+1]
+				if left == 0 {
+					*answer = projections[idx][pair]
+					row[0]++
+				} else if *answer != none && *answer != projections[idx][pair] {
+					*answer = none
+					row[0]--
+				}
+			}
+		}
+		previous = values
+	}
+	commitSliceRows(newCellCursor(cellSlice(&table.Values)), rows)
+	return nil
+}

@@ -84,3 +84,49 @@ func Test_MergeJoint_PreservesSplitRows(t *testing.T) {
 	classify.FreeJoin(table)
 	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
 }
+
+// Test_ProjectColumns verifies that direct answers agree with both joins
+// in every context, including rows crossing extent boundaries.
+func Test_ProjectColumns(t *testing.T) {
+	line := pointLine(t, 300)
+	memory := layOut(make([]byte, memorySize))
+	memory.SplitAt(4096)
+	pairs := alloc[layout.ValueTable](memory)
+	outer := alloc[layout.ValueTable](memory)
+	table := alloc[layout.ValueTable](memory)
+	free := shmalloc.FreeSize(&memory.Allocator)
+	stage, err := line.Stage().Join(line.Stage(), pairs, &memory.Entity, "pairs")
+	require.NoError(t, err)
+	_, err = line.Stage().Join(stage, outer, &memory.Entity, "outer")
+	require.NoError(t, err)
+	require.NoError(t, classify.ProjectColumns(pairs, outer, table, &memory.Entity, "direct"))
+	require.Greater(t, extentCount(&table.Values), 1)
+	networks := classifytest.Table(pairs)
+	contexts := classifytest.Table(outer)
+	var mixed bool
+	for idx, row := range classifytest.Table(table) {
+		var direct uint32
+		for column, actual := range row[1:] {
+			want := contexts[idx][networks[0][column]]
+			for _, network := range networks[1:] {
+				if contexts[idx][network[column]] != want {
+					want = ^uint32(0)
+					break
+				}
+			}
+			if want != ^uint32(0) {
+				direct++
+			}
+			if actual != want {
+				t.Fatalf("context %d column %d got %d, want %d", idx, column, actual, want)
+			}
+		}
+		require.Equal(t, direct, row[0])
+		mixed = mixed || direct > 0 && direct < pairs.HDim
+	}
+	require.True(t, mixed)
+	classify.FreeJoin(table)
+	classify.FreeJoin(outer)
+	classify.FreeJoin(pairs)
+	require.Equal(t, free, shmalloc.FreeSize(&memory.Allocator))
+}

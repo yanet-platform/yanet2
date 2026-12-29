@@ -1,21 +1,13 @@
 #pragma once
 
 /*
- * Immutable joint of first-match rule rows over deduplicated left
- * classes: the builder joins the rule projection, interns every
- * distinct row as one compact class, and hands out the map from the
- * original left class space to the compact class list.
+ * Immutable table of first-match rules or classification decisions.
  *
- * A value_table holds a cell for every pair of classes. This one holds
- * only the distinct rows. The final join writes it once and it is only
- * read afterwards, so the duplicate left classes - the distinctions
- * shadowed by earlier rules - cost nothing but a map slot.
- *
- * The map and the rows after it lie in one virtual slice of the entity that
- * owns the table, none holding a pointer. The mount of the entity gives the
- * slice its address, the base of the map, and the first row starts where the
- * map ends. A lookup reads the compact class of its left class from the map,
- * then the cell of its right class in the row of that compact class.
+ * The class map and its distinct continuation rows share a single
+ * virtual slice. An ordinary map selects a row by its compact number.
+ * A tree map can also hold a terminal result or bypass an intermediate
+ * stage. Check for a terminal before interpreting the bypass bit since
+ * a rule number may contain that bit too.
  */
 
 #include <stdint.h>
@@ -31,13 +23,11 @@ struct rule_table {
 	uint32_t h_dim;
 	// The compact classes, a stored row for each.
 	uint32_t class_count;
-	// The class map, then the rows.
+	// One entry per original left class, then the stored rows.
 	//
-	// The map has a cell for each original left class of the packet, its
-	// compact class - the interned row it shares with every class of an
-	// equal first-match row. The cells after the map are the rules of the
-	// compact class rows, row after row, each spanning the whole right
-	// class space.
+	// A final row contains rule numbers. An intermediate row contains
+	// terminal results or leaf row numbers. Bounded rows append the
+	// earliest possible winner to the right class entries.
 	struct shm_vmap_desc cells;
 };
 
@@ -53,7 +43,7 @@ struct rule_rows {
 	struct value_rows rows;
 };
 
-// Returns the rule of an original left class and a right class.
+// For an untagged map, returns the rule of a left and a right class.
 static inline uint32_t
 rule_rows_get(const struct rule_rows *rows, uint32_t v_idx, uint32_t h_idx) {
 	return value_rows_get(&rows->rows, rows->classes[v_idx], h_idx);
