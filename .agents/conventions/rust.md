@@ -36,8 +36,8 @@ Loaded by path in Claude Code and on demand elsewhere, for the agent writing or 
   Predicates on field types, such as `Slot<T>: Copy`, are no exception.
   Derives must add operational bounds to generated implementations,
   not to generated struct declarations. If a derive or field representation
-  forces declaration bounds, fix the derive or agree on a representation/API
-  change first. Do not propagate those bounds into enclosing structs.
+  forces declaration bounds, fix the derive or change the representation or
+  the API. Do not propagate those bounds into enclosing structs.
 - **Struct literals**: follow declaration order, including generated types; rustfmt/clippy do not check this.
 - **Tests**: follow `.agents/conventions/tests.md` (naming `fn test_<what_to_test>_<case>`, one-brief `verifies that` doc comment, self-describing `#[case]` names). Reference: `objects/ring/cli/src/printer.rs`.
 
