@@ -1,0 +1,34 @@
+namespace modules.trafgen.controlplane.trafgenfb.v1;
+
+rpc_service TrafgenService {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  /// Create or replace the named configuration and publish it to the dataplane.
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  /// A pipeline that still references the configuration prevents deletion.
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table ShowConfigRequest { name:string; }
+
+table Settings {
+  /// Target aggregate packets per second across workers. Zero pauses replay.
+  rate_pps:ulong;
+  /// Concatenated Ethernet frames and their lengths in replay order.
+  data:[ubyte];
+  lengths:[uint];
+}
+
+table ShowConfigResponse { name:string; settings:Settings (required); }
+
+table UpdateConfigRequest { name:string; settings:Settings (required); }
+
+table UpdateConfigResponse {}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}

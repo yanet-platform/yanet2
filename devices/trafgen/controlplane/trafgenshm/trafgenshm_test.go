@@ -174,7 +174,7 @@ func Test_NewDevice_WritesFramesRateAndWorkerStates(t *testing.T) {
 	require.Equal(t, "gen0", shm.String(device.Name[:]))
 	require.Equal(t, uint64(1), device.DpDeviceIdx, "the dataplane's trafgen device")
 	require.Equal(t, "in", shm.String(device.InputPipelines.Get().Pipelines(1)[0].Name[:]))
-	written := trafgenOf(device)
+	written := &trafgenOf(device).Replay
 	require.Equal(t, uint64(1000), written.RatePps)
 	require.Equal(t, uint32(2), written.FrameCount)
 	require.Equal(t, uint64(8), written.FramesSize)
@@ -207,7 +207,7 @@ func Test_NewDevice_LeavesAbsentPartsEmpty(t *testing.T) {
 			device, err := trafgenshm.NewDevice(owner, generator, tc.frames, 1000)
 
 			require.NoError(t, err)
-			written := trafgenOf(device)
+			written := &trafgenOf(device).Replay
 			require.Equal(t, tc.states, written.WorkerCount)
 			require.Equal(t, tc.states == 0, written.WorkerStates.IsNil(), "the pacing states")
 			if len(tc.frames.Data) == 0 {

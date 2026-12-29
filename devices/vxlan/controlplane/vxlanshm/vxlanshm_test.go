@@ -170,7 +170,7 @@ func Test_NewDevice_WritesHeaderAndTunnel(t *testing.T) {
 	require.Equal(t, uint64(1), device.DpDeviceIdx, "the dataplane's vxlan device")
 	require.Equal(t, uint64(3), device.InputPipelines.Get().Pipelines(1)[0].Weight)
 	require.Equal(t, "out", shm.String(device.OutputPipelines.Get().Pipelines(1)[0].Name[:]))
-	written := vxlanOf(device)
+	written := &vxlanOf(device).Tunnel
 	require.Equal(t, uint32(4242), written.Vni)
 	require.Equal(t, uint16(4789), written.DstPort)
 	require.Zero(t, written.Pad)

@@ -13,6 +13,8 @@ subdir('nat64s')
 subdir('pdump')
 subdir('blackhole')
 subdir('vlan')
+subdir('trafgen')
+subdir('vxlan')
 subdir('unrdup')
 subdir('l3b')
 
