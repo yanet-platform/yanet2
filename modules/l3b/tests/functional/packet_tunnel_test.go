@@ -86,6 +86,7 @@ func Test_L3b_TunnelRejectedSource(t *testing.T) {
 	require.ErrorContains(t, service.Validate(), "source_override_ipv4")
 }
 
+// checkTunnel covers two reals; IPv6 sources use a base or a template prefix.
 func checkTunnel(t *testing.T, flags uint32, inner, real int, protocol byte, prefix int) {
 	t.Helper()
 	client, vip := "192.0.2.1", "192.168.1.1"

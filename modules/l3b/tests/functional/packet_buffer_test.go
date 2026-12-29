@@ -87,6 +87,7 @@ func bufferRequireServiceDelta(
 	}
 }
 
+// bufferRules maps dual-stack TCP, UDP and ICMP traffic to one service.
 func bufferRules(service string) []moduleshm.DestinationFilterRule {
 	return []moduleshm.DestinationFilterRule{{
 		Net4s: []xnetip.Contiguous[xnetip.Network4]{filter.UnspecifiedIPv4},
@@ -134,6 +135,7 @@ func publishBufferService(t *testing.T, agent *testAgent, name string, outer4, g
 	return service
 }
 
+// publishBufferModule requires a published virtual service for module "test".
 func publishBufferModule(t *testing.T, agent *testAgent, service string) *testModule {
 	t.Helper()
 	module, err := newTestModule(agent, "test")
