@@ -42,15 +42,15 @@ func NewDevice(owner *agent.Agent, config cpconfig.DeviceConfig, settings Settin
 		shmalloc.FreeNode(context, device, 0)
 		return nil, err
 	}
-	device.Vni = settings.VNI
-	device.DstPort = settings.DstPort
-	device.SrcMac = settings.SrcMAC
-	device.DstMac = settings.DstMAC
+	device.Tunnel.Vni = settings.VNI
+	device.Tunnel.DstPort = settings.DstPort
+	device.Tunnel.SrcMac = settings.SrcMAC
+	device.Tunnel.DstMac = settings.DstMAC
 	// The device holds the addresses in network order: the four address
 	// bytes read as a native word are that on either endianness.
 	src, dst := settings.SrcIP.As4(), settings.DstIP.As4()
-	device.SrcIp = binary.NativeEndian.Uint32(src[:])
-	device.DstIp = binary.NativeEndian.Uint32(dst[:])
+	device.Tunnel.SrcIp = binary.NativeEndian.Uint32(src[:])
+	device.Tunnel.DstIp = binary.NativeEndian.Uint32(dst[:])
 	return &device.CpDevice, nil
 }
 

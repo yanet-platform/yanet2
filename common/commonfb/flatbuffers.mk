@@ -32,7 +32,9 @@ ROUTE_OPERATOR_FB := operators/route/operatorfb/v1
 BIRD_ADAPTER_FB := operators/bird-adapter/adapterfb/v1
 FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
 	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
-	$(BLACKHOLE_FB)/blackhole modules/vlan/controlplane/vlanfb/v1/vlan $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \
+	$(BLACKHOLE_FB)/blackhole modules/vlan/controlplane/vlanfb/v1/vlan \
+	modules/trafgen/controlplane/trafgenfb/v1/trafgen \
+	modules/vxlan/controlplane/vxlanfb/v1/vxlan $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \
 	$(NAT64_FB)/nat64 $(UNRDUP_FB)/unrdup $(FWSTATEMAP_FB)/fwstatemap $(FWSTATE_FB)/fwstate \
 	$(RING_FB)/ring $(PDUMP_FB)/pdump $(ROUTEMPLS_FB)/routempls $(ROUTE_FB)/route $(L3B_FB)/l3b $(L3B_V2_FB)/l3b_v2 \
 	$(ROUTE_OPERATOR_FB)/neighbour $(ROUTE_OPERATOR_FB)/operator $(ROUTE_OPERATOR_FB)/route \

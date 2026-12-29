@@ -18,8 +18,10 @@ import (
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
 	route_mpls "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
+	trafgenmodule "github.com/yanet-platform/yanet2/modules/trafgen/controlplane"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	vlanmodule "github.com/yanet-platform/yanet2/modules/vlan/controlplane"
+	vxlanmodule "github.com/yanet-platform/yanet2/modules/vxlan/controlplane"
 )
 
 // ModulesConfig describes built-in modules in the standard YANET bundle.
@@ -49,7 +51,9 @@ type ModulesConfig struct {
 	// Blackhole is the configuration for the blackhole module.
 	Blackhole xcfg.Optional[blackhole.Config] `yaml:"blackhole"`
 	// Vlan configures the VLAN rewrite module independently of the VLAN device.
-	Vlan xcfg.Optional[vlanmodule.Config] `yaml:"vlan"`
+	Vlan    xcfg.Optional[vlanmodule.Config]    `yaml:"vlan"`
+	Trafgen xcfg.Optional[trafgenmodule.Config] `yaml:"trafgen"`
+	Vxlan   xcfg.Optional[vxlanmodule.Config]   `yaml:"vxlan"`
 	// Unrdup is the configuration for the unrdup module.
 	Unrdup xcfg.Optional[unrdup.Config] `yaml:"unrdup"`
 }

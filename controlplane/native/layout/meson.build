@@ -98,6 +98,8 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'decap_module_config',
     'dscp_module_config',
     'vlan_module_config',
+    'trafgen_module_config',
+    'vxlan_module_config',
     'acl_module_config',
     'acl_target',
     'forward_module_config',

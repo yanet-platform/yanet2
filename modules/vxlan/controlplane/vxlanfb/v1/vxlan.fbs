@@ -1,0 +1,38 @@
+namespace modules.vxlan.controlplane.vxlanfb.v1;
+
+rpc_service VxlanService {
+  ListConfigs(ListConfigsRequest):ListConfigsResponse;
+  ShowConfig(ShowConfigRequest):ShowConfigResponse;
+  /// Create or replace the named configuration and publish it to the dataplane.
+  UpdateConfig(UpdateConfigRequest):UpdateConfigResponse;
+  /// A pipeline that still references the configuration prevents deletion.
+  DeleteConfig(DeleteConfigRequest):DeleteConfigResponse;
+}
+
+table ListConfigsRequest {}
+
+table ListConfigsResponse { configs:[string]; }
+
+table ShowConfigRequest { name:string; }
+
+table Settings {
+  /// False terminates a tunnel matched by VNI and destination port.
+  encapsulate:bool;
+  vni:uint;
+  dst_port:ushort;
+  /// Encapsulation requires both MAC and IPv4 address pairs.
+  src_mac:string;
+  dst_mac:string;
+  src_ip:string;
+  dst_ip:string;
+}
+
+table ShowConfigResponse { name:string; settings:Settings (required); }
+
+table UpdateConfigRequest { name:string; settings:Settings (required); }
+
+table UpdateConfigResponse {}
+
+table DeleteConfigRequest { name:string; }
+
+table DeleteConfigResponse {}

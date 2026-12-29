@@ -835,6 +835,8 @@ dataplane_init(
 			"route_mpls",
 			"blackhole",
 			"vlan",
+			"trafgen",
+			"vxlan",
 			"l3b",
 			"mirror",
 			"unrdup",

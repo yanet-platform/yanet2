@@ -1,13 +1,8 @@
 /*
  * Dataplane coverage for the vxlan device input and output handlers.
  *
- * Permanent C tests because these cases are unreachable from Go. The
- * harness packet builders hardwire data_off to RTE_PKTMBUF_HEADROOM (256)
- * and expose no headroom control, so the 50-byte encap prepend can never
- * fail from Go. And no Go-loadable module reads the transport header of
- * a non-IP-typed packet or the vlan id of an untagged frame, so the decap
- * resets of the stale outer UDP transport metadata and VLAN id cannot be
- * asserted there.
+ * These cases inspect handler metadata directly, including stale outer
+ * transport and VLAN fields after termination of a non-IP inner frame.
  */
 
 #include <stdint.h>
@@ -40,14 +35,15 @@
 #define TEST_VXLAN_FLAGS 0x08
 
 // The device the handlers run for, with the tunnel they read.
-static struct cp_device_vxlan test_device = {
-	.vni = 4242,
-	.dst_port = 4789,
-	.src_mac = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
-	.dst_mac = {0x02, 0x00, 0x00, 0x00, 0x00, 0x02},
-	.src_ip = 0,
-	.dst_ip = 0,
-};
+static struct cp_device_vxlan test_device =
+	{.tunnel = {
+		 .vni = 4242,
+		 .dst_port = 4789,
+		 .src_mac = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+		 .dst_mac = {0x02, 0x00, 0x00, 0x00, 0x00, 0x02},
+		 .src_ip = 0,
+		 .dst_ip = 0,
+	 }};
 
 static struct device_ectx test_ectx;
 
@@ -144,7 +140,7 @@ build_vxlan_outer_frame(
 	struct rte_udp_hdr *udp_hdr = (struct rte_udp_hdr *)(frame + offset);
 	memset(udp_hdr, 0, sizeof(*udp_hdr));
 	udp_hdr->src_port = rte_cpu_to_be_16(1234);
-	udp_hdr->dst_port = rte_cpu_to_be_16(test_device.dst_port);
+	udp_hdr->dst_port = rte_cpu_to_be_16(test_device.tunnel.dst_port);
 	udp_hdr->dgram_len = rte_cpu_to_be_16(dgram_len);
 	offset += sizeof(*udp_hdr);
 
@@ -152,7 +148,8 @@ build_vxlan_outer_frame(
 		(struct rte_vxlan_hdr *)(frame + offset);
 	vxlan_hdr->vx_flags =
 		rte_cpu_to_be_32((uint32_t)TEST_VXLAN_FLAGS << 24);
-	vxlan_hdr->vx_vni = rte_cpu_to_be_32((uint32_t)test_device.vni << 8);
+	vxlan_hdr->vx_vni =
+		rte_cpu_to_be_32((uint32_t)test_device.tunnel.vni << 8);
 	offset += sizeof(*vxlan_hdr);
 
 	memcpy(frame + offset, inner, inner_len);

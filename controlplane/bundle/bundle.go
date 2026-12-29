@@ -25,8 +25,10 @@ import (
 	pdump "github.com/yanet-platform/yanet2/modules/pdump/controlplane"
 	route_mpls "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
+	trafgenmodule "github.com/yanet-platform/yanet2/modules/trafgen/controlplane"
 	unrdup "github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	vlanmodule "github.com/yanet-platform/yanet2/modules/vlan/controlplane"
+	vxlanmodule "github.com/yanet-platform/yanet2/modules/vxlan/controlplane"
 )
 
 type serviceConstructor func() (gateway.Service, error)
@@ -247,6 +249,28 @@ func buildServices(
 					modulesCfg.Vlan.Unwrap(),
 					vlanmodule.WithLog(log),
 					vlanmodule.WithReadyDeadline(opts.ReadyDeadline),
+				)
+			},
+		},
+		{
+			Name:       "trafgen module",
+			Configured: modulesCfg.Trafgen.Unwrap() != nil,
+			New: func() (gateway.Service, error) {
+				return trafgenmodule.NewTrafgenModule(
+					modulesCfg.Trafgen.Unwrap(),
+					trafgenmodule.WithLog(log),
+					trafgenmodule.WithReadyDeadline(opts.ReadyDeadline),
+				)
+			},
+		},
+		{
+			Name:       "vxlan module",
+			Configured: modulesCfg.Vxlan.Unwrap() != nil,
+			New: func() (gateway.Service, error) {
+				return vxlanmodule.NewVxlanModule(
+					modulesCfg.Vxlan.Unwrap(),
+					vxlanmodule.WithLog(log),
+					vxlanmodule.WithReadyDeadline(opts.ReadyDeadline),
 				)
 			},
 		},
