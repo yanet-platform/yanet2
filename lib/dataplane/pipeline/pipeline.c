@@ -287,7 +287,7 @@ pipeline_ectx_process(
 	);
 }
 
-// Demultiplex the handler output across the entry's pipelines by hash.
+// Distribute packets across the entry's pipelines by hash.
 //
 // Each pipeline is processed on a front of its own and the results are merged
 // back into the caller's front.
@@ -354,7 +354,7 @@ device_entry_ectx_drain(
 	}
 }
 
-// Demultiplex the handler output across the entry's pipelines.
+// Distribute packets across the entry's pipelines.
 static inline void
 device_entry_ectx_dispatch(
 	struct dp_worker *dp_worker,
@@ -386,9 +386,7 @@ device_entry_ectx_process(
 		packet_front_input_bytes(packet_front)
 	);
 
-	entry_ectx->handler(
-		dp_worker, entry_ectx->abs_device_ectx, packet_front
-	);
+	packet_front_pass(packet_front);
 
 	counter_add_packets_bytes(
 		device_entry_ectx_counter(

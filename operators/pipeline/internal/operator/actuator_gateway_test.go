@@ -22,25 +22,22 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 	op "github.com/yanet-platform/yanet2/operators/pipeline/internal/operator"
 )
 
 // fakeGateway records every update the pipeline operator drives in arrival
-// order as "pipeline:<name>", "plain:<name>" or "vlan:<name>", keeps the
+// order as "pipeline:<name>", "plain:<name>", keeps the
 // last request per name and fails the updates its failure maps name.
 type fakeGateway struct {
 	ynfb.UnimplementedGatewayServer
 
 	pipelineFailures map[string]error
 	plainFailures    map[string]error
-	vlanFailures     map[string]error
 
 	mu        sync.Mutex
 	calls     []string
 	pipelines map[string]*ynfb.Pipeline
 	plain     map[string]*commonfb.DeviceT
-	vlan      map[string]*vlanfb.UpdateDeviceVlanRequestT
 }
 
 // fakePipelineService adapts the shared fakeGateway to PipelineService.
@@ -72,21 +69,6 @@ func (m *fakePlainService) UpdateDevice(
 	return m.gateway.updatePlainDevice(req)
 }
 
-// fakeVlanService adapts the shared fakeGateway to DeviceVlanService.
-type fakeVlanService struct {
-	vlanfb.UnimplementedDeviceVlanServiceServer
-	gateway *fakeGateway
-}
-
-// UpdateDevice records the vlan device update and applies the configured
-// failure.
-func (m *fakeVlanService) UpdateDevice(
-	ctx context.Context,
-	req *vlanfb.UpdateDeviceVlanRequest,
-) (*xgrpc.FlatBuffer[vlanfb.UpdateDeviceVlanResponse], error) {
-	return m.gateway.updateVlanDevice(req)
-}
-
 func (m *fakeGateway) updatePipeline(
 	req *ynfb.UpdatePipelineRequest,
 ) (*xgrpc.FlatBuffer[ynfb.UpdatePipelineResponse], error) {
@@ -115,18 +97,6 @@ func (m *fakeGateway) updatePlainDevice(
 	return plainfb.NewUpdateDevicePlainResponse(), m.plainFailures[name]
 }
 
-func (m *fakeGateway) updateVlanDevice(
-	req *vlanfb.UpdateDeviceVlanRequest,
-) (*xgrpc.FlatBuffer[vlanfb.UpdateDeviceVlanResponse], error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	name := string(req.Name())
-	m.calls = append(m.calls, "vlan:"+name)
-	m.vlan[name] = req.UnPack()
-	return vlanfb.NewUpdateDeviceVlanResponse(), m.vlanFailures[name]
-}
-
 // recorded returns registrations and updates in arrival order.
 func (m *fakeGateway) recorded() []string {
 	m.mu.Lock()
@@ -152,15 +122,6 @@ func (m *fakeGateway) receivedPlainDevice(name string) *commonfb.DeviceT {
 	return m.plain[name]
 }
 
-// receivedVlanDevice returns the vlan device request as last received, or
-// nil.
-func (m *fakeGateway) receivedVlanDevice(name string) *vlanfb.UpdateDeviceVlanRequestT {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	return m.vlan[name]
-}
-
 // startFakeGateway serves a fake gateway on a loopback port until the test
 // ends and returns it with a gateway config that reaches it.
 func startFakeGateway(t *testing.T) (*fakeGateway, operator.GatewayConfig) {
@@ -172,16 +133,13 @@ func startFakeGateway(t *testing.T) (*fakeGateway, operator.GatewayConfig) {
 	gateway := &fakeGateway{
 		pipelineFailures: map[string]error{},
 		plainFailures:    map[string]error{},
-		vlanFailures:     map[string]error{},
 		pipelines:        map[string]*ynfb.Pipeline{},
 		plain:            map[string]*commonfb.DeviceT{},
-		vlan:             map[string]*vlanfb.UpdateDeviceVlanRequestT{},
 	}
 	server := grpc.NewServer()
 	ynfb.RegisterGatewayServer(server, gateway)
 	ynfb.RegisterPipelineServiceServer(server, &fakePipelineService{gateway: gateway})
 	plainfb.RegisterDevicePlainServiceServer(server, &fakePlainService{gateway: gateway})
-	vlanfb.RegisterDeviceVlanServiceServer(server, &fakeVlanService{gateway: gateway})
 	var workers errgroup.Group
 	workers.Go(func() error {
 		// A test that never reaches the gateway may stop it before it
@@ -240,9 +198,8 @@ func Test_GatewayActuator_Apply_AppliesPipelinesPerDeviceOnceEach(t *testing.T) 
 				Input: []op.PipelineRefConfig{{Name: "main", Weight: 1}},
 			},
 			{
-				Kind: op.DeviceKindVlan,
+				Kind: op.DeviceKindPlain,
 				Name: "eth0.100",
-				VLAN: 100,
 				Input: []op.PipelineRefConfig{
 					{Name: "main", Weight: 1},
 					{Name: "extra", Weight: 2},
@@ -256,7 +213,7 @@ func Test_GatewayActuator_Apply_AppliesPipelinesPerDeviceOnceEach(t *testing.T) 
 		"pipeline:main",
 		"plain:eth0",
 		"pipeline:extra",
-		"vlan:eth0.100",
+		"plain:eth0.100",
 	}, gateway.recorded())
 }
 
@@ -363,7 +320,7 @@ func Test_GatewayActuator_Apply_RejectsUndeclaredPipelineRef(t *testing.T) {
 }
 
 // Test_GatewayActuator_Apply_SendsConfiguredPayloads verifies that the wire
-// requests carry the configured function list, pipeline weights and vlan id.
+// requests carry the configured function list, pipeline weights.
 func Test_GatewayActuator_Apply_SendsConfiguredPayloads(t *testing.T) {
 	gateway, cfg := startFakeGateway(t)
 	actuator := newGatewayActuator(t, cfg)
@@ -381,9 +338,8 @@ func Test_GatewayActuator_Apply_SendsConfiguredPayloads(t *testing.T) {
 				Output: []op.PipelineRefConfig{{Name: "bypass", Weight: 2}},
 			},
 			{
-				Kind:   op.DeviceKindVlan,
+				Kind:   op.DeviceKindPlain,
 				Name:   "eth0.100",
-				VLAN:   100,
 				Input:  []op.PipelineRefConfig{{Name: "main", Weight: 3}},
 				Output: []op.PipelineRefConfig{{Name: "bypass", Weight: 4}},
 			},
@@ -407,10 +363,9 @@ func Test_GatewayActuator_Apply_SendsConfiguredPayloads(t *testing.T) {
 	}
 	require.Equal(t, bindings, gateway.receivedPlainDevice("eth0"))
 
-	vlanRequest := gateway.receivedVlanDevice("eth0.100")
-	require.Equal(t, uint32(100), vlanRequest.Vlan)
+	secondRequest := gateway.receivedPlainDevice("eth0.100")
 	require.Equal(t, &commonfb.DeviceT{
 		Input:  []*commonfb.DevicePipelineT{{Name: "main", Weight: 3}},
 		Output: []*commonfb.DevicePipelineT{{Name: "bypass", Weight: 4}},
-	}, vlanRequest.Device)
+	}, secondRequest)
 }

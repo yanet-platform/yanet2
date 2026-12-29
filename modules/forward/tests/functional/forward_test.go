@@ -70,7 +70,6 @@ func setupForwardHarnessWithLimit(
 		PacketRecircLimit: packetRecircLimit,
 		Devices:           devices,
 		Modules:           []string{"forward"},
-		DeviceTypes:       []string{"plain"},
 	}
 	h := nativetest.NewDataplane(t, config)
 	agent := h.AttachAgent(t, "fwd-test", uint64(fwdMemSize))

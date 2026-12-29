@@ -90,10 +90,9 @@ func publishPipeline(t testing.TB, dataplane *nativetest.Dataplane, modules []*l
 func newDataplane(t testing.TB) (*nativetest.Dataplane, *agent.Agent) {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Workers:     2,
-		Devices:     []string{"port0"},
-		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
+		Workers: 2,
+		Devices: []string{"port0"},
+		Modules: []string{"blackhole"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "native", uint64(8*datasize.MB))
 	require.NoError(t, err)
@@ -302,9 +301,8 @@ func Test_Dataplane_MeasureRounds_Bursts(t *testing.T) {
 // frames on their ingress devices, including the last partial burst.
 func Test_Dataplane_MeasureRounds_DeviceOrder(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Devices:     []string{"port0", "port1"},
-		DeviceTypes: []string{"plain"},
-		Modules:     []string{"blackhole"},
+		Devices: []string{"port0", "port1"},
+		Modules: []string{"blackhole"},
 	})
 	owner := dataplane.AttachAgent(t, "native", uint64(8*datasize.MB))
 	module, err := cpconfig.NewBlackhole(owner, "sink")
@@ -346,7 +344,7 @@ func Test_Dataplane_MeasureRounds_DeviceOrder(t *testing.T) {
 // instances accumulate by type and include each final partial burst.
 func Test_Dataplane_ProfileRounds_ModuleTypes(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Devices: []string{"port0"}, DeviceTypes: []string{"plain"},
+		Devices: []string{"port0"},
 		Modules: []string{"blackhole", "dscp", "forward"},
 	})
 	owner := dataplane.AttachAgent(t, "native", uint64(8*datasize.MB))
@@ -403,7 +401,7 @@ func Test_Dataplane_ProfileRounds_Retry(t *testing.T) {
 // at the first burst that changes geometry and a retry includes the tail.
 func Test_Dataplane_MeasureRounds_GeometryRetry(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Devices: []string{"port0"}, DeviceTypes: []string{"plain"}, Modules: []string{"decap"},
+		Devices: []string{"port0"}, Modules: []string{"decap"},
 	})
 	owner := dataplane.AttachAgent(t, "native", uint64(8*datasize.MB))
 	module, err := decapshm.NewConfig(owner, "tunnel", []netip.Prefix{netip.MustParsePrefix("2001:db8::2/128")})
@@ -539,7 +537,7 @@ func Test_Dataplane_BenchRewriting_RXLayout(t *testing.T) {
 // edits without it, even when nested requests overwrite scratch.
 func Test_Dataplane_BenchRewriting_NestedRequests(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Devices: []string{"port0", "port1"}, DeviceTypes: []string{"plain"}, Modules: []string{"dscp"},
+		Devices: []string{"port0", "port1"}, Modules: []string{"dscp"},
 	})
 	owner := dataplane.AttachAgent(t, "native", uint64(8*datasize.MB))
 	const mark = 46

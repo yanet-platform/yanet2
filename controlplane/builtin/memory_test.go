@@ -435,11 +435,10 @@ const moduleAgentSize = 4 * datasize.MB
 func newMemoryHarness(t *testing.T) *nativetest.Dataplane {
 	t.Helper()
 	return nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(datasize.MB * 32),
-		DPMemory:    uint64(datasize.MB * 4),
-		Workers:     1,
-		Devices:     []string{"d0"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(datasize.MB * 32),
+		DPMemory: uint64(datasize.MB * 4),
+		Workers:  1,
+		Devices:  []string{"d0"},
 	})
 }
 

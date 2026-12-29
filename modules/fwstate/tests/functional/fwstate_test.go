@@ -45,7 +45,6 @@ func setupFWStateHarness(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agen
 		Workers:     1,
 		Devices:     []string{"port0"},
 		Modules:     []string{"fwstate", "forward"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	}
 	h := nativetest.NewDataplane(t, cfg)

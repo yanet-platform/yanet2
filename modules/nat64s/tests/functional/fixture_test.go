@@ -128,7 +128,6 @@ func setupNAT64sPrepared(
 		Workers:     1,
 		Devices:     []string{"lan", "wan"},
 		Modules:     []string{"nat64s", "forward"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"nat64state_map"},
 	})
 	owner := harness.AttachAgent(t, "nat64s-functional", uint64(16*datasize.MB))

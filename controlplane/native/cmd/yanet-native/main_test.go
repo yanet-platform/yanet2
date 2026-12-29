@@ -96,7 +96,6 @@ func Test_Inspector_ReportsPublishedTopology(t *testing.T) {
 		Workers:     2,
 		Devices:     []string{"port0"},
 		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"ring"},
 	})
 	instance := dataplane.Instance()

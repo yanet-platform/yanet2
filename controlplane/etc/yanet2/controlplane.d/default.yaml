@@ -203,16 +203,16 @@ modules:
     instance_id: 0
     memory_path: *memory_path
     memory_requirements: 32MB
-devices:
-  plain:
-    instance_id: 0
-    memory_path: *memory_path
-    memory_requirements: 16MB
   vlan:
     instance_id: 0
     memory_path: *memory_path
     memory_requirements: 16MB
   vxlan:
+    instance_id: 0
+    memory_path: *memory_path
+    memory_requirements: 16MB
+devices:
+  plain:
     instance_id: 0
     memory_path: *memory_path
     memory_requirements: 16MB

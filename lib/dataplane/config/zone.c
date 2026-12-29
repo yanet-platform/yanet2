@@ -447,22 +447,6 @@ dp_config_lookup_module(
 }
 
 int
-dp_config_lookup_device(
-	struct dp_config *dp_config, const char *name, uint64_t *index
-) {
-	struct dp_device *devices = ADDR_OF(&dp_config->dp_devices);
-	for (uint64_t idx = 0; idx < dp_config->device_count; ++idx) {
-		if (!strncmp(
-			    devices[idx].name, name, sizeof(devices[idx].name)
-		    )) {
-			*index = idx;
-			return 0;
-		}
-	}
-	return -1;
-}
-
-int
 dp_config_lookup_object(
 	struct dp_config *dp_config, const char *name, uint64_t *index
 ) {

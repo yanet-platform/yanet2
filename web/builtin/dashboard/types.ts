@@ -9,9 +9,7 @@ export interface SelectedItem {
 export interface StructuralDevice {
     id: string;
     name: string;
-    kind: 'plain' | 'vlan';
-    vlan?: number;
-    parent?: string;
+    kind: 'plain' | 'logical';
     mtu?: number;
     speed?: string;
     pipeIn?: string;

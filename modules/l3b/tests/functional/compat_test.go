@@ -571,7 +571,6 @@ func Test_CompatMetabalancerDecap(t *testing.T) {
 		Devices:     []string{"port0"},
 		Modules:     []string{"decap", "l3b", "forward"},
 		ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"},
-		DeviceTypes: []string{"plain"},
 	})
 
 	agent := attachTestAgent(t, h, "meta-test", l3bMemSize)

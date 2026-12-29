@@ -322,19 +322,6 @@ dataplane_ut_new(const struct dataplane_ut_config *cfg) {
 		}
 	}
 
-	// Load requested device adapters.
-	for (size_t idx = 0; idx < cfg->devices_to_load_count; ++idx) {
-		if (dp_load_device(
-			    ut->dp_config, bin_hndl, cfg->devices_to_load[idx]
-		    ) == -1) {
-			LOG(ERROR,
-			    "dataplane_ut_new: failed to load device %s",
-			    cfg->devices_to_load[idx]);
-			dataplane_ut_free(ut);
-			return NULL;
-		}
-	}
-
 	// Load requested object types through their constructors.
 	//
 	// Each type keeps the commit hook and prepared size it declares; a

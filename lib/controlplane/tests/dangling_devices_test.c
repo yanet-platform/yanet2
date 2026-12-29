@@ -99,12 +99,10 @@ test_referenced_free_eagain_then_destroy(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
-// Two device types share one agent — as bare plain and vlan devices do
-// here, and as one control plane can own both in production. After the
-// shared generation retires, each type's owner destroys its own device
-// without any knowledge of the other type.
+// Destroying one of two devices after a generation retires must leave
+// the other device on the same agent intact.
 static int
-test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
+test_independent_device_destruction(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
 
 	struct agent *agent = agent_attach(
@@ -122,12 +120,12 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	};
 	struct cp_device *plain0 = bare_device_new(agent, &plain_config, &err);
 	TEST_ASSERT_NOT_NULL(plain0, "building the plain device failed");
-	struct bare_device_config vlan_config = {
-		.type = "vlan",
+	struct bare_device_config second_config = {
+		.type = "plain",
 		.name = "v0",
 	};
-	struct cp_device *vlan0 = bare_device_new(agent, &vlan_config, &err);
-	TEST_ASSERT_NOT_NULL(vlan0, "building the vlan device failed");
+	struct cp_device *second = bare_device_new(agent, &second_config, &err);
+	TEST_ASSERT_NOT_NULL(second, "building the second device failed");
 
 	struct cp_device_registry reg;
 	TEST_ASSERT_SUCCESS(
@@ -141,8 +139,8 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 		"cp_device_registry_upsert(plain) failed"
 	);
 	TEST_ASSERT_SUCCESS(
-		cp_device_registry_upsert(&reg, "vlan", "v0", vlan0, &err),
-		"cp_device_registry_upsert(vlan) failed"
+		cp_device_registry_upsert(&reg, "plain", "v0", second, &err),
+		"cp_device_registry_upsert(second) failed"
 	);
 
 	// Both frees are refused while the generation holds the devices.
@@ -155,27 +153,28 @@ test_typed_destroy_is_per_owner(struct yanet_shm *shm) {
 	yanet_error_free(free_err);
 	free_err = NULL;
 	TEST_ASSERT(
-		bare_device_free(vlan0, &free_err) == -1 && errno == EAGAIN,
-		"freeing a generation-referenced vlan device must fail with "
+		bare_device_free(second, &free_err) == -1 && errno == EAGAIN,
+		"freeing a generation-referenced second device must fail with "
 		"EAGAIN"
 	);
 	yanet_error_free(free_err);
 
-	// Retire the generation; the vlan owner destroys its device only.
+	// Retire the generation; free only the second device.
 	cp_device_registry_fini(&reg);
-	size_t after_vlan = block_allocator_free_size(&agent->block_allocator);
+	size_t after_second =
+		block_allocator_free_size(&agent->block_allocator);
 	free_err = NULL;
 	TEST_ASSERT_SUCCESS(
-		bare_device_free(vlan0, &free_err),
-		"vlan's owner must destroy its dangling device"
+		bare_device_free(second, &free_err),
+		"second's owner must destroy its dangling device"
 	);
 	TEST_ASSERT(
-		block_allocator_free_size(&agent->block_allocator) > after_vlan,
-		"destroying the vlan device must return its memory"
+		block_allocator_free_size(&agent->block_allocator) >
+			after_second,
+		"destroying the second device must return its memory"
 	);
 
-	// plain0 is still intact: its owner has not asked to destroy it, and
-	// nothing the vlan owner did may touch it.
+	// Freeing the second device must leave the first device intact.
 	free_err = NULL;
 	TEST_ASSERT_SUCCESS(
 		bare_device_free(plain0, &free_err),
@@ -191,7 +190,6 @@ main(void) {
 	log_enable_name("debug");
 
 	const char *port_names[] = {"01:00.0"};
-	const char *devs_to_load[] = {"plain", "vlan"};
 
 	struct dataplane_ut_config cfg = {
 		.cp_memory = 1u << 24,
@@ -201,8 +199,6 @@ main(void) {
 		.device_count = 1,
 		.modules = NULL,
 		.module_count = 0,
-		.devices_to_load = devs_to_load,
-		.devices_to_load_count = 2,
 	};
 
 	struct dataplane_ut *ut = dataplane_ut_new(&cfg);
@@ -220,7 +216,7 @@ main(void) {
 
 	int res = test_referenced_free_eagain_then_destroy(shm);
 	if (res == TEST_SUCCESS) {
-		res = test_typed_destroy_is_per_owner(shm);
+		res = test_independent_device_destruction(shm);
 	}
 
 	dataplane_ut_free(ut);

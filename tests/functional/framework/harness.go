@@ -206,9 +206,6 @@ devices:
   plain:
     instance_id: 0
     memory_requirements: 8MB
-  vlan:
-    instance_id: 0
-    memory_requirements: 8MB
 `
 }
 

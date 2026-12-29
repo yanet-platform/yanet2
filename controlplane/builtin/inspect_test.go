@@ -57,8 +57,8 @@ func Test_Inspect_Inspect_ReportsDevicesWithPipelines(t *testing.T) {
 			OutputPipelines: []*commonfb.DevicePipelineT{},
 		},
 		{
-			Type:            "plain",
-			Name:            "extra",
+			Type: "plain",
+			Name: "extra", Logical: true,
 			Index:           1,
 			InputPipelines:  []*commonfb.DevicePipelineT{{Name: "in", Weight: 3}},
 			OutputPipelines: []*commonfb.DevicePipelineT{{Name: "out", Weight: 1}},
@@ -71,9 +71,8 @@ func Test_Inspect_Inspect_ReportsDevicesWithPipelines(t *testing.T) {
 func newInspectDataplane(t *testing.T) *nativetest.Dataplane {
 	t.Helper()
 	return nativetest.NewDataplane(t, nativetest.Config{
-		Devices:     []string{"d0"},
-		DeviceTypes: []string{"plain"},
-		Modules:     []string{"blackhole"},
+		Devices: []string{"d0"},
+		Modules: []string{"blackhole"},
 	})
 }
 

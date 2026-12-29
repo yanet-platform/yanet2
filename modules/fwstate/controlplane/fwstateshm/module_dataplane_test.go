@@ -45,7 +45,6 @@ func newSyncDataplane(t *testing.T, sync *fwstateshm.SyncConfig, rules []aclshm.
 		CPMemory:    uint64(128 * datasize.MB),
 		Devices:     []string{"port0"},
 		Modules:     []string{"acl", "fwstate"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "owner", uint64(32*datasize.MB))

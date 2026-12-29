@@ -13,7 +13,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 )
@@ -31,8 +30,7 @@ type DumpOptions struct {
 // The instance description read first names every module, config,
 // function, pipeline and device; each is then read through the service of
 // its type. The maps and the rings are listed by the services that own
-// them, and a traffic generator is read for its frames beside its
-// configuration. If an object cannot be read or stored, the capture
+// them. If an object cannot be read or stored, the capture
 // continues and the manifest records the error in place of the file.
 // The returned error lists every object that was missed.
 func Dump(ctx context.Context, connection grpc.ClientConnInterface, writer *Writer, options DumpOptions) error {
@@ -197,30 +195,6 @@ func (m Modules) Dump(ctx context.Context, connection grpc.ClientConnInterface, 
 		}
 		if err := captureBinary(entry, func(ctx context.Context) ([]byte, error) {
 			return kind.FlatBuffers.Show(ctx, connection, name)
-		}); err != nil {
-			problems = append(problems, err.Error())
-		}
-		if deviceType != "trafgen" {
-			continue
-		}
-		// The frames of a generator are read whole or not at all: a list
-		// the gateway cut short would replay another generator.
-		if err := captureBinary(Entry{
-			Kind:    KindFrames,
-			Path:    ObjectPath(KindFrames, deviceType, name),
-			Type:    deviceType,
-			Name:    name,
-			Service: kind.Service,
-			Method:  "ShowPackets",
-		}, func(ctx context.Context) ([]byte, error) {
-			frames, err := trafgenfb.NewTrafgenServiceClient(connection).ShowPackets(ctx, trafgenfb.NewShowPacketsRequest(name))
-			if err != nil {
-				return nil, err
-			}
-			if frames.Truncated() {
-				return nil, errors.New("the gateway returns only the first frames of the generator")
-			}
-			return frames.Table().Bytes, nil
 		}); err != nil {
 			problems = append(problems, err.Error())
 		}

@@ -18,14 +18,12 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	vlan "github.com/yanet-platform/yanet2/devices/vlan/controlplane"
-	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
 )
 
 // Test_Plain_ReclaimsSupersededDevice verifies that repeated publications
 // stop consuming arena space after the first replacement.
 func Test_Plain_ReclaimsSupersededDevice(t *testing.T) {
-	dataplane := newDataplane(t, nil, "plain")
+	dataplane := newDataplane(t, nil)
 	owner := attachAgent(t, dataplane, "plain")
 
 	service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
@@ -60,7 +58,7 @@ func Test_Plain_ReclaimsSupersededDevice(t *testing.T) {
 // Test_Plain_ReclaimsAcrossMultipleNames verifies that replacing two
 // ports reclaims the previous allocation of each port independently.
 func Test_Plain_ReclaimsAcrossMultipleNames(t *testing.T) {
-	dataplane := newDataplane(t, nil, "plain")
+	dataplane := newDataplane(t, nil)
 	owner := attachAgent(t, dataplane, "plain")
 
 	service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
@@ -95,7 +93,7 @@ func Test_Plain_ReclaimsAcrossMultipleNames(t *testing.T) {
 // Test_DevicePlainService_ShowDevice_UnknownName verifies that a read
 // reports NotFound for a name absent from the dataplane device registry.
 func Test_DevicePlainService_ShowDevice_UnknownName(t *testing.T) {
-	dataplane := newDataplane(t, nil, "plain")
+	dataplane := newDataplane(t, nil)
 	owner := attachAgent(t, dataplane, "plain")
 
 	service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
@@ -109,7 +107,7 @@ func Test_DevicePlainService_ShowDevice_UnknownName(t *testing.T) {
 // Test_DevicePlainService_ShowDevice_ReportsLiveBindings verifies that
 // reads follow replacements and a missing device table clears both sides.
 func Test_DevicePlainService_ShowDevice_ReportsLiveBindings(t *testing.T) {
-	dataplane := newDataplane(t, nil, "plain")
+	dataplane := newDataplane(t, nil)
 	owner := attachAgent(t, dataplane, "plain")
 
 	require.NoError(t, cpconfig.UpdatePipelines(
@@ -146,31 +144,10 @@ func Test_DevicePlainService_ShowDevice_ReportsLiveBindings(t *testing.T) {
 	}
 }
 
-// Test_DevicePlainService_ShowDevice_IgnoresOtherDeviceTypes verifies that
-// a lookup by name alone cannot expose a device of another type.
-func Test_DevicePlainService_ShowDevice_IgnoresOtherDeviceTypes(t *testing.T) {
-	dataplane := newDataplane(t, nil, "plain", "vlan")
-
-	vlanAgent := attachAgent(t, dataplane, "vlan")
-
-	other := vlan.NewDeviceVlanService(vlan.NewBackend(vlanAgent, cpconfig.WithDelivery(dataplane.Deliver)))
-	_, err := other.UpdateDevice(t.Context(), fbtest.Receive(vlanfb.NewUpdateDeviceVlanRequest("v0", nil, 100)))
-	require.NoError(t, err)
-
-	plainAgent := attachAgent(t, dataplane, "plain")
-
-	service := NewDevicePlainService(NewBackend(plainAgent, cpconfig.WithDelivery(dataplane.Deliver)))
-
-	resp, err := service.ShowDevice(t.Context(), fbtest.Receive(plainfb.NewShowDevicePlainRequest("v0")))
-
-	require.Nil(t, resp)
-	require.Equal(t, codes.NotFound, status.Code(err))
-}
-
 // Test_Plain_DeleteDevice_ReleasesPublishedDevice verifies that a deletion
 // removes the port from the registry and releases its handle.
 func Test_Plain_DeleteDevice_ReleasesPublishedDevice(t *testing.T) {
-	dataplane := newDataplane(t, nil, "plain")
+	dataplane := newDataplane(t, nil)
 	owner := attachAgent(t, dataplane, "plain")
 
 	service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
@@ -193,7 +170,7 @@ func Test_Plain_DeleteDevice_ReleasesPublishedDevice(t *testing.T) {
 // Test_Plain_DeleteDevice_RefusedDeleteKeepsEntry verifies that a refused
 // deletion preserves the published port.
 func Test_Plain_DeleteDevice_RefusedDeleteKeepsEntry(t *testing.T) {
-	dataplane := newDataplane(t, []string{"d0"}, "plain")
+	dataplane := newDataplane(t, []string{"d0"})
 	owner := attachAgent(t, dataplane, "plain")
 
 	service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))
@@ -212,14 +189,12 @@ func Test_Plain_DeleteDevice_RefusedDeleteKeepsEntry(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// newDataplane starts a one-worker dataplane with the topology devices
-// that loads the device types.
-func newDataplane(t *testing.T, devices []string, deviceTypes ...string) *nativetest.Dataplane {
+// newDataplane starts a one-worker dataplane with the given topology ports.
+func newDataplane(t *testing.T, devices []string) *nativetest.Dataplane {
 	t.Helper()
 	return nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(datasize.MB * 32),
-		Devices:     devices,
-		DeviceTypes: deviceTypes,
+		CPMemory: uint64(datasize.MB * 32),
+		Devices:  devices,
 	})
 }
 
@@ -281,7 +256,7 @@ func Test_DevicePlainService_UpdateDevice_ReportsRefusalStatuses(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dataplane := newDataplane(t, nil, "plain")
+			dataplane := newDataplane(t, nil)
 			owner, err := agent.Attach(dataplane.Instance(), "plain", uint64(tc.agentMemory))
 			require.NoError(t, err)
 			service := NewDevicePlainService(NewBackend(owner, cpconfig.WithDelivery(dataplane.Deliver)))

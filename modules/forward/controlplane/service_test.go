@@ -416,10 +416,9 @@ func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *forward.Forw
 	t.Helper()
 
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(64 * datasize.MB),
-		Devices:     []string{"port0"},
-		Modules:     []string{"forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(64 * datasize.MB),
+		Devices:  []string{"port0"},
+		Modules:  []string{"forward"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "forward", uint64(agentMemory))
 	require.NoError(t, err)

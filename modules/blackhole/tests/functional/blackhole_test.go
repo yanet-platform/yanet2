@@ -37,12 +37,11 @@ func newBlackholeHarness(t *testing.T, deviceName string) (*nativetest.Dataplane
 	t.Helper()
 
 	harness := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(blackholeCPSize),
-		DPMemory:    uint64(blackholeDPSize),
-		Workers:     1,
-		Devices:     []string{deviceName},
-		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(blackholeCPSize),
+		DPMemory: uint64(blackholeDPSize),
+		Workers:  1,
+		Devices:  []string{deviceName},
+		Modules:  []string{"blackhole"},
 	})
 	owner, err := agent.Attach(harness.Instance(), "bh-test", uint64(blackholeMemSize))
 	require.NoError(t, err)

@@ -39,10 +39,9 @@ type forwardDataplane struct {
 func newForwardDataplane(t testing.TB) *forwardDataplane {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(128 * datasize.MB),
-		Devices:     devices,
-		Modules:     []string{"forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(128 * datasize.MB),
+		Devices:  devices,
+		Modules:  []string{"forward"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "owner", uint64(32*datasize.MB))
 	require.NoError(t, err)

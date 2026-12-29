@@ -8,7 +8,6 @@ import (
 const (
 	kindPipeline    = "pipeline"
 	kindDevicePlain = "device-plain"
-	kindDeviceVlan  = "device-vlan"
 )
 
 // Metrics is the pipeline operator's own observability sink; the reconcile
@@ -43,7 +42,7 @@ type GatewayMetrics struct {
 }
 
 func NewGatewayMetrics(name string) *GatewayMetrics {
-	kinds := []string{kindPipeline, kindDevicePlain, kindDeviceVlan}
+	kinds := []string{kindPipeline, kindDevicePlain}
 
 	resourceUpdate := make(map[string]*metrics.Counter, len(kinds))
 	resourceUpdateErrors := make(map[string]*metrics.Counter, len(kinds))

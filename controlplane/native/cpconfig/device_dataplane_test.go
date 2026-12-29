@@ -189,8 +189,7 @@ func Test_UpdateDevices_KeepsTheCountersOfAnEntryOnOnePage(t *testing.T) {
 	for _, page := range []uint64{62, 63} {
 		t.Run(fmt.Sprintf("page %d of 64", page), func(t *testing.T) {
 			memory := newFixture(t, nativetest.Config{
-				Devices:     []string{"port0"},
-				DeviceTypes: []string{"plain"},
+				Devices: []string{"port0"},
 			})
 			device, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{Name: "port0"})
 			require.NoError(t, err)
@@ -468,10 +467,9 @@ func Test_TryDestroyDevice_FreeReclaimsSupersededAgent(t *testing.T) {
 // and the module's and the device's counters count them by their tags.
 func Test_UpdateDevices_DataplaneRunsGoTopology(t *testing.T) {
 	memory := newFixture(t, nativetest.Config{
-		Workers:     2,
-		Devices:     []string{"port0"},
-		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
+		Workers: 2,
+		Devices: []string{"port0"},
+		Modules: []string{"blackhole"},
 	})
 	module := newBlackhole(t, memory, "sink")
 	registerRuntimeCounter(t, module)
@@ -744,8 +742,7 @@ func Test_DeleteDevice_RefusesTopologyDeviceUnderLongerName(t *testing.T) {
 	configured := longestName("q", 2*size)
 	cut := longestName("q", size)
 	memory := newFixture(t, nativetest.Config{
-		Devices:     []string{"port0", full, configured},
-		DeviceTypes: []string{"plain"},
+		Devices: []string{"port0", full, configured},
 	})
 	cases := []struct {
 		name   string

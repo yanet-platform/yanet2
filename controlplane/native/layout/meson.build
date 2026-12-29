@@ -143,9 +143,6 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'route_module_config',
     'route_fib_object',
     'unrdup_module_config',
-    'cp_device_vlan',
-    'cp_device_vxlan',
-    'cp_device_trafgen',
     'trafgen_worker_state',
   ]
   # The enumerations of c/types.c that carry the values a native attach
@@ -176,7 +173,6 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'dataplane_ut_config.devices',
     'dataplane_ut_config.modules',
     'dataplane_ut_config.plugin_dir',
-    'dataplane_ut_config.devices_to_load',
     'dataplane_ut_config.objects_to_load',
     'dataplane_ut_config.workers',
     'dataplane_ut_config.storage',

@@ -31,7 +31,6 @@ func newOwner(t *testing.T, workers int) *agent.Agent {
 		Workers:     workers,
 		Devices:     []string{"port0"},
 		Modules:     []string{"tally"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{sdkfixture.StateType},
 		PluginDir:   sdkfixture.PluginDir,
 	})

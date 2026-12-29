@@ -65,10 +65,9 @@ func newAclHarness(
 	t.Helper()
 	harness := nativetest.NewDataplane(t, nativetest.Config{
 		CPMemory: uint64(64 * datasize.MB), DPMemory: uint64(4 * datasize.MB),
-		Workers:     2,
-		Devices:     []string{"port0", "port1"},
-		DeviceTypes: []string{"plain"},
-		Modules:     []string{"acl", "forward"},
+		Workers: 2,
+		Devices: []string{"port0", "port1"},
+		Modules: []string{"acl", "forward"},
 		Assignments: []helperproto.Assignment{
 			{DeviceID: 0, QueueID: 0}, {DeviceID: 1, QueueID: 0},
 		},

@@ -14,7 +14,7 @@ if yanet_go_binaries and native_layout_enabled
       lib_dataplane_ut_timed_dep,
       lib_logging_dep,
       libdpdk_test_dep,
-    ] + dataplane_module_deps + dataplane_object_deps + dataplane_device_deps,
+    ] + dataplane_module_deps + dataplane_object_deps,
     # Plugins loaded at run time resolve the dataplane symbols they call
     # against the helper.
     export_dynamic: true,

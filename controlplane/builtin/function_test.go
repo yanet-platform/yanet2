@@ -37,8 +37,7 @@ import (
 func newTopologyDataplane(t testing.TB) *nativetest.Dataplane {
 	t.Helper()
 	return nativetest.NewDataplane(t, nativetest.Config{
-		Devices:     []string{"port0"},
-		DeviceTypes: []string{"plain"},
+		Devices: []string{"port0"},
 	})
 }
 
@@ -133,10 +132,9 @@ type serviceTopology struct {
 func newServiceTopology(t *testing.T) *serviceTopology {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(128 * datasize.MB),
-		Devices:     []string{"port0", "port1"},
-		Modules:     []string{"forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(128 * datasize.MB),
+		Devices:  []string{"port0", "port1"},
+		Modules:  []string{"forward"},
 	})
 	instance := dataplane.Instance()
 	owner, err := agent.Attach(instance, "forward-owner", uint64(32*datasize.MB))

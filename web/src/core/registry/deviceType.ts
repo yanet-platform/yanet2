@@ -8,6 +8,7 @@ import type { DeviceId, DevicePipeline } from '../api/devices';
  */
 export interface BaseDevice {
     id: DeviceId;
+    logical?: boolean;
     type: string;
     inputPipelines: DevicePipeline[];
     outputPipelines: DevicePipeline[];
@@ -66,33 +67,16 @@ export interface DeviceTypeManifest {
     icon: DeviceIcon;
     accentColor: string;
 
-    /** Tag shown next to the device name, e.g. "PHYSICAL" or "VLAN · 10". */
+    /** Tag shown next to the device name, e.g. "PHYSICAL" or "LOGICAL". */
     kindTag: (device: BaseDevice) => string;
 
     /** Human description for the Properties "Type" row. */
     typeDescription: string;
 
-    /** Whether this device originates traffic into the dataplane.
-     *
-     * A root interface (a NIC or a generator) sets this so its counters are
-     * summed into aggregate throughput. Stacked/virtual devices (e.g. vlan)
-     * omit it to avoid double-counting traffic already counted on their parent.
-     */
-    trafficSource?: boolean;
-
-    /** Whether this type is a purely synthetic traffic source with no wire attachment.
-     *
-     * A generator's output entry never transmits, and its generated frames
-     * are often rescheduled onto another entry (e.g. when routed
-     * elsewhere), which zeroes `inputTx` too. So list/rail displays
-     * show its generated stream from `inputEntry` instead of `outputTx`.
-     */
-    generator?: boolean;
-
     /** One-line subtitle for a list row. */
     rowSubtitle?: (device: BaseDevice) => string;
 
-    /** Small inline badge for a list row, e.g. the vlan id. */
+    /** Small inline badge for a list row. */
     rowBadge?: (device: BaseDevice) => string | undefined;
 
     /** Grouping behaviour under the "by parent" view; defaults to `group`. */

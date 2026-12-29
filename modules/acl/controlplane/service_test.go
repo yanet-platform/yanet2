@@ -238,11 +238,10 @@ func newMetricsSnapshotHarness(testingTB testing.TB) *zone.Instance {
 	testingTB.Helper()
 
 	dataplane := nativetest.NewDataplane(testingTB, nativetest.Config{
-		CPMemory:    uint64(128 * datasize.MB),
-		DPMemory:    uint64(64 * datasize.MB),
-		Devices:     []string{"port0"},
-		Modules:     []string{"acl"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(128 * datasize.MB),
+		DPMemory: uint64(64 * datasize.MB),
+		Devices:  []string{"port0"},
+		Modules:  []string{"acl"},
 	})
 	instance := dataplane.Instance()
 	deliver := cpconfig.WithDelivery(dataplane.Deliver)
@@ -747,7 +746,6 @@ func newNativeService(t *testing.T, agentMemory datasize.ByteSize) *acl.ACLServi
 		CPMemory:    uint64(64 * datasize.MB),
 		Devices:     []string{"port0"},
 		Modules:     []string{"acl"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "acl", uint64(agentMemory))

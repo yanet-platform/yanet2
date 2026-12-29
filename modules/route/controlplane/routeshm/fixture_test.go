@@ -146,7 +146,6 @@ func newRouteDataplane(t testing.TB) *routeDataplane {
 		CPMemory:    uint64(128 * datasize.MB),
 		Devices:     routeDevices,
 		Modules:     []string{"route"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"route_fib"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "owner", uint64(64*datasize.MB))

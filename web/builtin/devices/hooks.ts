@@ -54,6 +54,7 @@ const deviceInfoToLocal = (info: DeviceInfo): LocalDevice => {
     return {
         id,
         type: id.type,
+        logical: info.logical(),
         inputPipelines: Array.from({ length: info.inputPipelinesLength() }, (_, idx) => {
             const pipeline = info.inputPipelines(idx)!;
             return { name: decodeString(pipeline.name(Encoding.UTF8_BYTES)), weight: pipeline.weight().toString() };
@@ -119,6 +120,7 @@ export const useDeviceData = (): UseDeviceDataResult => {
             inputPipelines: [],
             outputPipelines: [],
             isNew: true,
+            logical: true,
             isDirty: true,
             loaded: true,
             ext: extDefaults ? { [type]: extDefaults } : {},

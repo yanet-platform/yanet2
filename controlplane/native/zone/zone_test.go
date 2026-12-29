@@ -50,7 +50,6 @@ func newPublished(t *testing.T) *published {
 		Workers:     2,
 		Devices:     []string{"port0"},
 		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"ring"},
 	})
 	instance := dataplane.Instance()
@@ -352,9 +351,8 @@ const (
 // writer keeps more than the predecessor its published device holds.
 func Test_Instance_Agents_RacesAttachments(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(64 * datasize.MB),
-		Devices:     []string{"port0"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(64 * datasize.MB),
+		Devices:  []string{"port0"},
 	})
 	instance := dataplane.Instance()
 	deliver := cpconfig.WithDelivery(dataplane.Deliver)

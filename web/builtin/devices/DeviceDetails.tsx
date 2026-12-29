@@ -83,28 +83,21 @@ const PropCell = ({ label, value, mono = false }: PropCellProps): React.JSX.Elem
 );
 
 interface DeviceMetricsProps {
+    logical?: boolean;
     deviceId: string;
     counterData: DeviceCounterData | undefined;
     history: CounterHistoryEntry | undefined;
 }
 
-// Live metric grid for the selected device, organised by direction.
-//
-// The dataplane exposes rx/tx/drop counters per input (from NIC) and output
-// (toward NIC) handler. This renders two sections — Input and Output — each
-// with a throughput (RX), forward (TX) and drop (DROP) card.
-//
-// This is the only part of the detail panel that consumes interpolated
-// counters, which refresh on every animation frame. Keeping it in its own
-// component lets the compiler skip re-rendering the heavier config sections
-// (DeviceBody) when only the counters tick.
-const DeviceMetrics = ({ deviceId, counterData, history }: DeviceMetricsProps): React.JSX.Element => {
+// Isolate the interpolated counters so that per-frame updates do not
+// rerender the configuration editor.
+const DeviceMetrics = ({ logical, deviceId, counterData, history }: DeviceMetricsProps): React.JSX.Element => {
     return (
         <div className="dv-metrics">
             <div className="dv-metric-section">
                 <div className="dv-metric-section-hd">
                     <span>Input</span>
-                    <span className="dv-metric-section-sub">from NIC → pipeline</span>
+                    <span className="dv-metric-section-sub">{logical ? 'redirect → pipeline' : 'from NIC → pipeline'}</span>
                 </div>
                 <div className="dv-metric-grid dv-metric-grid--3">
                     <MetricBlock
@@ -145,7 +138,7 @@ const DeviceMetrics = ({ deviceId, counterData, history }: DeviceMetricsProps): 
             <div className="dv-metric-section">
                 <div className="dv-metric-section-hd">
                     <span>Output</span>
-                    <span className="dv-metric-section-sub">from pipeline → NIC</span>
+                    <span className="dv-metric-section-sub">{logical ? 'pipeline → redirect or drop' : 'from pipeline → NIC'}</span>
                 </div>
                 <div className="dv-metric-grid dv-metric-grid--3">
                     <MetricBlock
@@ -231,12 +224,12 @@ const DeviceBody = ({
             <div className="dv-section">
                 <div className="dv-section-hd"><span>Properties</span></div>
                 <div className="dv-prop-grid">
-                    <PropCell label="MAC address" value="—" mono />
-                    <PropCell label="MTU" value="—" mono />
+                    {!device.logical && <PropCell label="MAC address" value="—" mono />}
+                    {!device.logical && <PropCell label="MTU" value="—" mono />}
                     {extraRows.map(row => (
                         <PropCell key={row.label} label={row.label} value={row.value} mono={row.mono} />
                     ))}
-                    <PropCell label="NUMA node" value="—" mono />
+                    {!device.logical && <PropCell label="NUMA node" value="—" mono />}
                     <PropCell label="Type" value={manifest?.typeDescription ?? device.type} />
                 </div>
             </div>
@@ -383,28 +376,30 @@ export const DeviceDetails: React.FC<DeviceDetailsProps> = ({
                             <span className="dv-unsaved">unsaved changes</span>
                         )}
                     </div>
-                    <div className="dv-detail-sub">
-                        <span className="dv-link-pill link-unknown">
-                            <span className="dv-link-pill-dot" />
-                            Link unknown
-                        </span>
-                        <span className="dv-meta-item">Speed <span className="mono">—</span></span>
-                        <span className="dv-meta-item">Duplex <span className="mono">—</span></span>
-                        <span className="dv-meta-item">NUMA <span className="mono">—</span></span>
-                        <span className="dv-meta-divider" />
-                        <span className="dv-counter-pill">
-                            <span className="dv-counter-dot dot-err" />
-                            Errors <span className="dv-counter-val mono">0</span>
-                        </span>
-                        <span className="dv-counter-pill">
-                            <span className="dv-counter-dot dot-drop" />
-                            Drops <span className="dv-counter-val mono">0</span>
-                        </span>
-                        <span className="dv-counter-pill">
-                            <span className="dv-counter-dot dot-discard" />
-                            Discards <span className="dv-counter-val mono">0</span>
-                        </span>
-                    </div>
+                    {!device.logical && (
+                        <div className="dv-detail-sub">
+                            <span className="dv-link-pill link-unknown">
+                                <span className="dv-link-pill-dot" />
+                                Link unknown
+                            </span>
+                            <span className="dv-meta-item">Speed <span className="mono">—</span></span>
+                            <span className="dv-meta-item">Duplex <span className="mono">—</span></span>
+                            <span className="dv-meta-item">NUMA <span className="mono">—</span></span>
+                            <span className="dv-meta-divider" />
+                            <span className="dv-counter-pill">
+                                <span className="dv-counter-dot dot-err" />
+                                Errors <span className="dv-counter-val mono">0</span>
+                            </span>
+                            <span className="dv-counter-pill">
+                                <span className="dv-counter-dot dot-drop" />
+                                Drops <span className="dv-counter-val mono">0</span>
+                            </span>
+                            <span className="dv-counter-pill">
+                                <span className="dv-counter-dot dot-discard" />
+                                Discards <span className="dv-counter-val mono">0</span>
+                            </span>
+                        </div>
+                    )}
                 </div>
                 <div className="dv-detail-hd-actions">
                     <button
@@ -419,7 +414,7 @@ export const DeviceDetails: React.FC<DeviceDetailsProps> = ({
             </div>
 
             <div className="dv-detail-scroll">
-                <DeviceMetrics deviceId={name} counterData={counterData} history={history} />
+                <DeviceMetrics logical={device.logical} deviceId={name} counterData={counterData} history={history} />
                 <DeviceBody
                     device={device}
                     availablePipelines={availablePipelines}

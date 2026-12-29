@@ -6,7 +6,7 @@
  * A pipeline weight past the bound is refused by the setter, a weight sum
  * past the bound when the update sizes its contexts, a pipeline the
  * generation does not publish as a failed precondition, two devices of
- * one name in one update whatever their types, and a device whose entry
+ * one name in one update, and a device whose entry
  * counters stand apart in the registry it continues.
  */
 
@@ -295,10 +295,10 @@ run_update_refuses_counters_apart_test(struct yanet_shm *shm) {
 	return TEST_SUCCESS;
 }
 
-// A plain and a vlan device of one name in one update are refused, and the
+// Two plain devices of one name in one update are refused, and the
 // registry keeps the topology's plain device alone.
 static int
-run_update_refuses_same_name_across_types_test(struct yanet_shm *shm) {
+run_update_refuses_duplicate_name_test(struct yanet_shm *shm) {
 	yanet_error *err = NULL;
 	struct agent *agent = agent_attach(
 		shm,
@@ -323,14 +323,14 @@ run_update_refuses_same_name_across_types_test(struct yanet_shm *shm) {
 
 	struct cp_device *plain = new_plain_device(agent, "01:00.0", NULL, 0);
 	TEST_ASSERT_NOT_NULL(plain, "building the plain device failed");
-	struct bare_device_config vlan_config = {
-		.type = "vlan",
+	struct bare_device_config second_config = {
+		.type = "plain",
 		.name = "01:00.0",
 	};
-	struct cp_device *vlan = bare_device_new(agent, &vlan_config, &err);
-	TEST_ASSERT_NOT_NULL(vlan, "building the vlan device failed");
+	struct cp_device *second = bare_device_new(agent, &second_config, &err);
+	TEST_ASSERT_NOT_NULL(second, "building the second device failed");
 
-	struct cp_device *devices[] = {plain, vlan};
+	struct cp_device *devices[] = {plain, second};
 	TEST_ASSERT(
 		agent_update_devices(agent, 2, devices, &err) == -1,
 		"two devices of one name in one update must be refused"
@@ -351,7 +351,7 @@ run_update_refuses_same_name_across_types_test(struct yanet_shm *shm) {
 		bare_device_free(plain, &err), "the plain device must free"
 	);
 	TEST_ASSERT_SUCCESS(
-		bare_device_free(vlan, &err), "the vlan device must free"
+		bare_device_free(second, &err), "the second device must free"
 	);
 	agent_detach(agent);
 	return TEST_SUCCESS;
@@ -362,7 +362,6 @@ run_update_refuses_same_name_across_types_test(struct yanet_shm *shm) {
 static int
 run_on_fresh_dataplane(int (*scenario)(struct yanet_shm *shm)) {
 	const char *port_names[] = {"01:00.0"};
-	const char *devs_to_load[] = {"plain", "vlan"};
 	struct dataplane_ut_config cfg = {
 		.cp_memory = 1u << 25,
 		.dp_memory = 1u << 20,
@@ -371,8 +370,6 @@ run_on_fresh_dataplane(int (*scenario)(struct yanet_shm *shm)) {
 		.device_count = 1,
 		.modules = NULL,
 		.module_count = 0,
-		.devices_to_load = devs_to_load,
-		.devices_to_load_count = 2,
 	};
 	struct dataplane_ut *ut = dataplane_ut_new(&cfg);
 	if (ut == NULL) {
@@ -394,7 +391,7 @@ main(void) {
 		run_update_refuses_weight_sum_past_bound_test,
 		run_update_missing_pipeline_is_failed_precondition_test,
 		run_update_refuses_counters_apart_test,
-		run_update_refuses_same_name_across_types_test,
+		run_update_refuses_duplicate_name_test,
 	};
 	for (size_t idx = 0; idx < sizeof(scenarios) / sizeof(scenarios[0]);
 	     ++idx) {

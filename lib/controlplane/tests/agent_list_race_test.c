@@ -323,7 +323,6 @@ main(void) {
 	log_enable_name("debug");
 
 	const char *port_names[] = {"01:00.0"};
-	const char *devs_to_load[] = {"plain"};
 
 	struct dataplane_ut_config cfg = {
 		.cp_memory = LIST_RACE_CP_MEMORY,
@@ -333,8 +332,6 @@ main(void) {
 		.device_count = 1,
 		.modules = NULL,
 		.module_count = 0,
-		.devices_to_load = devs_to_load,
-		.devices_to_load_count = 1,
 	};
 
 	struct dataplane_ut *ut = dataplane_ut_new(&cfg);

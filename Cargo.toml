@@ -48,10 +48,10 @@ members = [
     "modules/route-mpls/cli",
     "modules/route/cli",
     "modules/unrdup/cli",
+    "modules/vlan/cli",
+    "modules/vxlan/cli",
+    "modules/trafgen/cli",
     "devices/plain/cli",
-    "devices/vlan/cli",
-    "devices/vxlan/cli",
-    "devices/trafgen/cli",
     "objects/fwstate/cli",
     "objects/ring/cli",
     "operators/pipeline/cli",
@@ -131,9 +131,6 @@ yanet-cli-device-client = { opt-level = "s" }
 yanet-cli-device-delete = { opt-level = "s", codegen-units = 1 }
 yanet-cli-device-list = { opt-level = "s", codegen-units = 1 }
 yanet-cli-device-plain = { opt-level = "s", codegen-units = 1 }
-yanet-cli-device-trafgen = { opt-level = "s", codegen-units = 1 }
-yanet-cli-device-vlan = { opt-level = "s", codegen-units = 1 }
-yanet-cli-device-vxlan = { opt-level = "s", codegen-units = 1 }
 yanet-cli-dscp = { opt-level = "s", codegen-units = 1 }
 yanet-cli-forward = { opt-level = "s", codegen-units = 1 }
 yanet-cli-function = { opt-level = "s", codegen-units = 1 }

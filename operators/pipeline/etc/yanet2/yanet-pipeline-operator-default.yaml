@@ -57,10 +57,6 @@ pipelines:
   - name: bypass
     functions: []
 
-# Devices, applied one by one in list order; the first failure stops the
-# apply. Each entry carries its kind (plain or vlan) with the subtype
-# fields of that kind, and the operator turns ready only after every
-# device has applied.
 devices:
   - kind: plain
     name: virtio_user_kni0
@@ -70,12 +66,3 @@ devices:
     output:
       - name: bypass
         weight: 1
-  # - kind: vlan
-  #   name: virtio_user_kni0.100
-  #   vlan: 100
-  #   input:
-  #     - name: main
-  #       weight: 1
-  #   output:
-  #     - name: bypass
-  #       weight: 1

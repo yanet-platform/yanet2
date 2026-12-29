@@ -11,10 +11,7 @@ import (
 	vlanfb "github.com/yanet-platform/yanet2/modules/vlan/controlplane/vlanfb/v1"
 )
 
-const (
-	moduleName = "vlan"
-	agentName  = "vlan-module"
-)
+const moduleName = "vlan"
 
 type Option = modulebase.Option
 
@@ -33,9 +30,9 @@ type VlanModule struct {
 	*modulebase.Base
 }
 
-// NewVlanModule attaches separately so the legacy VLAN device can coexist.
+// NewVlanModule registers the vlan configuration service.
 func NewVlanModule(cfg *Config, options ...Option) (*VlanModule, error) {
-	base, err := modulebase.NewNativeBase(cfg.AttachConfig, agentName, cfg.Endpoint.Unwrap(), options...)
+	base, err := modulebase.NewNativeBase(cfg.AttachConfig, moduleName, cfg.Endpoint.Unwrap(), options...)
 	if err != nil {
 		return nil, err
 	}

@@ -84,14 +84,9 @@ refuse:
 }
 
 static void
-device_put(
-	struct dp_config *dp, struct dp_device *ops, struct cp_device *item
-) {
+device_put(struct cp_device *item) {
 	assert(item->entity.dp_refcnt != 0);
 	if (--item->entity.dp_refcnt == 0) {
-		if (ops->release_handler != NULL) {
-			ops->release_handler(dp, item);
-		}
 		dp_vmap_release(&item->entity);
 	}
 }
@@ -105,31 +100,13 @@ device_acquire(
 ) {
 	struct cp_device *item = ctx->abs_cp_device;
 	int rc = -EINVAL;
-	if (item->dp_device_idx >= dp->device_count) {
-		goto refuse;
-	}
-	struct dp_device *ops = ADDR_OF(&dp->dp_devices) + item->dp_device_idx;
 	if (item->entity.dp_refcnt == 0) {
 		rc = dp_vmap_mount(dp, &item->entity);
 		if (rc != 0) {
 			goto refuse;
 		}
-		if (ops->commit_handler != NULL) {
-			rc = ops->commit_handler(dp, item);
-			if (rc != 0) {
-				dp_vmap_release(&item->entity);
-				goto refuse;
-			}
-		}
 	}
 	++item->entity.dp_refcnt;
-	if (ops->commit_ectx_handler != NULL) {
-		rc = ops->commit_ectx_handler(ctx, item);
-		if (rc != 0) {
-			device_put(dp, ops, item);
-			goto refuse;
-		}
-	}
 	ctx->previous_committed = root->committed_devices;
 	root->committed_devices = ctx;
 	return 0;
@@ -217,12 +194,7 @@ config_gen_ectx_release(struct dp_config *dp, struct config_gen_ectx *root) {
 		struct device_ectx *ctx = root->committed_devices;
 		root->committed_devices = ctx->previous_committed;
 		struct cp_device *item = ctx->abs_cp_device;
-		struct dp_device *ops =
-			ADDR_OF(&dp->dp_devices) + item->dp_device_idx;
-		if (ops->release_ectx_handler != NULL) {
-			ops->release_ectx_handler(ctx, item);
-		}
-		device_put(dp, ops, item);
+		device_put(item);
 	}
 
 	while (root->committed_objects != NULL) {
@@ -507,7 +479,6 @@ device_entry_ectx_resolve_absolutes(
 	entry_ectx->counter_packet = counter_get_value_handle(
 		cp_device_entry->counter_packet_rx, counter_storage
 	);
-	entry_ectx->abs_device_ectx = ADDR_OF(&entry_ectx->device_ectx);
 
 	// The array of absolute addresses is the allocated one, or the
 	// single pointer an entry of one pipeline keeps in its context: a
@@ -591,7 +562,6 @@ config_gen_ectx_prepare(
 
 		struct cp_device *cp_device = ADDR_OF(&device_ectx->cp_device);
 		device_ectx->abs_cp_device = cp_device;
-		device_ectx->abs_config_gen_ectx = config_gen_ectx;
 
 		device_ectx->abs_input_pipelines =
 			ADDR_OF(&device_ectx->input_pipelines);

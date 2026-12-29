@@ -142,35 +142,17 @@ Run `ync device list` to check the registry indices and names. New
 [snapshots](../tools/README.md) store the listing in `devices.fb` for
 inspection. Keep previous snapshots with their matching tools for rollback.
 
-## Upgrading device clients
+## Plain devices and packet processing
 
-Upgrade the adapters, gateway, pipeline and generic operators, CLI,
-web UI and snapshot tools together. Replace the service names in clients,
-access policies and generic operator method paths.
+A plain device owns pipeline bindings. A matching topology port provides
+physical ingress and egress. Inspection marks a device without a matching
+port as logical. A [forward](../modules/forward/README.md) rule can
+redirect to either entry of a logical device.
 
-| Adapter | Previous service | Current service |
-| --- | --- | --- |
-| [Plain](../devices/plain/controlplane/plainfb/v1/plain.fbs) | `devices.plain.controlplane.plainpb.v1.DevicePlainService` | `devices.plain.controlplane.plainfb.v1.DevicePlainService` |
-| [VLAN](../devices/vlan/controlplane/vlanfb/v1/vlan.fbs) | `devices.vlan.controlplane.vlanpb.v1.DeviceVlanService` | `devices.vlan.controlplane.vlanfb.v1.DeviceVlanService` |
-| [VXLAN](../devices/vxlan/controlplane/vxlanfb/v1/vxlan.fbs) | `devices.vxlan.controlplane.vxlanpb.v1.DeviceVxlanService` | `devices.vxlan.controlplane.vxlanfb.v1.DeviceVxlanService` |
-| [Trafgen](../devices/trafgen/controlplane/trafgenfb/v1/trafgen.fbs) | `devices.trafgen.controlplane.trafgenpb.v1.TrafgenService` | `devices.trafgen.controlplane.trafgenfb.v1.TrafgenService` |
-
-These adapters use `application/grpc+flatbuffers` over gRPC and
-`application/flatbuffers` over HTTP. The web editor needs `ShowDevice`
-permission to read the VLAN ID and `GetDevice` to read VXLAN settings.
-The generic operator includes all four device schemas. For Trafgen,
-allow `ShowConfig` and `ShowPackets` to inspect a capture. Grant
-`UpdateDevice`, `UploadPcap` and `SetRate` independently to edit bindings,
-replace frames and change the rate. HTTP uploads carry raw PCAP bytes
-inside the FlatBuffer. In generic operator YAML supply `pcap` as a
-sequence of bytes.
-
-Check both directions with `ync device plain show NAME` and verify the
-VLAN ID with `ync device vlan show NAME`. Read tunnel settings with
-`ync device vxlan get NAME`. A restarted control plane returns `NotFound`
-until the tunnel is configured again. Recapture [snapshots](../tools/README.md)
-containing device or generator frame JSON files.
-Keep the previous clients, gateway and snapshots together for rollback.
+Configure [VLAN](../modules/vlan/README.md), [VXLAN](../modules/vxlan/README.md)
+and [trafgen](../modules/trafgen/README.md) as modules. Their device
+services and packet callbacks have been removed. ABI 79 requires rebuilt
+plugins and a coordinated restart of both planes with fresh shared memory.
 
 ## Upgrading Blackhole clients
 
@@ -601,8 +583,7 @@ new FIB then fails, the old FIB still works with the extended device table.
 Each [RX queue](queues-and-workers.md) belongs to one worker. The worker
 collects a batch in one round and processes it in the next, using that
 round's generation. Received packets start at the device's **input entry**.
-The device also has an **output entry**. Both run a device handler and
-then [dispatch packets](../lib/dataplane/pipeline/pipeline.c):
+The device also has an **output entry**. Both [dispatch packets](../lib/dataplane/pipeline/pipeline.c):
 
 - An entry selects a **pipeline** by packet hash and weight.
 - A pipeline runs its **functions** in order.
@@ -634,7 +615,7 @@ same round. Timers are checked once per round.
 Any invocation clears the deadline **before** handlers run, even if a
 packet arrived early. A handler that needs another wakeup must rearm the
 current entry. The earliest requested deadline wins. See the
-[traffic generator](../devices/trafgen/dataplane/dataplane.c) and
+[traffic generator](../modules/trafgen/dataplane/dataplane.c) and
 [scheduler tests](../lib/dataplane_ut/tests/entry_deadline_test.c).
 
 ## Control plane configuration

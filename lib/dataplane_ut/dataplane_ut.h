@@ -41,9 +41,6 @@ struct dataplane_ut_config {
 	// types. NULL or empty loads only statically-linked built-ins.
 	const char *plugin_dir;
 
-	const char *const *devices_to_load;
-	size_t devices_to_load_count;
-
 	// Object type names to load; a repeated name loads once. May be empty.
 	//
 	// A type's constructor resolves from the main binary or from a plugin

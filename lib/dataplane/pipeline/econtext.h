@@ -5,7 +5,6 @@
 #include "common/cache.h"
 #include "common/memory_address.h"
 #include "common/rlist.h"
-#include "lib/dataplane/device/device.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/module/packet_front.h"
 
@@ -83,7 +82,7 @@ struct module_ectx {
 	// The owning generation, as an absolute address for the packet hot
 	// path.
 	//
-	// Device and module handlers reach the generation's executing entry —
+	// Module handlers reach the generation's executing entry —
 	// and the entry they may arm — through it.
 	struct config_gen_ectx *abs_config_gen_ectx;
 	uint16_t packet_recirc_limit;
@@ -429,8 +428,6 @@ enum device_entry_counter {
 #define DEVICE_ENTRY_COUNTER_SIZE 2
 
 struct device_entry_ectx {
-	device_handler handler;
-
 	// The entry's next time-driven invocation, in nanoseconds.
 	//
 	// The owning worker's business only, like the schedule lists: built
@@ -442,10 +439,8 @@ struct device_entry_ectx {
 	// Worker-side worklist membership and round dispatch.
 	//
 	// The node links this entry into one of the generation's two
-	// worklists and the direction selects input or output processing;
-	// the back reference reaches the owning device without an array
-	// walk (an offset pointer filled by the control plane, as is the
-	// direction). List links are the owning worker's business only.
+	// worklists. The direction selects input or output processing.
+	// Only the owning worker changes the list links.
 	struct rlist schedule_node;
 	uint8_t schedule_list;
 	uint8_t direction;
@@ -455,12 +450,6 @@ struct device_entry_ectx {
 	// The output-entry terminal resolves the entry's whole output
 	// through the egress backing table by this index.
 	uint16_t device_id;
-	// The owning device, as an absolute address for the packet hot
-	// path.
-	//
-	// The publishing process copies it from the relative twin below
-	// before the context is released to workers; it is zero until then.
-	struct device_ectx *abs_device_ectx;
 
 	// The entry's counters, as one absolute address for the packet hot
 	// path: of the first, the packets the entry received.
@@ -501,7 +490,7 @@ struct device_entry_ectx {
 	// remain queued for the next traversal.
 	struct packet_inbox schedule;
 
-	// What the control plane keeps: the owning device and the pipelines.
+	// The control plane keeps relative addresses for the pipelines.
 	//
 	// The builder fills them, the link pass and the publishing process
 	// read them by relative address, the latter to derive the absolute
@@ -511,7 +500,6 @@ struct device_entry_ectx {
 	// array by relative address, and the address of the array of absolute
 	// addresses in the other, which the publishing process fills and the
 	// free path releases.
-	struct device_ectx *device_ectx;
 	struct pipeline_ectx *pipeline;
 	struct pipeline_ectx **pipeline_ptrs;
 	struct pipeline_ectx **pipelines;
@@ -539,14 +527,6 @@ struct device_ectx {
 	// The publishing process copies it from the relative twin below
 	// before the context is released to workers; it is zero until then.
 	struct cp_device *abs_cp_device;
-	// The owning generation, as an absolute address for the packet hot
-	// path.
-	//
-	// The publishing process copies it from the relative twin below
-	// before the context is released to workers; it is zero until then.
-	// Device handlers reach the generation's executing entry — and the
-	// entry they may arm — through it.
-	struct config_gen_ectx *abs_config_gen_ectx;
 	// The device's index in the generation's device table.
 	//
 	// Module contexts created under this device stamp it as their
@@ -557,14 +537,11 @@ struct device_ectx {
 	// What the control plane keeps: the addresses of everything above by
 	// relative address. The builder fills them, the link pass and the
 	// publishing process read them, the latter to derive the absolute
-	// addresses, and the free path releases what they name. The vxlan
-	// handlers read the configuration of their device through it on every
-	// invocation.
+	// addresses, and the free path releases what they name.
 	struct cp_device *cp_device;
 	struct counter_storage *counter_storage;
 	struct device_entry_ectx *input_pipelines;
 	struct device_entry_ectx *output_pipelines;
-	struct config_gen_ectx *config_gen_ectx;
 	struct device_ectx *previous_committed;
 };
 

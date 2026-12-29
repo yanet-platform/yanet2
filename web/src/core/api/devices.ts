@@ -4,10 +4,6 @@ import * as fb from '@yanet/flatbuffers/controlplane/ynfb/v1';
 import { DeviceService } from '@yanet/flatbuffers/device';
 import * as plain from '@yanet/flatbuffers/devices/plain/controlplane/plainfb/v1';
 import { DevicePlainService } from '@yanet/flatbuffers/plain';
-import * as vlan from '@yanet/flatbuffers/devices/vlan/controlplane/vlanfb/v1';
-import { DeviceVlanService } from '@yanet/flatbuffers/vlan';
-import * as vxlan from '@yanet/flatbuffers/devices/vxlan/controlplane/vxlanfb/v1';
-import { DeviceVxlanService } from '@yanet/flatbuffers/vxlan';
 import type { CallOptions } from './client';
 import { call, decodeString } from './fb';
 
@@ -35,23 +31,6 @@ export interface Device {
 export interface UpdateDevicePlainRequest {
     name?: string;
     device?: Device;
-}
-
-export interface UpdateDeviceVlanRequest {
-    name: string;
-    device: Device;
-    vlan: number;
-}
-
-export interface UpdateDeviceVxlanRequest {
-    name: string;
-    device: Device;
-    vni: number;
-    dstPort: number;
-    srcMac: string;
-    dstMac: string;
-    srcIp: string;
-    dstIp: string;
 }
 
 /** Device type discriminator; the concrete set is owned by the device registry. */
@@ -91,56 +70,5 @@ export const devices = {
         plain.UpdateDevicePlainRequest.addDevice(builder, device);
         builder.finish(plain.UpdateDevicePlainRequest.endUpdateDevicePlainRequest(builder));
         await call(DevicePlainService.UpdateDevice, builder.asUint8Array(), options);
-    },
-    showVlan: (name: string, options?: CallOptions): Promise<vlan.ShowDeviceVlanResponse> => {
-        const builder = new Builder();
-        builder.finish(vlan.ShowDeviceVlanRequest.createShowDeviceVlanRequest(builder, builder.createString(name)));
-        return call(DeviceVlanService.ShowDevice, builder.asUint8Array(), options);
-    },
-    updateVlan: async (request: UpdateDeviceVlanRequest, options?: CallOptions): Promise<void> => {
-        if (!Number.isInteger(request.vlan) || request.vlan < 0 || request.vlan > 4094) {
-            throw new RangeError('VLAN ID must be an integer from 0 to 4094');
-        }
-        const builder = new Builder();
-        const name = builder.createString(request.name);
-        const device = packDevice(builder, request.device);
-        vlan.UpdateDeviceVlanRequest.startUpdateDeviceVlanRequest(builder);
-        vlan.UpdateDeviceVlanRequest.addName(builder, name);
-        vlan.UpdateDeviceVlanRequest.addDevice(builder, device);
-        vlan.UpdateDeviceVlanRequest.addVlan(builder, request.vlan);
-        builder.finish(vlan.UpdateDeviceVlanRequest.endUpdateDeviceVlanRequest(builder));
-        await call(DeviceVlanService.UpdateDevice, builder.asUint8Array(), options);
-    },
-    getVxlan: (name: string, options?: CallOptions): Promise<vxlan.GetDeviceVxlanResponse> => {
-        const builder = new Builder();
-        builder.finish(vxlan.GetDeviceVxlanRequest.createGetDeviceVxlanRequest(builder, builder.createString(name)));
-        return call(DeviceVxlanService.GetDevice, builder.asUint8Array(), options);
-    },
-    updateVxlan: async (request: UpdateDeviceVxlanRequest, options?: CallOptions): Promise<void> => {
-        if (!Number.isInteger(request.vni) || request.vni < 0 || request.vni > 0xFFFFFF) {
-            throw new RangeError('VNI must be an integer from 0 to 16777215');
-        }
-        if (!Number.isInteger(request.dstPort) || request.dstPort < 1 || request.dstPort > 65535) {
-            throw new RangeError('Destination port must be an integer from 1 to 65535');
-        }
-        const builder = new Builder();
-        const name = builder.createString(request.name);
-        const device = packDevice(builder, request.device);
-        const srcMac = builder.createString(request.srcMac);
-        const dstMac = builder.createString(request.dstMac);
-        const srcIp = builder.createString(request.srcIp);
-        const dstIp = builder.createString(request.dstIp);
-        const update = vxlan.UpdateDeviceVxlanRequest;
-        update.startUpdateDeviceVxlanRequest(builder);
-        update.addName(builder, name);
-        update.addDevice(builder, device);
-        update.addVni(builder, request.vni);
-        update.addDstPort(builder, request.dstPort);
-        update.addSrcMac(builder, srcMac);
-        update.addDstMac(builder, dstMac);
-        update.addSrcIp(builder, srcIp);
-        update.addDstIp(builder, dstIp);
-        builder.finish(update.endUpdateDeviceVxlanRequest(builder));
-        await call(DeviceVxlanService.UpdateDevice, builder.asUint8Array(), options);
     },
 };

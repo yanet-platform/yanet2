@@ -880,18 +880,6 @@ dataplane_init(
 			}
 		}
 
-		static const char *devices[] = {
-			"plain", "vlan", "trafgen", "vxlan"
-		};
-		for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]);
-		     ++i) {
-			if (dp_load_device(
-				    instance->dp_config, bin_hndl, devices[i]
-			    ) == -1) {
-				return -1;
-			}
-		}
-
 		static const char *objects[] = {
 			"fwstate_map_v4",
 			"fwstate_map_v6",

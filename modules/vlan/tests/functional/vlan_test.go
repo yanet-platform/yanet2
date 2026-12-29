@@ -21,14 +21,13 @@ import (
 func setupVLAN(t testing.TB) (*nativetest.Dataplane, *vlan.VlanService, *agent.Agent) {
 	t.Helper()
 	harness := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    64 << 20,
-		DPMemory:    4 << 20,
-		Workers:     1,
-		Devices:     []string{"port0"},
-		Modules:     []string{"vlan", "forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: 64 << 20,
+		DPMemory: 4 << 20,
+		Workers:  1,
+		Devices:  []string{"port0"},
+		Modules:  []string{"vlan", "forward"},
 	})
-	owner, err := agent.Attach(harness.Instance(), "vlan-module", 8<<20)
+	owner, err := agent.Attach(harness.Instance(), "vlan", 8<<20)
 	require.NoError(t, err)
 	deliver := cpconfig.WithDelivery(harness.Deliver)
 	service := vlan.NewVlanService(vlan.NewBackend(owner, deliver))

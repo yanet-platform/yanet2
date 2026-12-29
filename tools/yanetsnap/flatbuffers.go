@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	trafgenfb "github.com/yanet-platform/yanet2/modules/trafgen/controlplane/trafgenfb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/modules/vlan/controlplane/vlanfb/v1"
+	vxlanfb "github.com/yanet-platform/yanet2/modules/vxlan/controlplane/vxlanfb/v1"
 
 	flatbuffers "github.com/google/flatbuffers/go"
 	"google.golang.org/grpc"
@@ -11,8 +14,6 @@ import (
 	commonfb "github.com/yanet-platform/yanet2/common/commonfb/v1"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
-	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
@@ -531,52 +532,6 @@ func (m plainConfig) Equal(other BinaryConfig) bool {
 	return ok && bytes.Equal(m, config)
 }
 
-type vlanDevice struct{}
-
-func (m vlanDevice) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
-	response, err := vlanfb.NewDeviceVlanServiceClient(connection).ShowDevice(ctx, vlanfb.NewShowDeviceVlanRequest(name))
-	if err != nil {
-		return nil, err
-	}
-	if response.Device(nil) == nil {
-		return nil, fmt.Errorf("VLAN device %q has no bindings table", name)
-	}
-	return response.Table().Bytes, nil
-}
-
-func (m vlanDevice) Load(name string, data []byte) (BinaryConfig, error) {
-	var response vlanfb.ShowDeviceVlanResponse
-	if !response.InitFlatBuffer(data) {
-		return nil, fmt.Errorf("invalid VLAN device FlatBuffer")
-	}
-	if err := vlanfb.ValidateVLAN(response.Vlan()); err != nil {
-		return nil, err
-	}
-	device, err := unpackDeviceBindings(name, response.Device(nil))
-	if err != nil {
-		return nil, err
-	}
-	builder := flatbuffers.NewBuilder(256)
-	request := vlanfb.UpdateDeviceVlanRequestT{Name: name, Device: device, Vlan: response.Vlan()}
-	builder.Finish(request.Pack(builder))
-	return vlanConfig(builder.FinishedBytes()), nil
-}
-
-type vlanConfig []byte
-
-func (m vlanConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
-	_, err := vlanfb.NewDeviceVlanServiceClient(connection).UpdateDevice(
-		ctx, xgrpc.WrapFlatBuffer[vlanfb.UpdateDeviceVlanRequest](m),
-	)
-	return err
-}
-
-func (m vlanConfig) Equal(other BinaryConfig) bool {
-	config, ok := other.(vlanConfig)
-	return ok && bytes.Equal(m, config)
-}
-
-// Plain and VLAN always return a table, even when both directions are empty.
 func unpackDeviceBindings(name string, device *commonfb.Device) (*commonfb.DeviceT, error) {
 	if err := commonfb.ValidateTargetName("name", []byte(name), commonfb.MaxDeviceNameLen); err != nil {
 		return nil, err
@@ -590,45 +545,113 @@ func unpackDeviceBindings(name string, device *commonfb.Device) (*commonfb.Devic
 	return device.UnPack(), nil
 }
 
-type vxlanDevice struct{}
+type vlanModule struct{}
 
-func (m vxlanDevice) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
-	response, err := vxlanfb.NewDeviceVxlanServiceClient(connection).GetDevice(ctx, vxlanfb.NewGetDeviceVxlanRequest(name))
+func (vlanModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := vlanfb.NewVlanServiceClient(connection).ShowConfig(ctx, vlanfb.NewShowConfigRequest(name))
 	if err != nil {
 		return nil, err
 	}
 	if string(response.Name()) != name {
-		return nil, fmt.Errorf("received VXLAN device %q, expected %q", response.Name(), name)
+		return nil, fmt.Errorf("received vlan %q, expected %q", response.Name(), name)
 	}
 	return response.Table().Bytes, nil
 }
 
-// The tunnel read and update have identical layouts. Verify the file once
-// against the update that replay will send unchanged.
-func (m vxlanDevice) Load(name string, data []byte) (BinaryConfig, error) {
-	var request vxlanfb.UpdateDeviceVxlanRequest
-	if !request.InitFlatBuffer(data) {
-		return nil, fmt.Errorf("invalid VXLAN device FlatBuffer")
+func (vlanModule) Load(name string, data []byte) (BinaryConfig, error) {
+	var request vlanfb.UpdateConfigRequest
+	if !request.InitFlatBuffer(data) || string(request.Name()) != name {
+		return nil, fmt.Errorf("invalid vlan configuration for %q", name)
 	}
 	if err := request.Validate(); err != nil {
 		return nil, err
 	}
-	if string(request.Name()) != name {
-		return nil, fmt.Errorf("file contains VXLAN device %q, expected %q", request.Name(), name)
+	return vlanConfig(data), nil
+}
+
+// The read and update tables have identical wire layouts.
+type vlanConfig []byte
+
+func (m vlanConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := vlanfb.NewVlanServiceClient(connection).UpdateConfig(ctx, xgrpc.WrapFlatBuffer[vlanfb.UpdateConfigRequest](m))
+	return err
+}
+
+func (m vlanConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(vlanConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+type vxlanModule struct{}
+
+func (vxlanModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := vxlanfb.NewVxlanServiceClient(connection).ShowConfig(ctx, vxlanfb.NewShowConfigRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	if string(response.Name()) != name {
+		return nil, fmt.Errorf("received vxlan %q, expected %q", response.Name(), name)
+	}
+	return response.Table().Bytes, nil
+}
+
+func (vxlanModule) Load(name string, data []byte) (BinaryConfig, error) {
+	var request vxlanfb.UpdateConfigRequest
+	if !request.InitFlatBuffer(data) || string(request.Name()) != name {
+		return nil, fmt.Errorf("invalid vxlan configuration for %q", name)
+	}
+	if err := request.Validate(); err != nil {
+		return nil, err
 	}
 	return vxlanConfig(data), nil
 }
 
+// The read and update tables have identical wire layouts.
 type vxlanConfig []byte
 
 func (m vxlanConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
-	_, err := vxlanfb.NewDeviceVxlanServiceClient(connection).UpdateDevice(
-		ctx, xgrpc.WrapFlatBuffer[vxlanfb.UpdateDeviceVxlanRequest](m),
-	)
+	_, err := vxlanfb.NewVxlanServiceClient(connection).UpdateConfig(ctx, xgrpc.WrapFlatBuffer[vxlanfb.UpdateConfigRequest](m))
 	return err
 }
 
 func (m vxlanConfig) Equal(other BinaryConfig) bool {
 	config, ok := other.(vxlanConfig)
+	return ok && bytes.Equal(m, config)
+}
+
+type trafgenModule struct{}
+
+func (trafgenModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
+	response, err := trafgenfb.NewTrafgenServiceClient(connection).ShowConfig(ctx, trafgenfb.NewShowConfigRequest(name))
+	if err != nil {
+		return nil, err
+	}
+	if string(response.Name()) != name {
+		return nil, fmt.Errorf("received trafgen %q, expected %q", response.Name(), name)
+	}
+	return response.Table().Bytes, nil
+}
+
+func (trafgenModule) Load(name string, data []byte) (BinaryConfig, error) {
+	var request trafgenfb.UpdateConfigRequest
+	if !request.InitFlatBuffer(data) || string(request.Name()) != name {
+		return nil, fmt.Errorf("invalid trafgen configuration for %q", name)
+	}
+	if err := request.Validate(); err != nil {
+		return nil, err
+	}
+	return trafgenConfig(data), nil
+}
+
+// The read and update tables have identical wire layouts.
+type trafgenConfig []byte
+
+func (m trafgenConfig) Restore(ctx context.Context, connection grpc.ClientConnInterface) error {
+	_, err := trafgenfb.NewTrafgenServiceClient(connection).UpdateConfig(ctx, xgrpc.WrapFlatBuffer[trafgenfb.UpdateConfigRequest](m))
+	return err
+}
+
+func (m trafgenConfig) Equal(other BinaryConfig) bool {
+	config, ok := other.(trafgenConfig)
 	return ok && bytes.Equal(m, config)
 }

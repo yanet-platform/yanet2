@@ -264,25 +264,21 @@ func (m *build) device(device *layout.CpDevice, path pathNames, index uint64) (_
 	// The ids land before any nested context, which reads them.
 	built.DeviceId = uint16(index)
 	built.CpDevice.Set(device)
-	built.ConfigGenEctx.Set(m.tree)
 	if err := m.storageFor(&built.CounterStorage, deviceTags(path.Device), &device.CounterRegistry); err != nil {
 		return nil, err
 	}
 
-	descriptor := &registry.Slice(m.dp.DpDevices.Get(), m.dp.DeviceCount)[device.DpDeviceIdx]
-	input, err := m.entry(built, path, descriptor.InputHandler, device.InputPipelines.Get())
+	input, err := m.entry(built, path, device.InputPipelines.Get())
 	if err != nil {
 		return nil, err
 	}
 	built.InputPipelines.Set(input)
-	input.DeviceEctx.Set(built)
 	input.Direction = directionInput
-	output, err := m.entry(built, path, descriptor.OutputHandler, device.OutputPipelines.Get())
+	output, err := m.entry(built, path, device.OutputPipelines.Get())
 	if err != nil {
 		return nil, err
 	}
 	built.OutputPipelines.Set(output)
-	output.DeviceEctx.Set(built)
 	output.Direction = directionOutput
 	return built, nil
 }
@@ -294,7 +290,6 @@ func (m *build) device(device *layout.CpDevice, path pathNames, index uint64) (_
 func (m *build) entry(
 	device *layout.DeviceEctx,
 	path pathNames,
-	handler shm.Local,
 	entry *layout.CpDeviceEntry,
 ) (_ *layout.DeviceEntryEctx, err error) {
 	named := entry.Pipelines(int(entry.PipelineCount))
@@ -315,7 +310,6 @@ func (m *build) entry(
 			teardown.FreeDeviceEntryContext(m.cp, built)
 		}
 	}()
-	built.Handler = handler
 	built.PipelineMapSize = sum
 	count := entry.PipelineCount
 	built.PipelineCount = count

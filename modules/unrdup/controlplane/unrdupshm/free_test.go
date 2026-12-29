@@ -60,9 +60,8 @@ func Test_FreeConfig_RefusesHeldConfig(t *testing.T) {
 // is longer than its extents hold.
 func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Devices:     []string{"port0"},
-		Modules:     []string{"unrdup"},
-		DeviceTypes: []string{"plain"},
+		Devices: []string{"port0"},
+		Modules: []string{"unrdup"},
 	})
 	owner := dataplane.AttachAgent(t, "owner", uint64(8*datasize.MB))
 	module, err := unrdupshm.NewConfig(owner, "unrdup0", withSources(mixedServices()))

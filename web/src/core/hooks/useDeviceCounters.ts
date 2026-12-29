@@ -10,15 +10,9 @@ import {
 /**
  * Logical device counter fields.
  *
- * The dataplane exposes 12 device counters organised as rx/tx/drop per
- * input/output direction, plus `input_entry`. Each direction's counter has a
- * packets and a bytes variant; this union names the seven logical fields
- * surfaced to the UI (each carries both a rate and an absolute value).
- * `inputEntry` counts everything the device handler emitted into its input
- * pipelines, right after the handler and before dispatch — unlike
- * `inputTx`, it is not zeroed out when a packet is rescheduled onto another
- * entry (e.g. a routed packet), which makes it the correct transmit-rate
- * source for generators.
+ * Each field carries packet and byte counts as rates and absolute values.
+ * The input entry counter counts packets before input pipeline dispatch. Packets
+ * generated inside a module enter the pipeline after that point.
  */
 export type DeviceCounterField =
     | 'inputRx'

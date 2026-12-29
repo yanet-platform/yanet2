@@ -64,22 +64,22 @@ const InspectDevice: React.FC<{
 }> = ({ d, liveD, pipelines, livePipes, usage }) => {
     const pIn = pipelines.find((p) => p.id === d.pipeIn);
     const pOut = pipelines.find((p) => p.id === d.pipeOut);
-    const isVlan = d.kind === 'vlan';
+    const isLogical = d.kind === 'logical';
     const status = liveD.status;
     const pInLive = pIn ? livePipes.get(pIn.id) : undefined;
     const pOutLive = pOut ? livePipes.get(pOut.id) : undefined;
     return (
         <div>
             <div className="dash-insp-name">
-                <span style={{ color: isVlan ? 'var(--iv-link)' : 'var(--iv-accent)' }}>
-                    {isVlan ? <IconTag size={14} /> : <IconPort size={14} />}
+                <span style={{ color: isLogical ? 'var(--iv-link)' : 'var(--iv-accent)' }}>
+                    {isLogical ? <IconTag size={14} /> : <IconPort size={14} />}
                 </span>
                 <span className="dash-insp-name__text">{d.name}</span>
                 <Dot status={status} size={6} />
             </div>
             <div className="dash-insp-sub">
-                {isVlan
-                    ? `vlan ${d.vlan ?? '?'} on ${d.parent ?? '?'}`
+                {isLogical
+                    ? 'logical device'
                     : `physical · mtu ${d.mtu ?? '?'} · ${d.speed ?? '?'}`}
             </div>
             <SectionHeader>RX</SectionHeader>
@@ -90,7 +90,7 @@ const InspectDevice: React.FC<{
                     data={liveD.trendRx}
                     w={266}
                     h={32}
-                    color={isVlan ? 'var(--iv-link)' : 'var(--iv-accent)'}
+                    color={isLogical ? 'var(--iv-link)' : 'var(--iv-accent)'}
                     fill
                 />
             </div>
@@ -102,7 +102,7 @@ const InspectDevice: React.FC<{
                     data={liveD.trendTx}
                     w={266}
                     h={32}
-                    color={isVlan ? 'var(--iv-link)' : 'var(--iv-accent)'}
+                    color={isLogical ? 'var(--iv-link)' : 'var(--iv-accent)'}
                     fill
                 />
             </div>
@@ -188,8 +188,8 @@ const InspectPipeline: React.FC<{
                     return (
                         <div key={d.id} className="dash-feed-item">
                             <Dot status={liveDev?.status ?? 'idle'} size={4} />
-                            <span style={{ color: d.kind === 'vlan' ? 'var(--iv-link)' : 'var(--iv-accent)' }}>
-                                {d.kind === 'vlan' ? <IconTag size={10} /> : <IconPort size={10} />}
+                            <span style={{ color: d.kind === 'logical' ? 'var(--iv-link)' : 'var(--iv-accent)' }}>
+                                {d.kind === 'logical' ? <IconTag size={10} /> : <IconPort size={10} />}
                             </span>
                             <span className="dash-feed-item__name">{d.name}</span>
                             <span className="dash-feed-item__pps">{fmtPps(liveDev?.rxPps ?? 0)}</span>

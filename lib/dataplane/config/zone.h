@@ -5,7 +5,6 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#include "lib/dataplane/device/device.h"
 #include "lib/dataplane/module/module.h"
 #include "lib/dataplane/object/object.h"
 
@@ -29,16 +28,6 @@ struct dp_module {
 	// Size of the module's private per-context buffer, zero when the
 	// module needs none; mirrors the loaded module's declaration.
 	uint64_t prepared_size;
-};
-
-struct dp_device {
-	char name[DEVICE_TYPE_LEN];
-	device_handler input_handler;
-	device_handler output_handler;
-	device_commit_handler commit_handler;
-	device_release_handler release_handler;
-	device_commit_ectx_handler commit_ectx_handler;
-	device_release_ectx_handler release_ectx_handler;
 };
 
 /*
@@ -216,8 +205,8 @@ struct dp_config {
 	uint64_t module_count;
 	struct dp_module *dp_modules;
 
-	uint64_t device_count;
-	struct dp_device *dp_devices;
+	// Keep the readiness marker at its fixed offset across ABI changes.
+	uint64_t reserved[2];
 
 	uint64_t object_count;
 	struct dp_object *dp_objects;
@@ -321,11 +310,6 @@ dp_config_unlock(struct dp_config *dp_config);
 
 int
 dp_config_lookup_module(
-	struct dp_config *dp_config, const char *name, uint64_t *index
-);
-
-int
-dp_config_lookup_device(
 	struct dp_config *dp_config, const char *name, uint64_t *index
 );
 

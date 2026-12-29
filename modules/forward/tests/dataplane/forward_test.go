@@ -74,7 +74,6 @@ func newForwardHarness(
 		PacketRecircLimit: forwardRecircLimit,
 		Workers:           2,
 		Devices:           []string{"port0", "port1"},
-		DeviceTypes:       []string{"plain"},
 		Modules:           []string{"forward"},
 		Assignments: []helperproto.Assignment{
 			{DeviceID: 0, QueueID: 0}, {DeviceID: 1, QueueID: 0},

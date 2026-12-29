@@ -101,7 +101,6 @@ func newModuleDataplane(t *testing.T) *moduleDataplane {
 		Devices:     []string{"port0"},
 		Modules:     []string{pdumpshm.ModuleType, "forward"},
 		ObjectTypes: []string{ringshm.ObjectType},
-		DeviceTypes: []string{"plain"},
 	})}
 }
 

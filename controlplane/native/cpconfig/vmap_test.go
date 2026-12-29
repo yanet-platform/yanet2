@@ -425,7 +425,6 @@ func newVmapChainFixture(t *testing.T) (*publishedFixture, *vmapProbeObject) {
 		Workers:     vmapProbeWorkers,
 		Devices:     []string{"port0"},
 		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{vmapProbeType},
 		PluginDir:   vmapProbePluginDir,
 	})

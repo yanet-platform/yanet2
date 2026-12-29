@@ -155,9 +155,8 @@ func Test_FreeConfig_ReturnsEveryByte(t *testing.T) {
 // is longer than its extents hold.
 func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Devices:     []string{"port0"},
-		Modules:     []string{"decap"},
-		DeviceTypes: []string{"plain"},
+		Devices: []string{"port0"},
+		Modules: []string{"decap"},
 	})
 	owner := dataplane.AttachAgent(t, "owner", uint64(8*datasize.MB))
 	module, err := decapshm.NewConfig(owner, "decap0", append(manyPrefixes(4), netip.MustParsePrefix("2001:db8::/32")))

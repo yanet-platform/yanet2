@@ -12,17 +12,16 @@ const save = async (device: BaseDevice): Promise<Record<string, unknown>> => {
 
 export const deviceType: DeviceTypeManifest = {
     type: 'plain',
-    label: 'Physical',
-    pluralLabel: 'Physical',
+    label: 'Plain',
+    pluralLabel: 'Plain',
     navOrder: 10,
     icon: IconPlain,
     accentColor: 'var(--teal)',
-    kindTag: () => 'PHYSICAL',
-    typeDescription: 'physical (plain)',
-    trafficSource: true,
+    kindTag: device => device.logical ? 'LOGICAL' : 'PHYSICAL',
+    typeDescription: 'plain',
     rowSubtitle: () => '— · —',
     parentMode: 'instances',
-    propertyRows: () => [
+    propertyRows: device => device.logical ? [] : [
         { label: 'Driver', value: '—', mono: true },
         { label: 'PCI bus', value: '—', mono: true },
     ],

@@ -20,11 +20,11 @@ export const DeviceWall: React.FC<DeviceWallProps> = ({
     const phyCount = useMemo(() => {
         let count = 0;
         for (let idx = 0; idx < instance.devicesLength(); idx++) {
-            if (instance.devices(idx)!.type() === 'plain') count++;
+            if (!instance.devices(idx)!.logical()) count++;
         }
         return count;
     }, [instance]);
-    const vlanCount = instance.devicesLength() - phyCount;
+    const logicalCount = instance.devicesLength() - phyCount;
 
     return (
         <div id="iv-section-devices" className="iv-device-wall">
@@ -32,11 +32,11 @@ export const DeviceWall: React.FC<DeviceWallProps> = ({
                 <span className="iv-label">
                     DEVICES{' '}
                     <span className="iv-label__count">{instance.devicesLength()}</span>
-                    <span className="iv-label__plain"> ◼ plain ·</span>
-                    <span className="iv-label__vlan"> ◆ vlan</span>
+                    <span className="iv-label__plain"> ◼ physical ·</span>
+                    <span className="iv-label__logical"> ◆ logical</span>
                 </span>
                 <span className="iv-device-wall__legend">
-                    {phyCount} phy · {vlanCount} vlan
+                    {phyCount} phy · {logicalCount} logical
                 </span>
             </div>
             <div className="iv-device-wall__grid iv-scroll">

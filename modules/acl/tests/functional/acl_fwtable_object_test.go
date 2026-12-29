@@ -50,7 +50,6 @@ func setupACLFWTableHarnessSized(
 		Workers:     1,
 		Devices:     []string{"port0", "port1"},
 		Modules:     []string{"acl", "forward", "fwstate"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	}
 	h := nativetest.NewDataplane(tb, cfg)

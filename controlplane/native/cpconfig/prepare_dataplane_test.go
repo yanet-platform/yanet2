@@ -37,10 +37,9 @@ var recordingProbe = nativetest.PrepareProbe{PreparedSize: prepareBufferSize, Re
 func newPrepareFixture(t *testing.T, workers int) *publishedFixture {
 	t.Helper()
 	memory := newFixture(t, nativetest.Config{
-		Workers:     workers,
-		Devices:     []string{"port0"},
-		Modules:     []string{"blackhole", "decap"},
-		DeviceTypes: []string{"plain"},
+		Workers: workers,
+		Devices: []string{"port0"},
+		Modules: []string{"blackhole", "decap"},
 	})
 	require.NoError(t, memory.ProbePrepare("blackhole", recordingProbe))
 	require.NoError(t, memory.ProbePrepare("decap", nativetest.PrepareProbe{}))

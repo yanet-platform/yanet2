@@ -24,12 +24,6 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	"github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
-	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	"github.com/yanet-platform/yanet2/devices/vlan/controlplane"
-	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
-	"github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
-	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/blackhole/controlplane"
@@ -50,8 +44,14 @@ import (
 	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane"
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
+	"github.com/yanet-platform/yanet2/modules/trafgen/controlplane"
+	trafgenfb "github.com/yanet-platform/yanet2/modules/trafgen/controlplane/trafgenfb/v1"
 	"github.com/yanet-platform/yanet2/modules/unrdup/controlplane"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
+	"github.com/yanet-platform/yanet2/modules/vlan/controlplane"
+	vlanfb "github.com/yanet-platform/yanet2/modules/vlan/controlplane/vlanfb/v1"
+	"github.com/yanet-platform/yanet2/modules/vxlan/controlplane"
+	vxlanfb "github.com/yanet-platform/yanet2/modules/vxlan/controlplane/vxlanfb/v1"
 	fwstatemap "github.com/yanet-platform/yanet2/objects/fwstate/controlplane"
 	"github.com/yanet-platform/yanet2/objects/ring/controlplane"
 	"github.com/yanet-platform/yanet2/tools/yanetsnap"
@@ -286,24 +286,21 @@ var moduleBuilders = map[string]moduleBuilder{
 		)
 	},
 	"vlan": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
-		service := vlan.NewDeviceVlanService(vlan.NewBackend(owner, cpconfig.WithDelivery(deliver)))
+		service := vlan.NewVlanService(vlan.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("vlan",
-			registration{vlanfb.DeviceVlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				vlanfb.RegisterDeviceVlanServiceServer(server, service)
+			registration{vlanfb.VlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				vlanfb.RegisterVlanServiceServer(server, service)
 			}},
 		)
 	},
 	"vxlan": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
-		service := vxlan.NewDeviceVxlanService(vxlan.NewBackend(owner, cpconfig.WithDelivery(deliver)))
+		service := vxlan.NewVxlanService(vxlan.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("vxlan",
-			registration{vxlanfb.DeviceVxlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
-				vxlanfb.RegisterDeviceVxlanServiceServer(server, service)
+			registration{vxlanfb.VxlanService_ServiceDesc.ServiceName, func(server *grpc.Server) {
+				vxlanfb.RegisterVxlanServiceServer(server, service)
 			}},
 		)
 	},
-	// A generator keeps its frames and its rate in the state of its
-	// control plane, which is where its reads answer from, as in
-	// production.
 	"trafgen": func(owner *agent.Agent, deliver cpconfig.Deliver, _ buildOptions) *moduleService {
 		service := trafgen.NewTrafgenService(trafgen.NewBackend(owner, cpconfig.WithDelivery(deliver)))
 		return newModuleService("trafgen",

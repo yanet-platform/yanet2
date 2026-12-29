@@ -742,7 +742,6 @@ func setupACLFWStateSyncHarnessTopology(
 		Workers:     int(workerCount),
 		Devices:     devices,
 		Modules:     []string{"acl", "fwstate", "forward"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	})
 

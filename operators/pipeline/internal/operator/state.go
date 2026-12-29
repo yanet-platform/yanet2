@@ -5,12 +5,7 @@ type DeviceKind string
 
 const (
 	DeviceKindPlain DeviceKind = "plain"
-	DeviceKindVlan  DeviceKind = "vlan"
 )
-
-// maxVlanID leaves the reserved VID 4095 outside the accepted VLAN range,
-// matching the contract of the vlan device service.
-const maxVlanID = 4094
 
 // StateConfig is the pipeline operator's whole desired state: the pipeline
 // catalogue plus the ordered device list that links pipelines into use.
@@ -24,13 +19,9 @@ type PipelineConfig struct {
 	Functions []string `yaml:"functions"`
 }
 
-// DeviceConfig is one device of any kind. Kind selects the device adapter
-// the entry is pushed to; VLAN carries the vlan id of the vlan subtype and
-// is ignored by the other kinds.
 type DeviceConfig struct {
 	Kind   DeviceKind          `yaml:"kind"`
 	Name   string              `yaml:"name"`
-	VLAN   uint32              `yaml:"vlan"`
 	Input  []PipelineRefConfig `yaml:"input"`
 	Output []PipelineRefConfig `yaml:"output"`
 }

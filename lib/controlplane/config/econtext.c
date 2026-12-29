@@ -1249,7 +1249,6 @@ device_entry_ectx_create(
 	struct cp_config_gen *new_config_gen,
 	struct config_gen_ectx *config_gen_ectx,
 	struct device_ectx *device_ectx,
-	device_handler handler,
 	struct cp_device_entry *cp_device_entry,
 	struct cp_config_gen *old_config_gen,
 	uint64_t worker_idx,
@@ -1307,7 +1306,6 @@ device_entry_ectx_create(
 	}
 
 	memset(device_entry_ectx, 0, ectx_size);
-	device_entry_ectx->handler = handler;
 	// The map size lands before the arrays, so a failed array frees the
 	// entry at the size it was allocated with.
 	device_entry_ectx->pipeline_map_size = weight_sum;
@@ -1452,7 +1450,6 @@ device_ectx_create(
 	yanet_error **err
 ) {
 	struct cp_config *cp_config = ADDR_OF(&cp_config_gen->cp_config);
-	struct dp_config *dp_config = ADDR_OF(&cp_config->dp_config);
 	struct memory_context *memory_context = &cp_config->ectx_memory_context;
 
 	size_t ectx_size = sizeof(struct device_ectx);
@@ -1473,7 +1470,6 @@ device_ectx_create(
 	// need theirs before their own pipelines are built.
 	device_ectx->device_id = (uint16_t)device_idx;
 	SET_OFFSET_OF(&device_ectx->cp_device, cp_device);
-	SET_OFFSET_OF(&device_ectx->config_gen_ectx, config_gen_ectx);
 
 	struct counter_storage *old_counter_storage = NULL;
 	struct config_gen_ectx *old_ectx =
@@ -1516,14 +1512,10 @@ device_ectx_create(
 		goto error;
 	}
 
-	struct dp_device *dp_device =
-		ADDR_OF(&dp_config->dp_devices) + cp_device->dp_device_idx;
-
 	struct device_entry_ectx *input = device_entry_ectx_create(
 		cp_config_gen,
 		config_gen_ectx,
 		device_ectx,
-		dp_device->input_handler,
 		ADDR_OF(&cp_device->input_pipelines),
 		old_config_gen,
 		worker_idx,
@@ -1533,14 +1525,12 @@ device_ectx_create(
 		goto error;
 	}
 	SET_OFFSET_OF(&device_ectx->input_pipelines, input);
-	SET_OFFSET_OF(&input->device_ectx, device_ectx);
 	input->direction = device_entry_direction_input;
 
 	struct device_entry_ectx *output = device_entry_ectx_create(
 		cp_config_gen,
 		config_gen_ectx,
 		device_ectx,
-		dp_device->output_handler,
 		ADDR_OF(&cp_device->output_pipelines),
 		old_config_gen,
 		worker_idx,
@@ -1550,7 +1540,6 @@ device_ectx_create(
 		goto error;
 	}
 	SET_OFFSET_OF(&device_ectx->output_pipelines, output);
-	SET_OFFSET_OF(&output->device_ectx, device_ectx);
 	output->direction = device_entry_direction_output;
 
 	return device_ectx;

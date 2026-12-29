@@ -28,7 +28,7 @@ export const DeviceListItem: React.FC<DeviceListItemProps> = ({
     const badge = manifest?.rowBadge?.(device);
     const subtitle = manifest?.rowSubtitle?.(device) ?? '— · —';
     const name = device.id.name || '';
-    const { rxPps, txPps, rxHistory, txHistory } = displayRates(device.type, counterData, history);
+    const { rxPps, txPps, rxHistory, txHistory } = displayRates(counterData, history);
 
     return (
         <button

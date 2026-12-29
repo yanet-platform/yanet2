@@ -8,9 +8,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/operator"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
-	vlanfb "github.com/yanet-platform/yanet2/devices/vlan/controlplane/vlanfb/v1"
-	vxlanfb "github.com/yanet-platform/yanet2/devices/vxlan/controlplane/vxlanfb/v1"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	blackholefb "github.com/yanet-platform/yanet2/modules/blackhole/controlplane/blackholefb/v1"
 	decapfb "github.com/yanet-platform/yanet2/modules/decap/controlplane/decapfb/v1"
@@ -23,7 +20,10 @@ import (
 	pdumpfb "github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpfb/v1"
 	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
+	trafgenfb "github.com/yanet-platform/yanet2/modules/trafgen/controlplane/trafgenfb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/modules/vlan/controlplane/vlanfb/v1"
+	vxlanfb "github.com/yanet-platform/yanet2/modules/vxlan/controlplane/vxlanfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	op "github.com/yanet-platform/yanet2/operators/generic/operator"
 )
@@ -57,8 +57,8 @@ func factory(cfg *op.Config, log *zap.Logger) (operator.Runnable, error) {
 			unrdupfb.UnrdupService_BinarySchema,
 			ringfb.RingService_BinarySchema,
 			plainfb.DevicePlainService_BinarySchema,
-			vlanfb.DeviceVlanService_BinarySchema,
-			vxlanfb.DeviceVxlanService_BinarySchema,
+			vlanfb.VlanService_BinarySchema,
+			vxlanfb.VxlanService_BinarySchema,
 			trafgenfb.TrafgenService_BinarySchema,
 		),
 		op.WithLog(log),

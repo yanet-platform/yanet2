@@ -22,9 +22,6 @@ import (
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
 	plainfb "github.com/yanet-platform/yanet2/devices/plain/controlplane/plainfb/v1"
-	trafgen "github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
-	vlan "github.com/yanet-platform/yanet2/devices/vlan/controlplane"
-	vxlan "github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
 )
 
 // The device modules own the handles a Device service delete reclaims;
@@ -32,9 +29,6 @@ import (
 // director wires.
 var (
 	_ builtin.DeviceOwner = (*plain.DevicePlainDevice)(nil)
-	_ builtin.DeviceOwner = (*vlan.DeviceVlanDevice)(nil)
-	_ builtin.DeviceOwner = (*trafgen.TrafgenDevice)(nil)
-	_ builtin.DeviceOwner = (*vxlan.DeviceVxlanDevice)(nil)
 )
 
 // newDeviceHarness starts a one-worker dataplane with a predefined plain
@@ -42,10 +36,9 @@ var (
 func newDeviceHarness(t *testing.T) *nativetest.Dataplane {
 	t.Helper()
 	return nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(datasize.MB * 32),
-		DPMemory:    uint64(datasize.MB * 4),
-		Devices:     []string{"d0"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(datasize.MB * 32),
+		DPMemory: uint64(datasize.MB * 4),
+		Devices:  []string{"d0"},
 	})
 }
 

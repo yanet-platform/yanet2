@@ -43,8 +43,8 @@ gateways:
 	require.ErrorContains(t, err, `duplicate gateway name "numa0"`)
 }
 
-// Test_Config_DecodesUnifiedDeviceList verifies that plain and vlan devices
-// decode from one kind-annotated list with the vlan subtype field in place.
+// Test_Config_DecodesUnifiedDeviceList verifies that several plain devices
+// decode from one kind-annotated list.
 func Test_Config_DecodesUnifiedDeviceList(t *testing.T) {
 	raw := `
 gateways: [{name: numa0, endpoint: "[::1]:8080"}]
@@ -52,13 +52,12 @@ pipelines:
   - {name: main, functions: ["fn:route"]}
 devices:
   - {kind: plain, name: eth0, input: [{name: main, weight: 1}]}
-  - {kind: vlan, name: eth0.100, vlan: 100, output: [{name: main, weight: 2}]}
+  - {kind: plain, name: eth0.100, output: [{name: main, weight: 2}]}
 `
 	cfg := operator.DefaultConfig()
 	require.NoError(t, xcfg.Decode([]byte(raw), cfg))
 	require.Equal(t, operator.DeviceKindPlain, cfg.Devices[0].Kind)
-	require.Equal(t, operator.DeviceKindVlan, cfg.Devices[1].Kind)
-	require.Equal(t, uint32(100), cfg.Devices[1].VLAN)
+	require.Equal(t, operator.DeviceKindPlain, cfg.Devices[1].Kind)
 	require.Equal(t, "main", cfg.Devices[1].Output[0].Name)
 }
 
@@ -74,11 +73,6 @@ func Test_Config_RejectsInvalidDevices(t *testing.T) {
 			name: "unknown kind",
 			raw:  "devices: [{kind: vxlan, name: eth0}]",
 			err:  `unknown kind "vxlan"`,
-		},
-		{
-			name: "vlan id out of range",
-			raw:  "devices: [{kind: vlan, name: eth0.4096, vlan: 4096}]",
-			err:  "vlan 4096 must be in range 0..4094",
 		},
 		{
 			name: "dangling input ref",
@@ -103,7 +97,7 @@ devices:
 pipelines: [{name: main, functions: []}]
 devices:
   - {kind: plain, name: eth0, input: [{name: main, weight: 1}]}
-  - {kind: vlan, name: eth0, vlan: 100, input: [{name: main, weight: 1}]}
+  - {kind: plain, name: eth0, input: [{name: main, weight: 1}]}
 `,
 			err: `duplicate device name "eth0" at index 1`,
 		},

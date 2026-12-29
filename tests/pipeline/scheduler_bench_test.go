@@ -83,12 +83,11 @@ func setupHarness(
 	b.Helper()
 
 	cfg := nativetest.Config{
-		CPMemory:    uint64(benchCPSize),
-		DPMemory:    uint64(benchDPSize),
-		Workers:     1,
-		Devices:     devices,
-		Modules:     []string{"forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(benchCPSize),
+		DPMemory: uint64(benchDPSize),
+		Workers:  1,
+		Devices:  devices,
+		Modules:  []string{"forward"},
 	}
 	h := nativetest.NewDataplane(b, cfg)
 	agent := h.AttachAgent(b, "sched-bench", uint64(benchMemSize))

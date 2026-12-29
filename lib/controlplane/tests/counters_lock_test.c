@@ -534,7 +534,6 @@ main(void) {
 	log_enable_name("info");
 
 	const char *port_names[] = {"01:00.0"};
-	const char *devs_to_load[] = {"plain"};
 
 	struct dataplane_ut_config cfg = {
 		.cp_memory = LOCK_TEST_CP_MEMORY,
@@ -544,8 +543,6 @@ main(void) {
 		.device_count = 1,
 		.modules = NULL,
 		.module_count = 0,
-		.devices_to_load = devs_to_load,
-		.devices_to_load_count = 1,
 	};
 
 	int rc = run_with_harness(&cfg, test_lock_released_during_value_copy);

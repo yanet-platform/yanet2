@@ -169,12 +169,11 @@ func setupACLHarnessLarge(b *testing.B, devices []string) (*nativetest.Dataplane
 	)
 
 	cfg := nativetest.Config{
-		CPMemory:    uint64(largeCPSize),
-		DPMemory:    uint64(largeDPSize),
-		Workers:     1,
-		Devices:     devices,
-		Modules:     []string{"acl", "forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(largeCPSize),
+		DPMemory: uint64(largeDPSize),
+		Workers:  1,
+		Devices:  devices,
+		Modules:  []string{"acl", "forward"},
 	}
 	h := nativetest.NewDataplane(b, cfg)
 	agent := h.AttachAgent(b, "acl-bench-large", uint64(largeMemSize))

@@ -45,7 +45,7 @@ const DeviceRailItem = ({
 
     const handleLeave = useCallback(() => setAnchor(null), []);
 
-    const { rxPps, txPps, rxHistory, txHistory } = displayRates(device.type, counterData, history);
+    const { rxPps, txPps, rxHistory, txHistory } = displayRates(counterData, history);
 
     return (
         <div

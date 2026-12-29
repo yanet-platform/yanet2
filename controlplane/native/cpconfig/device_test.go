@@ -66,12 +66,12 @@ func Test_InitDevice_RefusesInvalidInput(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			device := layout.CpDevice{DpDeviceIdx: 1}
+			device := layout.CpDevice{Name: [80]byte{1}}
 
 			err := cpconfig.InitDevice(&device, &agent.Agent{}, tc.deviceType, tc.config)
 
 			require.ErrorIs(t, err, tc.want)
-			require.Equal(t, uint64(1), device.DpDeviceIdx, "the header is untouched")
+			require.Equal(t, byte(1), device.Name[0], "the header is untouched")
 		})
 	}
 }

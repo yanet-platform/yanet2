@@ -18,6 +18,8 @@ the rate to zero to pause. Replacement restarts the cursors. Use a separate
 named configuration per independent stream because placements of the same
 configuration share a worker's cursor and budget.
 
-Generated frames continue in the current chain. Keep the traffic generator
-device when you need its PCAP upload RPCs or hash-based selection among
-multiple input pipelines before processing.
+Generated frames continue in the current chain. To distribute them by
+flow hash, follow the generator with a [forward rule in IN mode](../vxlan/README.md#select-pipelines-by-inner-flow)
+to a second plain device with weighted input pipelines. This redirects
+incoming frames too. Keep the generator on the source only to avoid a
+loop. Use `ync trafgen update -n NAME FILE` with YAML fields `rate_pps`, `lengths` and `data`.

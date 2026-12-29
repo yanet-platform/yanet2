@@ -32,11 +32,10 @@ func installQuerySurface(t *testing.T, workers int) (*zone.Generation, *nativete
 	t.Helper()
 
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(queryCPSize),
-		DPMemory:    uint64(queryDPSize),
-		Workers:     workers,
-		Devices:     []string{"port0"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(queryCPSize),
+		DPMemory: uint64(queryDPSize),
+		Workers:  workers,
+		Devices:  []string{"port0"},
 	})
 	instance := dataplane.Instance()
 	owner, err := agent.Attach(instance, "query-probe", uint64(queryAgentSize))

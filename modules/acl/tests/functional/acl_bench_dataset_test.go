@@ -744,12 +744,11 @@ func datasetBenchSetup(b *testing.B, devices []string) *datasetBenchState {
 	require.NoError(b, err)
 
 	cfg := nativetest.Config{
-		CPMemory:    uint64(cpMemory),
-		DPMemory:    uint64(64 * datasize.MB),
-		Workers:     1,
-		Devices:     devices,
-		Modules:     []string{"acl", "forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(cpMemory),
+		DPMemory: uint64(64 * datasize.MB),
+		Workers:  1,
+		Devices:  devices,
+		Modules:  []string{"acl", "forward"},
 	}
 	harness := nativetest.NewDataplane(b, cfg)
 	agent := harness.AttachAgent(b, name, uint64(agentMemory))

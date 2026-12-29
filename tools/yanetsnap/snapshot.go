@@ -17,7 +17,6 @@ import (
 	"time"
 
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
-	trafgenfb "github.com/yanet-platform/yanet2/devices/trafgen/controlplane/trafgenfb/v1"
 	fwstatemapfb "github.com/yanet-platform/yanet2/objects/fwstate/controlplane/fwstatemapfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 )
@@ -51,10 +50,8 @@ const (
 	KindFunction = "function"
 	KindPipeline = "pipeline"
 	KindDevice   = "device"
-	// KindFrames is the frames a traffic generator holds.
-	KindFrames = "frames"
-	KindMap    = "fwstatemap"
-	KindRing   = "ring"
+	KindMap      = "fwstatemap"
+	KindRing     = "ring"
 )
 
 // The replay passes of a snapshot, in the order they run: an object has to
@@ -153,7 +150,6 @@ type Snapshot struct {
 	Functions []*ynfb.UpdateFunctionRequest
 	Pipelines []*ynfb.UpdatePipelineRequest
 	Devices   []Config
-	Frames    map[string]*trafgenfb.ShowPacketsResponse
 	Maps      []Map
 	Rings     []*ringfb.RingInfo
 	// Issues lists every object the capture missed, in the order the
@@ -277,8 +273,6 @@ func sectionDirectory(kind string) string {
 		return "pipelines"
 	case KindDevice:
 		return "devices"
-	case KindFrames:
-		return "frames"
 	case KindMap, KindRing:
 		return "objects"
 	}
@@ -498,24 +492,6 @@ func (m *Snapshot) load(entry Entry) error {
 	if kind := deviceKinds[entry.Type]; entry.Kind == KindDevice && kind.FlatBuffers != nil {
 		return m.loadConfig(entry, kind.Service, kind.Method, kind.FlatBuffers)
 	}
-	if entry.Kind == KindFrames && entry.Type == "trafgen" {
-		data, err := m.readBinary(entry, trafgenfb.TrafgenService_ServiceDesc.ServiceName, "ShowPackets")
-		if err != nil {
-			return err
-		}
-		var frames trafgenfb.ShowPacketsResponse
-		if !frames.InitFlatBuffer(data) {
-			return fmt.Errorf("decode %s: invalid generator frames FlatBuffer", entry.Path)
-		}
-		if frames.Truncated() {
-			return fmt.Errorf("%s: incomplete generator frames", entry.Path)
-		}
-		if m.Frames == nil {
-			m.Frames = map[string]*trafgenfb.ShowPacketsResponse{}
-		}
-		m.Frames[entry.Name] = &frames
-		return nil
-	}
 	if entry.Kind == KindMap {
 		kind, ok := fwstatemapfb.EnumValuesKind[entry.Attributes["kind"]]
 		if !ok {
@@ -584,14 +560,4 @@ func describe(entry Entry) string {
 		return entry.Type
 	}
 	return entry.Path
-}
-
-// FramesMissed reports why the capture holds no frames of a generator.
-func (m *Snapshot) FramesMissed(deviceType, name string) string {
-	for _, entry := range m.Manifest.Files {
-		if entry.Kind == KindFrames && entry.Type == deviceType && entry.Name == name {
-			return entry.Error
-		}
-	}
-	return ""
 }

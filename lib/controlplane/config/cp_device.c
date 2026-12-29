@@ -139,11 +139,7 @@ cp_device_init(
 	const struct cp_device_config *cfg,
 	yanet_error **err
 ) {
-	struct dp_config *dp_config = ADDR_OF(&agent->dp_config);
-
-	if (dp_config_lookup_device(
-		    dp_config, cfg->type, &self->dp_device_idx
-	    )) {
+	if (strcmp(cfg->type, "plain") != 0) {
 		yanet_error_add(
 			err,
 			"device type '%s' not found in dataplane config",

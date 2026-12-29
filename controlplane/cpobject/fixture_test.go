@@ -30,7 +30,6 @@ func newDataplane(t *testing.T) *dataplane {
 
 	return &dataplane{Dataplane: nativetest.NewDataplane(t, nativetest.Config{
 		Modules:     []string{"blackhole"},
-		DeviceTypes: []string{"plain"},
 		ObjectTypes: []string{ringType},
 	})}
 }

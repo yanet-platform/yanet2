@@ -10,9 +10,6 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/gateway"
 	plain "github.com/yanet-platform/yanet2/devices/plain/controlplane"
-	trafgen "github.com/yanet-platform/yanet2/devices/trafgen/controlplane"
-	vlan "github.com/yanet-platform/yanet2/devices/vlan/controlplane"
-	vxlan "github.com/yanet-platform/yanet2/devices/vxlan/controlplane"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	blackhole "github.com/yanet-platform/yanet2/modules/blackhole/controlplane"
 	decap "github.com/yanet-platform/yanet2/modules/decap/controlplane"
@@ -293,39 +290,6 @@ func buildServices(
 					devicesCfg.Plain.Unwrap(),
 					plain.WithLog(log),
 					plain.WithReadyDeadline(opts.ReadyDeadline),
-				)
-			},
-		},
-		{
-			Name:       "vlan device",
-			Configured: devicesCfg.Vlan.Unwrap() != nil,
-			New: func() (gateway.Service, error) {
-				return vlan.NewDeviceVlanDevice(
-					devicesCfg.Vlan.Unwrap(),
-					vlan.WithLog(log),
-					vlan.WithReadyDeadline(opts.ReadyDeadline),
-				)
-			},
-		},
-		{
-			Name:       "trafgen device",
-			Configured: devicesCfg.Trafgen.Unwrap() != nil,
-			New: func() (gateway.Service, error) {
-				return trafgen.NewTrafgenDevice(
-					devicesCfg.Trafgen.Unwrap(),
-					trafgen.WithLog(log),
-					trafgen.WithReadyDeadline(opts.ReadyDeadline),
-				)
-			},
-		},
-		{
-			Name:       "vxlan device",
-			Configured: devicesCfg.Vxlan.Unwrap() != nil,
-			New: func() (gateway.Service, error) {
-				return vxlan.NewDeviceVxlanDevice(
-					devicesCfg.Vxlan.Unwrap(),
-					vxlan.WithLog(log),
-					vxlan.WithReadyDeadline(opts.ReadyDeadline),
 				)
 			},
 		},

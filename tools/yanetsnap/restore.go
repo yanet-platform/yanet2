@@ -213,14 +213,7 @@ func (m *Snapshot) restoreConfigs(
 	return nil
 }
 
-// restoreDevices replays the devices in the order of the registry: what
-// the write of the device type carries, then what the write leaves out.
-//
-// The pipeline bindings come from the read of the device type wherever it
-// returns them; a type whose read leaves them out, such as the traffic
-// generator, takes them from the instance description. A generator then
-// takes its frames and its rate, and is left alone when the capture holds
-// no frames of it: without them it would run another traffic.
+// restoreDevices replays plain pipeline bindings in registry order.
 func (m *Snapshot) restoreDevices(
 	ctx context.Context,
 	connection grpc.ClientConnInterface,
@@ -249,21 +242,7 @@ func (m *Snapshot) restoreDevices(
 			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: the capture holds no configuration", object))
 			continue
 		}
-		frames := m.Frames[name]
-		if deviceType == "trafgen" && frames == nil {
-			reason := "the capture holds no frames"
-			if missed := m.FramesMissed(deviceType, name); missed != "" {
-				reason += ": " + missed
-			}
-			report.Unsupported = append(report.Unsupported, fmt.Sprintf("device %s: %s", object, reason))
-			continue
-		}
 		if err := m.apply(ctx, report, progress, SectionDevices, object, func(ctx context.Context) error {
-			if deviceType == "trafgen" {
-				if err := prepareGenerator(ctx, connection, info, frames); err != nil {
-					return err
-				}
-			}
 			return config.Restore(ctx, connection)
 		}); err != nil && !options.KeepGoing {
 			return err

@@ -10,9 +10,9 @@ FILTER_FB := common/filterfb/v1
 ACL_FB := modules/acl/controlplane/aclfb/v1
 YN_FB := controlplane/ynfb/v1
 PLAIN_FB := devices/plain/controlplane/plainfb/v1
-VLAN_FB := devices/vlan/controlplane/vlanfb/v1
-VXLAN_FB := devices/vxlan/controlplane/vxlanfb/v1
-TRAFGEN_FB := devices/trafgen/controlplane/trafgenfb/v1
+VLAN_FB := modules/vlan/controlplane/vlanfb/v1
+VXLAN_FB := modules/vxlan/controlplane/vxlanfb/v1
+TRAFGEN_FB := modules/trafgen/controlplane/trafgenfb/v1
 BLACKHOLE_FB := modules/blackhole/controlplane/blackholefb/v1
 DECAP_FB := modules/decap/controlplane/decapfb/v1
 DSCP_FB := modules/dscp/controlplane/dscpfb/v1
@@ -31,7 +31,7 @@ L3B_V2_FB := modules/l3b/controlplane/l3bfb/v2
 ROUTE_OPERATOR_FB := operators/route/operatorfb/v1
 BIRD_ADAPTER_FB := operators/bird-adapter/adapterfb/v1
 FB_SERVICES := $(addprefix $(YN_FB)/,auth counters device function gateway inspect logging memory pipeline) \
-	$(PLAIN_FB)/plain $(VLAN_FB)/vlan $(VXLAN_FB)/vxlan $(TRAFGEN_FB)/trafgen \
+	$(PLAIN_FB)/plain \
 	$(BLACKHOLE_FB)/blackhole modules/vlan/controlplane/vlanfb/v1/vlan \
 	modules/trafgen/controlplane/trafgenfb/v1/trafgen \
 	modules/vxlan/controlplane/vxlanfb/v1/vxlan $(DECAP_FB)/decap $(DSCP_FB)/dscp $(FORWARD_FB)/forward $(MIRROR_FB)/mirror \

@@ -643,8 +643,6 @@ main(void) {
 		.device_count = 1,
 		.modules = NULL,
 		.module_count = 0,
-		.devices_to_load = (const char *[]){"plain"},
-		.devices_to_load_count = 1,
 		.objects_to_load = (const char *[]){"test"},
 		.objects_to_load_count = 1,
 	};

@@ -480,7 +480,6 @@ main(void) {
 
 	const char *devices[] = {"dev0"};
 	const char *modules[] = {"blackhole"};
-	const char *device_types[] = {"plain"};
 	struct dataplane_ut_config config = {
 		.cp_memory = 1u << 25,
 		.dp_memory = 1u << 20,
@@ -489,8 +488,6 @@ main(void) {
 		.device_count = 1,
 		.modules = modules,
 		.module_count = 1,
-		.devices_to_load = device_types,
-		.devices_to_load_count = 1,
 	};
 	struct dataplane_ut *ut = dataplane_ut_new(&config);
 	if (ut == NULL) {

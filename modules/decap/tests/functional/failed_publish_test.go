@@ -32,12 +32,11 @@ const (
 // config a later publish takes.
 func Test_FailedPublish_LeavesCallersModuleIntact(t *testing.T) {
 	harness := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(failedPublishCPSize),
-		DPMemory:    uint64(failedPublishDPSize),
-		Workers:     1,
-		Devices:     []string{"port0"},
-		Modules:     []string{"decap"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(failedPublishCPSize),
+		DPMemory: uint64(failedPublishDPSize),
+		Workers:  1,
+		Devices:  []string{"port0"},
+		Modules:  []string{"decap"},
 	})
 	instance := harness.Instance()
 	const agentName = "cpml-failed-publish"

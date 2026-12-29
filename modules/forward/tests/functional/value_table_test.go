@@ -145,12 +145,11 @@ func Test_Forward_ValueTablesPastOneBlock(t *testing.T) {
 	}
 
 	h := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(1 * datasize.GB),
-		DPMemory:    uint64(fwdDPSize),
-		Workers:     1,
-		Devices:     []string{"port0"},
-		Modules:     []string{"forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(1 * datasize.GB),
+		DPMemory: uint64(fwdDPSize),
+		Workers:  1,
+		Devices:  []string{"port0"},
+		Modules:  []string{"forward"},
 	})
 	agent := h.AttachAgent(t, wideName, uint64(512*datasize.MB))
 	backend := forward.NewBackend(agent, cpconfig.WithDelivery(h.Deliver))

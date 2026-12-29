@@ -32,9 +32,8 @@ type nat64Dataplane struct {
 func newNAT64Dataplane(t testing.TB) *nat64Dataplane {
 	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Devices:     []string{"port0"},
-		Modules:     []string{"nat64", "forward"},
-		DeviceTypes: []string{"plain"},
+		Devices: []string{"port0"},
+		Modules: []string{"nat64", "forward"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "owner", uint64(8*datasize.MB))
 	require.NoError(t, err)

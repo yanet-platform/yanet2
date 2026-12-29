@@ -160,7 +160,7 @@ const DevicesPage: React.FC = () => {
             id: '__group_type',
             icon: '≡',
             label: 'Group: By type',
-            keywords: 'group type physical vlan',
+            keywords: 'group type physical logical',
             onSelect: () => setGrouping('type'),
         });
         list.push({

@@ -114,12 +114,11 @@ func newDSCPHarness(t testing.TB) (*nativetest.Dataplane, *agent.Agent) {
 	t.Helper()
 
 	harness := nativetest.NewDataplane(t, nativetest.Config{
-		CPMemory:    uint64(64 * datasize.MB),
-		DPMemory:    uint64(4 * datasize.MB),
-		Workers:     1,
-		Devices:     []string{"port0"},
-		Modules:     []string{"dscp", "forward"},
-		DeviceTypes: []string{"plain"},
+		CPMemory: uint64(64 * datasize.MB),
+		DPMemory: uint64(4 * datasize.MB),
+		Workers:  1,
+		Devices:  []string{"port0"},
+		Modules:  []string{"dscp", "forward"},
 	})
 	owner, err := agent.Attach(harness.Instance(), "dscp-test", uint64(8*datasize.MB))
 	require.NoError(t, err)
