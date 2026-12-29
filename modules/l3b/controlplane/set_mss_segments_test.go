@@ -139,4 +139,24 @@ func Test_L3BModule_SetMSSSegments(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("only non-initial UDP fragment reaches the balancer", func(t *testing.T) {
+		const transport = 14 + 40
+		frame := nativeFrame(t, true, layers.IPProtocolUDP, "2001:db8::1", "2001:db8::2", 10001, 443)
+		frame[20] = fragment
+		copy(frame[transport:], []byte{byte(layers.IPProtocolUDP), 0, 0, 8, 0, 0, 0, 1})
+		length := uint64(len(frame))
+		result, err := dataplane.Round(0, 0, frame)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{frame}, result.Drop)
+		dataplane.RequireModuleCounter(t, step, "tx", passed+1, passedBytes+length)
+		dataplane.RequireModuleCounter(t, next, "fragment", 1, length)
+
+		copy(frame[transport:], []byte{byte(layers.IPProtocolTCP), 0, 0, 24, 0, 0, 0, 2})
+		result, err = dataplane.Round(0, 0, frame)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{frame}, result.Drop)
+		dataplane.RequireModuleCounter(t, step, malformed, invalid+1, invalidBytes+length)
+		dataplane.RequireModuleCounter(t, step, "tx", passed+1, passedBytes+length)
+	})
 }
