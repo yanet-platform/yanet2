@@ -360,7 +360,6 @@ l3b_handle_packets(
 		uint64_t reason = rejection[packet_idx++];
 		bool drop = true;
 		if (packet->flags & (1u << PACKET_FLAG_PEER_TUNNEL)) {
-			packet->flags &= ~(1u << PACKET_FLAG_PEER_TUNNEL);
 			// The no-fanout mark survives decapsulation.
 			uint16_t protocol = packet->transport_header.type;
 			drop = protocol != IPPROTO_IPIP &&
