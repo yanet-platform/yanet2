@@ -20,11 +20,23 @@ Land a verified, review-approved change on `main`. Invoking this skill is the pu
 - Verify `git branch --show-current` before every commit, amend and push — a parallel actor can switch branches under you.
 - Format C with the exact version the `C formatting` CI pins — the version named in the digest-pin comment in `.github/actions/clang-format/action.yml`; the pip `clang-format` package provides that version — never the system clang-format, which rewraps committed code the pinned one accepts and fails the CI. Before every push, dry-run the pinned binary (`clang-format --dry-run -Werror`) over the changed `.c`/`.h` files. When the pinned version cannot be installed or run, C changes are not ready to push: fix the environment or run the pinned docker image instead of substituting a manual format.
 - No destructive git on a dirty tree (`reset --hard`, `checkout`, `restore`, `stash`); recovery recipes are in `references/branching-and-recovery.md`.
-- Subjects: `<type>(<scope>): <brief>` (see `AGENTS.md` → Commits & PRs); the PR title is the same; body = capitalized, period-ended, high-level bullets, `Closes #<n>.` when applicable, no `## Summary`, no test plan, no AI footers.
+- Use the commit subject format for the PR title (see `AGENTS.md` → Commits & PRs). No AI footers.
 - One logical change = one PR; out-of-scope prerequisites ship first in their own PR.
 - Never merge with an unaddressed review finding, a red check (a proven flake is still red — fix or rerun it first), or a PR tied to a `needs-architect` issue (stop, leave it open, report).
 - `reviewDecision: REVIEW_REQUIRED` blocks a normal merge; bypass it with `--admin` only when a repository administrator explicitly requests that override.
 - Never delete a branch until `gh pr view --json state` says `MERGED`.
+
+## PR description
+
+Write in English for the reviewer. Explain why the change is worth making, not which files changed. Use these headings in order when creating or updating a PR. Release PRs use the [release template](../yanet-release/SKILL.md#rules) instead.
+
+1. `## Problem` — Describe what fails or falls short, who is affected and why it matters.
+2. `## Evidence` — Establish the baseline with a concrete code path, reproduction or measurement. Separate observations from suspected causes.
+3. `## Solution` — Explain how the change addresses the problem and why this approach fits. State what stays compatible and how to migrate if it breaks compatibility.
+4. `## Alternatives` — Explain the trade-off for each option actually considered. If none were considered, say so rather than inventing one.
+5. `## Verification` — Report the checks run, their results and limits. Distinguish earlier revisions from the current one. For performance claims, give the workload, baseline, units and variability. Include regressions. Pending CI and inconclusive results are not passes.
+
+Use short paragraphs for the first three sections and concise bullets for the last two. Start each bullet with a capital and end it with a period. Use tables or code blocks when they clarify the evidence. No `## Summary` or proposed test plan. End with `Closes #<n>.` only when the PR resolves that issue.
 
 ## Phases
 
@@ -39,7 +51,7 @@ Land a verified, review-approved change on `main`. Invoking this skill is the pu
 1. **Branch.** `git fetch origin main`; worktree: `git worktree add .claude/worktrees/<name> -b <type>/<scope>-<what> origin/main`; primary (waiver only, clean, on main): `git switch -c <branch> origin/main`. Shell-safe names, no parentheses.
 2. **Transfer & stage.** Bring the approved files over (`git diff <base>..<work-branch> -- <paths> | git apply --index`, or `git add` in place); confirm `git diff --cached --stat` equals the manifest.
 3. **Commit.** Conventional subject, high-level body, no footers; `make lint-commit` must pass (the `commit-msg` hook runs it).
-4. **Push & PR.** `git push -u origin <branch>`; `gh pr create --title "<subject>" --body "<bullets>"` (add `--draft` if the user asked); pushes touching `.github/workflows/` need the git token's `workflow` scope — ask the user if refused.
+4. **Push & PR.** `git push -u origin <branch>`. Pass the [PR description](#pr-description) as Markdown on stdin to `gh pr create --title "<subject>" --body-file -` (add `--draft` if the user asked). Pushes touching `.github/workflows/` need the git token's `workflow` scope — ask the user if refused.
 5. **CI & review.** `gh pr checks <n> --watch`; on a failure attributable to the change → fix, gates, re-review, `git commit --amend` or a fixup, force-with-lease; on a flake → compare the same workflow on latest `origin/main` runs, then `gh run rerun <id> --failed`. Read every review thread (`gh api repos/{owner}/{repo}/pulls/<n>/comments`, `gh pr view --comments`) and PR-level review; Codex may post findings as an issue comment with no review. Fix or answer each; after any push to a reviewed PR post `@codex review`; resolve addressed threads (`gh api graphql` `resolveReviewThread`).
 6. **Merge** (only if authorized). Check the `needs-architect` label on every issue the body names (`gh issue view <n> --json labels`, both repos). Single commit → `gh pr merge <n> --squash`; deliberately structured multi-commit → `--rebase`; review fixups → `--squash --subject "<type>(<scope>): <title> (#n)" --body ""` (never GitHub's default squash body). Blocked by a ruleset → `--admin` only after an explicit administrator request, with the same strategy, and say why. Behind main → rebase (never merge main in), gates, re-review, force-with-lease, back to 5.
 7. **Cleanup.** After `MERGED`: `git worktree remove <path>`, `git branch -D <branch>` (squash/rebase leaves it unmerged locally), `git push origin --delete <branch>` if GitHub did not; update the primary `main` only if it is clean and on `main`.
