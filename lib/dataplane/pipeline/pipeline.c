@@ -241,7 +241,13 @@ pipeline_ectx_process(
 	struct pipeline_ectx *pipeline_ectx,
 	struct packet_front *packet_front
 ) {
-	// Packets arrive in output list, count them before processing
+	// The front may already include drops and redirects from the device.
+	// Only the increments belong to this pipeline.
+	uint64_t drop_count = packet_front_drop_count(packet_front);
+	uint64_t drop_bytes = packet_front_drop_bytes(packet_front);
+	uint64_t reschedule_count = packet_front_reschedule_count(packet_front);
+	uint64_t reschedule_bytes = packet_front_reschedule_bytes(packet_front);
+
 	counter_add_packets_bytes(
 		pipeline_ectx->abs_counter_packet_in,
 		packet_front_output_count(packet_front),
@@ -269,50 +275,14 @@ pipeline_ectx_process(
 	);
 	counter_add_packets_bytes(
 		pipeline_ectx->abs_counter_packet_drop,
-		packet_front_drop_count(packet_front),
-		packet_front_drop_bytes(packet_front)
+		packet_front_drop_count(packet_front) - drop_count,
+		packet_front_drop_bytes(packet_front) - drop_bytes
 	);
 	counter_add_packets_bytes(
 		pipeline_ectx->abs_counter_packet_reschedule,
-		packet_front_reschedule_count(packet_front),
-		packet_front_reschedule_bytes(packet_front)
+		packet_front_reschedule_count(packet_front) - reschedule_count,
+		packet_front_reschedule_bytes(packet_front) - reschedule_bytes
 	);
-}
-
-// Run the entry's only pipeline.
-//
-// With a single pipeline every packet maps to pipeline 0, so the per-packet
-// hash demux is skipped. A nonempty pipeline still runs on a front of its
-// own so the device handler's drops stay hidden from its functions.
-static inline void
-device_entry_ectx_dispatch_single(
-	struct dp_worker *dp_worker,
-	struct device_entry_ectx *entry_ectx,
-	struct packet_front *packet_front
-) {
-	struct pipeline_ectx *pipeline_ectx = entry_ectx->abs_pipeline;
-
-	// With no functions to isolate, leave the output in place. Earlier
-	// drops and redirects belong to the device, not to this pipeline.
-	if (pipeline_ectx->length == 0) {
-		uint64_t packets = packet_front_output_count(packet_front);
-		uint64_t bytes = packet_front_output_bytes(packet_front);
-		counter_add_packets_bytes(
-			pipeline_ectx->abs_counter_packet_in, packets, bytes
-		);
-		counter_add_packets_bytes(
-			pipeline_ectx->abs_counter_packet_out, packets, bytes
-		);
-		return;
-	}
-
-	struct packet_front stage;
-	packet_front_init(&stage);
-	packet_front_take_output(&stage, packet_front);
-
-	pipeline_ectx_process(dp_worker, pipeline_ectx, &stage);
-
-	packet_front_merge(packet_front, &stage);
 }
 
 // Demultiplex the handler output across the entry's pipelines by hash.
@@ -392,8 +362,8 @@ device_entry_ectx_dispatch(
 	if (entry_ectx->pipeline_map_size == 0) {
 		device_entry_ectx_drain(dp_worker, entry_ectx, packet_front);
 	} else if (entry_ectx->pipeline_count == 1) {
-		device_entry_ectx_dispatch_single(
-			dp_worker, entry_ectx, packet_front
+		pipeline_ectx_process(
+			dp_worker, entry_ectx->abs_pipeline, packet_front
 		);
 	} else {
 		device_entry_ectx_dispatch_many(

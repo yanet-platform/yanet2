@@ -72,9 +72,8 @@ func deviceSlot(t *testing.T, dataplane *nativetest.Dataplane, name string) uint
 	return 0
 }
 
-// innerFrame returns an Ethernet frame of an IPv4 UDP datagram with a
-// payload.
-func innerFrame(t *testing.T) []byte {
+// innerFrame builds an IPv4 UDP frame with the requested payload length.
+func innerFrame(t *testing.T, payloadSize int) []byte {
 	ip := &layers.IPv4{
 		Version:  4,
 		TTL:      64,
@@ -92,7 +91,7 @@ func innerFrame(t *testing.T) []byte {
 		},
 		ip,
 		udp,
-		gopacket.Payload(bytes.Repeat([]byte{0xab}, 64)),
+		gopacket.Payload(bytes.Repeat([]byte{0xab}, payloadSize)),
 	).Data()
 }
 
@@ -105,7 +104,7 @@ func innerFrame(t *testing.T) []byte {
 func Test_NewDevice_DataplaneEncapsulatesOutput(t *testing.T) {
 	dataplane, owner := newDataplane(t)
 	publishTunnel(t, dataplane, owner)
-	frame := innerFrame(t)
+	frame := innerFrame(t, 64)
 
 	result, err := dataplane.RunStage(nativetest.Stage{Device: deviceSlot(t, dataplane, "tun0"), Output: true}, frame)
 
@@ -125,29 +124,67 @@ func Test_NewDevice_DataplaneEncapsulatesOutput(t *testing.T) {
 	require.Equal(t, frame, vxlan.Payload, "the frame whole inside")
 }
 
-func Test_EmptyPipelineExcludesDeviceDrops(t *testing.T) {
-	dataplane, owner := newDataplane(t)
-	publishTunnel(t, dataplane, owner)
-	id := deviceSlot(t, dataplane, "tun0")
-	frame := innerFrame(t)
-	encap, err := dataplane.RunStage(nativetest.Stage{Device: id, Output: true}, frame)
-	require.NoError(t, err)
-	require.Len(t, encap.Drop, 1)
+// Test_NewDevice_PipelineExcludesDeviceDrops verifies that a rejected tunnel
+// frame never counts against the pipeline, even when it drops the valid frames.
+func Test_NewDevice_PipelineExcludesDeviceDrops(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		function string
+		weight   uint64
+		drops    bool
+	}{
+		{name: "empty pipeline passes both frames"},
+		{name: "enabled chain passes both frames", function: "pass", weight: 1},
+		{name: "disabled chain drops both frames", function: "disabled", drops: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataplane, owner := newDataplane(t)
+			if tc.function != "" {
+				require.NoError(t, dataplane.UpdateFunction(cpconfig.FunctionConfig{
+					Name: tc.function,
+					Chains: []cpconfig.FunctionChainConfig{{
+						Weight: tc.weight,
+						Chain:  cpconfig.ChainConfig{Name: "wire"},
+					}},
+				}))
+				require.NoError(t, dataplane.UpdatePipeline(cpconfig.PipelineConfig{
+					Name: "in", Functions: []string{tc.function},
+				}))
+			}
+			publishTunnel(t, dataplane, owner)
+			slot := deviceSlot(t, dataplane, "tun0")
+			first, second := innerFrame(t, 48), innerFrame(t, 96)
+			encapsulated, err := dataplane.RunStage(
+				nativetest.Stage{Device: slot, Output: true}, first, second,
+			)
+			require.NoError(t, err)
+			require.Len(t, encapsulated.Drop, 2)
 
-	// Only the encapsulated frame can pass the tunnel's input handler.
-	_, err = dataplane.RunStage(nativetest.Stage{Device: id}, frame, encap.Drop[0])
-	require.NoError(t, err)
-	device := nativetest.ValueCounters(dataplane.Counters(t, []zone.CounterTag{
-		{Key: "device", Value: "tun0"}, {Key: "kind", Value: "device"},
-	}, nil))
-	pipeline := nativetest.ValueCounters(dataplane.Counters(t, []zone.CounterTag{
-		{Key: "device", Value: "tun0"}, {Key: "pipeline", Value: "in"}, {Key: "kind", Value: "pipeline"},
-	}, nil))
-	want := []uint64{1, uint64(len(frame))}
-	require.Equal(t, want, device["input_drop"])
-	require.Equal(t, want, pipeline["input"])
-	require.Equal(t, want, pipeline["output"])
-	require.Equal(t, []uint64{0, 0}, pipeline["drop"])
+			// The input terminal drops any frames the pipeline passes.
+			rejected := innerFrame(t, 64)
+			result, err := dataplane.RunStage(
+				nativetest.Stage{Device: slot}, encapsulated.Drop[0], rejected, encapsulated.Drop[1],
+			)
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{rejected, first, second}, result.Drop)
+			device := nativetest.ValueCounters(dataplane.Counters(t, []zone.CounterTag{
+				{Key: "device", Value: "tun0"}, {Key: "kind", Value: "device"},
+			}, nil))
+			pipeline := nativetest.ValueCounters(dataplane.Counters(t, []zone.CounterTag{
+				{Key: "device", Value: "tun0"}, {Key: "pipeline", Value: "in"}, {Key: "kind", Value: "pipeline"},
+			}, nil))
+			valid := []uint64{2, uint64(len(first) + len(second))}
+			passed, dropped := valid, []uint64{0, 0}
+			if tc.drops {
+				passed, dropped = dropped, passed
+			}
+			require.Equal(t, []uint64{1 + dropped[0], uint64(len(rejected)) + dropped[1]}, device["input_drop"])
+			require.Equal(t, valid, pipeline["input"])
+			require.Equal(t, passed, pipeline["output"])
+			require.Equal(t, dropped, pipeline["drop"])
+			require.Equal(t, []uint64{0, 0}, pipeline["reschedule"])
+		})
+	}
 }
 
 // Test_FreeDevice_RefusesPublishedDevice verifies that a published vxlan
