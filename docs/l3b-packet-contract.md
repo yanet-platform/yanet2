@@ -15,8 +15,8 @@ This specifies target behavior, not implementation or executed evidence.
 Every conformance vector is **NOT RUN**. Ordinary forwarding validates the IPv4
 header checksum, not the complete TCP/UDP checksum; the selected policy is below.
 
-The external distributor's projected-service budget remains its own identity;
-it is not automatically the new l3b Service incarnation or a group-wide session.
+UNRDUP tracks the fanout budget by VIP, independently of the L3B Service
+incarnation and the session table.
 
 ## Contents
 
@@ -320,9 +320,10 @@ their separate S7 attempts, not a global stop after the first failed peer.
   A newly created budget starts full. A surviving service/dataplane budget
   keeps its credit across control-plane restart, takeover and configuration
   replacement; none of those events creates a fresh burst.
-  A rate/capacity change first accrues under the old rate up to the transition,
-  then carries credit capped by the new capacity. Peer-set changes do not refill
-  it. Accrual, policy transition and reservation have one consistent ordering:
+  On a direct update, credit accrues until the transition at the old rate,
+  capped at the old burst. The new budget inherits that balance up to the
+  new burst. Peer-set changes do not refill it.
+  Accrual, policy transition and reservation have one consistent ordering:
   a packet uses one policy and peer set, never mixed old/new values. For `n`
   eligible peers it atomically reserves `n` tokens or none. With insufficient
   credit it counted-drops without partial fanout; with no peers it spends none.
@@ -381,13 +382,17 @@ the original, emit no clones and spend no tokens. Valid empty peers spend no cre
 the empty-success outcome. Preserve burst>=n, all-or-none reservation, no refunds,
 one attempt per funded peer, mandatory remaining attempts and original consumption.
 
-Budget identity is external deployment plus projected-service incarnation.
-Replacement, restart, takeover and detach/reattach preserve credit. Only actual
-retirement followed by a new incarnation can start full, after fencing the old
-reservation authority. Uncertain recovery is unavailable, never reset/refill.
-Preserve monotonic fractional credit, old-rate accrual then carry/clamp on policy
-change, and no peer-churn refill. The clock domain cannot silently change beneath
-surviving state. Clock-source/precision, safe arithmetic and recovery proofs remain
+Within a deployment, [UNRDUP](l3b-operator-overview.md#unrdup) tracks credit
+by VIP. Removing a VIP fences the old reservation authority. The control plane
+keeps history only for partially filled budgets. While the VIP is absent,
+credit accrues at the old rate up to the old burst. If the VIP returns before
+the budget fills, it keeps the accrued credit capped at the new burst. If the
+budget was full at removal or filled while absent, the VIP returns with the
+entire new burst. Restarting the control plane clears this removal history.
+
+Uncertain recovery of a live budget makes it unavailable rather than refilling
+it. The clock domain cannot silently change beneath surviving state.
+Clock-source/precision, safe arithmetic and recovery proofs remain
 preactivation obligations; the semantic absolute-time unit is uint64 milliseconds,
 not a selected physical layout.
 
