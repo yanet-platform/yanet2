@@ -349,9 +349,12 @@ struct pipeline_ectx {
 
 	// The pipeline's arrivals while it does not run: its inbox.
 	//
-	// With several pipelines the entry groups packets by hash before
-	// running each pipeline on its own front. If the entry has just one
-	// pipeline and it is enabled, it consumes the entry's output in place.
+	// A device entry of several pipelines lists each packet on the
+	// pipeline its hash selects before any pipeline runs; the pipeline
+	// then takes its list onto the output side of a front of its own,
+	// where its first function finds the output of the entry. An entry of
+	// one pipeline runs it on the front of the entry itself, so the inbox
+	// stays empty.
 	struct packet_inbox schedule;
 
 	// The pipeline's only function, as an absolute address for the packet
