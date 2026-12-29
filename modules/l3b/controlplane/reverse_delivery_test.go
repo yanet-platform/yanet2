@@ -907,4 +907,12 @@ func Test_L3B_ReverseStrippedPeer(t *testing.T) {
 	require.Equal(t, [][]byte{message, message}, result.Drop)
 	require.Zero(t, table.Table.Head.Load().KeyCursor)
 	requireReverseDrops(t, dp, "test", 1, len(message))
+
+	dp.WireChain(t, "out", "redistribute", []cpconfig.ChainModuleConfig{distributor})
+	require.NoError(t, dp.UpdatePipeline(cpconfig.PipelineConfig{Name: "test", Functions: []string{"test"}}))
+	intact, err := dp.Round(0, 0, message)
+	require.NoError(t, err)
+	tunnel := reverseICMPClone(t, message, netip.MustParseAddr("203.0.113.2"), peer)
+	require.Equal(t, [][]byte{tunnel}, intact.Output)
+	require.Equal(t, [][]byte{message}, intact.Drop)
 }

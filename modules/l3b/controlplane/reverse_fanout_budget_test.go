@@ -30,6 +30,7 @@ func Test_L3B_ReverseFanoutBudget(t *testing.T) {
 	const start = 1000
 	const longInterval = uint64(1) << 32
 	const capacity = uint64(math.MaxUint32) * 1000
+	const peerTunnelFlag uint16 = 1 << 2
 	for _, tc := range []struct{ name, reason string }{
 		{"wide elapsed", ""},
 		{"maximum rate and burst", ""},
@@ -156,7 +157,7 @@ func Test_L3B_ReverseFanoutBudget(t *testing.T) {
 				require.EqualValues(t, 14, descriptor.NetworkOffset)
 				require.EqualValues(t, len(frame)-len(message)+14, descriptor.TransportOffset)
 				require.EqualValues(t, layers.IPProtocolIPv4, descriptor.TransportType)
-				require.Zero(t, result.OutputFlags[idx])
+				require.Equal(t, peerTunnelFlag, result.OutputFlags[idx])
 			}
 			dataplane.RequireModuleCounter(t, positions[0], "unrdup_clones_sent", uint64(len(outputs)), sentBytes)
 			want := map[string]uint64{
