@@ -73,26 +73,80 @@ func appendEnds(keys []uint64, network classify.Net6Network, offset int) []uint6
 	return append(keys, from, from-1, to, to+1)
 }
 
-// Net6Classes is a committed IPv6 network attribute read through walks
-// of the prefix trees of its halves and its table.
+const net6PageSize = int(layout.Net6PageSize)
+
+// Net6Classes is a snapshot of the two interval indexes and join table
+// of a committed IPv6 network attribute.
 type Net6Classes struct {
-	hi    Stretches[uint64]
-	lo    Stretches[uint64]
-	table [][]uint32
+	hi, lo                 []uint32
+	hiShift, loShift       byte
+	stride                 int
+	directory, pool        []uint32
+	widePages, wideClasses bool
 }
 
 // ReadNet6 reads a committed IPv6 network attribute.
 func ReadNet6(attr *layout.ClassifyAttrNet6) Net6Classes {
-	return Net6Classes{hi: readTree[uint64](&attr.Hi), lo: readTree[uint64](&attr.Lo), table: Table(&attr.Comb)}
+	cells := sliceCells(&attr.Comb.Words)
+	size := int(attr.PageCount) * net6PageSize
+	if attr.WideClasses == 0 {
+		size /= 2
+	}
+	return Net6Classes{
+		hi:          sliceCells(&attr.Hi.Words),
+		lo:          sliceCells(&attr.Lo.Words),
+		hiShift:     attr.HiShift,
+		loShift:     attr.LoShift,
+		stride:      (int(attr.Columns) + net6PageSize - 1) / net6PageSize,
+		directory:   cells[size:],
+		pool:        cells[:size],
+		widePages:   attr.WidePages != 0,
+		wideClasses: attr.WideClasses != 0,
+	}
 }
 
-// Class returns the class of an address, as classify_net6_lookup finds
-// it: the high half's class, or the cell of the high half's row at the
-// low half's column.
+// net6Half follows an index to a direct value or the boundaries in a leaf.
+func net6Half(words []uint32, shift byte, key uint64) uint32 {
+	slot := words[key>>shift]
+	for slot >= layout.Net6Child {
+		shift -= 8
+		slot = words[slot&layout.Net6Offset+uint32(byte(key>>shift))]
+	}
+	if slot < layout.Net6Leaf {
+		return slot
+	}
+	leaf := words[slot&layout.Net6Offset:]
+	for idx := range 2 {
+		start := uint64(leaf[2*idx]) | uint64(leaf[2*idx+1])<<32
+		if key < start {
+			return leaf[4+idx]
+		}
+	}
+	return leaf[6]
+}
+
+// net6Entry reads a narrow or wide entry of the join table.
+func net6Entry(words []uint32, idx int, wide bool) uint32 {
+	if wide {
+		return words[idx]
+	}
+	return words[idx/2] >> (16 * (idx % 2)) & 0xffff
+}
+
+// Class returns the class of an address through its high half or the join
+// table at the low half's column.
 func (m Net6Classes) Class(key Net6Key) uint32 {
-	value := m.hi.Class(key.Hi)
+	value := net6Half(m.hi, m.hiShift, key.Hi)
 	if value&classify.Net6RowMark == 0 {
 		return value
 	}
-	return m.table[value&^classify.Net6RowMark][m.lo.Class(key.Lo)]
+	row := int(value & layout.Net6Offset)
+	column := int(net6Half(m.lo, m.loShift, key.Lo))
+	page := net6Entry(m.directory, row*m.stride+column/net6PageSize, m.widePages)
+	pageWords := net6PageSize
+	if !m.wideClasses {
+		pageWords /= 2
+	}
+	start := len(m.pool) - (int(page)+1)*pageWords
+	return net6Entry(m.pool[start:], column%net6PageSize, m.wideClasses)
 }

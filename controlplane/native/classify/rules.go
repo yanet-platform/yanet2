@@ -247,9 +247,7 @@ func initRuleRows(table *layout.RuleTable, entity *layout.CpEntity, name string,
 	}
 	table.ClassCount = classCount
 	cursor := newCellCursor(slice)
-	for len(classMap) > 0 {
-		classMap = classMap[copy(cursor.Next(len(classMap)), classMap):]
-	}
+	cursor.Write(classMap)
 	return cursor, nil
 }
 
