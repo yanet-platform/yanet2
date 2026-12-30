@@ -43,6 +43,7 @@ table SyncConfig {
   sync_mtu:uint = null;
 }
 
+/// Set receive on every request targeting fwstate-receive.
 /// A missing map name keeps the link. An empty name unlinks that family.
 /// A missing sync table leaves all sync settings intact.
 table UpdateConfigRequest {
@@ -50,6 +51,7 @@ table UpdateConfigRequest {
   map_name_v4:string;
   map_name_v6:string;
   sync_config:SyncConfig;
+  receive:bool;
 }
 
 table UpdateConfigResponse {}
@@ -57,6 +59,7 @@ table UpdateConfigResponse {}
 table ShowConfigRequest {
   name:string;
   ok_if_not_found:bool;
+  receive:bool;
 }
 
 /// Published configurations use the update layout with both map names
@@ -68,12 +71,18 @@ table ShowConfigResponse {
   map_name_v4:string;
   map_name_v6:string;
   sync_config:SyncConfig;
+  receive:bool;
 }
 
-table DeleteConfigRequest { name:string; }
+table DeleteConfigRequest {
+  name:string;
+  receive:bool;
+}
 
 table DeleteConfigResponse {}
 
-table ListConfigsRequest {}
+table ListConfigsRequest {
+  receive:bool;
+}
 
 table ListConfigsResponse { configs:[string]; }

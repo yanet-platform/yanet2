@@ -26,7 +26,7 @@ import (
 // header whose module table names fwstate, and the agent.
 type ownerMemory struct {
 	Dp      layout.DpConfig
-	Modules [1]layout.DpModule
+	Modules [2]layout.DpModule
 	Agent   layout.Agent
 }
 
@@ -36,6 +36,7 @@ func newOwner(workers uint64) *agent.Agent {
 	backing := make([]byte, 4<<20)
 	memory := (*ownerMemory)(unsafe.Pointer(&backing[0]))
 	shm.CopyString(memory.Modules[0].Name[:], "fwstate")
+	shm.CopyString(memory.Modules[1].Name[:], fwstateshm.ReceiverType)
 	memory.Dp.ModuleCount = uint64(len(memory.Modules))
 	memory.Dp.DpModules.Set(&memory.Modules[0])
 	memory.Dp.WorkerCount = workers
@@ -56,14 +57,18 @@ func configOf(module *layout.CpModule) *layout.FwstateModuleConfig {
 // test ends.
 func newModule(t *testing.T, owner *agent.Agent, sync *fwstateshm.SyncConfig, mapV4, mapV6 string) *layout.FwstateModuleConfig {
 	t.Helper()
-	module, err := fwstateshm.NewModule(owner, "fw0", sync, mapV4, mapV6)
+	build := fwstateshm.NewModule
+	if sync != nil && len(sync.Listeners) > 0 {
+		build = fwstateshm.NewReceiver
+	}
+	module, err := build(owner, "fw0", sync, mapV4, mapV6)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, fwstateshm.FreeModule(module)) })
 	return configOf(module)
 }
 
 // syncOf returns sync settings of distinct timeouts with that many
-// endpoints and listeners, ports counting up from 9000.
+// endpoints, ports counting up from 9000.
 func syncOf(count int) *fwstateshm.SyncConfig {
 	sync := &fwstateshm.SyncConfig{
 		TcpSynAck: 1, TcpSyn: 2, TcpFin: 3, Tcp: 4, Udp: 5, Default: 6,
@@ -75,6 +80,14 @@ func syncOf(count int) *fwstateshm.SyncConfig {
 			DstAddr: netip.MustParseAddr(fmt.Sprintf("2001:db8::%x", idx+1)).As16(),
 			Port:    uint16(9000 + idx),
 		})
+	}
+	return sync
+}
+
+// listenersOf builds a receiver policy with distinct listener ports.
+func listenersOf(count int) *fwstateshm.SyncConfig {
+	sync := syncOf(0)
+	for idx := range count {
 		sync.Listeners = append(sync.Listeners, fwstateshm.SyncListenEndpoint{
 			DstAddr: netip.MustParseAddr(fmt.Sprintf("ff02::%x", idx+1)).As16(),
 			Port:    uint16(9100 + idx),
@@ -85,8 +98,8 @@ func syncOf(count int) *fwstateshm.SyncConfig {
 
 // Test_NewModule_WritesSettings verifies that a configuration holds the
 // default settings without given ones, and otherwise the given timeouts,
-// suppression window and MTU, its endpoints then its listeners in arrays
-// of their count, each port in network byte order.
+// suppression window and MTU, with each endpoint or listener port in
+// network byte order.
 func Test_NewModule_WritesSettings(t *testing.T) {
 	cases := []struct {
 		name string
@@ -95,6 +108,7 @@ func Test_NewModule_WritesSettings(t *testing.T) {
 		{name: "no settings"},
 		{name: "no endpoints", sync: syncOf(0)},
 		{name: "one endpoint", sync: syncOf(1)},
+		{name: "64 listeners", sync: listenersOf(64)},
 		{name: "64 endpoints", sync: syncOf(64)},
 	}
 	for _, tc := range cases {
@@ -248,7 +262,7 @@ func Test_NewModule_AllocatesReadPositions(t *testing.T) {
 func Test_NewModule_RefusesBeforeAllocating(t *testing.T) {
 	zeroEndpoint := syncOf(2)
 	zeroEndpoint.Endpoints[1].Port = 0
-	zeroListener := syncOf(2)
+	zeroListener := listenersOf(2)
 	zeroListener.Listeners[0].Port = 0
 	cases := []struct {
 		name         string
@@ -267,7 +281,11 @@ func Test_NewModule_RefusesBeforeAllocating(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			owner := newOwner(2)
 
-			module, err := fwstateshm.NewModule(owner, tc.module, tc.sync, tc.mapV4, tc.mapV6)
+			build := fwstateshm.NewModule
+			if tc.sync != nil && len(tc.sync.Listeners) > 0 {
+				build = fwstateshm.NewReceiver
+			}
+			module, err := build(owner, tc.module, tc.sync, tc.mapV4, tc.mapV6)
 
 			require.ErrorIs(t, err, tc.want)
 			require.Nil(t, module)
@@ -296,7 +314,7 @@ func Test_NewModule_FailsEachAllocation(t *testing.T) {
 }
 
 // Test_FreeModule_GivesAgentBackEveryByte verifies that the free of a
-// configuration with endpoints, listeners, read positions and map links
+// configuration with endpoints, read positions and map links
 // leaves the agent as the build found it.
 func Test_FreeModule_GivesAgentBackEveryByte(t *testing.T) {
 	owner := newOwner(2)
@@ -333,10 +351,21 @@ func Test_FWState_ZeroPortDestinationsRejected(t *testing.T) {
 	_, err := fwstateshm.NewModule(agent, "zero-port", syncConfig, "", "")
 	require.ErrorIs(t, err, fwstateshm.ErrInvalidConfig)
 
-	syncConfig = syncOf(1)
+	syncConfig = listenersOf(1)
 	syncConfig.Listeners = append(syncConfig.Listeners, fwstateshm.SyncListenEndpoint{
 		DstAddr: [16]byte{0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
 	})
-	_, err = fwstateshm.NewModule(agent, "zero-port", syncConfig, "", "")
+	_, err = fwstateshm.NewReceiver(agent, "zero-port", syncConfig, "", "")
 	require.ErrorIs(t, err, fwstateshm.ErrInvalidConfig)
+}
+
+// Test_FWState_RejectsWrongRole verifies that native callers cannot
+// silently install destinations the selected handler ignores.
+func Test_FWState_RejectsWrongRole(t *testing.T) {
+	owner := newOwner(1)
+	_, err := fwstateshm.NewModule(owner, "writer", listenersOf(1), "", "")
+	require.ErrorIs(t, err, fwstateshm.ErrInvalidConfig)
+	_, err = fwstateshm.NewReceiver(owner, "receiver", syncOf(1), "", "")
+	require.ErrorIs(t, err, fwstateshm.ErrInvalidConfig)
+	require.Zero(t, owner.Agent.MemoryContext.BallocCount)
 }

@@ -111,7 +111,21 @@ func (m *UpdateConfigRequest) ValidateSnapshot() error {
 	if m.MapNameV4() == nil || m.MapNameV6() == nil {
 		return errors.New("incomplete fwstate map links")
 	}
-	return m.SyncConfig(nil).ValidateMerged()
+	return m.SyncConfig(nil).ValidateTarget(m.Receive())
+}
+
+// ValidateTarget checks the complete policy for one pipeline module.
+func (m *SyncConfig) ValidateTarget(receive bool) error {
+	if err := m.ValidateMerged(); err != nil {
+		return err
+	}
+	if receive && m.EndpointsLength() != 0 {
+		return errors.New("fwstate-receive cannot emit sync packets")
+	}
+	if !receive && m.ListenersLength() != 0 {
+		return errors.New("listeners require fwstate-receive")
+	}
+	return nil
 }
 
 // ValidateMerged checks the complete settings before shared memory is

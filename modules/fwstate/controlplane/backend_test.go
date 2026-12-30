@@ -18,7 +18,7 @@ import (
 // MTU, and their endpoints and listeners with each port in network byte
 // order.
 func Test_Backend_Update_WritesSyncSettings(t *testing.T) {
-	harness, owner := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate-backend")
+	harness, owner := newDeleteTestHarness(t, []string{"fwstate", "fwstate_receive"}, "fwstate-backend")
 	backend := fwstate.NewBackend(owner, harness.deliver())
 	address := func(text string) *commonfb.IPv6AddressT {
 		return commonfb.NewIPv6Address(netip.MustParseAddr(text).As16())
@@ -38,6 +38,14 @@ func Test_Backend_Update_WritesSyncSettings(t *testing.T) {
 		SyncMtu: new(uint32(9000)),
 	}
 
+	receiverConfig := *syncConfig
+	receiverConfig.Endpoints = nil
+	syncConfig.Listeners = nil
+	receiver := backend.Receiver()
+	receiverRequest := updateRequest("fw0", nil, nil, &receiverConfig)
+	receiverHandle, err := receiver.Update("fw0", receiverRequest.Merge(nil))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, receiver.Delete("fw0")); require.NoError(t, receiverHandle.Free()) })
 	request := updateRequest("fw0", nil, nil, syncConfig)
 	handle, err := backend.Update("fw0", request.Merge(nil))
 	require.NoError(t, err)
@@ -65,9 +73,14 @@ func Test_Backend_Update_WritesSyncSettings(t *testing.T) {
 		port := (*[2]byte)(unsafe.Pointer(&endpoints[idx].Port))
 		require.Equal(t, [2]byte{byte(want.Port >> 8), byte(want.Port)}, *port, "endpoint %d's port", idx)
 	}
+	receiverModule := generation.LookupModule("fwstate-receive", "fw0")
+	require.NotNil(t, receiverModule)
+	receiverNative := (*layout.FwstateModuleConfig)(unsafe.Pointer(receiverModule))
+	require.True(t, receiverNative.Positions.IsNil())
+	settings = &receiverNative.SyncConfig
 	listeners := unsafe.Slice(settings.Listeners.Get(), settings.ListenerCount)
-	require.Len(t, listeners, len(syncConfig.Listeners))
-	for idx, want := range syncConfig.Listeners {
+	require.Len(t, listeners, len(receiverConfig.Listeners))
+	for idx, want := range receiverConfig.Listeners {
 		require.Equal(t, want.DstAddr, commonfb.NewIPv6Address(listeners[idx].DstAddr), "listener %d's destination", idx)
 		port := (*[2]byte)(unsafe.Pointer(&listeners[idx].Port))
 		require.Equal(t, [2]byte{byte(want.Port >> 8), byte(want.Port)}, *port, "listener %d's port", idx)

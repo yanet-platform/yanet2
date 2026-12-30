@@ -427,6 +427,9 @@ error_config:
 	return -ENOMEM;
 }
 
+static module_handler receive_handler;
+static module_handler local_handler;
+
 static int
 fuzz_setup() {
 	if (fuzzing_params_init(
@@ -434,6 +437,14 @@ fuzz_setup() {
 	    ) != 0) {
 		return EXIT_FAILURE;
 	}
+
+	struct module *receiver = new_module_fwstate_receive();
+	if (receiver == NULL) {
+		return -ENOMEM;
+	}
+	receive_handler = receiver->handler;
+	local_handler = fuzz_params.module->handler;
+	free(receiver);
 
 	// Create a minimal dp_worker structure for fwstate
 	fuzz_params.worker =
@@ -573,12 +584,21 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { // NOLINT
 		uint8_t packet_buffer[MBUF_MAX_SIZE];
 		build_sync_packet(packet_buffer, data, size);
 
+		fuzz_params.module->handler = receive_handler;
+		int result = fuzzing_process_packet(
+			&fuzz_params, packet_buffer, hdr_size + size
+		);
+		if (result != 0) {
+			return result;
+		}
+		fuzz_params.module->handler = local_handler;
 		return fuzzing_process_packet(
 			&fuzz_params, packet_buffer, hdr_size + size
 		);
 	} else {
 		// Use raw fuzzer input for other packet types
 		fuzz_iterations += 1;
+		fuzz_params.module->handler = receive_handler;
 		return fuzzing_process_packet(&fuzz_params, data, size);
 	}
 }

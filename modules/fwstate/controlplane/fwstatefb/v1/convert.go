@@ -9,21 +9,41 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 )
 
+// Target selects the pipeline module managed by the service.
+type Target uint8
+
+const (
+	Local Target = iota
+	Receiver
+)
+
 func NewListConfigsRequest() *xgrpc.FlatBuffer[ListConfigsRequest] {
+	return Local.NewListConfigsRequest()
+}
+
+func (m Target) NewListConfigsRequest() *xgrpc.FlatBuffer[ListConfigsRequest] {
 	builder := flatbuffers.NewBuilder(32)
-	builder.Finish((&ListConfigsRequestT{}).Pack(builder))
+	builder.Finish((&ListConfigsRequestT{Receive: m == Receiver}).Pack(builder))
 	return xgrpc.TakeFlatBuffer[ListConfigsRequest](builder)
 }
 
 func NewShowConfigRequest(name string, okIfNotFound bool) *xgrpc.FlatBuffer[ShowConfigRequest] {
+	return Local.NewShowConfigRequest(name, okIfNotFound)
+}
+
+func (m Target) NewShowConfigRequest(name string, okIfNotFound bool) *xgrpc.FlatBuffer[ShowConfigRequest] {
 	builder := flatbuffers.NewBuilder(64)
-	builder.Finish((&ShowConfigRequestT{Name: name, OkIfNotFound: okIfNotFound}).Pack(builder))
+	builder.Finish((&ShowConfigRequestT{Receive: m == Receiver, Name: name, OkIfNotFound: okIfNotFound}).Pack(builder))
 	return xgrpc.TakeFlatBuffer[ShowConfigRequest](builder)
 }
 
 func NewDeleteConfigRequest(name string) *xgrpc.FlatBuffer[DeleteConfigRequest] {
+	return Local.NewDeleteConfigRequest(name)
+}
+
+func (m Target) NewDeleteConfigRequest(name string) *xgrpc.FlatBuffer[DeleteConfigRequest] {
 	builder := flatbuffers.NewBuilder(64)
-	builder.Finish((&DeleteConfigRequestT{Name: name}).Pack(builder))
+	builder.Finish((&DeleteConfigRequestT{Receive: m == Receiver, Name: name}).Pack(builder))
 	return xgrpc.TakeFlatBuffer[DeleteConfigRequest](builder)
 }
 
@@ -37,6 +57,12 @@ func configBuilder(stringBytes, endpoints, listeners int) *flatbuffers.Builder {
 // NewUpdateConfigRequest preserves explicit unlinks. The generated object
 // API omits empty strings, which would leave the corresponding link intact.
 func NewUpdateConfigRequest(
+	name string, mapNameV4, mapNameV6 *string, settings *SyncConfigT,
+) *xgrpc.FlatBuffer[UpdateConfigRequest] {
+	return Local.NewUpdateConfigRequest(name, mapNameV4, mapNameV6, settings)
+}
+
+func (m Target) NewUpdateConfigRequest(
 	name string, mapNameV4, mapNameV6 *string, settings *SyncConfigT,
 ) *xgrpc.FlatBuffer[UpdateConfigRequest] {
 	stringBytes := len(name)
@@ -61,6 +87,7 @@ func NewUpdateConfigRequest(
 	}
 	syncOffset := settings.Pack(builder)
 	UpdateConfigRequestStart(builder)
+	UpdateConfigRequestAddReceive(builder, m == Receiver)
 	UpdateConfigRequestAddName(builder, nameOffset)
 	UpdateConfigRequestAddMapNameV4(builder, mapV4)
 	UpdateConfigRequestAddMapNameV6(builder, mapV6)
@@ -102,6 +129,7 @@ func (m *UpdateConfigRequest) Merge(previous *ShowConfigResponse) *ShowConfigRes
 	mapV6Offset := builder.CreateByteString(mapV6)
 	syncOffset := mergeSettings(builder, update, stored)
 	ShowConfigResponseStart(builder)
+	ShowConfigResponseAddReceive(builder, m.Receive())
 	ShowConfigResponseAddName(builder, nameOffset)
 	ShowConfigResponseAddMapNameV4(builder, mapV4Offset)
 	ShowConfigResponseAddMapNameV6(builder, mapV6Offset)

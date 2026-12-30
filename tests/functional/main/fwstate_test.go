@@ -125,7 +125,6 @@ func testFWStateMapListEntries(t *testing.T, fw *framework.TestFramework) {
 				" --map-name-v4 " + mapV4 +
 				" --map-name-v6 " + mapV6 +
 				" --sync-endpoint 2001:db8::100@ff02::1:9999" +
-				" --listen-endpoint ff02::1:9999" +
 				" --tcp 120s --tcp-syn 60s --tcp-syn-ack 60s --tcp-fin 60s" +
 				" --udp 30s --default 16s",
 		}
@@ -388,7 +387,6 @@ func testFWStateCheckState(t *testing.T, fw *framework.TestFramework) {
 				" --map-name-v4 fwstate0-v4" +
 				" --map-name-v6 fwstate0-v6" +
 				" --sync-endpoint 2001:db8::100@ff02::1:9999" +
-				" --listen-endpoint ff02::1:9999" +
 				" --tcp 120s --tcp-syn 60s --tcp-syn-ack 60s --tcp-fin 60s" +
 				" --udp 30s --default 16s",
 		}
@@ -558,7 +556,6 @@ func testFWStateUDPEndianness(t *testing.T, fw *framework.TestFramework) {
 				" --map-name-v4 fwstate_udp-v4" +
 				" --map-name-v6 fwstate_udp-v6" +
 				" --sync-endpoint 2001:db8::100@ff02::1:9999" +
-				" --listen-endpoint ff02::1:9999" +
 				" --tcp 120s --tcp-syn 60s --tcp-syn-ack 60s --tcp-fin 60s" +
 				" --udp 30s --default 16s",
 		}
@@ -777,16 +774,8 @@ func buildExternalSyncPacket(syncFrame []byte, srcIPv6 net.IP) []byte {
 	return buf.Bytes()
 }
 
-// TestFWStateExternalSyncFrame verifies that an external fwstate sync frame
-// (arriving from the network, simulating another firewall instance) is:
-//  1. Allowed through ACL (matching the sync frame allow rule).
-//  2. Processed by fwstate to create a new state entry with external=true.
-//  3. Dropped by fwstate (external frames are consumed, not forwarded).
-//
-// This test catches bugs in the fwstate config (e.g., port byte order issues)
-// that would only manifest when processing externally-received sync frames,
-// as opposed to internally-generated ones where the port is taken from the
-// same config used for matching.
+// TestFWStateExternalSyncFrame verifies that a receiver consumes an
+// ACL-permitted peer packet and marks the resulting state as external.
 func TestFWStateExternalSyncFrame(t *testing.T) {
 	t.Parallel()
 	withBootedVM(t, func(fw *framework.TestFramework) {
@@ -796,15 +785,14 @@ func TestFWStateExternalSyncFrame(t *testing.T) {
 
 func testFWStateExternalSyncFrame(t *testing.T, fw *framework.TestFramework) {
 
-	// 1. Create the fwstate-map objects and configure the fwstate module.
+	// 1. Create the fwstate-map objects and configure the receiver.
 	fw.Run("Configure_fwstate", func(fw *framework.TestFramework, t *testing.T) {
 		commands := []string{
 			framework.CLIFWStateMap + " create --name fwstate_ext-v4 --kind v4 --index-size 1024 --extra-bucket-count 64",
 			framework.CLIFWStateMap + " create --name fwstate_ext-v6 --kind v6 --index-size 1024 --extra-bucket-count 64",
-			framework.CLIFWState + " update --name fwstate_ext" +
+			framework.CLIFWState + " --receive update --name fwstate_ext" +
 				" --map-name-v4 fwstate_ext-v4" +
 				" --map-name-v6 fwstate_ext-v6" +
-				" --sync-endpoint 2001:db8::100@ff02::1:9999" +
 				" --listen-endpoint ff02::1:9999" +
 				" --tcp 120s --tcp-syn 60s --tcp-syn-ack 60s --tcp-fin 60s" +
 				" --udp 30s --default 16s",
@@ -819,7 +807,7 @@ func testFWStateExternalSyncFrame(t *testing.T, fw *framework.TestFramework) {
 			framework.CLIACL + " update --name acl_ext" +
 				" /mnt/yanet2/tests/functional/testdata/acl+fwstate.yaml" +
 				" --map-name-v4 fwstate_ext-v4 --map-name-v6 fwstate_ext-v6",
-			framework.CLIFunction + " update --name=test --chains ch0:2=acl:acl_ext,fwstate:fwstate_ext,route:route0",
+			framework.CLIFunction + " update --name=test --chains ch0:2=acl:acl_ext,fwstate-receive:fwstate_ext,route:route0",
 			framework.CLIPipeline + " update --name=test --functions test",
 		}
 		_, err := fw.ExecuteCommands(commands...)
@@ -860,10 +848,9 @@ func testFWStateExternalSyncFrame(t *testing.T, fw *framework.TestFramework) {
 		)
 		pkt := buildExternalSyncPacket(syncFrame, nil)
 
-		// The external sync frame should be dropped by fwstate after processing.
 		_, out, err := fw.SendPacketAndParse(0, 0, pkt, 200*time.Millisecond)
 		_ = err
-		require.Nil(t, out, "external sync frame must be dropped by fwstate (not forwarded)")
+		require.Nil(t, out, "external sync frame must be consumed by the receiver (not forwarded)")
 	})
 
 	// 5. Verify that the external sync frame created a state entry.

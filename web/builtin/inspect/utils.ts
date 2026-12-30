@@ -8,6 +8,7 @@ export const MODULE_ROUTES: Record<string, string> = {
     acl:     '/modules/acl',
     pdump:   '/modules/pdump',
     fwstate: '/modules/fwstate',
+    'fwstate-receive': '/modules/fwstate?receive=true',
 };
 
 /** Human-readable description for each known dataplane module. */
@@ -19,7 +20,8 @@ export const MODULE_DESCRIPTIONS: Record<string, string> = {
     nat64: 'NAT64 translation',
     acl: 'Access control list',
     pdump: 'Packet dump',
-    fwstate: 'Stateful firewall',
+    fwstate: 'Local firewall state and sync emission',
+    'fwstate-receive': 'Firewall state sync reception',
     'route-mpls': 'MPLS routing',
 };
 
@@ -59,6 +61,7 @@ export interface MemoryTotals {
 const META_AGENTS = new Set(['function', 'pipeline']);
 const MODULE_CARD_MEMORY_ALIASES: Record<string, string[]> = {
     fwstate: ['acl'],
+    'fwstate-receive': ['fwstate'],
 };
 
 const findAgentUsage = (

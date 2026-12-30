@@ -120,6 +120,7 @@ func (m *FWStateService) collectDataplaneMetrics(tags []metrics.Label) ([]metric
 		position := view.Position
 		baseLabels := []metrics.Label{
 			{Name: "config", Value: position.ModuleName},
+			{Name: "module", Value: position.ModuleType},
 			{Name: "device", Value: position.Device},
 			{Name: "pipeline", Value: position.Pipeline},
 			{Name: "function", Value: position.Function},
@@ -272,6 +273,11 @@ func (m *FWStateService) configNamesSet() map[string]struct{} {
 	configNames := map[string]struct{}{}
 	for _, name := range m.core.List() {
 		configNames[name] = struct{}{}
+	}
+	if m.receiver != nil {
+		for _, name := range m.receiver.List() {
+			configNames[name] = struct{}{}
+		}
 	}
 	return configNames
 }

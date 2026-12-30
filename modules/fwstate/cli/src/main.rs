@@ -71,6 +71,9 @@ fn client(channel: LayeredChannel) -> FwStateServiceClient<LayeredChannel> {
 #[command(version = ync::version(), about)]
 #[command(flatten_help = true)]
 pub struct Cmd {
+    /// Manage fwstate-receive listeners instead of local state and emission.
+    #[arg(long, global = true)]
+    pub receive: bool,
     #[clap(subcommand)]
     pub mode: ModeCmd,
     #[command(flatten)]
@@ -154,7 +157,7 @@ fn timeout(value: Option<Duration>) -> Result<Option<u64>, String> {
 
 /// The CLI always replaces both lists. Omitted scalar flags and map names
 /// keep their stored values, while an explicit empty name unlinks a map.
-fn update_request(cmd: &UpdateCmd) -> Result<FlatRequest<fb::UpdateConfigRequest<'static>>, String> {
+fn update_request(cmd: &UpdateCmd, receive: bool) -> Result<FlatRequest<fb::UpdateConfigRequest<'static>>, String> {
     let mut builder = FlatBufferBuilder::new();
     let settings = fb::SyncConfigArgs {
         endpoints: Some(builder.create_vector_from_iter(cmd.sync_endpoint.iter().map(fb::SyncEndpoint::from))),
@@ -169,6 +172,7 @@ fn update_request(cmd: &UpdateCmd) -> Result<FlatRequest<fb::UpdateConfigRequest
         sync_mtu: cmd.sync_mtu.map(u32::from),
     };
     let request = fb::UpdateConfigRequestArgs {
+        receive,
         name: Some(builder.create_string(&cmd.config_name)),
         map_name_v4: cmd.map_name_v4.as_deref().map(|name| builder.create_string(name)),
         map_name_v6: cmd.map_name_v6.as_deref().map(|name| builder.create_string(name)),
@@ -178,17 +182,17 @@ fn update_request(cmd: &UpdateCmd) -> Result<FlatRequest<fb::UpdateConfigRequest
     Ok(FlatRequest::finish(builder, root))
 }
 
-fn list_request() -> FlatRequest<fb::ListConfigsRequest<'static>> {
+fn list_request(receive: bool) -> FlatRequest<fb::ListConfigsRequest<'static>> {
     let mut builder = FlatBufferBuilder::new();
-    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs {});
+    let root = fb::ListConfigsRequest::create(&mut builder, &fb::ListConfigsRequestArgs { receive });
     FlatRequest::finish(builder, root)
 }
 
 type FWStateService = Service<FwStateServiceClient<LayeredChannel>>;
 
-async fn list_configs(service: &mut FWStateService) -> Result<(), Error> {
+async fn list_configs(receive: bool, service: &mut FWStateService) -> Result<(), Error> {
     let response = service
-        .unary("list", list_request(), async |client, request| {
+        .unary("list", list_request(receive), async |client, request| {
             client.list_configs(request).await
         })
         .await?;
@@ -210,12 +214,16 @@ async fn list_configs(service: &mut FWStateService) -> Result<(), Error> {
     Ok(())
 }
 
-async fn show_config(service: &mut FWStateService, cmd: ShowCmd) -> Result<(), Error> {
+async fn show_config(receive: bool, service: &mut FWStateService, cmd: ShowCmd) -> Result<(), Error> {
     let mut builder = FlatBufferBuilder::new();
     let name = Some(builder.create_string(&cmd.config_name));
     let root = fb::ShowConfigRequest::create(
         &mut builder,
-        &fb::ShowConfigRequestArgs { name, ok_if_not_found: false },
+        &fb::ShowConfigRequestArgs {
+            name,
+            ok_if_not_found: false,
+            receive,
+        },
     );
     let response = service
         .unary_with(
@@ -232,10 +240,10 @@ async fn show_config(service: &mut FWStateService, cmd: ShowCmd) -> Result<(), E
     Ok(())
 }
 
-async fn delete_config(service: &mut FWStateService, cmd: DeleteCmd) -> Result<(), Error> {
+async fn delete_config(receive: bool, service: &mut FWStateService, cmd: DeleteCmd) -> Result<(), Error> {
     let mut builder = FlatBufferBuilder::new();
     let name = Some(builder.create_string(&cmd.config_name));
-    let root = fb::DeleteConfigRequest::create(&mut builder, &fb::DeleteConfigRequestArgs { name });
+    let root = fb::DeleteConfigRequest::create(&mut builder, &fb::DeleteConfigRequestArgs { name, receive });
     service
         .unary_with(
             "delete",
@@ -250,8 +258,8 @@ async fn delete_config(service: &mut FWStateService, cmd: DeleteCmd) -> Result<(
     Ok(())
 }
 
-async fn update_config(service: &mut FWStateService, cmd: &UpdateCmd) -> Result<(), Error> {
-    let request = update_request(cmd).map_err(|err| service.invalid("update", err))?;
+async fn update_config(receive: bool, service: &mut FWStateService, cmd: &UpdateCmd) -> Result<(), Error> {
+    let request = update_request(cmd, receive).map_err(|err| service.invalid("update", err))?;
     service
         .unary("update", request, async |client, request| {
             client.update_config(request).await
@@ -267,11 +275,12 @@ async fn run(cmd: Cmd) -> Result<(), Error> {
     let action = cmd.mode.action();
     let mut service = Service::connect_for(&cmd.globals.connection, action, SERVICE_NAME, client).await?;
 
+    let receive = cmd.receive;
     match cmd.mode {
-        ModeCmd::List => list_configs(&mut service).await,
-        ModeCmd::Delete(cmd) => delete_config(&mut service, cmd).await,
-        ModeCmd::Update(cmd) => update_config(&mut service, &cmd).await,
-        ModeCmd::Show(cmd) => show_config(&mut service, cmd).await,
+        ModeCmd::List => list_configs(receive, &mut service).await,
+        ModeCmd::Delete(cmd) => delete_config(receive, &mut service, cmd).await,
+        ModeCmd::Update(cmd) => update_config(receive, &mut service, &cmd).await,
+        ModeCmd::Show(cmd) => show_config(receive, &mut service, cmd).await,
     }
 }
 
@@ -281,7 +290,8 @@ fn main() -> std::process::ExitCode {
 
 fn config_candidates() -> Vec<CompletionCandidate> {
     completion::candidates(Cmd::command, client, async move |mut client| {
-        let response = client.list_configs(list_request()).await?.into_inner();
+        let receive = std::env::args_os().any(|arg| arg == "--receive");
+        let response = client.list_configs(list_request(receive)).await?.into_inner();
         Ok(response
             .root()
             .configs()
@@ -302,9 +312,24 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn test_receive_flag_selects_receiver_for_listener_update() {
+        let args = ["update", "--name", "peer", "--listen-endpoint", "ff02::1:9999"];
+        let cmd = Cmd::try_parse_from(["fwstate", "--receive"].into_iter().chain(args)).unwrap();
+        assert!(cmd.receive);
+        let ModeCmd::Update(update) = cmd.mode else {
+            panic!("expected update")
+        };
+        let bytes =
+            FlatRequest::encode_request(Request::new(update_request(&update, cmd.receive).unwrap())).into_inner();
+        let request = flatbuffers::root::<fb::UpdateConfigRequest<'_>>(bytes.as_ref()).unwrap();
+        assert!(request.receive());
+        assert_eq!(1, request.sync_config().unwrap().listeners().unwrap().len());
+    }
+
     /// Returns the request bytes the gRPC client would send.
     fn encoded(cmd: &UpdateCmd) -> impl AsRef<[u8]> + use<> {
-        FlatRequest::encode_request(Request::new(update_request(cmd).unwrap())).into_inner()
+        FlatRequest::encode_request(Request::new(update_request(cmd, false).unwrap())).into_inner()
     }
 
     /// Update command carrying only the config name and optional map names.
@@ -330,6 +355,7 @@ mod tests {
     fn show_response(name: &str, map_name_v4: &str, map_name_v6: &str) -> FlatBufferBuilder<'static> {
         let mut builder = FlatBufferBuilder::new();
         let response = fb::ShowConfigResponseArgs {
+            receive: false,
             name: Some(builder.create_string(name)),
             map_name_v4: Some(builder.create_string(map_name_v4)),
             map_name_v6: Some(builder.create_string(map_name_v6)),
@@ -464,7 +490,7 @@ mod tests {
         let response = flatbuffers::root::<fb::ShowConfigResponse>(bytes.as_ref()).unwrap();
         assert_eq!(
             json!({
-                "name": "cfg", "map_name_v4": "", "map_name_v6": "map6",
+                "name": "cfg", "receive": false, "map_name_v4": "", "map_name_v6": "map6",
                 "sync_config": {
                     "endpoints": [
                         {"src_addr":"fd00::1","dst_addr":"ff02::1","port":9999},
@@ -500,7 +526,7 @@ mod tests {
     fn test_update_rejects_timeout_above_u64_instead_of_wrapping() {
         let mut cmd = update_cmd("cfg", None, None);
         cmd.tcp = Some(Duration::MAX);
-        assert_matches!(update_request(&cmd), Err(_));
+        assert_matches!(update_request(&cmd, false), Err(_));
     }
 
     #[test]

@@ -116,6 +116,11 @@ var moduleKinds = Modules{
 		Order:       orderFWState,
 		FlatBuffers: fwstateModule{},
 	},
+	"fwstate-receive": {
+		Service:     fwstatefb.FWStateService_ServiceDesc.ServiceName,
+		Order:       orderFWState,
+		FlatBuffers: fwstateModule{target: fwstatefb.Receiver},
+	},
 	"pdump": {
 		Service:     pdumpfb.PdumpService_ServiceDesc.ServiceName,
 		Order:       orderPdump,

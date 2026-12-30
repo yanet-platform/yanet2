@@ -33,6 +33,21 @@ afterEach(() => {
 });
 
 describe('Firewall state configurations', () => {
+    it('targets the receiver independently of the local writer with the same name', async () => {
+        const local = await update({ name: 'shared' });
+        expect(local.receive()).toBe(false);
+        const receiver = await update({
+            name: 'shared', receive: true,
+            sync_config: { listeners: [{ dst_addr: 'ff02::1', port: 9999 }] },
+        });
+        expect(receiver.receive()).toBe(true);
+        respond(sent('UpdateConfig'));
+        const snapshot = await fwstate.showConfig({ name: 'shared', receive: true });
+        expect(decodeShowConfigRequest(sent('ShowConfig')).receive()).toBe(true);
+        expect(snapshot.receive()).toBe(true);
+        expect(snapshot.syncConfig()?.listenersLength()).toBe(1);
+    });
+
     it('preserves omitted settings and distinguishes unlinking from keeping a link', async () => {
         const keep = await update({ name: 'fw', map_name_v4: '' });
         expect(keep.mapNameV4()).toBe('');

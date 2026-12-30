@@ -42,6 +42,7 @@ type CounterView struct {
 // backend is the real Backend implementation backed by shared memory,
 // which it builds and publishes without cgo.
 type backend struct {
+	kind    string
 	agent   *agent.Agent
 	options []cpconfig.UpdateOption
 }
@@ -53,6 +54,7 @@ type backend struct {
 // whose workers take their contexts themselves needs none.
 func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 	return &backend{
+		kind:    moduleType,
 		agent:   owner,
 		options: options,
 	}
@@ -95,7 +97,11 @@ func syncSettings(config *fwstatefb.SyncConfig) fwstateshm.SyncConfig {
 
 func (m *backend) Update(name string, config *fwstatefb.ShowConfigResponse) (crud.Handle, error) {
 	settings := syncSettings(config.SyncConfig(nil))
-	module, err := fwstateshm.NewModule(m.agent, name, &settings, string(config.MapNameV4()), string(config.MapNameV6()))
+	build := fwstateshm.NewModule
+	if m.kind == fwstateshm.ReceiverType {
+		build = fwstateshm.NewReceiver
+	}
+	module, err := build(m.agent, name, &settings, string(config.MapNameV4()), string(config.MapNameV6()))
 	if err != nil {
 		return nil, fmt.Errorf("failed to build fwstate config: %w", err)
 	}
@@ -112,7 +118,7 @@ func (m *backend) Update(name string, config *fwstatefb.ShowConfigResponse) (cru
 }
 
 func (m *backend) Delete(name string) error {
-	if err := cpconfig.DeleteModule(m.agent.Instance, moduleType, name, m.options...); err != nil {
+	if err := cpconfig.DeleteModule(m.agent.Instance, m.kind, name, m.options...); err != nil {
 		return fmt.Errorf("failed to delete fwstate config %q: %w", name, err)
 	}
 	return nil
@@ -126,14 +132,21 @@ func (m *backend) ModuleCounters(names []string) ([]CounterView, error) {
 	defer generation.Release()
 
 	var views []CounterView
-	for position := range generation.ModulePositions(moduleType) {
-		counters, err := generation.ModuleCounters(position, names)
-		if err != nil {
-			return nil, err
-		}
-		for _, counter := range counters {
-			views = append(views, CounterView{Position: position, Counter: counter})
+	for _, kind := range []string{moduleType, fwstateshm.ReceiverType} {
+		for position := range generation.ModulePositions(kind) {
+			counters, err := generation.ModuleCounters(position, names)
+			if err != nil {
+				return nil, err
+			}
+			for _, counter := range counters {
+				views = append(views, CounterView{Position: position, Counter: counter})
+			}
 		}
 	}
 	return views, nil
+}
+
+// Receiver shares the agent and delivery options with the local writer.
+func (m *backend) Receiver() Backend {
+	return &backend{kind: fwstateshm.ReceiverType, agent: m.agent, options: m.options}
 }

@@ -47,10 +47,11 @@ type fwstateFixture struct {
 }
 
 type testConfig struct {
-	Fixture *fwstateFixture
-	Name    string
-	Sync    fwstateshm.SyncConfig
-	Devices []uint16
+	Fixture      *fwstateFixture
+	Name         string
+	Sync         fwstateshm.SyncConfig
+	ReceiverOnly bool
+	Devices      []uint16
 }
 
 type workerRef struct {
@@ -67,7 +68,7 @@ func newHarnessAgent(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agent) {
 		DPMemory:    uint64(4 * datasize.MB),
 		Workers:     2,
 		Devices:     []string{"port0", "port1", "port2"},
-		Modules:     []string{"fwstate"},
+		Modules:     []string{"fwstate", "fwstate_receive"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	},
 	)
@@ -126,16 +127,25 @@ func (m *fwstateFixture) Publish() {
 		devices[idx] = cpconfig.DeviceConfig{Name: fmt.Sprintf("port%d", idx), Input: []cpconfig.DevicePipelineConfig{{Name: "empty", Weight: 1}}}
 	}
 	for _, config := range m.Configs {
-		module, err := fwstateshm.NewModule(m.Agent, config.Name, &config.Sync, m.Maps[0].Name(), m.Maps[1].Name())
+		local, remote := config.Sync, config.Sync
+		local.Listeners = nil
+		remote.Endpoints = nil
+		receiver, err := fwstateshm.NewReceiver(m.Agent, config.Name, &remote, m.Maps[0].Name(), m.Maps[1].Name())
 		require.NoError(m.Testing, err)
-		require.NoError(m.Testing, cpconfig.UpdateModules(m.Agent.Instance, []*layout.CpModule{module}, m.deliver()))
+		module, err := fwstateshm.NewModule(m.Agent, config.Name, &local, m.Maps[0].Name(), m.Maps[1].Name())
+		require.NoError(m.Testing, err)
+		require.NoError(m.Testing, cpconfig.UpdateModules(m.Agent.Instance, []*layout.CpModule{receiver, module}, m.deliver()))
+		chain := []cpconfig.ChainModuleConfig{{Type: "fwstate-receive", Name: config.Name}, {Type: "fwstate", Name: config.Name}}
+		if config.ReceiverOnly {
+			chain = chain[:1]
+		}
 		require.NoError(m.Testing, m.Harness.UpdateFunction(cpconfig.FunctionConfig{
 			Name: config.Name,
 			Chains: []cpconfig.FunctionChainConfig{{
 				Weight: 1,
 				Chain: cpconfig.ChainConfig{
 					Name:    config.Name,
-					Modules: []cpconfig.ChainModuleConfig{{Type: "fwstate", Name: config.Name}},
+					Modules: chain,
 				},
 			}},
 		},
@@ -311,22 +321,28 @@ func fwstateSiblingModuleConfig(first *testConfig, name string) *testConfig {
 // moduleCounter sums the config's real placement and worker counter storages.
 func moduleCounter(config *testConfig, name string) uint64 {
 	var total uint64
-	for _, device := range config.Devices {
-		counters := config.Fixture.Harness.ModuleCounters(
-			config.Fixture.Testing,
-			zone.ModulePosition{
-				Device:     fmt.Sprintf("port%d", device),
-				Pipeline:   config.Name,
-				Function:   config.Name,
-				Chain:      config.Name,
-				ModuleType: "fwstate",
-				ModuleName: config.Name,
-			},
-			[]string{name},
-		)
-		require.Len(config.Fixture.Testing, counters, 1)
-		for _, values := range counters[0].Values {
-			total += values[0]
+	kinds := []string{"fwstate-receive", "fwstate"}
+	if name == "fwstate_passthrough" {
+		kinds = kinds[:1]
+	}
+	for _, kind := range kinds {
+		for _, device := range config.Devices {
+			counters := config.Fixture.Harness.ModuleCounters(
+				config.Fixture.Testing,
+				zone.ModulePosition{
+					Device:     fmt.Sprintf("port%d", device),
+					Pipeline:   config.Name,
+					Function:   config.Name,
+					Chain:      config.Name,
+					ModuleType: kind,
+					ModuleName: config.Name,
+				},
+				[]string{name},
+			)
+			require.Len(config.Fixture.Testing, counters, 1)
+			for _, values := range counters[0].Values {
+				total += values[0]
+			}
 		}
 	}
 	return total

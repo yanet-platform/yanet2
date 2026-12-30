@@ -124,7 +124,7 @@ pub struct UpdateCmd {
     #[arg(long = "sync-endpoint", value_name = "SRC@DST:PORT", value_parser = parse_sync_endpoint)]
     pub sync_endpoint: Vec<SyncEndpoint>,
 
-    /// Synchronization listener (e.g., "ff02::1:9999"): incoming packets
+    /// Requires --receive. Incoming packets (e.g., "ff02::1:9999")
     /// naming this destination and port are claimed as external sync.
     /// Repeatable; the update always replaces the whole list, so an update
     /// naming none clears it.

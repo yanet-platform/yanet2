@@ -62,7 +62,11 @@ func publishFWStateConfig(
 ) {
 	t.Helper()
 
-	module, err := fwstateshm.NewModule(agent, name, syncConfig, fw4MapName, fw6MapName)
+	build := fwstateshm.NewModule
+	if len(syncConfig.Listeners) > 0 {
+		build = fwstateshm.NewReceiver
+	}
+	module, err := build(agent, name, syncConfig, fw4MapName, fw6MapName)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = fwstateshm.FreeModule(module) })
 	require.NoError(t, cpconfig.UpdateModules(agent.Instance, []*layout.CpModule{module}, cpconfig.WithDelivery(h.Deliver)))
@@ -499,9 +503,11 @@ func Test_ACL_FWStateChain_DecidesOnceAndEmitsPerConfig(t *testing.T) {
 	// claim check matches the upstream packets and only the local-emission
 	// flag keeps it from consuming them as external sync.
 	downstreamConfig := upstreamConfig
-	downstreamConfig.Listeners = []fwstateshm.SyncListenEndpoint{
+	receiver := fwstateshm.DefaultSyncConfig()
+	receiver.Listeners = []fwstateshm.SyncListenEndpoint{
 		{DstAddr: syncMulticast, Port: 9999},
 	}
+	publishFWStateConfig(t, h, agent, "fwstate-down", &receiver, map4.Name(), map6.Name())
 	downstreamConfig.Endpoints = append(
 		append([]fwstateshm.SyncEndpoint{}, upstreamConfig.Endpoints...),
 		fwstateshm.SyncEndpoint{SrcAddr: syncSource, DstAddr: syncUnicast, Port: 10000},
@@ -569,6 +575,7 @@ func Test_ACL_FWStateChain_DecidesOnceAndEmitsPerConfig(t *testing.T) {
 	requireModuleCounterPackets(t, h, upstreamPath, "fwstate_sync_v6_inserted", 1)
 	requireModuleCounterPackets(t, h, downstreamPath, "fwstate_sync_v4_inserted", 0)
 	requireModuleCounterPackets(t, h, downstreamPath, "fwstate_sync_v6_inserted", 0)
+	downstreamPath.ModuleType = "fwstate-receive"
 	requireModuleCounterPackets(t, h, downstreamPath, "fwstate_sync", 0)
 	// The middle module sends the originals out of the chain, so the
 	// upstream emission is all the downstream config receives.
@@ -741,7 +748,7 @@ func setupACLFWStateSyncHarnessTopology(
 		DPMemory:    uint64(aclDPSize),
 		Workers:     int(workerCount),
 		Devices:     devices,
-		Modules:     []string{"acl", "fwstate", "forward"},
+		Modules:     []string{"acl", "fwstate", "fwstate_receive", "forward"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	})
 
@@ -789,7 +796,10 @@ func wireACLForwardFWStatePipeline(t *testing.T, h *nativetest.Dataplane, agent 
 		{Type: "acl", Name: aclName},
 		{Type: "forward", Name: middleName},
 	}
-	for _, name := range fwstateNames {
+	for idx, name := range fwstateNames {
+		if idx > 0 {
+			modules = append(modules, cpconfig.ChainModuleConfig{Type: "fwstate-receive", Name: name})
+		}
 		modules = append(modules, cpconfig.ChainModuleConfig{Type: "fwstate", Name: name})
 	}
 	modules = append(modules, cpconfig.ChainModuleConfig{Type: "forward", Name: sinkName})

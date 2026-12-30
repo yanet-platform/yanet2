@@ -44,7 +44,7 @@ func newSyncDataplane(t *testing.T, sync *fwstateshm.SyncConfig, rules []aclshm.
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
 		CPMemory:    uint64(128 * datasize.MB),
 		Devices:     []string{"port0"},
-		Modules:     []string{"acl", "fwstate"},
+		Modules:     []string{"acl", "fwstate", "fwstate_receive"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	})
 	owner, err := agent.Attach(dataplane.Instance(), "owner", uint64(32*datasize.MB))
@@ -69,7 +69,12 @@ func newSyncDataplane(t *testing.T, sync *fwstateshm.SyncConfig, rules []aclshm.
 		modules = append(modules, acl)
 		chain = append([]cpconfig.ChainModuleConfig{{Type: "acl", Name: "acl0"}}, chain...)
 	}
-	fw0, err := fwstateshm.NewModule(owner, "fw0", sync, "fw4", "fw6")
+	build := fwstateshm.NewModule
+	if len(sync.Listeners) > 0 {
+		build = fwstateshm.NewReceiver
+		chain[len(chain)-1].Type = "fwstate-receive"
+	}
+	fw0, err := build(owner, "fw0", sync, "fw4", "fw6")
 	require.NoError(t, err)
 	modules = append(modules, fw0)
 	require.NoError(t, cpconfig.UpdateModules(instance, modules, deliver))
@@ -95,12 +100,14 @@ func (m *syncDataplane) moduleCounter(t *testing.T, name string) uint64 {
 	require.NoError(t, err)
 	defer pinned.Release()
 	total := uint64(0)
-	for position := range pinned.ModulePositions("fwstate") {
-		counters, err := pinned.ModuleCounters(position, []string{name})
-		require.NoError(t, err)
-		for _, counter := range counters {
-			for _, values := range counter.Values {
-				total += values[0]
+	for _, kind := range []string{"fwstate", "fwstate-receive"} {
+		for position := range pinned.ModulePositions(kind) {
+			counters, err := pinned.ModuleCounters(position, []string{name})
+			require.NoError(t, err)
+			for _, counter := range counters {
+				for _, values := range counter.Values {
+					total += values[0]
+				}
 			}
 		}
 	}
