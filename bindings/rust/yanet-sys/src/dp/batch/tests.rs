@@ -1747,6 +1747,123 @@ fn test_parse_refusal_leaves_the_packet_unparsed() {
     }
 }
 
+/// verifies that a new hash of a parsed packet whose addresses and ports
+/// changed in place is the C parser's for the changed frame, and that
+/// nothing else of the parse changes.
+#[cfg(not(miri))]
+#[test]
+fn test_rehash_gives_the_parsers_hash_of_a_rewritten_frame() {
+    let fragment = |offset, more| ipv6_fragment(17, offset, more, &udp(53, 53));
+    let with_options = {
+        let mut header = ipv4(6, 0, &[&[1; 4][..], &tcp(1000, 443)].concat());
+        header[0] = 0x46;
+        header
+    };
+    // The network offset, and that of the ports the hash covers.
+    for (name, frame, network, ports) in [
+        ("IPv4 TCP", ether(0x0800, &ipv4(6, 0, &tcp(1000, 443))), 14, Some(34)),
+        ("IPv4 TCP behind options", ether(0x0800, &with_options), 14, Some(38)),
+        ("IPv4 ICMP", ether(0x0800, &ipv4(1, 0, &[0; 8])), 14, None),
+        (
+            "first IPv4 fragment",
+            ether(0x0800, &ipv4(17, 0x2000, &udp(53, 53))),
+            14,
+            Some(34),
+        ),
+        (
+            "later IPv4 fragment",
+            ether(0x0800, &ipv4(17, 2, &udp(53, 53))),
+            14,
+            None,
+        ),
+        (
+            "VLAN-tagged IPv4 UDP",
+            ether(
+                0x8100,
+                &[&[0x21, 0x23, 0x08, 0x00][..], &ipv4(17, 0, &udp(53, 53))].concat(),
+            ),
+            18,
+            Some(38),
+        ),
+        ("IPv6 TCP", ether(0x86dd, &ipv6(6, &tcp(1000, 443))), 14, Some(54)),
+        (
+            "first IPv6 fragment",
+            ether(0x86dd, &ipv6(44, &fragment(0, true))),
+            14,
+            Some(62),
+        ),
+        (
+            "later IPv6 fragment",
+            ether(0x86dd, &ipv6(44, &fragment(2, false))),
+            14,
+            None,
+        ),
+    ] {
+        let mut rewritten = parsed_frame(&frame);
+        let before = Parsed::of(&mut rewritten);
+        let addresses = if before.network.0 == 0x0800 { 12..20 } else { 8..40 };
+        let mut packet = rewritten.packet();
+        let bytes = packet.data_mut();
+        for (idx, byte) in bytes[network..][addresses].iter_mut().enumerate() {
+            *byte ^= 0x11 + idx as u8;
+        }
+        if let Some(ports) = ports {
+            bytes[ports..][..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        }
+        let expected = Parsed::of(&mut parsed_frame(rewritten.frame()));
+        assert_eq!(before, Parsed::of(&mut rewritten), "{name}");
+        assert_ne!(before.hash, expected.hash, "{name}");
+
+        rewritten.packet().rehash();
+
+        assert_eq!(expected, Parsed::of(&mut rewritten), "{name}");
+    }
+}
+
+/// verifies that the new hash covers the addresses and ports in the frame,
+/// also where the C parser cannot run.
+#[test]
+fn test_rehash_covers_the_addresses_and_ports_of_the_frame() {
+    for (name, descriptor, frame, addresses) in [
+        (
+            "IPv4 TCP",
+            headers(0x0800, 6, 34),
+            ether(0x0800, &ipv4(6, 0, &tcp(1000, 443))),
+            &IPV4_ADDRESSES[..],
+        ),
+        (
+            "IPv6 UDP",
+            headers(0x86dd, 17, 54),
+            ether(0x86dd, &ipv6(17, &udp(1000, 443))),
+            &IPV6_ADDRESSES[..],
+        ),
+    ] {
+        let mut frame = Frame::new(descriptor, 0, &frame, 0);
+
+        frame.packet().rehash();
+
+        let expected = crc32c(&[0x03, 0xe8, 0x01, 0xbb], crc32c(addresses, 0));
+        assert_eq!(expected, frame.packet().hash(), "{name}");
+    }
+}
+
+/// verifies that a packet with no parsed IPv4 or IPv6 header gets the hash
+/// zero, as from the parser.
+#[test]
+fn test_rehash_without_an_ip_header_clears_the_hash() {
+    for (name, network_type) in [("unparsed", 0), ("ARP", 0x0806)] {
+        let descriptor = bindings::packet {
+            hash: 0x5eed,
+            ..headers(network_type, 0, 0)
+        };
+        let mut frame = Frame::new(descriptor, 0, &[0; 60], 0);
+
+        frame.packet().rehash();
+
+        assert_eq!(0, frame.packet().hash(), "{name}");
+    }
+}
+
 /// verifies that a parse refuses a chained packet, whose headers the parser
 /// would read in the first segment alone, and leaves it as it was.
 #[test]

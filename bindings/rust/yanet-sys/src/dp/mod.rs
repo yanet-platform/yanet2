@@ -104,6 +104,7 @@
 
 mod attach;
 pub mod batch;
+mod crc32c;
 pub mod cx;
 pub mod fields;
 mod mbuf;

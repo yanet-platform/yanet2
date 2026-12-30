@@ -19,6 +19,7 @@ use crate::{
     bindings,
     dp::{
         attach::{DeviceTarget, ModuleEctx, PacketFront, PhysicalPort, WorkerRef},
+        crc32c::Crc32c,
         cx::Cx,
         mbuf,
         module::Module,
@@ -1382,12 +1383,14 @@ impl<'id> Packet<'id> {
     /// (`parse_packet`, lib/dataplane/packet/packet.h): the header types and
     /// offsets, the VLAN id, the flow hash and the fragment fields.
     ///
-    /// For a frame the module built or rewrote. Nothing of an earlier parse
-    /// remains: the parser leaves the VLAN id of an untagged frame and the
-    /// transport header of a frame that is neither IPv4 nor IPv6 as they
-    /// were, so both are cleared first. A frame the parser refuses leaves the
-    /// packet unparsed, as an allocated one. A chained packet is refused and
-    /// left as it was, since the parser reads the first segment only.
+    /// For a frame the module built or rewrote. If only addresses or ports
+    /// changed in place, [`Packet::rehash`] is enough. Nothing of an earlier
+    /// parse remains: the parser leaves the VLAN id of an untagged frame
+    /// and the transport header of a frame that is neither IPv4 nor IPv6 as
+    /// they were, so both are cleared first. A frame the parser refuses
+    /// leaves the packet unparsed, as an allocated one. A chained packet is
+    /// refused and left as it was, since the parser reads the first segment
+    /// only.
     #[doc(alias = "parse_packet")]
     #[inline]
     pub fn parse(&mut self) -> Result<(), ParseError> {
@@ -1408,6 +1411,22 @@ impl<'id> Packet<'id> {
             clear_parse(raw);
         }
         Err(ParseError)
+    }
+
+    /// Computes the flow hash again from the headers the parser found.
+    ///
+    /// For a parsed packet whose addresses or ports the module rewrote in
+    /// place. The hash is the one a new parse would give, without checking
+    /// the frame again. Everything else keeps its parsed value, so a packet
+    /// needs [`Packet::parse`] instead after a tunnel operation, or if its
+    /// headers changed their kind or length. The hash of a packet with no
+    /// parsed IPv4 or IPv6 header becomes zero.
+    #[inline]
+    pub fn rehash(&mut self) {
+        let hash = self.flow_hash();
+        // SAFETY: the packet is exclusively ours for the call (attach:
+        // packet).
+        unsafe { (*self.raw.as_ptr()).hash = hash };
     }
 }
 
@@ -1576,11 +1595,36 @@ impl PacketMeta {
     /// unless the packet is a fragment after the first, the TCP or UDP
     /// ports.
     ///
-    /// A tunnel operation leaves it as parsed.
+    /// Rewriting the headers or encapsulating the packet leaves it as it was.
+    /// Decapsulation adds the inner addresses to it. [`Packet::rehash`] renews
+    /// it after a rewrite in place.
     #[inline]
     pub fn hash(&self) -> u32 {
         let Self(packet) = self;
         packet.hash
+    }
+
+    /// The flow hash of the headers as they are in the frame now: the Rust
+    /// twin of what the C parser computes.
+    #[inline]
+    fn flow_hash(&self) -> u32 {
+        let addresses = Crc32c::default();
+        let addresses = match self.ip_header() {
+            Some(IpHeader::V4(header)) => addresses.add4(header.src().octets()).add4(header.dst().octets()),
+            Some(IpHeader::V6(header)) => [header.src(), header.dst()]
+                .iter()
+                .flat_map(|address| {
+                    let address = address.to_bits();
+                    [(address >> 64) as u64, address as u64]
+                })
+                .fold(addresses, |hash, half| hash.add8(half.to_be_bytes())),
+            None => return 0,
+        };
+        let Some(ports) = self.ports() else {
+            return addresses.value();
+        };
+        let ports = u32::from(ports.src_port()) << 16 | u32::from(ports.dst_port());
+        addresses.add4(ports.to_be_bytes()).value()
     }
 
     /// Reports whether the parser found the packet to be a fragment of a
