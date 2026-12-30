@@ -191,6 +191,7 @@ func Test_OperationalInputs(t *testing.T) {
 		}
 	}
 	// The zero-port real comes last in the snapshot but first in the descriptor.
+	publishReals(t, client, ref, 50, 150)
 	publishReals(t, client, ref, 150, 50)
 	prior := read()
 	require.EqualValues(t, 50, prior.Weight)
