@@ -482,6 +482,16 @@ func Test_L3b_EncapBuffer_EchoPreparationRefusal(t *testing.T) {
 	metrics := []string{"rx", "tx", "drop", "preparation", "echo_replied"}
 	poolBefore, err := harness.PoolCount()
 	require.NoError(t, err)
+
+	indirectBefore := bufferModuleCounts(t, harness.Instance(), "test", metrics)
+	indirect, err := harness.IndirectRound(frame)
+	require.NoError(t, err)
+	require.Empty(t, indirect.Output)
+	require.Equal(t, [][]byte{frame}, indirect.Drop)
+	bufferRequireDelta(t, harness.Instance(), "test", indirectBefore, map[string][2]uint64{
+		"preparation": {1, uint64(len(frame))},
+	})
+
 	before := bufferModuleCounts(t, harness.Instance(), "test", metrics)
 	serviceBefore := bufferServiceCounts(t, harness, "svc")
 
