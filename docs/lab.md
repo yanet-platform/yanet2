@@ -279,10 +279,21 @@ cd /tmp/yanet/l3b-demo
 python3 -c 'import adapter; [print(mode, adapter.display_status("l3b-demo-v6-"+mode)["reals"]) for mode in ("wrr", "wlc")]'
 ```
 
-In Chromium's Network panel record command duration and response `vip`,
-`validMs` and `elapsed` (burst seconds). If the command took at least `validMs`,
-check that the result is stale. Capture the next fresh sample for the same VIP
-and compare its health and admin state with the guest before switching VIPs.
+To update a running lab, close the dashboard, wait for the current exchange to
+finish, replace `/tmp/yanet/l3b-demo/web.py` with this scenario's `web.py`,
+then restart Vite and reload the page. The VM does not need a restart.
+
+Changes run one at a time in the guest's transient `l3b-live-change` unit.
+In Chromium's Network panel, match the HTTP 202 response ID to `job.id` in
+subsequent samples. While the change runs, each sample still sends 40 real
+requests. The page labels these bursts as transitional and excludes them
+from the confirmed distribution. Reloading the page during a change keeps
+the controls disabled. Only the worker checks health for lease renewal
+during a change; it sends no additional traffic through the VIP. Compare each
+sample's own request duration with its `validMs`, excluding time spent on
+earlier requests. Check the first fresh sample with `job.state=done` against
+guest health and admin state. For failures inspect
+`journalctl -u l3b-live-change` in the guest.
 
 #### Terminal walkthrough
 

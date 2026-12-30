@@ -31,8 +31,9 @@ def disabled_sample():
                  deadline_ms=4000, checker_deadline_ms=3000, selector_weight=0) for ip in demo.REALS]
     groups = [{}] + [dict(values=[dict(metric='forwarded', packets=i)]) for i in range(5)]
     page = dict(reals=rows, groups=groups, vs_state={})
-    data = dict(revision='2', weights={service: [1] * 5})
-    with patch.object(adapter, 'current', return_value=data), patch.object(demo, 'now', return_value=1000), \
+    data = dict(identity={}, revision='2', weights={service: [1] * 5})
+    with patch.object(adapter, 'current', return_value=data), patch.object(adapter, 'verify'), \
+            patch.object(demo, 'now', return_value=1000), \
             patch.object(adapter, 'display_status', return_value=page), patch.object(web.live, 'fence', return_value=False), \
             patch.object(traffic, 'send_one', side_effect=traffic.ConnectTimeout):
         web.run('wrr', 'sample', 1, 1)
@@ -42,6 +43,71 @@ class Operator(unittest.TestCase):
     def setUp(self):
         self.identity = dict(instance='default', epoch='boot')
         self.weights = {name: [1] * 5 for name in demo.ALL_VIPS}
+
+    def test_change_keeps_read_only_bursts_running_until_confirmed(self):
+        args = ['wrr', 'drain', '1', '1']
+        with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'JOB', Path(tmp) / 'job'), \
+                patch.object(web.live, '__file__', str(Path(tmp) / 'live.py')), \
+                patch.object(web.live, 'TERMINAL_FENCE', Path(tmp) / 'marker'), \
+                patch('sys.stdout', io.StringIO()) as output, patch('signal.alarm'), \
+                patch('subprocess.run') as start, patch.object(web, 'exchange') as exchange:
+            with open(web.live.__file__, 'w') as worker:
+                web.main(args)
+                job = json.loads(output.getvalue())
+                self.assertEqual(job['state'], 'running')
+                self.assertIn('--no-block', start.call_args.args[0])
+                self.assertLessEqual(start.call_args.kwargs['timeout'], 1)
+                self.assertEqual(start.call_args.args[0][-6:], ['change', job['id'], *args])
+                web.fcntl.flock(worker, web.fcntl.LOCK_SH)
+                with patch.object(web, 'run') as sample:
+                    web.main(['wrr', 'sample', '1', '1'])
+                    sample.assert_called_once_with('wrr', 'sample', 1, 1)
+                with patch.object(web.live, 'sample', side_effect=TimeoutError), patch('sys.stderr', io.StringIO()) as err, \
+                        self.assertRaises(TimeoutError):
+                    web.main(['wrr', 'sample', '1', '1'])
+                self.assertIn('lab-stage:traffic', err.getvalue())
+                with self.assertRaisesRegex(SystemExit, 'lock'):
+                    web.main(args)
+                exchange.assert_not_called()
+                web.main(['change', job['id'], *args])
+                exchange.assert_called_once_with('wrr', 'drain', 1, 1, verify_only=True)
+            self.assertEqual(web.current_job(), dict(id=job['id'], state='done'))
+            with self.assertRaisesRegex(SystemExit, 'superseded'):
+                web.change(job['id'], args)
+
+    def test_worker_verifies_health_without_sending_traffic(self):
+        for health in (True, None):
+            with self.subTest(health=health), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(web, 'JOB', Path(tmp) / 'job'), patch.object(web, 'LEASE', Path(tmp) / 'lease'), \
+                    patch.object(demo, 'now', return_value=1000), patch.object(adapter, 'current'), \
+                    patch.object(adapter, 'state') as state, patch.object(web.live, 'sample') as burst, \
+                    patch.object(adapter, 'display_status', return_value=dict(reals=[
+                        dict(health_eligible=health, deadline_ms=4000, checker_deadline_ms=3000) for _ in demo.REALS])):
+                web.save_job(dict(id='one', state='running', until=95000))
+                web.LEASE.write_text('10000')
+                web.change('one', ['wrr', 'drain', '1', '1'])
+                state.assert_called_once_with(web.live.SERVICE, demo.REALS[0], False)
+                burst.assert_not_called()
+                self.assertEqual(web.LEASE.read_text(), '31000' if health else '10000')
+                self.assertEqual(web.current_job()['state'], 'done')
+
+    def test_readback_failure_is_distinct_from_rejected_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'JOB', Path(tmp) / 'job'), \
+                patch.object(web, 'LEASE', Path(tmp) / 'lease'), patch.object(adapter, 'state') as state, \
+                patch.object(adapter, 'current', side_effect=[{}, RuntimeError('revision')]):
+            web.save_job(dict(id='one', state='running', until=demo.now() + 95000))
+            with self.assertRaisesRegex(RuntimeError, 'revision'):
+                web.change('one', ['wrr', 'drain', '1', '1'])
+            state.assert_called_once()
+            self.assertEqual(web.current_job(), dict(id='one', state='failed', stage='verification'))
+
+    def test_killed_worker_cannot_leave_a_permanent_pending_change(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'JOB', Path(tmp) / 'job'), \
+                patch.object(demo, 'now', return_value=95000):
+            web.save_job(dict(id='old', state='running', until=95000))
+            self.assertEqual(web.current_job()['state'], 'failed')
+            with self.assertRaisesRegex(SystemExit, 'superseded'):
+                web.change('old', ['wrr', 'reset', '1', '1'])
 
     def test_absent_checker_masks_unexpired_health(self):
         page = dict(reals=[dict(deadline_ms=1100, health_eligible=True, effective_enabled=True)])
@@ -393,7 +459,7 @@ class Operator(unittest.TestCase):
                                  ['2001:db8:10::11', '2001:db8:10::12'])
             blocked.add((demo.ALL_VIPS['l3b-demo-v6-hash'][2], 3))
             web.LEASE.write_text('0')
-            with patch.object(web, 'run', side_effect=lambda *args: self.assertFalse(blocked)):
+            with patch.object(web, 'run', side_effect=lambda *args, **kwargs: self.assertFalse(blocked)):
                 web.exchange('hash', 'sample', 1, 1)
             self.assertFalse(blocked)
             self.assertFalse(web.LEASE.exists())

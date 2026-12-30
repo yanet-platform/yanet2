@@ -17,8 +17,8 @@ it('rejects foreign, malformed and overlapping requests before running just', as
     const logger = { error: vi.fn() };
     Reflect.apply(configure, {}, [{ middlewares: { use }, config: { logger } }]);
     const handle = use.mock.calls[0][1];
-    const request = async (index: number, origin = 'http://localhost:3000') => {
-        const req = Readable.from([JSON.stringify({ scheduler: 'wrr', action: 'drain', index, weight: 1 })]);
+    const request = async (index: number, origin = 'http://localhost:3000', action = 'drain') => {
+        const req = Readable.from([JSON.stringify({ scheduler: 'wrr', action, index, weight: 1 })]);
         const res = { writeHead: vi.fn().mockReturnThis(), end: vi.fn() };
         await handle(Object.assign(req, {
             method: 'POST', headers: { origin, host: 'localhost:3000', 'content-type': 'application/json' },
@@ -66,15 +66,61 @@ it('rejects foreign, malformed and overlapping requests before running just', as
         }
     }
     const { execFileSync } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
-    const guest = execFileSync('python3', ['-B', '-c', 'from test_demo import disabled_sample; disabled_sample()'], {
+    const guest = execFileSync('python3', ['-B', '-c', `
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+import web
+from test_demo import disabled_sample
+with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'JOB', Path(tmp) / 'job'):
+    args = ['wrr', 'drain', '2', '1']
+    with patch('subprocess.run'):
+        web.start_change(args)
+    disabled_sample()
+    with patch.object(web, 'exchange'):
+        web.change(web.current_job()['id'], args)
+    disabled_sample()
+    web.save_job(dict(id=web.current_job()['id'], state='failed', stage='weights'))
+    with patch.object(web, 'LEASE', Path(tmp) / 'lease'), patch.object(web.live, 'TERMINAL_FENCE', Path(tmp) / 'marker'):
+        with patch.object(web.live, 'sample', return_value={}), patch.object(web.adapter, 'current', side_effect=RuntimeError('revision')):
+            web.main(['wrr', 'sample', '1', '1'])
+`], {
         cwd: resolve(dirname(fileURLToPath(import.meta.url)), '../lab/scenarios/l3b-five-reals'),
         encoding: 'utf8',
         timeout: 5000,
     });
-    const response = await request(2);
+    const [job, running, done, failed] = guest.trim().split('\n');
+    const launch = await request(2);
+    const count = vi.mocked(execFile).mock.calls.length;
+    const launchCall = vi.mocked(execFile).mock.calls.at(-1);
+    expect(launchCall?.[2]).toMatchObject({ timeout: 5000 });
+    const started = launchCall?.[3];
+    if (typeof started !== 'function') throw Error('missing callback');
+    const queued = request(1, undefined, 'sample');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect((await request(2)).writeHead).toHaveBeenCalledWith(409);
+    expect(execFile).toHaveBeenCalledTimes(count);
+    started(null, job, '');
+    expect(launch.writeHead).toHaveBeenCalledWith(202, { 'Content-Type': 'application/json' });
+    expect(launch.end).toHaveBeenCalledWith(job);
+    const first = await queued;
+    expect(execFile).toHaveBeenCalledTimes(count + 1);
+    for (const [state, sample] of [['running', running], ['done', done]]) {
+        const response = state === 'running' ? first : await request(1, undefined, 'sample');
+        const call = vi.mocked(execFile).mock.calls.at(-1);
+        expect(call?.[1]).toContain('sample');
+        const reply = call?.[3];
+        if (typeof reply !== 'function') throw Error('missing callback');
+        reply(null, sample, '');
+        expect(response.writeHead).toHaveBeenCalledWith(200, { 'Content-Type': 'application/json' });
+        expect(response.end).toHaveBeenCalledWith(sample);
+        expect(JSON.parse(sample).job).toMatchObject({ id: JSON.parse(job).id, state });
+    }
+    const unavailable = await request(1, undefined, 'sample');
     const reply = vi.mocked(execFile).mock.calls.at(-1)?.[3];
     if (typeof reply !== 'function') throw Error('missing callback');
-    reply(null, guest, '');
-    expect(response.writeHead).toHaveBeenCalledWith(200, { 'Content-Type': 'application/json' });
-    expect(response.end).toHaveBeenCalledWith(guest);
+    reply(null, failed, '');
+    expect(unavailable.writeHead).toHaveBeenCalledWith(502, {
+        'X-Lab-Job': JSON.parse(job).id, 'X-Lab-Stage': 'weights',
+    });
 });
