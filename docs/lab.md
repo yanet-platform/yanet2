@@ -185,8 +185,9 @@ python3 "$demo" weights l3b-demo-v6-wrr \
     192.0.2.11=10 192.0.2.12=5 192.0.2.13=3 192.0.2.14=1 192.0.2.15=1
 ```
 
-The helper reads the current accepted token and real incarnation before each
-`v2 vs set-real-state` or `v2 vs set-real-weight`. The IPv6 VIPs use `hash`
+The helper reads the accepted token and real incarnation before calling
+`v2 vs set-real-state`. For weight changes it reads the current real server
+states and calls `BatchUpdateRealServerState`. The IPv6 VIPs use `hash`
 (::10) and `wrr` (::11).
 V2 has no zero hash mask. Both VIPs can reach multiple reals across fresh flows.
 
@@ -209,10 +210,11 @@ for service in l3b-demo-v6-hash l3b-demo-v6-wrr; do
 done
 ```
 
-The guest boot filter creates a local checker certificate and fills in the
-VM clock domain. The checker probes each HTTP listener once per VIP over the
-real namespace and submits the results via the gateway's HTTPS API. Health
-expires after one hour. Recheck a VIP with `python3 /tmp/yanet/l3b-demo/demo.py health l3b-demo`.
+The guest boot script creates a local CA and certificates for the gateway,
+checker and operators. The checker probes each HTTP listener once per VIP
+in the `l3b-reals` namespace and submits the results to the gateway over
+gRPC with mutual TLS. Health expires after one hour.
+Recheck a VIP with `python3 /tmp/yanet/l3b-demo/demo.py health l3b-demo`.
 
 The host does not have a route to the VIPs. To run one request without an
 interactive shell, use `just lab --session l3b-demo exec -- curl` with the

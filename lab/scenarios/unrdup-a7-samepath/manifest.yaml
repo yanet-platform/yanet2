@@ -40,10 +40,9 @@ probes:
       pcap: mismatch.pcap
     expect:
       drop: true
-  # The matching carrier makes unrdup emit its peer clone (IP-in-IP,
-  # IPPROTO_IPV4) marked synchronously complete. L3B clears the handoff mark
-  # and passes the clone unchanged to forward and route, so it reaches peer
-  # egress with the one-hop TTL decrement and MAC swap.
+  # L3B preserves the peer tunnel mark on the IP-in-IP clone so later
+  # distributors skip it. Forward and route deliver it to peer egress
+  # with the one-hop TTL decrement and MAC swap.
   - name: matching-carrier-clones-to-peer-egress
     ingress: 0
     egress: 0
