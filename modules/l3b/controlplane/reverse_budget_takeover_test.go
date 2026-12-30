@@ -32,6 +32,12 @@ func Test_L3B_ReverseBudgetTakeover(t *testing.T) {
 	checkLateBudget(t, "takeover")
 }
 
+// Test_L3B_WithdrawLastVIP verifies that an empty distributor drops both
+// original errors and tunnels from the former peer.
+func Test_L3B_WithdrawLastVIP(t *testing.T) {
+	checkLateBudget(t, "withdraw last VIP")
+}
+
 // Test_L3B_BudgetLate verifies two debits by one worker across rejection, cancellation and transfer.
 func Test_L3B_BudgetLate(t *testing.T) {
 	for _, phase := range []string{"generation", "first check", "last check", "reservation", "cancel generation", "cancel before", "cancel after", "success"} {
@@ -103,6 +109,29 @@ func checkLateBudget(t *testing.T, phase string) {
 	require.NotNil(t, bucket)
 	start := bucket.LastMs
 	_, message := reverseICMPFrames(t, netip.MustParseAddr("198.51.100.7"), vip, netip.MustParseAddr("203.0.113.9"), protocol, 53001, 443)
+	if phase == "withdraw last VIP" {
+		request := pb.NewUpdateConfigRequest(name, &pb.ConfigT{}, created.Revision)
+		_, err := update(t.Context(), previous, fbtest.Receive(request))
+		require.NoError(t, err)
+		incoming := reverseICMPClone(t, message, peer, local)
+		result, err := dataplane.Round(0, 0, message, incoming)
+		require.NoError(t, err)
+		require.Empty(t, result.Output)
+		require.Equal(t, [][]byte{message, incoming}, result.Drop)
+
+		reply, err := previous.ShowConfig(t.Context(), fbtest.Receive(pb.NewShowConfigRequest(name, false)))
+		require.NoError(t, err)
+		counters := map[string][]uint64{}
+		for _, counter := range fbtest.Receive(reply).UnPack().Observed.Counters {
+			counters[counter.Name] = counter.Values
+		}
+		require.Equal(t, []uint64{2, uint64(len(message) + len(incoming))}, counters["drop"])
+		require.Equal(t, []uint64{1}, counters["unrdup_unserved"])
+		require.Equal(t, []uint64{1}, counters["unrdup_untrusted"])
+		require.Equal(t, []uint64{0}, counters["unrdup_unprovable"])
+		require.Equal(t, []uint64{0, 0}, counters["unrdup_clones_sent"])
+		return
+	}
 	clone := reverseICMPClone(t, message, local, peer)
 	spend := func(now uint64) {
 		t.Helper()
