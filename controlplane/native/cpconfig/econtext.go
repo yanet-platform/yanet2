@@ -268,12 +268,20 @@ func (m *build) device(device *layout.CpDevice, path pathNames, index uint64) (_
 		return nil, err
 	}
 
+	storages := m.tree.CounterStorageRegistry.Get()
+	deviceSlot := storages.Count - 1
 	input, err := m.entry(built, path, device.InputPipelines.Get())
 	if err != nil {
 		return nil, err
 	}
 	built.InputPipelines.Set(input)
 	input.Direction = directionInput
+	// Building an entry can move the registry's items array.
+	item := &storageItems(storages)[deviceSlot]
+	item.InputDescendants = storages.Count - deviceSlot - 1
+	if registry.Slice(m.tree.EgressBacking.Get(), m.tree.DeviceCount)[index] == noPort {
+		item.Unbacked = 1
+	}
 	output, err := m.entry(built, path, device.OutputPipelines.Get())
 	if err != nil {
 		return nil, err

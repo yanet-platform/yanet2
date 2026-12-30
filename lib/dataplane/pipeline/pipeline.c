@@ -17,8 +17,18 @@ counter_add_packets_bytes(
 	}
 
 	uint64_t *values = counter_handle_get_value(counter);
-	values[0] += packets;
-	values[1] += bytes;
+	// Each worker owns its row. The assigner can sample it during
+	// publication, so keep both accesses atomic without a locked add.
+	__atomic_store_n(
+		&values[0],
+		__atomic_load_n(&values[0], __ATOMIC_RELAXED) + packets,
+		__ATOMIC_RELAXED
+	);
+	__atomic_store_n(
+		&values[1],
+		__atomic_load_n(&values[1], __ATOMIC_RELAXED) + bytes,
+		__ATOMIC_RELAXED
+	);
 }
 
 static inline void
@@ -63,18 +73,29 @@ module_ectx_process(
 static inline void
 chain_ectx_process(
 	struct dp_worker *dp_worker,
+	struct function_ectx *function_ectx,
 	struct chain_ectx *chain_ectx,
 	struct packet_front *packet_front
 ) {
 	// A chain with no modules is a wire: pass input through to output so
 	// the caller's merge carries the packets onward.
 	if (chain_ectx->length == 0) {
+		counter_add_packets_bytes(
+			function_ectx->abs_counter_packet_in,
+			packet_front_input_count(packet_front),
+			packet_front_input_bytes(packet_front)
+		);
+		counter_add_packets_bytes(
+			function_ectx->abs_counter_packet_out,
+			packet_front_input_count(packet_front),
+			packet_front_input_bytes(packet_front)
+		);
 		packet_front_pass(packet_front);
 		return;
 	}
 
 	// A chain of one module runs it from the context itself, on the line
-	// the counters and the inbox of the chain take.
+	// the inbox of the chain takes.
 	if (chain_ectx->length == 1) {
 		module_ectx_process(
 			dp_worker, chain_ectx->abs_module, packet_front
@@ -98,21 +119,12 @@ chain_ectx_process(
 	// this front, so the merges upward account the drops without
 	// carrying the packets.
 	packet_list_concat(chain_ectx->abs_drop_sink, &packet_front->drop);
-
-	counter_add_packets_bytes(
-		chain_ectx->abs_counter_packet_reschedule,
-		packet_front_reschedule_count(packet_front),
-		packet_front_reschedule_bytes(packet_front)
-	);
 }
 
 // Run the function's only chain.
 //
-// With a single chain every packet maps to chain 0, so the per-packet hash
-// demux is skipped: the whole list is moved to a front of this call in one
-// step. The chain still runs on a front of its own, so drops accumulated by
-// the device and earlier functions stay hidden from this chain's modules,
-// matching the isolation the per-chain demux provided.
+// Earlier functions left state on the pipeline front. A fresh front
+// keeps those drops and reschedules hidden from the chain's modules.
 static void
 function_ectx_run_single_chain(
 	struct dp_worker *dp_worker,
@@ -125,7 +137,7 @@ function_ectx_run_single_chain(
 	packet_front_init(&stage);
 	packet_front_take_input(&stage, packet_front);
 
-	chain_ectx_process(dp_worker, chain_ectx, &stage);
+	chain_ectx_process(dp_worker, function_ectx, chain_ectx, &stage);
 
 	packet_front_merge(packet_front, &stage);
 }
@@ -167,7 +179,9 @@ function_ectx_run_chains(
 		packet_front_init(&stage);
 		packet_front_take_inbox(&stage, &chain_ectx->schedule);
 
-		chain_ectx_process(dp_worker, chain_ectx, &stage);
+		chain_ectx_process(
+			dp_worker, function_ectx, chain_ectx, &stage
+		);
 
 		packet_front_merge(packet_front, &stage);
 	}
@@ -183,31 +197,51 @@ function_ectx_drain(
 	struct function_ectx *function_ectx,
 	struct packet_front *packet_front
 ) {
-	packet_front_drop_output(packet_front);
-
-	function_ectx_run_chains(dp_worker, function_ectx, packet_front);
-}
-
-static inline void
-function_ectx_process(
-	struct dp_worker *dp_worker,
-	struct function_ectx *function_ectx,
-	struct packet_front *packet_front
-) {
-	uint64_t drop_count = packet_front_drop_count(packet_front);
-	uint64_t drop_bytes = packet_front_drop_bytes(packet_front);
-
-	uint64_t reschedule_count = packet_front_reschedule_count(packet_front);
-	uint64_t reschedule_bytes = packet_front_reschedule_bytes(packet_front);
-
 	counter_add_packets_bytes(
 		function_ectx->abs_counter_packet_in,
 		packet_front_output_count(packet_front),
 		packet_front_output_bytes(packet_front)
 	);
 
+	counter_add_packets_bytes(
+		function_ectx->abs_counter_packet_drop,
+		packet_front_output_count(packet_front),
+		packet_front_output_bytes(packet_front)
+	);
+	packet_front_drop_output(packet_front);
+
+	function_ectx_run_chains(dp_worker, function_ectx, packet_front);
+}
+
+// A stage may reuse its caller's front when only output is live.
+//
+// Switching lists replaces the input counts even if the preceding
+// handler drained the input without clearing its counts.
+static inline bool
+front_can_reuse(const struct packet_front *front) {
+	return !front->input.first && !front->drop_count &&
+	       !front->reschedule_count;
+}
+
+static inline void
+function_ectx_process(
+	struct dp_worker *dp_worker,
+	struct function_ectx *function_ectx,
+	struct packet_front *packet_front,
+	bool only_function
+) {
 	if (function_ectx->chain_map_size == 0) {
 		function_ectx_drain(dp_worker, function_ectx, packet_front);
+	} else if (function_ectx->chain_count == 1 &&
+		   (only_function || front_can_reuse(packet_front))) {
+		// A sole function inherits the pipeline's clean front.
+		packet_front_switch(packet_front);
+		chain_ectx_process(
+			dp_worker,
+			function_ectx,
+			function_ectx->abs_chain,
+			packet_front
+		);
 	} else if (function_ectx->chain_count == 1) {
 		function_ectx_run_single_chain(
 			dp_worker, function_ectx, packet_front
@@ -217,22 +251,6 @@ function_ectx_process(
 			dp_worker, function_ectx, packet_front
 		);
 	}
-
-	counter_add_packets_bytes(
-		function_ectx->abs_counter_packet_out,
-		packet_front_output_count(packet_front),
-		packet_front_output_bytes(packet_front)
-	);
-	counter_add_packets_bytes(
-		function_ectx->abs_counter_packet_drop,
-		packet_front_drop_count(packet_front) - drop_count,
-		packet_front_drop_bytes(packet_front) - drop_bytes
-	);
-	counter_add_packets_bytes(
-		function_ectx->abs_counter_packet_reschedule,
-		packet_front_reschedule_count(packet_front) - reschedule_count,
-		packet_front_reschedule_bytes(packet_front) - reschedule_bytes
-	);
 }
 
 static inline void
@@ -241,50 +259,35 @@ pipeline_ectx_process(
 	struct pipeline_ectx *pipeline_ectx,
 	struct packet_front *packet_front
 ) {
-	// A sole pipeline runs on the device's own front. Count only what the
-	// pipeline itself drops or redirects, not what the device did before.
-	uint64_t drop_count = packet_front_drop_count(packet_front);
-	uint64_t drop_bytes = packet_front_drop_bytes(packet_front);
-
-	uint64_t reschedule_count = packet_front_reschedule_count(packet_front);
-	uint64_t reschedule_bytes = packet_front_reschedule_bytes(packet_front);
-
-	// Packets arrive in output list, count them before processing
-	counter_add_packets_bytes(
-		pipeline_ectx->abs_counter_packet_in,
-		packet_front_output_count(packet_front),
-		packet_front_output_bytes(packet_front)
-	);
-
 	if (pipeline_ectx->length == 1) {
 		function_ectx_process(
-			dp_worker, pipeline_ectx->abs_function, packet_front
+			dp_worker,
+			pipeline_ectx->abs_function,
+			packet_front,
+			true
 		);
-	} else {
+	} else if (pipeline_ectx->length != 0) {
 		for (uint64_t idx = 0; idx < pipeline_ectx->length; ++idx) {
 			function_ectx_process(
 				dp_worker,
 				pipeline_ectx->abs_functions[idx],
-				packet_front
+				packet_front,
+				false
 			);
 		}
-	}
+	} else {
+		counter_add_packets_bytes(
+			pipeline_ectx->abs_counter_packet_in,
+			packet_front_output_count(packet_front),
+			packet_front_output_bytes(packet_front)
+		);
 
-	counter_add_packets_bytes(
-		pipeline_ectx->abs_counter_packet_out,
-		packet_front_output_count(packet_front),
-		packet_front_output_bytes(packet_front)
-	);
-	counter_add_packets_bytes(
-		pipeline_ectx->abs_counter_packet_drop,
-		packet_front_drop_count(packet_front) - drop_count,
-		packet_front_drop_bytes(packet_front) - drop_bytes
-	);
-	counter_add_packets_bytes(
-		pipeline_ectx->abs_counter_packet_reschedule,
-		packet_front_reschedule_count(packet_front) - reschedule_count,
-		packet_front_reschedule_bytes(packet_front) - reschedule_bytes
-	);
+		counter_add_packets_bytes(
+			pipeline_ectx->abs_counter_packet_out,
+			packet_front_output_count(packet_front),
+			packet_front_output_bytes(packet_front)
+		);
+	}
 }
 
 // Distribute packets across the entry's pipelines by hash.
@@ -345,6 +348,29 @@ device_entry_ectx_drain(
 	struct device_entry_ectx *entry_ectx,
 	struct packet_front *packet_front
 ) {
+	// No pipeline received this batch. Account for it here before
+	// running any timer-driven modules on their empty fronts.
+	uint64_t packets = packet_front_output_count(packet_front);
+	uint64_t bytes = packet_front_output_bytes(packet_front);
+	counter_add_packets_bytes(
+		device_entry_ectx_counter(entry_ectx, device_entry_counter_rx),
+		packets,
+		bytes
+	);
+	counter_add_packets_bytes(
+		device_entry_ectx_counter(
+			entry_ectx, device_entry_counter_entry
+		),
+		packets,
+		bytes
+	);
+	counter_add_packets_bytes(
+		device_entry_ectx_counter(
+			entry_ectx, device_entry_counter_drop
+		),
+		packets,
+		bytes
+	);
 	packet_front_drop_output(packet_front);
 
 	if (entry_ectx->pipeline_count > 0) {
@@ -380,41 +406,6 @@ device_entry_ectx_process(
 	struct device_entry_ectx *entry_ectx,
 	struct packet_front *packet_front
 ) {
-	counter_add_packets_bytes(
-		device_entry_ectx_counter(entry_ectx, device_entry_counter_rx),
-		packet_front_input_count(packet_front),
-		packet_front_input_bytes(packet_front)
-	);
-
 	packet_front_pass(packet_front);
-
-	counter_add_packets_bytes(
-		device_entry_ectx_counter(
-			entry_ectx, device_entry_counter_entry
-		),
-		packet_front_output_count(packet_front),
-		packet_front_output_bytes(packet_front)
-	);
-
 	device_entry_ectx_dispatch(dp_worker, entry_ectx, packet_front);
-
-	counter_add_packets_bytes(
-		device_entry_ectx_counter(entry_ectx, device_entry_counter_tx),
-		packet_front_output_count(packet_front),
-		packet_front_output_bytes(packet_front)
-	);
-	counter_add_packets_bytes(
-		device_entry_ectx_counter(
-			entry_ectx, device_entry_counter_drop
-		),
-		packet_front_drop_count(packet_front),
-		packet_front_drop_bytes(packet_front)
-	);
-	counter_add_packets_bytes(
-		device_entry_ectx_counter(
-			entry_ectx, device_entry_counter_reschedule
-		),
-		packet_front_reschedule_count(packet_front),
-		packet_front_reschedule_bytes(packet_front)
-	);
 }

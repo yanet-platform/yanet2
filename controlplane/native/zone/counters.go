@@ -206,10 +206,13 @@ func (m *Generation) counters(
 						counterIndex = append(counterIndex, map[string]int{})
 					}
 				}
-				readCounter(
+				values := readCounter(
 					&groups[group], counterIndex[group], handles, name,
 					nameIdx, record.Size, worker, workerCount,
 				)
+				if len(values) == 2 && item.Descendants <= uint64(len(items)-itemIdx-1) {
+					addStageCounters(items[itemIdx:itemIdx+1+int(item.Descendants)], uint64(nameIdx), values)
+				}
 			}
 		}
 	}
@@ -299,7 +302,7 @@ func counterName(counter *layout.Counter) string {
 //
 // A missing value block reads as zeroes; a size differing from the first
 // occurrence leaves the worker's values absent for the final zero fill.
-func readCounter(group *CounterGroup, index map[string]int, handles []shm.Ptr[byte], name string, nameIdx int, size uint64, worker, workerCount int) {
+func readCounter(group *CounterGroup, index map[string]int, handles []shm.Ptr[byte], name string, nameIdx int, size uint64, worker, workerCount int) []uint64 {
 	counter, found := index[name]
 	if !found {
 		name = strings.Clone(name)
@@ -309,7 +312,7 @@ func readCounter(group *CounterGroup, index map[string]int, handles []shm.Ptr[by
 	}
 	known := slices.IndexFunc(group.Counters[counter].Values, func(values []uint64) bool { return values != nil })
 	if known >= 0 && uint64(len(group.Counters[counter].Values[known])) != size {
-		return
+		return nil
 	}
 	values := make([]uint64, size)
 	if size != 0 && handles != nil {
@@ -318,6 +321,65 @@ func readCounter(group *CounterGroup, index map[string]int, handles []shm.Ptr[by
 		}
 	}
 	group.Counters[counter].Values[worker] = values
+	return values
+}
+
+// A parent query includes raw descendant values even when its predicates
+// exclude those groups. Each parent already owns its full retired history.
+func addStageCounters(subtree []layout.CpCounterStorage, index uint64, values []uint64) {
+	parent := &subtree[0]
+	if parent.StageDepth == 0 || int(parent.StageDepth) > len(parent.StageTargets) {
+		return
+	}
+	for slot, id := range parent.StageSlots {
+		// Device rows are drop, reschedule, RX, TX. Entry and RX
+		// observe the same traffic through a plain endpoint.
+		const rowSize, rx = 4, 2
+		alias := slot%rowSize == rx && uint64(parent.EntryAliases[slot/rowSize]) == index+1
+		if uint64(id) != index+1 && !alias {
+			continue
+		}
+		// During handoff the old worker can still increment a newly
+		// selected source. Use the frozen subtotal until it switches.
+		pair := parent.RetiredValues[2*slot:][:2]
+		for atomic.LoadUint32(&parent.PendingSample) != 0 {
+			packets := atomic.LoadUint64(&pair[0])
+			bytes := atomic.LoadUint64(&pair[1])
+			if atomic.LoadUint32(&parent.PendingSample) == 1 {
+				values[0] += packets
+				values[1] += bytes
+				return
+			}
+		}
+		values[0] += pair[0]
+		values[1] += pair[1]
+		for idx := 1; idx < len(subtree); idx++ {
+			child := &subtree[idx]
+			for raw, target := range child.StageTargets[parent.StageDepth-1] {
+				if int(target) != slot+1 {
+					continue
+				}
+				position := uint64(child.StageSlots[raw])
+				if position == 0 {
+					continue
+				}
+				storage := child.Storage.Get()
+				if storage == nil || storage.Registry.IsNil() || position > storage.Registry.Get().Count || storage.CounterValueHandles.IsNil() {
+					continue
+				}
+				handles := unsafe.Slice(storage.CounterValueHandles.Get(), storage.Registry.Get().Count)
+				first := handles[position-1].Get()
+				if first == nil {
+					continue
+				}
+				pair := unsafe.Slice((*uint64)(unsafe.Pointer(first)), 2)
+				for component := range values {
+					values[component] += atomic.LoadUint64(&pair[component])
+				}
+			}
+		}
+		return
+	}
 }
 
 // counterPredicate includes the terminating NUL in keys and exact values.

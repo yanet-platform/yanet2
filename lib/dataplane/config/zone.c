@@ -9,6 +9,7 @@
 
 #include "lib/controlplane/config/zone.h"
 #include "lib/dataplane/config/gen_resolve.h"
+#include "lib/dataplane/pipeline/econtext.h"
 #include "lib/logging/log.h"
 
 struct dp_config *
@@ -144,6 +145,11 @@ dp_config_prepare_workers(
 			release_workers(dp_config, config_gen, idx + 1);
 			return rc;
 		}
+		struct cp_config_counter_storage_registry *registry =
+			ADDR_OF(&ectx->counter_storage_registry);
+		if (registry) {
+			stage_counters_prepare(registry);
+		}
 	}
 	return 0;
 }
@@ -193,6 +199,37 @@ dp_config_prepare_gen(
 static void
 dp_config_switch_worker_ectxs(struct dp_config *, struct cp_config_gen *);
 
+// Seed history before publication, then include the last increments
+// from workers that were still processing the old generation.
+static void
+stage_counters_update(
+	struct cp_config_gen *gen, struct cp_config_gen *previous, bool external
+) {
+	for (uint64_t worker = 0; worker < gen->config_gen_ectx_count;
+	     worker++) {
+		struct config_gen_ectx *root =
+			cp_config_gen_worker_ectx(gen, worker);
+		if (!root) {
+			continue;
+		}
+		struct cp_config_counter_storage_registry *registry =
+			ADDR_OF(&root->counter_storage_registry);
+		if (!registry) {
+			continue;
+		}
+		struct config_gen_ectx *old =
+			cp_config_gen_worker_ectx(previous, worker);
+		if (old && old != root &&
+		    ADDR_OF(&old->counter_storage_registry)) {
+			stage_counters_carry(
+				registry,
+				ADDR_OF(&old->counter_storage_registry),
+				external
+			);
+		}
+	}
+}
+
 // Only preparation can refuse. Once workers see the new contexts, the
 // publisher must keep both generations alive through the last release.
 static int
@@ -207,9 +244,24 @@ dp_config_answer(struct dp_config *dp, struct cp_config_gen *gen) {
 		);
 		return rc;
 	}
+	stage_counters_update(gen, previous, dp->external_worker_rounds);
 	struct cp_config *cp = ADDR_OF(&dp->cp_config);
 	if (cp != NULL) {
-		cp_config_publish_gen(cp, gen);
+		// Keep expensive tag lookups outside the pin lock. Only
+		// boundaries that changed need a sample at publication.
+		spinlock_lock(&cp->gen_lock);
+		for (uint64_t idx = 0; idx < gen->config_gen_ectx_count;
+		     idx++) {
+			struct config_gen_ectx *root =
+				cp_config_gen_worker_ectx(gen, idx);
+			if (root) {
+				stage_counters_freeze(
+					ADDR_OF(&root->counter_storage_registry)
+				);
+			}
+		}
+		ATOMIC_SET_OFFSET_OF(&cp->cp_config_gen, gen);
+		spinlock_unlock(&cp->gen_lock);
 	}
 	dp_config_switch_worker_ectxs(dp, gen);
 	if (!dp->external_worker_rounds) {

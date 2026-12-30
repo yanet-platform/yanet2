@@ -6,26 +6,12 @@
 #include "common/container_of.h"
 #include "lib/controlplane/config/econtext.h"
 #include "lib/controlplane/config/zone.h"
-#include "lib/counters/counters.h"
 #include "lib/dataplane/config/zone.h"
 #include "lib/dataplane/module/packet_front.h"
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/econtext.h"
 #include "lib/dataplane/pipeline/pipeline.h"
 #include "lib/dataplane/pipeline/schedule.h"
-
-static inline void
-counter_add_packets_bytes(
-	struct counter_value_handle *counter, int64_t packets, int64_t bytes
-) {
-	if (packets == 0) {
-		return;
-	}
-
-	uint64_t *values = counter_handle_get_value(counter);
-	values[0] += packets;
-	values[1] += bytes;
-}
 
 bool
 worker_entry_terminal_egress(
@@ -58,28 +44,8 @@ worker_entry_terminal_egress(
 		return true;
 	}
 
-	// The front's byte total is the sum over the list: every producer
-	// counts a packet as it appends it.
-	uint64_t dropped_packets = packet_front->output_count;
-	uint64_t dropped_bytes = packet_front->output_bytes;
+	// The generation maps unbacked output to the device's drop counter.
 	packet_front_drop_output(packet_front);
-
-	counter_add_packets_bytes(
-		device_entry_ectx_counter(
-			entry_ectx, device_entry_counter_drop
-		),
-		dropped_packets,
-		dropped_bytes
-	);
-	// The entry's accounting already counted these packets as handed to
-	// the next stage; a terminal drop means they never reach transmit,
-	// so the transmit side of the accounting gives them back.
-	counter_add_packets_bytes(
-		device_entry_ectx_counter(entry_ectx, device_entry_counter_tx),
-		-(int64_t)dropped_packets,
-		-(int64_t)dropped_bytes
-	);
-
 	return false;
 }
 

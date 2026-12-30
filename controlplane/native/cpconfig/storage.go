@@ -270,8 +270,12 @@ func (m *build) registerStorage(tags *tagSet, hash uint32, storage *layout.Count
 		}
 		old := storageItems(storages)
 		for idx := range storages.Count {
-			grown[idx].Tags = old[idx].Tags
-			grown[idx].TagCount = old[idx].TagCount
+			grown[idx] = layout.CpCounterStorage{
+				Tags:             old[idx].Tags,
+				TagCount:         old[idx].TagCount,
+				InputDescendants: old[idx].InputDescendants,
+				Unbacked:         old[idx].Unbacked,
+			}
 			grown[idx].Storage.Set(old[idx].Storage.Get())
 		}
 		shmalloc.FreeArray(context, old)
@@ -283,6 +287,7 @@ func (m *build) registerStorage(tags *tagSet, hash uint32, storage *layout.Count
 		return fmt.Errorf("grow counter storage index: %w", errZoneMemory)
 	}
 	item := &storageItems(storages)[storages.Count]
+	*item = layout.CpCounterStorage{}
 	item.Storage.Set(storage)
 	item.TagCount = uint64(tags.Count)
 	tags.Store(item)

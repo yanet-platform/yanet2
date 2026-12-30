@@ -151,8 +151,25 @@ redirect to either entry of a logical device.
 
 Configure [VLAN](../modules/vlan/README.md), [VXLAN](../modules/vxlan/README.md)
 and [trafgen](../modules/trafgen/README.md) as modules. Their device
-services and packet callbacks have been removed. ABI 79 requires rebuilt
-plugins and a coordinated restart of both planes with fresh shared memory.
+services and packet callbacks have been removed.
+
+## Pipeline counter accounting
+
+Workers count packets and bytes at modules. A counter query sums drops
+and reschedules across the selected stage. For sequential processing it
+uses the first receive and last transmit counters. It sums parallel paths
+and keeps input and output device entries separate. An entry's RX and
+entry counters include the same traffic. Output that finishes without a
+backing port counts as a device drop.
+
+An empty path, an unroutable batch or a recirculation-limit drop can
+bypass modules. Workers account for those events locally. Each worker
+preserves the parent's history when a configuration update removes a
+source or moves a boundary. Until the worker finishes its last old round,
+a changed parent reports a sampled subtotal for its descendants.
+
+ABI 82 changes the shared counter registry and stage contexts. Rebuild
+plugins and restart both planes together with fresh shared memory.
 
 ## Upgrading Blackhole clients
 

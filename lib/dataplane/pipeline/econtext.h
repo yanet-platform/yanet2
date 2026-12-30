@@ -212,13 +212,6 @@ module_ectx_global_device_id(struct module_ectx *module_ectx) {
 }
 
 struct chain_ectx {
-	// The chain's counters, as absolute addresses for the packet hot
-	// path.
-	//
-	// The publishing process derives them from the counter registry ids
-	// of the configuration and the chain's counter storage before the
-	// context is released to workers; they are zero until then.
-	struct counter_value_handle *abs_counter_packet_reschedule;
 	uint64_t length;
 
 	// The final drop list of the owning worker's round, as an absolute
@@ -275,16 +268,10 @@ struct chain_ectx {
 };
 
 struct function_ectx {
-	// The function's counters, as absolute addresses for the packet hot
-	// path.
-	//
-	// The publishing process derives them from the counter registry ids
-	// of the configuration and the function's counter storage before the
-	// context is released to workers; they are zero until then.
+	// Only empty chains and unroutable batches need local counters.
 	struct counter_value_handle *abs_counter_packet_in;
 	struct counter_value_handle *abs_counter_packet_out;
 	struct counter_value_handle *abs_counter_packet_drop;
-	struct counter_value_handle *abs_counter_packet_reschedule;
 	uint64_t chain_count;
 	uint64_t chain_map_size;
 
@@ -334,16 +321,6 @@ struct function_ectx {
 };
 
 struct pipeline_ectx {
-	// The pipeline's counters, as absolute addresses for the packet hot
-	// path.
-	//
-	// The publishing process derives them from the counter registry ids
-	// of the configuration and the pipeline's counter storage before the
-	// context is released to workers; they are zero until then.
-	struct counter_value_handle *abs_counter_packet_in;
-	struct counter_value_handle *abs_counter_packet_out;
-	struct counter_value_handle *abs_counter_packet_drop;
-	struct counter_value_handle *abs_counter_packet_reschedule;
 	uint64_t length;
 
 	// The pipeline's arrivals while it does not run: its inbox.
@@ -372,6 +349,10 @@ struct pipeline_ectx {
 	// above, so a walk over the functions by index reads the same either
 	// way.
 	struct function_ectx **abs_functions;
+
+	// An empty pipeline passes traffic through without a module.
+	struct counter_value_handle *abs_counter_packet_in;
+	struct counter_value_handle *abs_counter_packet_out;
 
 	// What the control plane keeps: the configuration, the counter
 	// storage and the functions.

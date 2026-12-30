@@ -321,17 +321,9 @@ chain_ectx_resolve_absolutes(
 	struct config_gen_ectx *config_gen_ectx,
 	struct cp_config_gen_verdict *verdict
 ) {
-	struct cp_chain *cp_chain = ADDR_OF(&chain_ectx->cp_chain);
-	struct counter_storage *counter_storage =
-		ADDR_OF(&chain_ectx->counter_storage);
-
 	// Finished chain drop lists bypass the per-stage merges and land
 	// directly in the final drop list of this worker's round.
 	chain_ectx->abs_drop_sink = &config_gen_ectx->packet_front.drop;
-
-	chain_ectx->abs_counter_packet_reschedule = counter_get_value_handle(
-		cp_chain->counter_packet_reschedule, counter_storage
-	);
 
 	// The array of absolute addresses is the allocated one, or the
 	// single pointer a chain of one module keeps in its context: a walk
@@ -372,9 +364,6 @@ function_ectx_resolve_absolutes(
 	);
 	function_ectx->abs_counter_packet_drop = counter_get_value_handle(
 		cp_function->counter_packet_drop, counter_storage
-	);
-	function_ectx->abs_counter_packet_reschedule = counter_get_value_handle(
-		cp_function->counter_packet_reschedule, counter_storage
 	);
 
 	// The array of absolute addresses is the allocated one, or the
@@ -431,12 +420,6 @@ pipeline_ectx_resolve_absolutes(
 	);
 	pipeline_ectx->abs_counter_packet_out = counter_get_value_handle(
 		cp_pipeline->counter_packet_out, counter_storage
-	);
-	pipeline_ectx->abs_counter_packet_drop = counter_get_value_handle(
-		cp_pipeline->counter_packet_drop, counter_storage
-	);
-	pipeline_ectx->abs_counter_packet_reschedule = counter_get_value_handle(
-		cp_pipeline->counter_packet_reschedule, counter_storage
 	);
 
 	// The array of absolute addresses is the allocated one, or the

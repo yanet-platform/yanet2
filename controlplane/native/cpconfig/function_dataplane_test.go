@@ -89,6 +89,10 @@ func Test_UpdateFunctions_DataplaneRunsGoFunction(t *testing.T) {
 	handlePackets(t, memory, icmpPackets(t, 3))
 	countAll(memory)
 	functionTags := []zone.CounterTag{{Key: "function", Value: "drop"}, {Key: "kind", Value: "function"}}
+	chainTags := []zone.CounterTag{{Key: "chain", Value: "drop_chain"}, {Key: "kind", Value: "chain"}}
+	// Each of two workers has one synthetic reschedule in both the
+	// chain and the module that the update will remove.
+	require.Equal(t, uint64(4), counterTotal(t, memory, "reschedule", chainTags...))
 	before := counterTotal(t, memory, "input", functionTags...)
 
 	err := updateFunctions(t, memory, cpconfig.FunctionConfig{
@@ -113,8 +117,11 @@ func Test_UpdateFunctions_DataplaneRunsGoFunction(t *testing.T) {
 		)
 	}
 	require.Equal(t, uint64(5), drops, "the chains' modules count the drops")
-	chainTags := []zone.CounterTag{{Key: "chain", Value: "drop_chain"}, {Key: "kind", Value: "chain"}}
-	require.Equal(t, uint64(2), counterTotal(t, memory, "reschedule", chainTags...), "the chain's storage keeps its values")
+	require.Equal(t, uint64(4), counterTotal(t, memory, "reschedule", chainTags...))
+	require.Equal(t, uint64(6), counterTotal(t, memory, "reschedule", functionTags...))
+	require.Equal(t, uint64(8), counterTotal(t, memory, "reschedule",
+		zone.CounterTag{Key: "pipeline", Value: "drop"}, zone.CounterTag{Key: "kind", Value: "pipeline"},
+	))
 }
 
 // Test_UpdateFunctions_KeepsASingleModuleInline verifies that a chain of
@@ -618,4 +625,74 @@ func Test_DeleteFunction_ExhaustedZoneFreesCandidate(t *testing.T) {
 		require.Same(t, published, instance.Cp.CpConfigGen.Get(), "no generation is built")
 		require.Nil(t, registry.LookupFunction(&published.FunctionRegistry, "idle"))
 	})
+}
+
+// Test_UpdateFunctions_RetainsStageDrops verifies that each worker keeps
+// packet and byte totals across module removal, local drops and re-addition.
+//
+// A pinned reader of the first generation sees no retired contributions.
+func Test_UpdateFunctions_RetainsStageDrops(t *testing.T) {
+	memory := newPublishedFixture(t)
+	frames := icmpPackets(t, 3)
+	require.Len(t, handlePackets(t, memory, frames), 3)
+	first, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer first.Release()
+
+	check := func(generation *zone.Generation, packets uint64) {
+		t.Helper()
+		for _, kind := range []string{"function", "pipeline"} {
+			groups, err := generation.CountersByTags([]zone.CounterTag{
+				{Key: "pipeline", Value: "drop"}, {Key: "kind", Value: kind},
+			}, []string{"drop"})
+			require.NoError(t, err)
+			require.Len(t, groups, 1)
+			require.Len(t, groups[0].Counters, 1)
+			require.Equal(t, [][]uint64{{packets, packets * uint64(len(frames[0]))}, {0, 0}}, groups[0].Counters[0].Values, kind)
+		}
+	}
+	check(first, 3)
+	for idx, chains := range [][]cpconfig.FunctionChainConfig{
+		{chainOf("drop_chain", 1, "b")},
+		{chainOf("drop_chain", 0, "b")},
+		{chainOf("drop_chain", 1, "a")},
+	} {
+		require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{Name: "drop", Chains: chains}))
+		require.Len(t, handlePackets(t, memory, frames), 3)
+		current, err := memory.Instance().Pin()
+		require.NoError(t, err)
+		defer current.Release()
+		check(current, uint64(idx+2)*3)
+		// Local drops share the continuing function's live page.
+		if idx == 0 {
+			check(first, 3)
+		} else {
+			check(first, 6)
+		}
+	}
+}
+
+// Test_UpdateFunctions_ReorderedModules verifies that the new first
+// module contributes only traffic received after the reorder.
+func Test_UpdateFunctions_ReorderedModules(t *testing.T) {
+	memory := newPublishedFixture(t)
+	frames := icmpPackets(t, 3)
+	var packets uint64
+	check := func() {
+		t.Helper()
+		for _, kind := range []string{"function", "pipeline"} {
+			tags := []zone.CounterTag{{Key: "pipeline", Value: "drop"}, {Key: "kind", Value: kind}}
+			require.Equal(t, packets, counterTotal(t, memory, "input", tags...), kind)
+			require.Zero(t, counterTotal(t, memory, "output", tags...), kind)
+		}
+	}
+	for _, modules := range [][]string{{"a", "b"}, {"b", "a"}, {"a", "b"}, {"b"}, {"a"}} {
+		require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
+			Name: "drop", Chains: []cpconfig.FunctionChainConfig{chainOf("drop_chain", 1, modules...)},
+		}))
+		check()
+		require.Len(t, handlePackets(t, memory, frames), len(frames))
+		packets += uint64(len(frames))
+		check()
+	}
 }
