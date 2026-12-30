@@ -86,6 +86,9 @@ func (m *ModulePublisher) projectVirtual(service *pb.VirtualServiceT, slots uint
 		view.Inputs[id] = input
 		state.ConfiguredWeight = row.Weight
 	}
+	if err := identity.CheckRealReservation(pb.Value(service.Scheduler), states); err != nil {
+		return nil, err
+	}
 	return view.Project(service, byKey, now)
 }
 

@@ -86,7 +86,7 @@ func ReconcileRealStates(
 		}
 		result[idx] = pb.AcceptedRealT{AdminEnabled: new(pb.Value(member.InitialAdminEnabled)), ConfiguredWeight: weight}
 	}
-	if err := checkRealReservation(pb.Value(next.Scheduler), result); err != nil {
+	if err := CheckRealReservation(pb.Value(next.Scheduler), result); err != nil {
 		return nil, err
 	}
 	for idx := range result {
@@ -130,7 +130,7 @@ func ApplyRealUpdate(base RealUpdateBase, name string, token []byte, states []*p
 		}
 		real.AdminEnabled = new(pb.Value(change.Enabled))
 	}
-	if err := checkRealReservation(pb.Value(service.Scheduler), reals); err != nil {
+	if err := CheckRealReservation(pb.Value(service.Scheduler), reals); err != nil {
 		return nil, err
 	}
 	candidate, err := pb.EncodeVirtualState(service, slots, reals)
@@ -143,7 +143,9 @@ func ApplyRealUpdate(base RealUpdateBase, name string, token []byte, states []*p
 	return candidate, nil
 }
 
-func checkRealReservation(scheduler pb.Scheduler, reals []pb.AcceptedRealT) error {
+// CheckRealReservation counts all administratively enabled weights against
+// the HASH or WRR reservation, regardless of health.
+func CheckRealReservation(scheduler pb.Scheduler, reals []pb.AcceptedRealT) error {
 	if scheduler == pb.SchedulerWlc {
 		return nil
 	}
