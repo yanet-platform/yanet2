@@ -136,15 +136,8 @@ func requireOneLine(t *testing.T, item string, counters ...shm.Local) {
 	}
 }
 
-// Test_SpawnStorage_ActiveCountersShareTheirLine verifies that the active
-// counters of an item stand on one line: those a module counts the
-// packets it receives, transmits, drops and reschedules by, and those a
-// pipeline or a function counts the packets it takes in, puts out, drops
-// and reschedules by.
-//
-// A line holds exactly four counters of two values, so the counters fill
-// it from its first byte and the counters behind it take the next line.
-// Every worker's contexts are checked, on both entries of every device.
+// Test_SpawnStorage_ActiveCountersShareTheirLine verifies that each
+// stage's remaining counter handles fit on one aligned cache line.
 func Test_SpawnStorage_ActiveCountersShareTheirLine(t *testing.T) {
 	memory := newRichFixture(t)
 	published := memory.Instance().Cp.CpConfigGen.Get()
@@ -165,8 +158,6 @@ func Test_SpawnStorage_ActiveCountersShareTheirLine(t *testing.T) {
 						"a pipeline",
 						pipeline.AbsCounterPacketIn,
 						pipeline.AbsCounterPacketOut,
-						pipeline.AbsCounterPacketDrop,
-						pipeline.AbsCounterPacketReschedule,
 					)
 					pipelines++
 
@@ -177,7 +168,6 @@ func Test_SpawnStorage_ActiveCountersShareTheirLine(t *testing.T) {
 							function.AbsCounterPacketIn,
 							function.AbsCounterPacketOut,
 							function.AbsCounterPacketDrop,
-							function.AbsCounterPacketReschedule,
 						)
 						functions++
 

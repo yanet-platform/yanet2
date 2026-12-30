@@ -427,8 +427,8 @@ backing_test_drop(struct backing_test_entry_counters *counters) {
 // egress from the entry's device.
 //
 // A port-backed entry lands every finisher in its port's bucket, and a
-// port-less entry drops its finishers on the front's drop list with the
-// entry's counters accounting them.
+// port-less entry drops its finishers on the front's drop list. Neither
+// terminal changes the raw counters used for read-time aggregation.
 static int
 test_terminal_egress_resolves_per_entry(void) {
 	struct dataplane_test_fixture fixture;
@@ -523,8 +523,12 @@ test_terminal_egress_resolves_per_entry(void) {
 
 	packet_front_init(&front);
 	packet_front_output(&front, &third);
+	// Seed both counters so that a rollback or a reset is visible.
 	backing_test_transmit(&dangling_counters)[0] = 1;
 	backing_test_transmit(&dangling_counters)[1] = 40;
+	backing_test_drop(&dangling_counters)[0] = 2;
+	backing_test_drop(&dangling_counters)[1] = 80;
+	struct backing_test_entry_counters before = dangling_counters;
 
 	worker_entry_terminal_egress(ectx, dangling, &front);
 
@@ -535,32 +539,18 @@ test_terminal_egress_resolves_per_entry(void) {
 		40, packet_front_drop_bytes(&front), "dropped bytes add up"
 	);
 	TEST_ASSERT_EQUAL(
-		backing_test_drop(&dangling_counters)[0],
-		1,
-		"the entry's drop counter saw the packet"
-	);
-	TEST_ASSERT_EQUAL(
-		backing_test_drop(&dangling_counters)[1],
-		40,
-		"the entry's drop counter saw the bytes"
-	);
-	TEST_ASSERT_EQUAL(
-		backing_test_transmit(&dangling_counters)[0],
+		memcmp(&before, &dangling_counters, sizeof(before)),
 		0,
-		"the transmit accounting gave the dropped packet back"
+		"the terminal must not adjust device counters"
 	);
 
-	// A later finisher joins the drop list behind the drop the entry
-	// made itself, and the entry's drop counter counts the finisher
-	// only.
+	// A later finisher joins the drop list behind the earlier drop.
 	struct packet earlier;
 	memset(&earlier, 0, sizeof(earlier));
 	earlier.data_len = 10;
 	packet_front_init(&front);
 	packet_front_drop(&front, &earlier);
 	packet_front_output(&front, &third);
-	backing_test_transmit(&dangling_counters)[0] = 1;
-	backing_test_transmit(&dangling_counters)[1] = 40;
 
 	worker_entry_terminal_egress(ectx, dangling, &front);
 
@@ -587,24 +577,9 @@ test_terminal_egress_resolves_per_entry(void) {
 		third.next, NULL, "the drop list ends at the finisher"
 	);
 	TEST_ASSERT_EQUAL(
-		backing_test_drop(&dangling_counters)[0],
-		2,
-		"the drop counter counts both finishers"
-	);
-	TEST_ASSERT_EQUAL(
-		backing_test_drop(&dangling_counters)[1],
-		80,
-		"the drop counter counts both finishers' bytes"
-	);
-	TEST_ASSERT_EQUAL(
-		backing_test_transmit(&dangling_counters)[0],
+		memcmp(&before, &dangling_counters, sizeof(before)),
 		0,
-		"the transmit accounting gave both packets back"
-	);
-	TEST_ASSERT_EQUAL(
-		backing_test_transmit(&dangling_counters)[1],
-		0,
-		"the transmit bytes balance"
+		"the earlier drop must not trigger terminal accounting"
 	);
 
 	dataplane_test_fixture_fini(&fixture);

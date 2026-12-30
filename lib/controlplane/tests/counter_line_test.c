@@ -1,19 +1,11 @@
 /*
  * The active counters of an item share a line.
  *
- * A module counts the packets it receives, transmits, drops and
- * reschedules; a pipeline and a function count the packets that enter,
- * leave, drop and get rescheduled. A packet of an item touches these
- * counters and a line holds exactly four counters of two values: the
- * registries register them first among the counters of their size, and
- * the pool of that size starts at a line. The six counters of a device
- * entry stand in a row behind the one handle its context keeps, each
- * where the configuration of the entry places it, and on one page of the
- * storage: the pool never starts where a row would run past the page.
- * The test publishes a
- * device whose input entry takes two pipelines, one of them running a
- * function of two chains and a function of one, and checks the contexts
- * of every worker, entry by entry.
+ * Module counters and the handles used for empty or disabled stages
+ * start on a cache line and fit within it.
+ * A device entry reaches six counters by a single handle. The pool
+ * keeps all six together on one page. Check both entries of each
+ * worker, including pipelines with multiple functions and chains.
  */
 
 #include "api/agent.h"
@@ -45,8 +37,6 @@
 #define LINE_TEST_WORKER_COUNT 2
 // The size of a cache line, the unit the counter pools are placed by.
 #define LINE_TEST_LINE_SIZE 64u
-// The counters a packet of an item touches.
-#define LINE_TEST_ACTIVE_COUNTERS 4
 // The values a counter of a device entry counts: packets and bytes.
 #define LINE_TEST_ENTRY_COUNTER_SIZE 2u
 // The first of the two pages among sixty-four where the two rows of a
@@ -69,9 +59,11 @@ struct line_test_count {
 // Verifies that the active counters stand on one line and that the first
 // of them starts it.
 static int
-line_test_check(const char *item, struct counter_value_handle **counters) {
+line_test_check(
+	const char *item, struct counter_value_handle **counters, size_t count
+) {
 	uintptr_t line = 0;
-	for (size_t idx = 0; idx < LINE_TEST_ACTIVE_COUNTERS; ++idx) {
+	for (size_t idx = 0; idx < count; ++idx) {
 		TEST_ASSERT_NOT_NULL(
 			counters[idx], "a counter of %s is not resolved", item
 		);
@@ -104,7 +96,9 @@ line_test_check_module(struct module_ectx *module_ectx) {
 		module_ectx->drop_counter,
 		module_ectx->reschedule_counter,
 	};
-	return line_test_check("a module", counters);
+	return line_test_check(
+		"a module", counters, sizeof(counters) / sizeof(*counters)
+	);
 }
 
 // Verifies the active counters of a function context and of the modules
@@ -117,10 +111,13 @@ line_test_check_function(
 		function_ectx->abs_counter_packet_in,
 		function_ectx->abs_counter_packet_out,
 		function_ectx->abs_counter_packet_drop,
-		function_ectx->abs_counter_packet_reschedule,
 	};
 	TEST_ASSERT_SUCCESS(
-		line_test_check("a function", counters),
+		line_test_check(
+			"a function",
+			counters,
+			sizeof(counters) / sizeof(*counters)
+		),
 		"the counters of a function do not share a line"
 	);
 	count->functions++;
@@ -178,11 +175,13 @@ line_test_check_pipeline(
 	struct counter_value_handle *counters[] = {
 		pipeline_ectx->abs_counter_packet_in,
 		pipeline_ectx->abs_counter_packet_out,
-		pipeline_ectx->abs_counter_packet_drop,
-		pipeline_ectx->abs_counter_packet_reschedule,
 	};
 	TEST_ASSERT_SUCCESS(
-		line_test_check("a pipeline", counters),
+		line_test_check(
+			"a pipeline",
+			counters,
+			sizeof(counters) / sizeof(*counters)
+		),
 		"the counters of a pipeline do not share a line"
 	);
 	count->pipelines++;

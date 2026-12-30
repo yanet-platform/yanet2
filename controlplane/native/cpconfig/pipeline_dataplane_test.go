@@ -362,6 +362,30 @@ func Test_UpdatePipelines_DataplaneRunsEveryStageOfSeveral(t *testing.T) {
 		Device: "port0", Pipeline: "stages", Function: "sink", Chain: "sink_chain", ModuleType: "blackhole", ModuleName: "a",
 	}
 	memory.RequireModuleCounter(t, sink, "drop", 2*each, uint64(2*each*len(plain)))
+
+	// Decapsulation changes bytes between the boundaries. The second
+	// function receives the shorter frames and leaves no pipeline output.
+	current, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer current.Release()
+	check := func(kind, name, counter string, packets, bytes uint64) {
+		t.Helper()
+		groups, err := current.CountersByTags([]zone.CounterTag{
+			{Key: "kind", Value: kind}, {Key: kind, Value: name},
+		}, []string{counter})
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Len(t, groups[0].Counters, 1)
+		require.Equal(t, []uint64{packets, bytes}, groups[0].Counters[0].Values[0], "%s %s", name, counter)
+	}
+	incoming := uint64(each * (len(plain) + len(tunnel)))
+	stripped := uint64(2 * each * len(plain))
+	check("function", "pass", "input", 2*each, incoming)
+	check("function", "pass", "output", 2*each, stripped)
+	check("function", "sink", "input", 2*each, stripped)
+	check("pipeline", "stages", "input", 2*each, incoming)
+	check("pipeline", "stages", "drop", 2*each, stripped)
+	check("pipeline", "stages", "output", 0, 0)
 }
 
 // Test_DeletePipeline_InvalidNameBeforeInstance verifies that names the shared
@@ -519,4 +543,48 @@ func Test_DeletePipeline_ExhaustedZoneFreesCandidate(t *testing.T) {
 		require.Same(t, published, instance.Cp.CpConfigGen.Get(), "no generation is built")
 		require.Nil(t, registry.LookupPipeline(&published.PipelineRegistry, "idle"))
 	})
+}
+
+// Test_UpdatePipelines_BoundaryHistory verifies that changing the first
+// or last function neither imports prior traffic nor loses old totals.
+//
+// The empty chain passes traffic, while a blackhole consumes it.
+func Test_UpdatePipelines_BoundaryHistory(t *testing.T) {
+	memory := newPublishedFixture(t)
+	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
+		Name: "wire", Chains: []cpconfig.FunctionChainConfig{chainOf("empty", 1)},
+	}))
+	frames := icmpPackets(t, 3)
+	var packets, passed uint64
+	check := func() {
+		t.Helper()
+		current, err := memory.Instance().Pin()
+		require.NoError(t, err)
+		defer current.Release()
+		groups, err := current.CountersByTags([]zone.CounterTag{
+			{Key: "pipeline", Value: "drop"}, {Key: "kind", Value: "pipeline"},
+		}, []string{"input", "output"})
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Len(t, groups[0].Counters, 2)
+		for _, counter := range groups[0].Counters {
+			want := packets
+			if counter.Name == "output" {
+				want = passed
+			}
+			require.Equal(t, [][]uint64{{want, want * uint64(len(frames[0]))}, {0, 0}}, counter.Values, counter.Name)
+		}
+	}
+	for _, functions := range [][]string{
+		{"wire"}, {"wire", "drop"}, {"drop", "wire"}, {"wire", "drop"}, {"wire"}, nil, {"drop"},
+	} {
+		require.NoError(t, updatePipelines(t, memory, cpconfig.PipelineConfig{Name: "drop", Functions: functions}))
+		check()
+		handlePackets(t, memory, frames)
+		packets += uint64(len(frames))
+		if !slices.Contains(functions, "drop") {
+			passed += uint64(len(frames))
+		}
+		check()
+	}
 }

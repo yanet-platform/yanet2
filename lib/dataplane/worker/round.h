@@ -38,6 +38,11 @@ worker_round_prepare(struct dp_worker *dp_worker, uint64_t current_time_ns) {
 	uint64_t acknowledged_gen = 0;
 	if (config_gen_ectx != NULL) {
 		acknowledged_gen = config_gen_ectx->gen;
+		if (!config_gen_ectx->schedules_ready) {
+			stage_counters_switch(ADDR_OF(
+				&config_gen_ectx->counter_storage_registry
+			));
+		}
 	}
 	struct worker_round round = {
 		.gen = acknowledged_gen,

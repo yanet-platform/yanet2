@@ -1394,6 +1394,9 @@ func Test_Forward_ModeOut_PortlessTargetCountsTerminalDrop(t *testing.T) {
 			nil,
 		),
 	)
+	require.Equal(t, []uint64{1, pktSize}, deviceCounters["output_rx"])
+	require.Equal(t, []uint64{1, pktSize}, deviceCounters["output_entry"])
+	require.Equal(t, []uint64{0, 0}, deviceCounters["output_tx"])
 	require.Equal(
 		t,
 		[]uint64{1, pktSize},

@@ -6,10 +6,9 @@
  * Packets processed by a pipeline stage. A module reads incoming packets
  * from the input list and writes results to the output or drop list.
  *
- * input is the stage entry list and output the emission list. The entry
- * push (packet_front_input) sets the input counters directly — the only
- * switch is the inter-module handoff turning module N's output into
- * module N+1's input.
+ * A fresh front takes arrivals on input. When a chain reuses the
+ * caller's front, it switches the previous output into input just
+ * as consecutive modules do within a chain.
  */
 struct packet_front {
 	struct packet_list input;
@@ -285,8 +284,8 @@ packet_front_dequeue_input(
 	return count;
 }
 
-// Inter-module handoff: move output into input for the next module. Stage
-// entry is by packet_front_input, not a switch.
+// The next module or chain takes the previous output as its input.
+// The preceding handler must have drained the input list.
 static inline void
 packet_front_switch(struct packet_front *packet_front) {
 	packet_list_concat(&packet_front->input, &packet_front->output);

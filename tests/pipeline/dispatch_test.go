@@ -743,3 +743,50 @@ func Test_ZeroWeightChains_DropAllPackets(t *testing.T) {
 			"the chain %q sees no packet", chain)
 	}
 }
+
+// Test_Dispatch_SingleChainAfterSplit verifies that a later function
+// receives only survivors and the device counts drops and redirects once.
+func Test_Dispatch_SingleChainAfterSplit(t *testing.T) {
+	h, owner, backend := setupACLBackend(t, "split-forward", "forward")
+	publishMatchAllACL(t, h, backend, "block", aclshm.ActionDeny)
+	publishDemuxForwarder(t, h, owner, "send")
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
+		Name: "split",
+		Chains: []cpconfig.FunctionChainConfig{
+			{Weight: 3, Chain: cpconfig.ChainConfig{Name: "wire"}},
+			{Weight: 1, Chain: cpconfig.ChainConfig{
+				Name: "deny", Modules: []cpconfig.ChainModuleConfig{{Type: "acl", Name: "block"}},
+			}},
+		},
+	}))
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
+		Name: "forward",
+		Chains: []cpconfig.FunctionChainConfig{{Weight: 1, Chain: cpconfig.ChainConfig{
+			Name: "out", Modules: []cpconfig.ChainModuleConfig{{Type: "forward", Name: "send"}},
+		}}},
+	}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "in", Functions: []string{"split", "forward"}}))
+	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "egress"}))
+	h.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{
+		Name:   "port0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "in", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "egress", Weight: 1}},
+	})
+	for range 2 {
+		result, err := h.HandlePacketsWithHashes(demuxHashes, demuxBatch(t)...)
+		require.NoError(t, err)
+		require.Len(t, result.Output, 3)
+		require.Len(t, result.Drop, 2)
+	}
+	device := countersOf(t, h, zone.CounterTag{Key: "kind", Value: "device"}, zone.CounterTag{Key: "device", Value: "port0"})
+	require.Equal(t, uint64(10), device["input_rx"])
+	require.Equal(t, uint64(10), device["input_entry"])
+	require.Zero(t, device["input_tx"])
+	require.Equal(t, uint64(6), device["output_entry"])
+	require.Equal(t, uint64(6), device["output_tx"])
+	require.Zero(t, device["output_drop"])
+	require.Equal(t, uint64(4), device["input_drop"])
+	require.Equal(t, uint64(6), device["input_reschedule"])
+	require.Equal(t, uint64(6), moduleCounterPackets(t, h, "in", "forward", "out", "forward", "send", "rx"))
+	require.Zero(t, moduleCounterPackets(t, h, "in", "forward", "out", "forward", "send", "drop"))
+}

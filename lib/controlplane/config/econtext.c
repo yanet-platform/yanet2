@@ -1512,6 +1512,9 @@ device_ectx_create(
 		goto error;
 	}
 
+	struct cp_config_counter_storage_registry *storages =
+		ADDR_OF(&config_gen_ectx->counter_storage_registry);
+	size_t device_slot = storages->count - 1;
 	struct device_entry_ectx *input = device_entry_ectx_create(
 		cp_config_gen,
 		config_gen_ectx,
@@ -1526,6 +1529,12 @@ device_ectx_create(
 	}
 	SET_OFFSET_OF(&device_ectx->input_pipelines, input);
 	input->direction = device_entry_direction_input;
+	// Building an entry can move the registry's items array.
+	struct cp_counter_storage *item =
+		ADDR_OF(&storages->items) + device_slot;
+	item->input_descendants = storages->count - device_slot - 1;
+	item->unbacked = ADDR_OF(&config_gen_ectx->egress_backing
+			 )[device_idx] == UINT16_MAX;
 
 	struct device_entry_ectx *output = device_entry_ectx_create(
 		cp_config_gen,

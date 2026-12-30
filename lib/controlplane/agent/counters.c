@@ -287,7 +287,7 @@ counter_group_list_region(const struct counter_group_list *list) {
 // NULL for a worker without an execution context. Every matched
 // storage with at least one name-matching counter becomes one group
 // stating the storage's tags once, holding its matched handles with
-// values snapshotted from that worker's own storage only.
+// values from that worker, including any unselected descendants.
 //
 // The sizing pass records each storage's match count so the fill pass
 // never re-runs the name matcher to reconstruct it; the generation pin
@@ -416,6 +416,9 @@ worker_counter_group_list_build(
 				dst->gen = counter->age;
 				counter_handle_fill_values(
 					dst, &cursor, storage, idx
+				);
+				stage_counters_add(
+					cp_storage, idx, dst->values
 				);
 				++next;
 			}

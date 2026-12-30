@@ -857,6 +857,94 @@ test_registry_exact_lookup(struct cp_config *cp_config) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that the switch includes a removed function's last round
+// and that the parent retains the final sample exactly once.
+static int
+test_stage_switch(struct cp_config *cp) {
+	struct cp_config_gen *gen = cp_config_gen_acquire(cp);
+	struct cp_config_counter_storage_registry stages[2] = {0};
+	struct counter_storage *storage[2];
+	for (size_t idx = 0; idx < 2; idx++) {
+		struct config_gen_ectx *root =
+			cp_config_gen_worker_ectx(gen, idx);
+		storage[idx] =
+			cp_config_counter_storage_registry_lookup_pipeline(
+				ADDR_OF(&root->counter_storage_registry),
+				"dev0",
+				"pipe0"
+			);
+		TEST_ASSERT_NOT_NULL(storage[idx], "missing boundary storage");
+		TEST_ASSERT_SUCCESS(
+			cp_config_counter_storage_registry_init(
+				&cp->counter_storage_memory_context,
+				&stages[idx],
+				NULL
+			),
+			"registry init"
+		);
+		TEST_ASSERT_SUCCESS(
+			cp_config_counter_storage_registry_insert_pipeline(
+				&stages[idx], "dev0", "pipe0", storage[0], NULL
+			),
+			"pipeline insert"
+		);
+	}
+	// A function and a pipeline use the same input and output schema.
+	TEST_ASSERT_SUCCESS(
+		cp_config_counter_storage_registry_insert_function(
+			&stages[0], "dev0", "pipe0", "removed", storage[1], NULL
+		),
+		"function insert"
+	);
+	// The second function becomes the first. Only arrivals after
+	// the switch count toward the pipeline's input from this source.
+	for (size_t idx = 0; idx < 2; idx++) {
+		TEST_ASSERT_SUCCESS(
+			cp_config_counter_storage_registry_insert_function(
+				&stages[idx],
+				"dev0",
+				"pipe0",
+				"kept",
+				storage[0],
+				NULL
+			),
+			"continuing function insert"
+		);
+	}
+	stage_counters_prepare(&stages[0]);
+	stage_counters_prepare(&stages[1]);
+	stage_counters_carry(&stages[1], &stages[0], false);
+	stage_counters_freeze(&stages[1]);
+	uint64_t input = counter_index_by_name(storage[0], "input");
+	uint64_t *live = counter_handle_get_value(counter_get_value_handle(
+		counter_index_by_name(storage[1], "input"), storage[1]
+	));
+	uint64_t *kept = counter_handle_get_value(
+		counter_get_value_handle(input, storage[0])
+	);
+	kept[0] += 2;
+	kept[1] += 120;
+	uint64_t pending[2] = {0};
+	stage_counters_add(ADDR_OF(&stages[1].items), input, pending);
+	TEST_ASSERT_EQUAL(pending[0], live[0], "early boundary packets");
+	TEST_ASSERT_EQUAL(pending[1], live[1], "early boundary bytes");
+	live[0] += 3;
+	live[1] += 180;
+	stage_counters_switch(&stages[1]);
+	stage_counters_switch(&stages[1]);
+	kept[0]++;
+	kept[1] += 60;
+	uint64_t added[2] = {0};
+	stage_counters_add(ADDR_OF(&stages[1].items), input, added);
+	TEST_ASSERT_EQUAL(added[0], live[0] + 1, "missing final packets");
+	TEST_ASSERT_EQUAL(added[1], live[1] + 60, "missing final bytes");
+	for (size_t idx = 0; idx < 2; idx++) {
+		cp_config_counter_storage_registry_fini(&stages[idx]);
+	}
+	cp_config_gen_release(cp, gen);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
@@ -915,6 +1003,9 @@ main(void) {
 		res = test_registry_exact_lookup(cp_config);
 	}
 
+	if (res == TEST_SUCCESS) {
+		res = test_stage_switch(cp_config);
+	}
 	agent_detach(agent);
 	dataplane_ut_free(ut);
 

@@ -888,3 +888,66 @@ func Test_UpdateDevices_RefusesPipelineRunTwice(t *testing.T) {
 	require.ErrorIs(t, err, cpconfig.ErrStorageRegistered)
 	requireLeftAsFound(t, before, memory, device)
 }
+
+// Test_UpdateDevices_DirectionHistory verifies that moving a pipeline
+// between entries keeps each worker's history in its original direction.
+//
+// Draining a disabled entry and removing its pipelines lose no traffic.
+func Test_UpdateDevices_DirectionHistory(t *testing.T) {
+	memory := newPublishedFixture(t)
+	frames := icmpPackets(t, 3)
+	tags := []zone.CounterTag{{Key: "device", Value: "port0"}, {Key: "kind", Value: "device"}}
+	check := func(received, dropped, passed uint64) {
+		t.Helper()
+		gen, err := memory.Instance().Pin()
+		require.NoError(t, err)
+		defer gen.Release()
+		groups, err := gen.CountersByTags(tags, []string{"input_rx", "input_entry", "input_drop", "input_tx", "output_*"})
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Len(t, groups[0].Counters, 10)
+		for _, counter := range groups[0].Counters {
+			var want uint64
+			switch counter.Name {
+			case "input_rx", "input_entry":
+				want = received
+			case "input_drop":
+				want = dropped
+			case "input_tx":
+				want = passed
+			}
+			require.Equal(t, [][]uint64{{0, 0}, {want, want * uint64(len(frames[0]))}}, counter.Values, counter.Name)
+		}
+	}
+	send := func() {
+		t.Helper()
+		result, err := memory.Round(1, 0, frames...)
+		require.NoError(t, err)
+		require.Len(t, result.Drop, len(frames))
+	}
+	send()
+	check(3, 3, 0)
+	swapped, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{
+		Name:   "port0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: "drop", Weight: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, updateDevices(t, memory, swapped))
+	check(3, 3, 0)
+	send()
+	check(6, 3, 3)
+	require.NoError(t, updateDevices(t, memory, newPlainDevice(t, memory.owner, "port0", 0)))
+	check(6, 3, 3)
+	send()
+	check(9, 6, 3)
+	empty, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{Name: "port0"})
+	require.NoError(t, err)
+	require.NoError(t, updateDevices(t, memory, empty))
+	check(9, 6, 3)
+	send()
+	check(12, 9, 3)
+	require.NoError(t, updateDevices(t, memory, newPlainDevice(t, memory.owner, "port0", 1)))
+	send()
+	check(15, 12, 3)
+}

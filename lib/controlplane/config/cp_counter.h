@@ -18,6 +18,36 @@ struct cp_counter_storage {
 	struct counter_tag tags[MAX_TAG_COUNT];
 	size_t tag_count;
 	struct counter_storage *storage;
+
+	// The builders append a stage immediately before its descendants,
+	// with the input pipelines of a device before the output pipelines.
+	uint64_t descendants;
+	uint64_t input_descendants;
+	uint8_t unbacked;
+	uint8_t stage_depth;
+
+	// For each ancestor depth, map the four raw counters of this stage
+	// to one-based destination slots. Zero means no contribution.
+	uint8_t stage_targets[4][4];
+
+	// Registry positions plus one in drop, reschedule, input, output order.
+	//
+	// Devices have one row per direction and an entry alias for each
+	// RX counter. History is private even when live pages are shared.
+	uint32_t stage_slots[8];
+	uint32_t entry_aliases[2];
+	// Readers use a frozen subtotal until the first worker round
+	// installs the final offsets for the generation.
+	uint32_t pending_sample;
+	uint64_t retired_values[16];
+
+	// Only changed parents need a final sample at the worker switch.
+	uint32_t previous_stage;
+	uint32_t next_changed;
+
+	// The assigner resolves the next position once before handing
+	// the worker its new generation. Readers never use this field.
+	uint32_t successor;
 };
 
 // Items are addressed by their position in the items array; the index
@@ -36,6 +66,8 @@ struct cp_config_counter_storage_registry {
 	// capacity and count equal the array's, and both grow together —
 	// while pattern queries with predicate values still walk the array.
 	struct hash_index tag_index;
+	struct cp_config_counter_storage_registry *previous;
+	uint32_t first_changed;
 };
 
 int
@@ -241,4 +273,25 @@ cp_config_counter_storage_registry_insert_module_object_link(
 	const char *object_name,
 	struct counter_storage *counter_storage,
 	yanet_error **err
+);
+
+void
+stage_counters_prepare(struct cp_config_counter_storage_registry *registry);
+
+void
+stage_counters_carry(
+	struct cp_config_counter_storage_registry *registry,
+	struct cp_config_counter_storage_registry *previous,
+	bool external
+);
+
+void
+stage_counters_freeze(struct cp_config_counter_storage_registry *registry);
+
+void
+stage_counters_switch(struct cp_config_counter_storage_registry *registry);
+
+void
+stage_counters_add(
+	struct cp_counter_storage *item, uint64_t index, uint64_t *values
 );

@@ -53,30 +53,26 @@ _Static_assert(
 	"struct object_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct pipeline_ectx) == 128,
+	sizeof(struct pipeline_ectx) == 112,
 	"struct pipeline_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
-// What the worker reads of a pipeline ends within two cache lines; what
-// follows is the control plane's.
+// An ordinary pipeline never needs the empty-path counter handles.
 _Static_assert(
-	offsetof(struct pipeline_ectx, cp_pipeline) <=
-		2 * YANET_CACHE_LINE_SIZE,
-	"the worker's part of struct pipeline_ectx grew past two cache lines"
+	offsetof(struct pipeline_ectx, abs_counter_packet_in) <=
+		YANET_CACHE_LINE_SIZE,
+	"the pipeline dispatch fields grew past one cache line"
 );
 _Static_assert(
-	sizeof(struct function_ectx) == 104,
+	sizeof(struct function_ectx) == 96,
 	"struct function_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
 _Static_assert(
-	sizeof(struct chain_ectx) == 112,
+	sizeof(struct chain_ectx) == 104,
 	"struct chain_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
-// What the worker reads of a chain of one module ends within one cache
-// line.
 _Static_assert(
-	offsetof(struct chain_ectx, abs_modules) <= YANET_CACHE_LINE_SIZE,
-	"the only module of struct chain_ectx no longer ends within one cache "
-	"line"
+	offsetof(struct chain_ectx, cp_chain) <= YANET_CACHE_LINE_SIZE,
+	"the chain dispatch fields grew past one cache line"
 );
 _Static_assert(
 	sizeof(struct device_entry_ectx) == 128,
