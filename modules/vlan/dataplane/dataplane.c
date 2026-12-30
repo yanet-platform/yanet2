@@ -18,7 +18,15 @@ vlan_handle_packets(
 	const struct vlan_module_config *config = container_of(
 		ctx->abs_cp_module, struct vlan_module_config, cp_module
 	);
-	vlan_rewrite(front, config->tci);
+	const uint32_t id = ctx->module_device_id;
+	if (id != 0 && id < config->cp_module.device_count) {
+		const uint16_t *tags = (const uint16_t *)(config + 1);
+		vlan_rewrite(front, tags[id - 1]);
+	} else if (config->passthrough) {
+		packet_front_pass(front);
+	} else {
+		vlan_rewrite(front, config->tci);
+	}
 }
 
 struct module *

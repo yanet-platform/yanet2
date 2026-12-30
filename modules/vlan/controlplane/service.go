@@ -13,8 +13,8 @@ import (
 )
 
 type Backend interface {
-	// Update publishes the outer tag control field. Zero removes the tag.
-	Update(name string, payload uint16) (crud.Handle, error)
+	// Update publishes the default and per-device tag actions.
+	Update(name string, payload *vlanfb.UpdateConfigRequestT) (crud.Handle, error)
 	// Delete removes a module config.
 	Delete(name string) error
 }
@@ -22,12 +22,12 @@ type Backend interface {
 type VlanService struct {
 	vlanfb.UnimplementedVlanServiceServer
 
-	core *crud.Core[uint16]
+	core *crud.Core[*vlanfb.UpdateConfigRequestT]
 }
 
 func NewVlanService(backend Backend) *VlanService {
 	return &VlanService{
-		core: crud.NewCore[uint16](backend),
+		core: crud.NewCore[*vlanfb.UpdateConfigRequestT](backend),
 	}
 }
 
@@ -48,13 +48,13 @@ func (m *VlanService) ShowConfig(
 	request *vlanfb.ShowConfigRequest,
 ) (*xgrpc.FlatBuffer[vlanfb.ShowConfigResponse], error) {
 	name := string(request.Name())
-	tci, ok := m.core.Get(name)
+	config, ok := m.core.Get(name)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "config %q not found", name)
 	}
 
 	builder := flatbuffers.NewBuilder(64)
-	response := vlanfb.ShowConfigResponseT{Name: name, Tci: tci}
+	response := vlanfb.ShowConfigResponseT{Name: name, Tci: config.Tci, Devices: config.Devices}
 	builder.Finish(response.Pack(builder))
 	return xgrpc.TakeFlatBuffer[vlanfb.ShowConfigResponse](builder), nil
 }
@@ -66,7 +66,12 @@ func (m *VlanService) UpdateConfig(
 	request *vlanfb.UpdateConfigRequest,
 ) (*xgrpc.FlatBuffer[vlanfb.UpdateConfigResponse], error) {
 	name := string(request.Name())
-	if err := m.core.Replace(name, request.Tci()); err != nil {
+	config := request.UnPack()
+	// Legacy clients omit a zero scalar when stripping tags.
+	if config.Tci == nil && len(config.Devices) == 0 {
+		config.Tci = new(uint16)
+	}
+	if err := m.core.Replace(name, config); err != nil {
 		return nil, crud.PublishError(name, err)
 	}
 

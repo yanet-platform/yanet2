@@ -2,6 +2,7 @@ package vlanfb
 
 import (
 	"errors"
+	"fmt"
 
 	flatbuffers "github.com/google/flatbuffers/go"
 
@@ -24,7 +25,7 @@ func NewShowConfigRequest(name string) *xgrpc.FlatBuffer[ShowConfigRequest] {
 
 func NewUpdateConfigRequest(name string, tci uint16) *xgrpc.FlatBuffer[UpdateConfigRequest] {
 	builder := flatbuffers.NewBuilder(64)
-	request := UpdateConfigRequestT{Name: name, Tci: tci}
+	request := UpdateConfigRequestT{Name: name, Tci: &tci}
 	builder.Finish(request.Pack(builder))
 	return xgrpc.TakeFlatBuffer[UpdateConfigRequest](builder)
 }
@@ -47,7 +48,23 @@ func (m *UpdateConfigRequest) Validate() error {
 	if m == nil {
 		return errors.New("name is required")
 	}
-	return commonfb.ValidateTargetName("name", m.Name(), commonfb.MaxModuleNameLen)
+	if err := commonfb.ValidateTargetName("name", m.Name(), commonfb.MaxModuleNameLen); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for idx := range m.DevicesLength() {
+		var tag DeviceTag
+		m.Devices(&tag, idx)
+		if err := commonfb.ValidateTargetName("device", tag.Device(), commonfb.MaxDeviceNameLen); err != nil {
+			return fmt.Errorf("devices[%d]: %w", idx, err)
+		}
+		name := string(tag.Device())
+		if seen[name] {
+			return fmt.Errorf("devices[%d]: duplicate device %q", idx, name)
+		}
+		seen[name] = true
+	}
+	return nil
 }
 
 func (m *DeleteConfigRequest) Validate() error {

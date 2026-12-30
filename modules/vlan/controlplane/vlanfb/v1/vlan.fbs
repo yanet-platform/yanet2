@@ -15,10 +15,12 @@ table ListConfigsResponse { configs:[string]; }
 
 table ShowConfigRequest { name:string; }
 
-table ShowConfigResponse { name:string; tci:ushort; }
+table DeviceTag { device:string; tci:ushort; }
+
+table ShowConfigResponse { name:string; tci:ushort = null; devices:[DeviceTag]; }
 
 /// Zero removes the outer tag. A nonzero value writes the full 16-bit TCI.
-table UpdateConfigRequest { name:string; tci:ushort; }
+table UpdateConfigRequest { name:string; tci:ushort = null; devices:[DeviceTag]; }
 
 table UpdateConfigResponse {}
 

@@ -41,6 +41,7 @@ import (
 	routemplsfb "github.com/yanet-platform/yanet2/modules/route-mpls/controlplane/routemplsfb/v1"
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	unrdupfb "github.com/yanet-platform/yanet2/modules/unrdup/controlplane/unrdupfb/v1"
+	vlanfb "github.com/yanet-platform/yanet2/modules/vlan/controlplane/vlanfb/v1"
 	ringfb "github.com/yanet-platform/yanet2/objects/ring/controlplane/ringfb/v1"
 	"github.com/yanet-platform/yanet2/operators/generic/operator"
 )
@@ -223,6 +224,7 @@ type pollingGateway struct {
 	l3b          l3bServer
 	nat64        nat64Server
 	unrdup       unrdupServer
+	vlan         vlanServer
 	fwstate      fwstateServer
 	pdump        pdumpServer
 	mpls         routeMPLSServer
@@ -498,6 +500,7 @@ func startPollingGateway(t *testing.T) (*pollingGateway, string) {
 	l3bfb.RegisterL3bServiceServer(server, &gateway.l3b)
 	nat64fb.RegisterNAT64ServiceServer(server, &gateway.nat64)
 	unrdupfb.RegisterUnrdupServiceServer(server, &gateway.unrdup)
+	vlanfb.RegisterVlanServiceServer(server, &gateway.vlan)
 	fwstatefb.RegisterFWStateServiceServer(server, &gateway.fwstate)
 	pdumpfb.RegisterPdumpServiceServer(server, &gateway.pdump)
 	routemplsfb.RegisterRouteMPLSServiceServer(server, &gateway.mpls)
@@ -1412,4 +1415,44 @@ func Test_NewOperator_ExternalSchemaWins(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("truncated"), 0o600))
 	_, err = operator.NewOperator(cfg, operator.WithFlatBuffers(aclfb.ACLService_BinarySchema))
 	require.ErrorContains(t, err, "invalid FlatBuffers binary schema")
+}
+
+// vlanServer records the default and overrides received by the gateway.
+type vlanServer struct {
+	vlanfb.UnimplementedVlanServiceServer
+	update atomic.Pointer[vlanfb.UpdateConfigRequestT]
+}
+
+func (m *vlanServer) UpdateConfig(
+	ctx context.Context, request *vlanfb.UpdateConfigRequest,
+) (*xgrpc.FlatBuffer[vlanfb.UpdateConfigResponse], error) {
+	m.update.Store(request.UnPack())
+	builder := flatbuffers.NewBuilder(32)
+	builder.Finish((&vlanfb.UpdateConfigResponseT{}).Pack(builder))
+	return xgrpc.TakeFlatBuffer[vlanfb.UpdateConfigResponse](builder), nil
+}
+
+// Test_NewOperator_VLANDeviceTags verifies that a linked schema preserves
+// explicit stripping and distinguishes it from an omitted default.
+func Test_NewOperator_VLANDeviceTags(t *testing.T) {
+	for _, tc := range []struct {
+		name, defaults string
+		want           *uint16
+	}{
+		{"pass unmatched", "", nil},
+		{"strip unmatched", "tci: 0\n", new(uint16)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeModuleConfig(t, tc.defaults+"devices: [{device: blue, tci: 65535}, {device: red, tci: 0}]")
+			gateway, endpoint := startPollingGateway(t)
+			config := decodeConfig(t, moduleInstance("vlan", vlanfb.VlanService_UpdateConfig_FullMethodName, path))
+			runnable, err := operator.NewOperator(pollConfig(config, endpoint), operator.WithFlatBuffers(vlanfb.VlanService_BinarySchema))
+			require.NoError(t, err)
+			runPollingOperator(t, runnable)
+			require.Eventually(t, func() bool { return gateway.vlan.update.Load() != nil }, 5*time.Second, 5*time.Millisecond)
+			require.Equal(t, &vlanfb.UpdateConfigRequestT{
+				Name: "vlan0", Tci: tc.want, Devices: []*vlanfb.DeviceTagT{{Device: "blue", Tci: 65535}, {Device: "red"}},
+			}, gateway.vlan.update.Load())
+		})
+	}
 }
