@@ -14,6 +14,7 @@ package forward_test
 
 import (
 	"net"
+	"syscall"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -29,6 +30,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest/helperproto"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -884,4 +886,49 @@ func Test_ForwardHandle_AlternatingVlanDecisions(t *testing.T) {
 		"exception": {150, hitBytes},
 		"fallback":  {150, fallbackBytes},
 	})
+}
+
+// Test_ForwardHandle_DestinationArena verifies that a failed preparation
+// keeps the active rules and that replacing a generation frees its destinations.
+func Test_ForwardHandle_DestinationArena(t *testing.T) {
+	harness, backend, owner := newForwardHarness(t, outRule("original"))
+	arena := &owner.Instance.Dp.MemoryContext
+	live := func() uint64 { return arena.BallocSize - arena.BfreeSize }
+	before := live()
+	replace := func(name string) error {
+		return updateForwardRules(t, harness, backend, "main", []forwardshm.ForwardRule{outRule(name)})
+	}
+
+	// Leave space for one context so a later failure must unwind it.
+	func() {
+		allocator := arena.BlockAllocator.Get()
+		const single = 32
+		reserved := shmalloc.Alloc(allocator, single)
+		require.NotNil(t, reserved)
+		for size := uintptr(datasize.MB); size >= single; size /= 2 {
+			for {
+				block := shmalloc.Alloc(allocator, size)
+				if block == nil {
+					break
+				}
+				defer shmalloc.Free(allocator, block, size)
+			}
+		}
+		shmalloc.Free(allocator, reserved, single)
+		allocated := arena.BallocCount
+		err := replace("refused")
+		var refusal *cpconfig.PrepareError
+		require.ErrorAs(t, err, &refusal)
+		require.Equal(t, "forward", refusal.Type)
+		require.ErrorIs(t, err, syscall.ENOMEM)
+		require.Greater(t, arena.BallocCount, allocated)
+		require.Equal(t, before, live())
+	}()
+
+	frame := udp6(t, 7, "2001:db8::1", "2001:db8::2", 0)
+	result := segmentedRound(t, harness, [][]byte{frame})
+	require.Equal(t, [][]byte{frame}, result.Output)
+	requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{"original": {1, uint64(len(frame))}})
+	require.NoError(t, replace("new"))
+	require.Equal(t, before, live())
 }

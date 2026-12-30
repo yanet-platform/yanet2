@@ -36,6 +36,8 @@ struct forward_target {
  * is a single load from that row.
  */
 struct forward_prepared {
+	struct forward_destination *destinations;
+	struct memory_context *arena;
 	const uint32_t *core_by_vlan;
 	struct classify_net4_root src4;
 	struct classify_net4_root dst4;
