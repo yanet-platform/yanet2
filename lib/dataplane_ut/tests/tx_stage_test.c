@@ -201,6 +201,19 @@ run_flush_with_nothing_staged_changes_nothing_test(
 	assert(dataplane_ut_tx_stage_failed_count(stage) == 1);
 }
 
+// An empty pipe does not hold up the ones after it: their batches cross in
+// the same flush.
+static void
+run_flush_reaches_a_batch_past_an_empty_pipe_test(
+	struct dataplane_ut_tx_stage *stage
+) {
+	offer(stage, 0, 1);
+	dataplane_ut_tx_stage_flush(stage);
+
+	assert(dataplane_ut_tx_stage_placed(stage, 0, 1) == 1);
+	assert(dataplane_ut_tx_stage_staged(stage) == 0);
+}
+
 // Hands a count of packets to the first pipe of the first device, a batch at
 // a time.
 static void
@@ -387,6 +400,24 @@ run_reclaim_counts_across_the_pipes_test(struct dataplane_ut_tx_stage *stage) {
 	assert(dataplane_ut_tx_stage_unfreed(stage) == 0);
 }
 
+// An idle pipe does not hold up the ones after it: even a lone packet of
+// theirs is released, and its slot freed, with no traffic to follow.
+static void
+run_reclaim_reaches_a_lone_packet_past_an_idle_pipe_test(
+	struct dataplane_ut_tx_stage *stage
+) {
+	offer(stage, 0, 1);
+	dataplane_ut_tx_stage_flush(stage);
+	assert(dataplane_ut_tx_stage_outstanding(stage) == 1);
+
+	dataplane_ut_tx_stage_receive(stage, 0, 1, true);
+	dataplane_ut_tx_stage_reclaim(stage);
+
+	assert(dataplane_ut_tx_stage_outstanding(stage) == 0);
+	assert(dataplane_ut_tx_stage_unfreed(stage) == 0);
+	assert(dataplane_ut_tx_stage_pool_outstanding(stage) == 0);
+}
+
 // A consumer may complete the transmit of what it read before it publishes
 // the read. The reclaim in between releases those mbufs and frees none of
 // their slots, so the pipe still owes a free: the walk goes on until a reclaim
@@ -472,6 +503,10 @@ main(int argc, char **argv) {
 		 2,
 		 1,
 		 run_flush_with_nothing_staged_changes_nothing_test},
+		{"TestStageFlushReachesABatchPastAnEmptyPipe",
+		 1,
+		 2,
+		 run_flush_reaches_a_batch_past_an_empty_pipe_test},
 		{"TestStageReclaimCountsWhatThePipesHold",
 		 2,
 		 2,
@@ -492,6 +527,10 @@ main(int argc, char **argv) {
 		 1,
 		 2,
 		 run_reclaim_counts_across_the_pipes_test},
+		{"TestStageReclaimReachesALonePacketPastAnIdlePipe",
+		 1,
+		 2,
+		 run_reclaim_reaches_a_lone_packet_past_an_idle_pipe_test},
 		{"TestStageReclaimWaitsForAConsumerToPublishItsRead",
 		 1,
 		 1,

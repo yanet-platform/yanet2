@@ -86,9 +86,11 @@ worker_tx_flush_all(struct worker_tx_table *table, struct packet_list *failed) {
 
 		for (uint32_t pipe_idx = 0; pipe_idx < connection->count;
 		     ++pipe_idx) {
-			worker_tx_flush_pipe(
-				connection->pipes + pipe_idx, table, failed
-			);
+			struct worker_tx_pipe *tx_pipe =
+				connection->pipes + pipe_idx;
+			if (tx_pipe->batch_count != 0) {
+				worker_tx_flush_pipe(tx_pipe, table, failed);
+			}
 		}
 	}
 }
@@ -107,6 +109,12 @@ worker_tx_reclaim_walk(
 		     ++pipe_idx) {
 			struct worker_tx_pipe *tx_pipe =
 				connection->pipes + pipe_idx;
+			// A consumer may finish after the last batch, so a pipe
+			// is idle only once it holds no mbuf and owes no free.
+			if (tx_pipe->pending_start == tx_pipe->pending_stop &&
+			    !worker_tx_pipe_owed_free(tx_pipe)) {
+				continue;
+			}
 
 			size_t released =
 				batch != NULL

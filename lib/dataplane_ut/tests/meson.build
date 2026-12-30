@@ -93,11 +93,13 @@ worker_tx_cases = {
     'TestStageRequeuesWhatAPipeRefuses',
     'TestStageFlushTracksTheWaitingBatches',
     'TestStageFlushWithNothingStagedChangesNothing',
+    'TestStageFlushReachesABatchPastAnEmptyPipe',
     'TestStageReclaimCountsWhatThePipesHold',
     'TestStageReclaimHoldsUntilTheConsumerCompletes',
     'TestStageReclaimLeavesNoSlotBehindWhenItGoesIdle',
     'TestStageReclaimFreesAWrappedReadRunWhenItGoesIdle',
     'TestStageReclaimCountsAcrossThePipes',
+    'TestStageReclaimReachesALonePacketPastAnIdlePipe',
     'TestStageReclaimWaitsForAConsumerToPublishItsRead',
   ],
 }
