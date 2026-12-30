@@ -36,7 +36,8 @@ func Test_FWStateService_UpdateConfig_SetsAllFieldsAndClearsSync(t *testing.T) {
 	maps := newFWStateTestMaps(t, harness, agent, name, 1024)
 	service := newTestService(harness, agent)
 	syncConfig := &fwstatefb.SyncConfigT{
-		Listeners: []*fwstatefb.SyncListenEndpointT{syncListener},
+		Listeners: []*fwstatefb.SyncListenEndpointT{},
+
 		Endpoints: []*fwstatefb.SyncEndpointT{
 			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: 9999},
 			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: 10000},
@@ -52,9 +53,7 @@ func Test_FWStateService_UpdateConfig_SetsAllFieldsAndClearsSync(t *testing.T) {
 	require.Equal(t, maps.v6Name(), stored.MapNameV6)
 	require.Equal(t, syncConfig, stored.SyncConfig)
 
-	publishConfig(t, service, updateRequest(name, nil, new(""), &fwstatefb.SyncConfigT{
-		Listeners: syncConfig.Listeners,
-	}))
+	publishConfig(t, service, updateRequest(name, nil, new(""), &fwstatefb.SyncConfigT{}))
 	stored = showConfig(t, service, name)
 	require.Empty(t, stored.MapNameV6)
 	require.Equal(t, maps.v4Name(), stored.MapNameV4)
@@ -469,8 +468,8 @@ func supersededCount(owner *agent.Agent, name string) int {
 // publish over them, and that the earlier agent is reclaimed once nothing
 // published holds what it built.
 func Test_FWStateService_UpdateConfig_AfterRestart(t *testing.T) {
-	harness, earlier := newDeleteTestHarness(t, []string{"fwstate"}, "fwstate")
-	request := updateRequest("fw0", new("state-v4"), new("state-v6"), &fwstatefb.SyncConfigT{Listeners: []*fwstatefb.SyncListenEndpointT{syncListener}})
+	harness, earlier := newDeleteTestHarness(t, []string{"fwstate_receive"}, "fwstate")
+	request := fbtest.Receive(fwstatefb.Receiver.NewUpdateConfigRequest("fw0", new("state-v4"), new("state-v6"), &fwstatefb.SyncConfigT{Listeners: []*fwstatefb.SyncListenEndpointT{syncListener}}))
 	createMaps := func(owner *agent.Agent) *fwstatemap.FWStateMapService {
 		maps := fwstatemap.NewFWStateMapService(owner, fwstatemap.WithUpdateOptions(harness.deliver()))
 		for _, kind := range []fwstatemapfb.Kind{fwstatemapfb.KindV4, fwstatemapfb.KindV6} {
@@ -489,7 +488,7 @@ func Test_FWStateService_UpdateConfig_AfterRestart(t *testing.T) {
 	require.NoError(t, cpconfig.UpdateFunctions(topology.Instance, []cpconfig.FunctionConfig{{
 		Name: "sync",
 		Chains: []cpconfig.FunctionChainConfig{{Weight: 1, Chain: cpconfig.ChainConfig{
-			Name: "sync", Modules: []cpconfig.ChainModuleConfig{{Type: fwstateModuleType, Name: "fw0"}},
+			Name: "sync", Modules: []cpconfig.ChainModuleConfig{{Type: "fwstate-receive", Name: "fw0"}},
 		}}},
 	}}, harness.deliver()))
 	require.NoError(t, cpconfig.UpdatePipelines(topology.Instance, []cpconfig.PipelineConfig{{Name: "sync", Functions: []string{"sync"}}}, harness.deliver()))
@@ -537,4 +536,27 @@ func Test_FWStateService_UpdateConfig_AfterRestart(t *testing.T) {
 	require.Equal(t, uint32(53), key.DstPort())
 	require.Equal(t, uint32(layers.IPProtocolUDP), key.Proto())
 	require.True(t, entry.Value(nil).External())
+}
+
+// Test_FWStateService_IndependentModules verifies that deleting a receiver
+// leaves the identically named local state writer intact.
+func Test_FWStateService_IndependentModules(t *testing.T) {
+	harness, owner := newDeleteTestHarness(t, []string{"fwstate", "fwstate_receive"}, "independent")
+	service := newTestService(harness, owner)
+	settings := &fwstatefb.SyncConfigT{Listeners: []*fwstatefb.SyncListenEndpointT{syncListener}}
+	publishConfig(t, service, updateRequest("shared", nil, nil, nil))
+	publishConfig(t, service, fbtest.Receive(fwstatefb.Receiver.NewUpdateConfigRequest("shared", nil, nil, settings)))
+	_, err := service.UpdateConfig(t.Context(), updateRequest("shared", nil, nil, settings))
+
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	response, err := service.ShowConfig(t.Context(), fbtest.Receive(fwstatefb.Receiver.NewShowConfigRequest("shared", false)))
+	require.NoError(t, err)
+	snapshot := fbtest.Receive(response)
+	require.True(t, snapshot.Receive())
+	require.Equal(t, 1, snapshot.SyncConfig(nil).ListenersLength())
+	require.Empty(t, showConfig(t, service, "shared").SyncConfig.Listeners)
+	_, err = service.DeleteConfig(t.Context(), fbtest.Receive(fwstatefb.Receiver.NewDeleteConfigRequest("shared")))
+	require.NoError(t, err)
+	require.False(t, isPublished(t, owner, "fwstate-receive", "shared"))
+	require.True(t, isPublished(t, owner, "fwstate", "shared"))
 }

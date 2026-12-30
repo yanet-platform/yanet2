@@ -115,6 +115,7 @@ func (m crudObserver) ObserveMutation(operation, phase string) {
 
 // Backend publishes complete snapshots and reads counters from one generation.
 type Backend interface {
+	Receiver() Backend
 	Update(name string, config *fwstatefb.ShowConfigResponse) (crud.Handle, error)
 	Delete(name string) error
 	ModuleCounters(names []string) ([]CounterView, error)
@@ -125,7 +126,8 @@ type FWStateService struct {
 	fwstatefb.UnimplementedFWStateServiceServer
 
 	// The immutable read snapshot outlives the shared-memory handle.
-	core *crud.Core[*fwstatefb.ShowConfigResponse]
+	receiver *crud.Core[*fwstatefb.ShowConfigResponse]
+	core     *crud.Core[*fwstatefb.ShowConfigResponse]
 
 	backend Backend
 
@@ -158,6 +160,9 @@ func NewFWStateService(
 		backend: backend,
 		log:     opts.Log,
 	}
+	if backend != nil {
+		m.receiver = crud.NewCore(backend.Receiver(), coreOptions...)
+	}
 	if opts.Metrics != nil {
 		m.metrics = opts.Metrics(m.retention)
 	}
@@ -189,9 +194,9 @@ func (m *FWStateService) UpdateConfig(
 	name := string(request.Name())
 	m.log.Debug("update fwstate config", zap.String("config", name))
 
-	err := m.core.Mutate(name, func(current *fwstatefb.ShowConfigResponse, ok bool) (*fwstatefb.ShowConfigResponse, error) {
+	err := m.store(request.Receive()).Mutate(name, func(current *fwstatefb.ShowConfigResponse, ok bool) (*fwstatefb.ShowConfigResponse, error) {
 		next := request.Merge(current)
-		if err := next.SyncConfig(nil).ValidateMerged(); err != nil {
+		if err := next.SyncConfig(nil).ValidateTarget(request.Receive()); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "invalid sync config: %v", err)
 		}
 		return next, nil
@@ -211,7 +216,7 @@ func (m *FWStateService) ShowConfig(
 	request *fwstatefb.ShowConfigRequest,
 ) (*xgrpc.FlatBuffer[fwstatefb.ShowConfigResponse], error) {
 	name := string(request.Name())
-	config, ok := m.core.Get(name)
+	config, ok := m.store(request.Receive()).Get(name)
 	if !ok {
 		if !request.OkIfNotFound() {
 			return nil, status.Errorf(codes.NotFound, "config %q not found", name)
@@ -228,7 +233,7 @@ func (m *FWStateService) ListConfigs(
 	request *fwstatefb.ListConfigsRequest,
 ) (*xgrpc.FlatBuffer[fwstatefb.ListConfigsResponse], error) {
 	builder := flatbuffers.NewBuilder(128)
-	builder.Finish((&fwstatefb.ListConfigsResponseT{Configs: m.core.List()}).Pack(builder))
+	builder.Finish((&fwstatefb.ListConfigsResponseT{Configs: m.store(request.Receive()).List()}).Pack(builder))
 	return xgrpc.TakeFlatBuffer[fwstatefb.ListConfigsResponse](builder), nil
 }
 
@@ -238,7 +243,7 @@ func (m *FWStateService) DeleteConfig(
 ) (*xgrpc.FlatBuffer[fwstatefb.DeleteConfigResponse], error) {
 	name := string(request.Name())
 
-	if err := m.core.Delete(name); err != nil {
+	if err := m.store(request.Receive()).Delete(name); err != nil {
 		return nil, crud.DeleteError(name, err)
 	}
 
@@ -246,4 +251,11 @@ func (m *FWStateService) DeleteConfig(
 	builder := flatbuffers.NewBuilder(32)
 	builder.Finish((&fwstatefb.DeleteConfigResponseT{}).Pack(builder))
 	return xgrpc.TakeFlatBuffer[fwstatefb.DeleteConfigResponse](builder), nil
+}
+
+func (m *FWStateService) store(receive bool) *crud.Core[*fwstatefb.ShowConfigResponse] {
+	if receive {
+		return m.receiver
+	}
+	return m.core
 }

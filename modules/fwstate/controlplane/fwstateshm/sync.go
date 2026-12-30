@@ -27,7 +27,7 @@ const (
 
 // SyncEndpoint is one synchronization destination: the source stamped on
 // packets emitted toward it, the destination address, and the destination
-// port in host byte order; NewModule rejects a zero one.
+// port in host byte order and must be nonzero.
 type SyncEndpoint struct {
 	SrcAddr [16]byte
 	DstAddr [16]byte
@@ -36,16 +36,14 @@ type SyncEndpoint struct {
 
 // SyncListenEndpoint is one receive destination: an incoming packet naming
 // it by IPv6 address and UDP port is claimed as external sync. The port is
-// host byte order; NewModule rejects a zero one.
+// host byte order and must be nonzero.
 type SyncListenEndpoint struct {
 	DstAddr [16]byte
 	Port    uint16
 }
 
-// SyncConfig defines how fwstate emits locally generated synchronization
-// events and which incoming packets it claims as external sync. Emission
-// endpoints and listeners are independent lists, dynamically sized with
-// no fixed bound.
+// SyncConfig carries a shared timeout policy and either local emission
+// destinations or external listeners.
 type SyncConfig struct {
 	Endpoints           []SyncEndpoint
 	Listeners           []SyncListenEndpoint

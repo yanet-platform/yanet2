@@ -823,24 +823,11 @@ dataplane_init(
 		instance->config_assigner_started = false;
 
 		static const char *default_modules[] = {
-			"forward",
-			"route",
-			"decap",
-			"dscp",
-			"nat64",
-			"nat64s",
-			"pdump",
-			"acl",
-			"fwstate",
-			"route_mpls",
-			"blackhole",
-			"vlan",
-			"trafgen",
-			"vxlan",
-			"l3b",
-			"set_mss",
-			"mirror",
-			"unrdup",
+			"forward", "route",	      "decap",	    "dscp",
+			"nat64",   "nat64s",	      "pdump",	    "acl",
+			"fwstate", "fwstate_receive", "route_mpls", "blackhole",
+			"vlan",	   "trafgen",	      "vxlan",	    "l3b",
+			"set_mss", "mirror",	      "unrdup",
 		};
 
 		for (size_t i = 0;

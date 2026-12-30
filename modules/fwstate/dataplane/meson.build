@@ -24,6 +24,8 @@ lib_fwstate_dp_dep = declare_dependency(
   link_args: [
     '-Wl,--require-defined=new_module_fwstate',
     '-Wl,--export-dynamic-symbol=new_module_fwstate',
+    '-Wl,--require-defined=new_module_fwstate_receive',
+    '-Wl,--export-dynamic-symbol=new_module_fwstate_receive',
   ],
   dependencies: dp_dependencies,
 )

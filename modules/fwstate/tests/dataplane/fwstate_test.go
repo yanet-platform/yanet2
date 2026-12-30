@@ -1106,3 +1106,21 @@ func Test_FWState_StashEmission_RepeatedBatchingReturnsPoolObjects(t *testing.T)
 	require.Equal(t, uint64(18000), moduleCounter(config, "fwstate_sync_v6_inserted"))
 	require.Equal(t, uint64(1200), moduleCounter(config, "fwstate_internal_forwarded"))
 }
+
+// Test_FWStateReceiver_LeavesStashPending verifies that a receiver cannot
+// decide local state before the writer runs in the same round.
+func Test_FWStateReceiver_LeavesStashPending(t *testing.T) {
+	receiver := newFWStateFixture(t, 0)
+	receiver.ReceiverOnly = true
+	writer := fwstateSiblingModuleConfig(receiver, "writer")
+	worker := receiver.Worker(0)
+	nextRound(worker)
+	packet := createSyncPacket(t, layers.IPProtocolTCP)
+	stashEvents(receiver, worker, localEvent{syncFrameOf(packet)})
+	result := runConfig(receiver, worker, false)
+	require.Empty(t, result.Output)
+	require.False(t, CheckStateExists(receiver, layers.IPProtocolTCP, 12345, 9999, "2001:db8::1", "2001:db8::2"))
+	result = runConfig(writer, worker, false)
+	require.Len(t, result.Output, 1)
+	require.Equal(t, uint64(1), moduleCounter(writer, "fwstate_sync_v6_inserted"))
+}

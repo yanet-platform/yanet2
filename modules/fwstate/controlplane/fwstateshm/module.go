@@ -3,10 +3,8 @@
 // Package fwstateshm builds fwstate module configurations in shared memory
 // without cgo.
 //
-// A configuration holds the sync settings with its endpoint and listener
-// arrays, a stash read position per dataplane worker, the ids of its
-// counters and the indices of its links to the fwstate maps it inserts
-// synced states into, which it names and never owns.
+// Both modules link named state tables. Only local writers allocate
+// per-worker stash positions.
 package fwstateshm
 
 import (
@@ -24,6 +22,7 @@ import (
 
 const (
 	moduleType   = "fwstate"
+	ReceiverType = "fwstate-receive"
 	configSize   = unsafe.Sizeof(layout.FwstateModuleConfig{})
 	endpointSize = unsafe.Sizeof(layout.FwstateSyncEndpoint{})
 	listenerSize = unsafe.Sizeof(layout.FwstateSyncListenEndpoint{})
@@ -55,32 +54,37 @@ var counters = []struct {
 	{"fwstate_sync_alloc_failed", 1, func(config *layout.FwstateModuleConfig) *uint64 { return &config.SyncAllocFailedCounterId }},
 }
 
-// NewModule builds a fwstate configuration in the agent's memory, as the
-// fwstate module api did.
-//
-// It installs the default sync settings, then the timeouts, suppression
-// window and MTU of the given ones, if any; registers its counters;
-// allocates a zeroed read position per dataplane worker; copies the
-// endpoints, then the listeners, ports in network byte order; and links
-// the IPv4 map, then the IPv6 one, each only when named. The names
-// resolve when the configuration is published.
-//
-// A module or map name its field cannot hold whole is refused as an
-// invalid name and a zero port as an invalid configuration, before
-// anything is allocated. A later failure frees what the build took; an
-// exhausted agent fails with the allocator's out-of-memory error.
+// NewModule builds a local writer with a stash cursor per worker.
+// An empty endpoint list disables emission while keeping local updates.
 func NewModule(owner *agent.Agent, name string, sync *SyncConfig, mapV4, mapV6 string) (_ *layout.CpModule, err error) {
+	return newModule(owner, name, sync, mapV4, mapV6, moduleType)
+}
+
+// NewReceiver links the tables without allocating worker stash positions.
+func NewReceiver(owner *agent.Agent, name string, sync *SyncConfig, mapV4, mapV6 string) (*layout.CpModule, error) {
+	return newModule(owner, name, sync, mapV4, mapV6, ReceiverType)
+}
+
+func newModule(owner *agent.Agent, name string, sync *SyncConfig, mapV4, mapV6, kind string) (_ *layout.CpModule, err error) {
 	if err := checkConfig(name, sync, mapV4, mapV6); err != nil {
 		return nil, err
 	}
 
+	if sync != nil {
+		if kind == moduleType && len(sync.Listeners) > 0 {
+			return nil, fmt.Errorf("%w: listeners require fwstate-receive", ErrInvalidConfig)
+		}
+		if kind == ReceiverType && len(sync.Endpoints) > 0 {
+			return nil, fmt.Errorf("%w: emission endpoints require fwstate", ErrInvalidConfig)
+		}
+	}
 	agentContext := &owner.Agent.MemoryContext
 	config := (*layout.FwstateModuleConfig)(shmalloc.ContextAlloc(agentContext, configSize))
 	if config == nil {
 		return nil, fmt.Errorf("allocate fwstate module %q: %w", name, shmalloc.ErrNoMemory)
 	}
 	*config = layout.FwstateModuleConfig{}
-	if err := cpconfig.InitModule(&config.CpModule, owner, moduleType, name); err != nil {
+	if err := cpconfig.InitModule(&config.CpModule, owner, kind, name); err != nil {
 		shmalloc.ContextFree(agentContext, unsafe.Pointer(config), configSize)
 		return nil, err
 	}
@@ -103,8 +107,10 @@ func NewModule(owner *agent.Agent, name string, sync *SyncConfig, mapV4, mapV6 s
 		}
 		*counter.ID(config) = id
 	}
-	if err := newPositions(config, owner.Instance.Dp.WorkerCount); err != nil {
-		return nil, fmt.Errorf("fwstate module %q: %w", name, err)
+	if kind == moduleType {
+		if err := newPositions(config, owner.Instance.Dp.WorkerCount); err != nil {
+			return nil, fmt.Errorf("fwstate module %q: %w", name, err)
+		}
 	}
 	if sync != nil {
 		if err := copyEndpoints(config, sync); err != nil {

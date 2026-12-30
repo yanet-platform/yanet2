@@ -22,6 +22,7 @@ interface SyncConfig {
 }
 
 export interface UpdateConfigRequest {
+    receive?: boolean;
     name: string;
     map_name_v4?: string;
     map_name_v6?: string;
@@ -66,18 +67,18 @@ const writeSyncConfig = (builder: Builder, sync: SyncConfig): Offset => {
 };
 
 export const fwstate = {
-    listConfigs: async (options?: CallOptions): Promise<string[]> => {
+    listConfigs: async (options?: CallOptions, receive = false): Promise<string[]> => {
         const builder = new Builder();
-        builder.finish(fb.ListConfigsRequest.createListConfigsRequest(builder));
+        builder.finish(fb.ListConfigsRequest.createListConfigsRequest(builder, receive));
         const response = await call(FWStateService.ListConfigs, builder.asUint8Array(), options);
         return Array.from({ length: response.configsLength() }, (_, idx) =>
             decodeString(response.configs(idx, Encoding.UTF8_BYTES)));
     },
 
-    showConfig: async (request: { name: string; ok_if_not_found?: boolean }, options?: CallOptions) => {
+    showConfig: async (request: { name: string; receive?: boolean; ok_if_not_found?: boolean }, options?: CallOptions) => {
         const builder = new Builder();
         builder.finish(fb.ShowConfigRequest.createShowConfigRequest(builder,
-            builder.createString(request.name), request.ok_if_not_found ?? false));
+            builder.createString(request.name), request.ok_if_not_found ?? false, request.receive ?? false));
         return call(FWStateService.ShowConfig, builder.asUint8Array(), options);
     },
 
@@ -89,6 +90,7 @@ export const fwstate = {
         const v6 = request.map_name_v6 === undefined ? 0 : builder.createString(request.map_name_v6);
         const sync = request.sync_config ? writeSyncConfig(builder, request.sync_config) : 0;
         fb.UpdateConfigRequest.startUpdateConfigRequest(builder);
+        fb.UpdateConfigRequest.addReceive(builder, request.receive ?? false);
         fb.UpdateConfigRequest.addName(builder, name);
         fb.UpdateConfigRequest.addMapNameV4(builder, v4);
         fb.UpdateConfigRequest.addMapNameV6(builder, v6);
@@ -97,9 +99,9 @@ export const fwstate = {
         await call(FWStateService.UpdateConfig, builder.asUint8Array(), options);
     },
 
-    deleteConfig: async ({ name }: { name: string }, options?: CallOptions): Promise<void> => {
+    deleteConfig: async ({ name, receive = false }: { name: string; receive?: boolean }, options?: CallOptions): Promise<void> => {
         const builder = new Builder();
-        builder.finish(fb.DeleteConfigRequest.createDeleteConfigRequest(builder, builder.createString(name)));
+        builder.finish(fb.DeleteConfigRequest.createDeleteConfigRequest(builder, builder.createString(name), receive));
         await call(FWStateService.DeleteConfig, builder.asUint8Array(), options);
     },
 };

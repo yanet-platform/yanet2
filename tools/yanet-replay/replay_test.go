@@ -210,6 +210,9 @@ func reproduce(tb testing.TB, options replayOptions, output io.Writer) (*instanc
 	serviced := map[string]bool{}
 	for _, objectType := range plan.Serviced {
 		serviced[objectType] = true
+		if objectType == "fwstate" {
+			serviced["fwstate-receive"] = true
+		}
 	}
 	for config := range snapshot.Instance.AllCpConfigs() {
 		if serviced[string(config.Type())] {

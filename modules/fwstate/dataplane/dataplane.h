@@ -4,3 +4,6 @@
 
 struct module *
 new_module_fwstate();
+
+struct module *
+new_module_fwstate_receive(void);

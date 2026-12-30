@@ -1192,6 +1192,13 @@ const MapNameField: React.FC<MapNameFieldProps> = ({
 };
 
 const FWStatePage: React.FC = () => {
+    const [params] = useSearchParams();
+    const receive = params.get('receive') === 'true';
+    return <FWStateConfigs key={String(receive)} receive={receive} />;
+};
+
+const FWStateConfigs: React.FC<{ receive: boolean }> = ({ receive }) => {
+    const moduleType = receive ? 'fwstate-receive' : 'fwstate';
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
     const [loading, setLoading] = useState(true);
@@ -1290,13 +1297,13 @@ const FWStatePage: React.FC = () => {
         setLoading(true);
         try {
             const [fwConfigs, inventoryNames] = await Promise.all([
-                API.fwstate.listConfigs(),
-                inventoryConfigNames('fwstate'),
+                API.fwstate.listConfigs(undefined, receive),
+                inventoryConfigNames(moduleType),
             ]);
             const fwNames = unionConfigNames(fwConfigs, inventoryNames);
             const fwFull = await loadKnownConfigs(
                 fwNames,
-                async (name) => ({ name, config: await API.fwstate.showConfig({ name }) }),
+                async (name) => ({ name, config: await API.fwstate.showConfig({ name, receive }) }),
                 { onDropped: warnConfigsUnknown('fwstate-configs-unknown', 'fwstate') },
             );
             const nextConfigs: Record<string, DraftConfig> = {};
@@ -1335,7 +1342,7 @@ const FWStatePage: React.FC = () => {
         } finally {
             setLoading(false);
         }
-    }, []);
+    }, [moduleType, receive]);
 
     useEffect(() => {
         void loadAll();
@@ -1434,7 +1441,7 @@ const FWStatePage: React.FC = () => {
         }
     };
 
-    const { configs: cachedConfigs, write: writeCache } = useConfigListCache('fwstate');
+    const { configs: cachedConfigs, write: writeCache } = useConfigListCache(moduleType);
 
     // Cache config names so the config tab strip renders instantly on
     // remount instead of blanking while ListConfigs refetches.
@@ -1575,6 +1582,7 @@ const FWStatePage: React.FC = () => {
         };
         try {
             await API.fwstate.updateConfig({
+                receive,
                 name: requestName,
                 map_name_v4: current.mapNameV4,
                 map_name_v6: current.mapNameV6,
@@ -1615,7 +1623,7 @@ const FWStatePage: React.FC = () => {
             return;
         }
         try {
-            await API.fwstate.deleteConfig({ name: currentName });
+            await API.fwstate.deleteConfig({ name: currentName, receive });
             setDeleteConfigOpen(false);
             await loadAll({ preserveDirty: true, skipDirtyNames: new Set([currentName]) });
         } catch (err) {
@@ -1782,9 +1790,12 @@ const FWStatePage: React.FC = () => {
 
     const pageHeader = (
         <CommandPaletteHeader
-            title="FWState"
+            title={receive ? "FWState Receive" : "FWState"}
             placeholder="Search FWState actions…"
             actions={<>
+                <Button disabled={anyDirty} onClick={() => updateParams({ receive: receive ? null : 'true', [QP_CONFIG]: null })}>
+                    {receive ? 'Manage local state' : 'Manage receivers'}
+                </Button>
                 <Button view="action" onClick={() => setAddConfigOpen(true)}>
                     <Icon data={Plus} size={16} />
                     Add Config
@@ -1877,9 +1888,10 @@ const FWStatePage: React.FC = () => {
 
                     <div className="fwstate-config-section">
                         <div className="fwstate-config-section__head">
-                            <Text variant="subheader-2">Sync endpoints</Text>
+                            <Text variant="subheader-2">{receive ? 'Sync listeners' : 'Sync endpoints'}</Text>
                         </div>
                         <div className="fwstate-sync-grid">
+                            {!receive && <>
                             <label className="fwstate-field fwstate-sync-grid__mtu">
                                 <Text variant="caption-2" color="secondary">Sync MTU</Text>
                                 <TextInput
@@ -1936,6 +1948,8 @@ const FWStatePage: React.FC = () => {
                                     unbounded, and an update replaces it whole.
                                 </span>
                             </div>
+                            </>}
+                            {receive && <>
                             {current.listeners.map((listener, index) => (
                                 <div key={index} className="fwstate-sync-grid__endpoint">
                                     <div className="fwstate-field">
@@ -1971,6 +1985,7 @@ const FWStatePage: React.FC = () => {
                                     independent. A unicast listener names this router's own address.
                                 </span>
                             </div>
+                            </>}
                         </div>
                     </div>
                 </div>

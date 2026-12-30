@@ -87,10 +87,10 @@ func (m aclConfig) Equal(other BinaryConfig) bool {
 	return ok && bytes.Equal(m, config)
 }
 
-type fwstateModule struct{}
+type fwstateModule struct{ target fwstatefb.Target }
 
 func (m fwstateModule) Show(ctx context.Context, connection grpc.ClientConnInterface, name string) ([]byte, error) {
-	response, err := fwstatefb.NewFWStateServiceClient(connection).ShowConfig(ctx, fwstatefb.NewShowConfigRequest(name, false))
+	response, err := fwstatefb.NewFWStateServiceClient(connection).ShowConfig(ctx, m.target.NewShowConfigRequest(name, false))
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +112,9 @@ func (m fwstateModule) Load(name string, data []byte) (BinaryConfig, error) {
 	}
 	if string(request.Name()) != name {
 		return nil, fmt.Errorf("file contains fwstate %q, expected %q", request.Name(), name)
+	}
+	if request.Receive() != (m.target == fwstatefb.Receiver) {
+		return nil, fmt.Errorf("wrong fwstate module for %q", name)
 	}
 	return fwstateConfig(data), nil
 }

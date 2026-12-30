@@ -26,7 +26,7 @@ The [configuration service](controlplane/fwstatefb/v1/fwstate.fbs)
 uses FlatBuffers. For a generic operator entry, set `method` to
 `/modules.fwstate.controlplane.fwstatefb.v1.FWStateService/UpdateConfig`.
 The operator supplies the configuration name. The following file links
-both maps, sends sync packets to a multicast group and listens on that group.
+both maps and sends sync packets to a multicast group.
 
 ```yaml
 map_name_v4: fw4
@@ -34,8 +34,6 @@ map_name_v6: fw6
 sync_config:
   endpoints:
     - {src_addr: "2001:db8::1", dst_addr: "ff02::1", port: 9999}
-  listeners:
-    - {dst_addr: "ff02::1", port: 9999}
   tcp_syn_ack: 120000000000
   tcp_syn: 120000000000
   tcp_fin: 120000000000
@@ -46,14 +44,26 @@ sync_config:
   sync_mtu: 1500
 ```
 
+Use a separate operator entry for the receiver on the same group.
+
+```yaml
+receive: true
+map_name_v4: fw4
+map_name_v6: fw6
+sync_config:
+  listeners:
+    - {dst_addr: "ff02::1", port: 9999}
+```
+
 Omit a map name to keep the current link or send `""` to unlink that
 family. Omitting `sync_config` keeps all synchronization settings.
-Supplying it replaces **both** lists. A missing or empty list clears
+Supplying it replaces the selected module's list. A missing or empty list clears
 its previous entries. Individual timeouts and the MTU keep their values
 when omitted. Timeouts use nanoseconds, including an explicit zero.
 An MTU of zero selects 1500 bytes.
 
-Go callers can use `fwstatefb.NewUpdateConfigRequest` to preserve the
+Go callers can use `fwstatefb.NewUpdateConfigRequest` for a local writer or
+`fwstatefb.Receiver.NewUpdateConfigRequest` for a receiver to preserve the
 difference between a nil map name and a pointer to an empty string.
 The generated Go object API omits empty strings when packing.
 
@@ -77,10 +87,32 @@ Place `route` downstream of fwstate to resolve the Ethernet addresses of
 outgoing sync packets. For multicast, add a covering route with the group's
 destination MAC, e.g. `33:33:00:00:00:01` for `ff02::1`.
 
-Listeners require VLAN-tagged IPv6/UDP sync packets. Configure reception
-separately: each `yanet-cli-fwstate update` replaces the entire
-`--sync-endpoint SRC@DST:PORT` and `--listen-endpoint DST:PORT` lists.
-Omitting either list clears it.
+## Receiving sync packets
+
+Place `fwstate-receive` on trusted sync ingress. It consumes matching
+VLAN-tagged IPv6/UDP sync packets and updates the linked maps. Other packets,
+including locally emitted sync, pass through. It never reads the ACL stash.
+
+Both modules use the same control-plane service. Use `--receive` for receiver
+updates, show, list and delete operations (FlatBuffers field `receive: true`).
+The two modules have independent names, settings and counters. Use matching
+timeouts and suppression windows for writers sharing a map.
+
+```bash
+yanet-cli-fwstate --receive update --name peer --map-name-v4 fw4 --map-name-v6 fw6 --listen-endpoint ff02::1:9999
+yanet-cli-fwstate update --name local --map-name-v4 fw4 --map-name-v6 fw6 --sync-endpoint fd00::1@ff02::1:9999
+```
+
+```text
+fwstate-receive:peer -> acl:producer -> fwstate:local -> route:default
+```
+
+**Migration** — Upgrade the dataplane, control plane and clients together.
+Move each old listener list to a receiver with the same map links and timeout
+policy. Insert that receiver where incoming sync must be consumed. Keep the
+local writer after ACL even when there are no emission destinations. A CLI
+update replaces the selected module's endpoint list, including clearing it
+when omitted. A combined listener and emission update is rejected.
 
 The stash size is set when the map is created: 0 selects room for 64 records,
 at most 1 MiB. Records past it are dropped and counted in

@@ -49,7 +49,7 @@ func setupACLFWTableHarnessSized(
 		DPMemory:    uint64(aclDPSize),
 		Workers:     1,
 		Devices:     []string{"port0", "port1"},
-		Modules:     []string{"acl", "forward", "fwstate"},
+		Modules:     []string{"acl", "forward", "fwstate", "fwstate_receive"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	}
 	h := nativetest.NewDataplane(tb, cfg)
@@ -89,7 +89,7 @@ func seedV4State(
 		Name: "seed",
 		Chains: []cpconfig.FunctionChainConfig{{
 			Weight: 1,
-			Chain:  cpconfig.ChainConfig{Name: "seed_chain", Modules: []cpconfig.ChainModuleConfig{{Type: "fwstate", Name: "seed"}}},
+			Chain:  cpconfig.ChainConfig{Name: "seed_chain", Modules: []cpconfig.ChainModuleConfig{{Type: "fwstate-receive", Name: "seed"}}},
 		}},
 	}))
 	require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "seed", Functions: []string{"seed"}}))
@@ -120,7 +120,7 @@ func seedV4State(
 	require.NoError(t, err)
 	require.Len(t, result.Drop, 1, "fwstate must consume the sync frame")
 	requireModuleCounterPackets(t, h, zone.ModulePosition{
-		Device: "port1", Pipeline: "seed", Function: "seed", Chain: "seed_chain", ModuleType: "fwstate", ModuleName: "seed",
+		Device: "port1", Pipeline: "seed", Function: "seed", Chain: "seed_chain", ModuleType: "fwstate-receive", ModuleName: "seed",
 	}, "fwstate_sync_v4_inserted", 1)
 }
 

@@ -798,9 +798,9 @@ func newFirewall(t *testing.T, objects ...string) *instance {
 func firewallPlan(objects ...string) harnessPlan {
 	return makePlan(
 		[]string{"port0"},
-		[]string{"acl", "fwstate", "forward", "route", "vlan"},
+		[]string{"acl", "fwstate", "fwstate-receive", "forward", "route", "vlan"},
 		[]string{"plain"},
-		append(objectsOf([]string{"acl", "fwstate", "forward", "route", "vlan"}), objects...),
+		append(objectsOf([]string{"acl", "fwstate", "fwstate-receive", "forward", "route", "vlan"}), objects...),
 		func(string) uint64 { return 64 << 20 },
 		0,
 	)

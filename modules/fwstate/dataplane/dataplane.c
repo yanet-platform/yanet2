@@ -70,23 +70,11 @@ fwstate_sync_payload_len(
 	return true;
 }
 
-// Report whether a packet is an external sync packet this configuration
-// receives.
-//
-// The module's packet contract: a packet this returns true for is
-// claimed - its frames update the fwmap and the packet is then dropped,
-// never forwarded; emission happens only from fwmap stash reads; every
-// other packet crosses the module untouched.
-//
-// Only packets naming a configured listener by IPv6 destination and UDP
-// destination port qualify; without a listener nothing is claimed. The
-// listener addresses carry no multicast requirement: a unicast listener
-// receives point-to-point sync named to the router's own address. Packets
-// a local fwstate emitted carry the internal flag and are recognized by
-// the caller before this check.
+// Only a configured listener can claim external sync. Unicast and
+// multicast listeners both match the IPv6 destination and UDP port.
 static bool
 is_fw_state_sync_packet(
-	struct packet *packet, struct fwstate_sync_config *sync_config
+	struct packet *packet, const struct fwstate_sync_config *sync_config
 ) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 	if (sync_config->listener_count == 0) {
@@ -725,16 +713,22 @@ fwstate_linked_object(struct module_ectx *module_ectx, uint64_t link_idx) {
 	return oectx->abs_cp_object;
 }
 
-// Apply every frame of an external sync packet, then drop the packet.
+struct fwstate_receiver {
+	struct dp_worker *dp_worker;
+	struct packet_front *packet_front;
+	const struct fwstate_sync_config *sync_config;
+	const struct fwstate_counters *counters;
+};
+
 static void
 fwstate_receive_external(
-	struct fwstate_emitter *emitter,
+	struct fwstate_receiver *receiver,
 	struct packet *packet,
 	fwtable_t *fw4table,
 	fwtable_t *fw6table,
 	uint64_t now
 ) {
-	const struct fwstate_counters *counters = emitter->counters;
+	const struct fwstate_counters *counters = receiver->counters;
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 
 	counters->sync_packets[0] += 1;
@@ -758,13 +752,13 @@ fwstate_receive_external(
 		// this same validation, so this only guards the invariant.
 		counters->external_dropped[0] += 1;
 		counters->external_dropped[1] += mbuf->pkt_len;
-		packet_front_drop(emitter->packet_front, packet);
+		packet_front_drop(receiver->packet_front, packet);
 		return;
 	}
 	size_t frame_count =
 		udp_payload_len / sizeof(struct fw_state_sync_frame);
 
-	uint16_t worker_idx = (uint16_t)emitter->dp_worker->idx;
+	uint16_t worker_idx = (uint16_t)receiver->dp_worker->idx;
 	for (size_t idx = 0; idx < frame_count; ++idx) {
 		struct fw_state_sync_frame *sync_frame =
 			rte_pktmbuf_mtod_offset(
@@ -781,7 +775,7 @@ fwstate_receive_external(
 				sync_frame,
 				true,
 				now,
-				emitter->sync_config,
+				receiver->sync_config,
 				counters->family[0].inserted,
 				counters->family[0].insert_failed,
 				counters->family[0].suppressed
@@ -793,7 +787,7 @@ fwstate_receive_external(
 				sync_frame,
 				true,
 				now,
-				emitter->sync_config,
+				receiver->sync_config,
 				counters->family[1].inserted,
 				counters->family[1].insert_failed,
 				counters->family[1].suppressed
@@ -804,10 +798,60 @@ fwstate_receive_external(
 	// Received sync packets are consumed after updating state.
 	counters->external_dropped[0] += 1;
 	counters->external_dropped[1] += mbuf->pkt_len;
-	packet_front_drop(emitter->packet_front, packet);
+	packet_front_drop(receiver->packet_front, packet);
 }
 
-void
+static void
+fwstate_receive_packets(
+	struct dp_worker *dp_worker,
+	struct module_ectx *module_ectx,
+	struct packet_front *packet_front
+) {
+	struct fwstate_module_config *fwstate_module = container_of(
+		module_ectx->abs_cp_module,
+		struct fwstate_module_config,
+		cp_module
+	);
+
+	// A missing family table counts external frames as failed inserts.
+	struct fwstate_prepared *prepared = module_ectx->abs_module_prepared;
+	const struct fwstate_counters *counters = &prepared->counters;
+	fwtable_t *fw4table = prepared->map[0].table;
+	fwtable_t *fw6table = prepared->map[1].table;
+
+	uint64_t now = dp_worker->current_time;
+
+	const struct fwstate_sync_config *sync_config =
+		&fwstate_module->sync_config;
+	struct fwstate_receiver receiver = {
+		.dp_worker = dp_worker,
+		.packet_front = packet_front,
+		.sync_config = sync_config,
+		.counters = counters,
+	};
+	struct packet *packet;
+	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
+		// A local fwstate emitted this packet: its frames are already
+		// in the map, so it travels on untouched.
+		bool is_internal =
+			(packet->flags >> PACKET_FLAG_FWSTATE_SYNC_INTERNAL) &
+			1;
+		if (is_internal ||
+		    !is_fw_state_sync_packet(packet, sync_config)) {
+			counters->passthrough[0] += 1;
+			counters->passthrough[1] +=
+				packet_to_mbuf(packet)->pkt_len;
+			packet_front_output(packet_front, packet);
+			continue;
+		}
+
+		fwstate_receive_external(
+			&receiver, packet, fw4table, fw6table, now
+		);
+	}
+}
+
+static void
 fwstate_handle_packets(
 	struct dp_worker *dp_worker,
 	struct module_ectx *module_ectx,
@@ -819,14 +863,8 @@ fwstate_handle_packets(
 		cp_module
 	);
 
-	// Links, counters and the read position were resolved when the
-	// context was committed. A family without a link has a NULL table, so
-	// its external frames are counted as failed inserts, and an empty
-	// stash.
 	struct fwstate_prepared *prepared = module_ectx->abs_module_prepared;
 	const struct fwstate_counters *counters = &prepared->counters;
-	fwtable_t *fw4table = prepared->map[0].table;
-	fwtable_t *fw6table = prepared->map[1].table;
 
 	uint64_t now = dp_worker->current_time;
 
@@ -852,24 +890,9 @@ fwstate_handle_packets(
 
 	struct packet *packet;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
-		// A local fwstate emitted this packet: its frames are already
-		// in the map, so it travels on untouched.
-		bool is_internal =
-			(packet->flags >> PACKET_FLAG_FWSTATE_SYNC_INTERNAL) &
-			1;
-		if (is_internal || !is_fw_state_sync_packet(
-					   packet, &fwstate_module->sync_config
-				   )) {
-			counters->passthrough[0] += 1;
-			counters->passthrough[1] +=
-				packet_to_mbuf(packet)->pkt_len;
-			packet_front_output(packet_front, packet);
-			continue;
-		}
-
-		fwstate_receive_external(
-			&emitter, packet, fw4table, fw6table, now
-		);
+		counters->passthrough[0] += 1;
+		counters->passthrough[1] += packet_to_mbuf(packet)->pkt_len;
+		packet_front_output(packet_front, packet);
 	}
 
 	// A context without a read position has no stash links, so only
@@ -986,8 +1009,8 @@ fwstate_module_commit_ectx(
 	return 0;
 }
 
-struct module *
-new_module_fwstate() {
+static struct module *
+new_fwstate_module(const char *name, module_handler handler) {
 	struct fwstate_module *module =
 		(struct fwstate_module *)malloc(sizeof(struct fwstate_module));
 
@@ -1000,15 +1023,20 @@ new_module_fwstate() {
 	// leaves unset.
 	memset(module, 0, sizeof(*module));
 
-	snprintf(
-		module->module.name,
-		sizeof(module->module.name),
-		"%s",
-		FWSTATE_MODULE_NAME
-	);
-	module->module.handler = fwstate_handle_packets;
+	snprintf(module->module.name, sizeof(module->module.name), "%s", name);
+	module->module.handler = handler;
 	module->module.commit_ectx_handler = fwstate_module_commit_ectx;
 	module->module.prepared_size = sizeof(struct fwstate_prepared);
 
 	return &module->module;
+}
+
+struct module *
+new_module_fwstate(void) {
+	return new_fwstate_module(FWSTATE_MODULE_NAME, fwstate_handle_packets);
+}
+
+struct module *
+new_module_fwstate_receive(void) {
+	return new_fwstate_module("fwstate-receive", fwstate_receive_packets);
 }

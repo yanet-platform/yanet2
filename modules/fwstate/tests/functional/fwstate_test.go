@@ -44,7 +44,7 @@ func setupFWStateHarness(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agen
 		DPMemory:    uint64(fwsDPSize),
 		Workers:     1,
 		Devices:     []string{"port0"},
-		Modules:     []string{"fwstate", "forward"},
+		Modules:     []string{"fwstate", "fwstate_receive", "forward"},
 		ObjectTypes: []string{"fwstate_map_v4", "fwstate_map_v6"},
 	}
 	h := nativetest.NewDataplane(t, cfg)
@@ -56,13 +56,6 @@ func setupFWStateHarness(t *testing.T) (*nativetest.Dataplane, *nativeagent.Agen
 // fwstateTestSyncConfig enables synchronization with production timeouts.
 func fwstateTestSyncConfig() fwstateshm.SyncConfig {
 	return fwstateshm.SyncConfig{
-		Endpoints: []fwstateshm.SyncEndpoint{{
-			SrcAddr: [16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
-			DstAddr: [16]byte{
-				0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
-			},
-			Port: syncPort,
-		}},
 		Listeners: []fwstateshm.SyncListenEndpoint{{
 			DstAddr: [16]byte{
 				0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
@@ -117,7 +110,7 @@ func publishFWStateModule(
 ) *layout.CpModule {
 	t.Helper()
 
-	module, err := fwstateshm.NewModule(agent, name, syncConfig, fw4MapName, fw6MapName)
+	module, err := fwstateshm.NewReceiver(agent, name, syncConfig, fw4MapName, fw6MapName)
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateModules(agent.Instance, []*layout.CpModule{module}, cpconfig.WithDelivery(h.Deliver)))
 	return module
@@ -148,7 +141,7 @@ func wireFWSPipeline(t *testing.T, h *nativetest.Dataplane, agent *nativeagent.A
 	forwardtest.PublishSink(t, h, agent, sinkName, forwardtest.IPRules("port0"))
 
 	h.WireInput(t, agent, "port0", name, []cpconfig.ChainModuleConfig{
-		{Type: "fwstate", Name: name},
+		{Type: "fwstate-receive", Name: name},
 		{Type: "forward", Name: sinkName},
 	})
 }

@@ -198,6 +198,13 @@ func makePlan(
 	// a hyphen of the registry name as an underscore.
 	for _, moduleType := range moduleTypes {
 		plan.Loaders = append(plan.Loaders, loaderName(moduleType))
+		// Both firewall modules share one service and agent.
+		if moduleType == "fwstate-receive" {
+			if slices.Contains(moduleTypes, "fwstate") {
+				continue
+			}
+			moduleType = "fwstate"
+		}
 		if inProcessType(moduleType) {
 			plan.Serviced = append(plan.Serviced, moduleType)
 		} else {
@@ -261,7 +268,10 @@ func makePlan(
 
 // loaderName is the name the harness loads a module type under.
 func loaderName(moduleType string) string {
-	if moduleType == "route-mpls" {
+	switch moduleType {
+	case "fwstate-receive":
+		return "fwstate_receive"
+	case "route-mpls":
 		return "route_mpls"
 	}
 	return moduleType
@@ -271,7 +281,7 @@ func loaderName(moduleType string) string {
 func objectsOf(moduleTypes []string) []string {
 	has := func(moduleType string) bool { return slices.Contains(moduleTypes, moduleType) }
 	var objects []string
-	if has("acl") || has("fwstate") {
+	if has("acl") || has("fwstate") || has("fwstate-receive") {
 		objects = append(objects, mapObjectType(fwstatemapfb.KindV4), mapObjectType(fwstatemapfb.KindV6))
 	}
 	if has("route") {
