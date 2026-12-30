@@ -151,9 +151,9 @@ var fixtures = []struct {
 // newWeightedFixture returns a one-worker dataplane whose device port0
 // takes input through pipeline drop at weight 40.
 //
-// Its entry context is four times the size of an entry without weights.
-// The pipeline runs function drop, whose one chain runs blackhole a; the
-// agent "owner" published them.
+// Its entry context holds one map entry, as at weight 1. The pipeline runs
+// function drop, whose one chain runs blackhole a; the agent "owner"
+// published them.
 func newWeightedFixture(t testing.TB) *publishedFixture {
 	t.Helper()
 	memory := newFixture(t, nativetest.Config{

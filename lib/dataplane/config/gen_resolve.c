@@ -346,6 +346,16 @@ chain_ectx_resolve_absolutes(
 	return 0;
 }
 
+// Returns what the build divided the weights of a selection map by.
+//
+// The map's own size gives it, so the recode of a map writes as many
+// entries as the build allocated. A map without entries has no positive
+// weight, and any divisor leaves it empty.
+static inline uint64_t
+selection_map_divisor(uint64_t weight_sum, uint64_t map_size) {
+	return map_size != 0 ? weight_sum / map_size : 1;
+}
+
 static int
 function_ectx_resolve_absolutes(
 	struct function_ectx *function_ectx,
@@ -388,15 +398,21 @@ function_ectx_resolve_absolutes(
 
 	// Recode the chain map to absolute addresses in place.
 	//
-	// The recode re-derives the weighted expansion from the relative
-	// chain addresses and the controlplane weights, in the order
-	// creation used, so a repeated pass never transforms an
-	// already-absolute entry.
+	// The recode re-derives the runs from the relative chain addresses,
+	// the controlplane weights and the map's size, in the order creation
+	// used, so a repeated pass never transforms an already-absolute
+	// entry.
+	uint64_t weight_sum = 0;
+	for (uint64_t idx = 0; idx < function_ectx->chain_count; ++idx) {
+		weight_sum += cp_function->chains[idx].weight;
+	}
+	uint64_t divisor = selection_map_divisor(
+		weight_sum, function_ectx->chain_map_size
+	);
 	uint64_t pos = 0;
 	for (uint64_t idx = 0; idx < function_ectx->chain_count; ++idx) {
-		for (uint64_t weight_idx = 0;
-		     weight_idx < cp_function->chains[idx].weight;
-		     ++weight_idx) {
+		uint64_t run = cp_function->chains[idx].weight / divisor;
+		for (uint64_t run_idx = 0; run_idx < run; ++run_idx) {
 			function_ectx->chain_map[pos] =
 				ADDR_OF(chain_slots + idx);
 			++pos;
@@ -485,15 +501,21 @@ device_entry_ectx_resolve_absolutes(
 
 	// Recode the pipeline map to absolute addresses in place.
 	//
-	// The recode re-derives the weighted expansion from the relative
-	// pipeline addresses and the controlplane weights, in the order
-	// creation used, so a repeated pass never transforms an
+	// The recode re-derives the runs from the relative pipeline
+	// addresses, the controlplane weights and the map's size, in the
+	// order creation used, so a repeated pass never transforms an
 	// already-absolute entry.
+	uint64_t weight_sum = 0;
+	for (uint64_t idx = 0; idx < entry_ectx->pipeline_count; ++idx) {
+		weight_sum += cp_device_entry->pipelines[idx].weight;
+	}
+	uint64_t divisor = selection_map_divisor(
+		weight_sum, entry_ectx->pipeline_map_size
+	);
 	uint64_t pos = 0;
 	for (uint64_t idx = 0; idx < entry_ectx->pipeline_count; ++idx) {
-		for (uint64_t weight_idx = 0;
-		     weight_idx < cp_device_entry->pipelines[idx].weight;
-		     ++weight_idx) {
+		uint64_t run = cp_device_entry->pipelines[idx].weight / divisor;
+		for (uint64_t run_idx = 0; run_idx < run; ++run_idx) {
 			entry_ectx->pipeline_map[pos] =
 				ADDR_OF(pipeline_slots + idx);
 			++pos;

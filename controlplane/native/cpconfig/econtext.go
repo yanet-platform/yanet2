@@ -291,6 +291,15 @@ func (m *build) device(device *layout.CpDevice, path pathNames, index uint64) (_
 	return built, nil
 }
 
+// commonDivisor returns the greatest common divisor of two weights, zero
+// only when both are zero, as C's weight_common_divisor does.
+func commonDivisor(first, second uint64) uint64 {
+	for second != 0 {
+		first, second = second, first%second
+	}
+	return first
+}
+
 // entry builds a device entry's context and its pipelines, as
 // device_entry_ectx_create does.
 //
@@ -301,15 +310,18 @@ func (m *build) entry(
 	entry *layout.CpDeviceEntry,
 ) (_ *layout.DeviceEntryEctx, err error) {
 	named := entry.Pipelines(int(entry.PipelineCount))
-	sum := uint64(0)
+	sum, divisor := uint64(0), uint64(0)
 	for idx := range named {
 		if named[idx].Weight > maxWeightSum-sum {
 			return nil, fmt.Errorf("%w: device %q: pipeline weights sum past %d", ErrInvalidWeight, path.Device, maxWeightSum)
 		}
 		sum += named[idx].Weight
+		divisor = commonDivisor(divisor, named[idx].Weight)
 	}
+	divisor = max(divisor, 1)
+	mapSize := sum / divisor
 	context := &m.cp.EctxMemoryContext
-	built := newNode[layout.DeviceEntryEctx](context, shm.PtrSize*uintptr(sum))
+	built := newNode[layout.DeviceEntryEctx](context, shm.PtrSize*uintptr(mapSize))
 	if built == nil {
 		return nil, fmt.Errorf("allocate entry context of device %q: %w", path.Device, errZoneMemory)
 	}
@@ -318,7 +330,7 @@ func (m *build) entry(
 			teardown.FreeDeviceEntryContext(m.cp, built)
 		}
 	}()
-	built.PipelineMapSize = sum
+	built.PipelineMapSize = mapSize
 	count := entry.PipelineCount
 	built.PipelineCount = count
 	if count == 0 {
@@ -339,7 +351,7 @@ func (m *build) entry(
 		built.Pipelines.Set(&absolute[0])
 	}
 
-	pipelineMap := built.PipelineMap(int(sum))
+	pipelineMap := built.PipelineMap(int(mapSize))
 	position := 0
 	for idx := range named {
 		path.Pipeline = shm.String(named[idx].Name[:])
@@ -352,7 +364,7 @@ func (m *build) entry(
 			return nil, err
 		}
 		registry.EntryPipelines(built)[idx].Set(context)
-		for range named[idx].Weight {
+		for range named[idx].Weight / divisor {
 			pipelineMap[position].Set(context)
 			position++
 		}
@@ -425,20 +437,23 @@ func (m *build) function(
 	function *layout.CpFunction,
 ) (_ *layout.FunctionEctx, err error) {
 	weighted := function.Chains(int(function.ChainCount))
-	sum := uint64(0)
+	sum, divisor := uint64(0), uint64(0)
 	for idx := range weighted {
 		if weighted[idx].Weight > maxWeightSum-sum {
 			return nil, fmt.Errorf("%w: function %q: chain weights sum past %d", ErrInvalidWeight, path.Function, maxWeightSum)
 		}
 		sum += weighted[idx].Weight
+		divisor = commonDivisor(divisor, weighted[idx].Weight)
 	}
+	divisor = max(divisor, 1)
+	mapSize := sum / divisor
 	// A chain is what runs a function's packets, and C refuses a function
 	// without one.
 	if function.ChainCount == 0 {
 		return nil, fmt.Errorf("function %q has no chains", path.Function)
 	}
 	context := &m.cp.EctxMemoryContext
-	built := newNode[layout.FunctionEctx](context, shm.PtrSize*uintptr(sum))
+	built := newNode[layout.FunctionEctx](context, shm.PtrSize*uintptr(mapSize))
 	if built == nil {
 		return nil, fmt.Errorf("allocate context of function %q: %w", path.Function, errZoneMemory)
 	}
@@ -448,7 +463,7 @@ func (m *build) function(
 		}
 	}()
 	built.CpFunction.Set(function)
-	built.ChainMapSize = sum
+	built.ChainMapSize = mapSize
 	built.ChainCount = function.ChainCount
 	// The pointer arrays exist for a real hash demux only: a function of
 	// one chain keeps the chain in its context itself.
@@ -469,7 +484,7 @@ func (m *build) function(
 		return nil, err
 	}
 
-	chainMap := built.ChainMap(int(sum))
+	chainMap := built.ChainMap(int(mapSize))
 	position := 0
 	for idx := range weighted {
 		chain := weighted[idx].CpChain.Get()
@@ -478,7 +493,7 @@ func (m *build) function(
 			return nil, err
 		}
 		registry.FunctionChains(built)[idx].Set(context)
-		for range weighted[idx].Weight {
+		for range weighted[idx].Weight / divisor {
 			chainMap[position].Set(context)
 			position++
 		}

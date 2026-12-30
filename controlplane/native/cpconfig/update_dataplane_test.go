@@ -247,6 +247,139 @@ func Test_UpdateModules_LinksObjectsAndDevices(t *testing.T) {
 	require.Zero(t, linked.ModuleDeviceId, "port0 is not among the module's devices")
 }
 
+// selectionMaps returns, for each worker's tree of a generation, which
+// child each entry of the selection maps of port0's input and of the
+// function its first pipeline runs holds, as an index among the children.
+//
+// The maps are read as the dataplane left them, by the addresses it gave
+// the children.
+func selectionMaps(t *testing.T, gen *layout.CpConfigGen) (entries, functions [][]int) {
+	t.Helper()
+	indices := func(held, children []shm.Local) []int {
+		selected := []int{}
+		for _, address := range held {
+			child := slices.Index(children, address)
+			require.GreaterOrEqual(t, child, 0, "a map entry holds the address of a child")
+			selected = append(selected, child)
+		}
+		return selected
+	}
+	for root := range registry.Pointees(registry.Slice(gen.ConfigGenEctxs.Get(), gen.ConfigGenEctxCount)) {
+		for device := range registry.Pointees(registry.Slice(root.DevicePtrs.Get(), root.DeviceCount)) {
+			if shm.String(device.CpDevice.Get().Name[:]) != "port0" {
+				continue
+			}
+			entry := device.InputPipelines.Get()
+			pipelines := registry.Slice(entry.Pipelines.Get(), entry.PipelineCount)
+			if entry.PipelineCount == 1 {
+				pipelines = []shm.Local{entry.AbsPipeline}
+			}
+			entries = append(entries, indices(addresses(entry.PipelineMap(int(entry.PipelineMapSize))), pipelines))
+
+			function := registry.PipelineFunctions(registry.EntryPipelines(entry)[0].Get())[0].Get()
+			chains := registry.Slice(function.Chains.Get(), function.ChainCount)
+			if function.ChainCount == 1 {
+				chains = []shm.Local{function.AbsChain}
+			}
+			functions = append(functions, indices(addresses(function.ChainMap(int(function.ChainMapSize))), chains))
+		}
+	}
+	return entries, functions
+}
+
+// addresses views the pointers of a prepared selection map as the
+// dataplane's own addresses, which preparation leaves in them.
+func addresses[T any](pointers []shm.Ptr[T]) []shm.Local {
+	return unsafe.Slice((*shm.Local)(unsafe.Pointer(unsafe.SliceData(pointers))), len(pointers))
+}
+
+// publishWeights publishes the function "split" of one chain per weight
+// and the device port0 taking input through one pipeline per weight, each
+// running that function.
+func publishWeights(t *testing.T, memory *publishedFixture, options []cpconfig.UpdateOption, weights ...uint64) error {
+	t.Helper()
+	function := cpconfig.FunctionConfig{Name: "split"}
+	var pipelines []cpconfig.PipelineConfig
+	var input []cpconfig.DevicePipelineConfig
+	for idx, weight := range weights {
+		name := "part" + strconv.Itoa(idx)
+		function.Chains = append(function.Chains, chainOf(name, weight, "a"))
+		pipelines = append(pipelines, cpconfig.PipelineConfig{Name: name, Functions: []string{"split"}})
+		input = append(input, cpconfig.DevicePipelineConfig{Name: name, Weight: weight})
+	}
+	require.NoError(t, updateFunctions(t, memory, function))
+	require.NoError(t, updatePipelines(t, memory, pipelines...))
+	device, err := cpconfig.NewPlainDevice(memory.owner, cpconfig.DeviceConfig{Name: "port0", Input: input})
+	require.NoError(t, err)
+	return cpconfig.UpdateDevices(memory.Instance(), []*layout.CpDevice{device}, options...)
+}
+
+// Test_SelectionMaps_DivideWeightsByCommonDivisor verifies that the maps
+// of a device entry and of a function give each child a run of its weight
+// divided by the common divisor of the weights, in every worker's tree,
+// and that the published configuration keeps the weights as given.
+func Test_SelectionMaps_DivideWeightsByCommonDivisor(t *testing.T) {
+	cases := []struct {
+		name    string
+		weights []uint64
+		want    []int
+	}{
+		{"weights with a common divisor", []uint64{2000, 4000}, []int{0, 1, 1}},
+		{"coprime weights", []uint64{3, 2}, []int{0, 0, 0, 1, 1}},
+		{"weights only pairwise divisible", []uint64{2, 4, 3}, []int{0, 0, 1, 1, 1, 1, 2, 2, 2}},
+		{"zero weights among others", []uint64{0, 20, 0, 10, 0}, []int{1, 1, 3}},
+		{"one active child among several", []uint64{0, 65535, 0}, []int{1}},
+		{"only child", []uint64{65535}, []int{0}},
+		{"only child of weight zero", []uint64{0}, []int{}},
+		{"every weight zero", []uint64{0, 0}, []int{}},
+		{"weights summing to the bound", []uint64{13107, 52428}, []int{0, 1, 1, 1, 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newPublishedFixture(t)
+
+			require.NoError(t, publishWeights(t, memory, []cpconfig.UpdateOption{memory.deliver()}, tc.weights...))
+
+			entries, functions := selectionMaps(t, memory.Instance().Cp.CpConfigGen.Get())
+			require.Equal(t, [][]int{tc.want, tc.want}, entries, "the entry's map in both workers")
+			require.Equal(t, [][]int{tc.want, tc.want}, functions, "the function's map in both workers")
+			entry := deviceContext(t, memory, "port0")
+			function := registry.PipelineFunctions(registry.EntryPipelines(entry.InputPipelines.Get())[0].Get())[0].Get()
+			for idx, weight := range tc.weights {
+				require.Equal(t, weight, entry.CpDevice.Get().InputPipelines.Get().Pipelines(len(tc.weights))[idx].Weight)
+				require.Equal(t, weight, function.CpFunction.Get().Chains(len(tc.weights))[idx].Weight)
+			}
+		})
+	}
+}
+
+// Test_SelectionMaps_SurviveRepeatedPreparation verifies that a generation
+// delivered again after the second worker refused it keeps the selection
+// maps the first worker's context already had prepared.
+func Test_SelectionMaps_SurviveRepeatedPreparation(t *testing.T) {
+	memory := newPublishedFixture(t)
+	refusing := recordingProbe
+	refusing.Refusal = syscall.EIO
+	refusing.RefusingWorker = 1
+	var refused error
+	again := cpconfig.WithDelivery(func(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
+		require.NoError(t, memory.ProbePrepare("blackhole", refusing))
+		refused = memory.Deliver(dp, gen)
+		require.NoError(t, memory.ProbePrepare("blackhole", recordingProbe))
+		atomic.StoreUint32(&gen.Verdict.State, layout.CpConfigGenVerdictPending)
+		return memory.Deliver(dp, gen)
+	})
+
+	require.NoError(t, publishWeights(t, memory, []cpconfig.UpdateOption{again}, 2000, 4000))
+
+	require.Error(t, refused, "the first delivery")
+	want := [][]int{{0, 1, 1}, {0, 1, 1}}
+	entries, functions := selectionMaps(t, memory.Instance().Cp.CpConfigGen.Get())
+	require.Equal(t, want, entries)
+	require.Equal(t, want, functions)
+	requireWorkersRunPublished(t, memory)
+}
+
 // Test_UpdateModules_RefusesSupersededOwner verifies that a module of a
 // superseded agent is refused as a failed precondition, publishing
 // nothing and taking nothing.
@@ -567,7 +700,7 @@ func moduleRequests(devices, objects uintptr) []uintptr {
 	return append(
 		treeRequests(devices, objects),
 		unsafe.Sizeof(layout.DeviceEctx{}),
-		unsafe.Sizeof(layout.DeviceEntryEctx{})+pointer*40,
+		unsafe.Sizeof(layout.DeviceEntryEctx{})+pointer,
 		unsafe.Sizeof(layout.PipelineEctx{}),
 		unsafe.Sizeof(layout.FunctionEctx{})+pointer,
 		unsafe.Sizeof(layout.ChainEctx{}),
