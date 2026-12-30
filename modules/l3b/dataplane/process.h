@@ -630,86 +630,28 @@ l3b_icmp_echo_reply(struct packet *packet) {
 	return -1;
 }
 
-/*
- * Resolve a module link's per-worker packets counter.
- *
- * Returns the counter value of the linked service object's link packets
- * counter on this worker's link storage, or NULL when the link, its counter
- * storage or the counter id is absent. The value counts every packet the
- * module dispatched to the service through this link on this worker.
- */
+// A dispatched packet counts on its link even if the service drops it.
 static inline uint64_t *
 l3b_link_packets_counter(
-	struct module_ectx *module_ectx, uint64_t link_idx, uint64_t counter_id
+	const struct module_object_link_ectx *link, uint64_t counter_id
 ) {
-	if (counter_id == COUNTER_INVALID) {
+	if (counter_id == COUNTER_INVALID ||
+	    link->abs_counter_storage == NULL) {
 		return NULL;
 	}
 
-	struct module_object_link_ectx *link =
-		object_link_get_address(module_ectx, link_idx);
-	if (link == NULL) {
-		return NULL;
-	}
-
-	struct counter_storage *counter_storage = link->abs_counter_storage;
-	if (counter_storage == NULL) {
-		return NULL;
-	}
-
-	return counter_get_address(counter_id, counter_storage);
+	return counter_get_address(counter_id, link->abs_counter_storage);
 }
 
-/*
- * Resolve a module link's service-object counters.
- *
- * Returns the linked service object's per-worker counter storage, or NULL
- * when the link or the storage is absent.
- */
-static inline struct counter_storage *
-l3b_module_ectx_service_counters(
-	struct module_ectx *module_ectx, uint64_t link_idx
-) {
-	struct module_object_link_ectx *link =
-		object_link_get_address(module_ectx, link_idx);
-	if (link == NULL) {
-		return NULL;
-	}
-
-	struct object_ectx *object_ectx = link->abs_object_ectx;
-	if (object_ectx == NULL) {
-		return NULL;
-	}
-
-	return object_ectx->abs_counter_storage;
-}
-
-/*
- * Resolve a module's object link to the virtual service it names.
- *
- * Walks the per-worker object link at link_idx to the linked object's
- * execution context and returns the service embedded in the l3b_virtual_service
- * object and the roots of its context, or NULL when the link is missing or
- * unresolved.
- */
+// A resolved service also guarantees a worker context for counters and
+// classifiers.
 static inline struct virtual_service *
-l3b_module_ectx_virtual_service(
-	struct module_ectx *module_ectx,
-	uint64_t link_idx,
-	const struct l3b_virtual_service_prepared **roots
-) {
-	struct module_object_link_ectx *link =
-		object_link_get_address(module_ectx, link_idx);
-	if (link == NULL) {
+l3b_link_virtual_service(const struct module_object_link_ectx *link) {
+	if (link == NULL || link->abs_object_ectx == NULL) {
 		return NULL;
 	}
 
-	struct object_ectx *object_ectx = link->abs_object_ectx;
-	if (object_ectx == NULL) {
-		return NULL;
-	}
-
-	struct cp_object *cp_object = object_ectx->abs_cp_object;
+	struct cp_object *cp_object = link->abs_object_ectx->abs_cp_object;
 	if (cp_object == NULL) {
 		return NULL;
 	}
@@ -717,9 +659,6 @@ l3b_module_ectx_virtual_service(
 	struct l3b_virtual_service_object *object = container_of(
 		cp_object, struct l3b_virtual_service_object, cp_object
 	);
-	if (roots != NULL) {
-		*roots = object_ectx->abs_object_prepared;
-	}
 	return &object->virtual_service;
 }
 

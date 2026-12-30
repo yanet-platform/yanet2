@@ -924,9 +924,6 @@ func (m *UpdateModuleConfigRequestT) Validate() error {
 			return errors.New("admission requires publication and deadline")
 		}
 	}
-	if m.Config == nil {
-		return errors.New("config is required")
-	}
 	if m.Config.Confirmed != nil {
 		return errors.New("confirmed is read-only")
 	}

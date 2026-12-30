@@ -127,10 +127,9 @@ l3b_echo(
 		    bindings[rule].next <= rule) {
 			return config->counter_acquisition;
 		}
-		struct virtual_service *service =
-			l3b_module_ectx_virtual_service(
-				context, links[rule], NULL
-			);
+		struct virtual_service *service = l3b_link_virtual_service(
+			object_link_get_address(context, links[rule])
+		);
 		if (!service) {
 			return config->counter_acquisition;
 		}
@@ -440,13 +439,13 @@ l3b_handle_packets(
 				ADDR_OF(&config->rule_object_links);
 			uint64_t *rule_link_counter_ids =
 				ADDR_OF(&config->rule_link_counter_ids);
-			uint64_t link_idx = rule_object_links[rule_index];
-
-			const struct l3b_virtual_service_prepared *roots = NULL;
-			struct virtual_service *virtual_service =
-				l3b_module_ectx_virtual_service(
-					module_ectx, link_idx, &roots
+			const struct module_object_link_ectx *link =
+				object_link_get_address(
+					module_ectx,
+					rule_object_links[rule_index]
 				);
+			struct virtual_service *virtual_service =
+				l3b_link_virtual_service(link);
 			if (virtual_service == NULL) {
 				reason = config->counter_acquisition;
 				goto finish;
@@ -467,8 +466,7 @@ l3b_handle_packets(
 			if (rule_link_counter_ids != NULL) {
 				uint64_t *link_packets =
 					l3b_link_packets_counter(
-						module_ectx,
-						link_idx,
+						link,
 						rule_link_counter_ids
 							[rule_index]
 					);
@@ -477,15 +475,15 @@ l3b_handle_packets(
 				}
 			}
 
+			const struct object_ectx *object =
+				link->abs_object_ectx;
 			struct counter_storage *service =
-				l3b_module_ectx_service_counters(
-					module_ectx, link_idx
-				);
+				object->abs_counter_storage;
 			uint32_t selected = UINT32_MAX;
 			enum l3b_outcome outcome = l3b_virtual_service_process(
 				round,
 				virtual_service,
-				roots,
+				object->abs_object_prepared,
 				packet,
 				&selected,
 				reverse

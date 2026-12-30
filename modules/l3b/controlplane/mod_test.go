@@ -467,7 +467,11 @@ func Test_L3BModule_ClosedPublisher(t *testing.T) {
 	module, err := l3b.NewL3BModule(config)
 	require.NoError(t, err)
 	publisher := module.Publisher()
+	_, err = publisher.UpdateModuleConfig(t.Context(), nil)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.NoError(t, module.Close())
+	_, err = publisher.UpdateModuleConfig(t.Context(), nil)
+	require.Equal(t, codes.Unavailable, status.Code(err))
 	_, err = publisher.PrepareCreate(t.Context(), &pb.PrepareCreateRequestT{
 		Kind: new(pb.KindService), Name: "late",
 	})

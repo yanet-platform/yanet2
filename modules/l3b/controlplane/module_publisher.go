@@ -684,10 +684,10 @@ func (m *ModulePublisher) GetModuleConfig(ctx context.Context, request *pb.GetMo
 }
 
 func (m *ModulePublisher) UpdateModuleConfig(ctx context.Context, request *pb.UpdateModuleConfigRequestT) (*pb.UpdateModuleConfigResponseT, error) {
-	config := request.Config
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
+	config := request.Config
 	generation, err := m.beginWrite(ctx)
 	if err != nil {
 		return nil, err
