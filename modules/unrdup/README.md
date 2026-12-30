@@ -33,8 +33,9 @@ ync unrdup show --name edge --config-only > saved.yaml
 ync unrdup update --name edge --expected-revision "$revision" saved.yaml
 ```
 
-Use a single source address per family (`/32` or `/128`). Omit a source
-to disable fanout for that family. Use native IPv4 or IPv6 addresses,
+Use a single source address per family (`/32` or `/128`). If any peer
+family lacks a source, the service sends no clones to any peer.
+Use native IPv4 or IPv6 addresses,
 not IPv4-mapped IPv6. Both `locals` and `peers` are required and may be
 empty. Set a positive rate and burst. The burst must cover all distinct
 nonlocal peers. One service owns each VIP and port pair. It can serve both

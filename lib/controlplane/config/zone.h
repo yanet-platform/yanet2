@@ -56,13 +56,14 @@ enum cp_config_gen_verdict_kind {
 	CP_CONFIG_GEN_VERDICT_DEVICE = 3,
 };
 
-// The dataplane's verdict on a proposed generation.
+// A one-step proposal starts pending. A staged proposal starts with
+// preparation, which can accept the generation without publishing it.
 //
-// The publisher resets it to pending before proposing the generation, and
-// the dataplane fills a refusal in, then stores the state last with
-// release ordering. By then the dataplane keeps nothing of a refused
-// generation, so the publisher may free it once it reads the state with
-// acquire ordering.
+// After preparation the publisher may abort or publish and request
+// a switch. Only the instance's completion acknowledgement permits
+// retirement of the previous generation. On refusal the dataplane
+// releases all references before storing the verdict with release
+// ordering. An acquire read then lets the publisher free the proposal.
 struct cp_config_gen_verdict {
 	uint32_t state;
 	// Positive errno of a refusal, zero otherwise.
@@ -245,14 +246,13 @@ struct cp_config {
 	 */
 	struct cp_agent_registry *agent_registry;
 
-	// Relative pointer to the generation a publisher proposes, NULL when
-	// none waits.
+	// Relative pointer to the next request, or NULL when none waits.
 	//
-	// The publisher stores it with release ordering, holding the config
-	// lock, after resetting the generation's verdict to pending. The
-	// dataplane's assigner takes it out by an exchange with NULL, so it
-	// never reads a generation the publisher freed, and answers through
-	// the generation's verdict.
+	// Under the config lock the publisher sets the phase before the
+	// release store. The assigner takes the request by exchanging
+	// the pointer with NULL. Pending requests run in one step.
+	// Staged requests prepare contexts, abort them or switch workers
+	// to the accepted generation after publication.
 	struct cp_config_gen *proposal;
 };
 

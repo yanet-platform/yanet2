@@ -378,12 +378,13 @@ dp_config_propose_gen(
 void
 dp_config_prepare_proposal(struct dp_config *dp_config);
 
-// Delivers a proposed generation to a harness that runs worker rounds on
-// request: prepares it and, on acceptance, hands each worker its context,
-// all under the round lock.
+// Runs one proposal phase under the harness round lock.
 //
-// Answers the proposal through the generation's verdict and returns 0 or
-// the negative errno of the refusal, as a proposal to an assigner does.
+// A pending request prepares, publishes and switches in one step.
+// A staged request prepares without switching, aborts by releasing
+// the prepared contexts or switches to an already published generation.
+// The instance acknowledges completion after releasing the old contexts.
+// Returns zero on success or the negative errno on refusal.
 int
 dp_config_deliver_gen(
 	struct dp_config *dp_config, struct cp_config_gen *config_gen

@@ -60,18 +60,21 @@ l3b_policy_match(
 	}
 	struct acl_prepared prepared;
 	acl_prepare_lookup(config, device_id, &prepared);
-	struct acl_family_batch family;
 	uint32_t rule = CLASSIFY_RULE_INVALID;
-	family.count = 1;
-	family.at[0] = 0;
-	family.packets[0] = packet;
-	if (packet->network_header.type ==
-	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
-		family.path[0] = acl_packet_path(packet, IPPROTO_ICMP);
-		acl_lookup_family4(config, &prepared, &family, &rule);
-	} else {
-		family.path[0] = acl_packet_path(packet, IPPROTO_ICMPV6);
-		acl_lookup_family6(config, &prepared, &family, &rule);
+	if (prepared.l2_rule != 0) {
+		struct acl_family_batch family;
+		family.count = 1;
+		family.at[0] = 0;
+		family.packets[0] = packet;
+		if (packet->network_header.type ==
+		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
+			family.path[0] = acl_packet_path(packet, IPPROTO_ICMP);
+			acl_lookup_family4(config, &prepared, &family, &rule);
+		} else {
+			family.path[0] =
+				acl_packet_path(packet, IPPROTO_ICMPV6);
+			acl_lookup_family6(config, &prepared, &family, &rule);
+		}
 	}
 	if (prepared.l2_rule < rule) {
 		rule = prepared.l2_rule;
