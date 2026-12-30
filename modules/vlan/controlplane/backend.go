@@ -7,6 +7,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	vlanfb "github.com/yanet-platform/yanet2/modules/vlan/controlplane/vlanfb/v1"
 	"github.com/yanet-platform/yanet2/modules/vlan/controlplane/vlanshm"
 )
 
@@ -26,8 +27,8 @@ func NewBackend(owner *agent.Agent, options ...cpconfig.UpdateOption) *backend {
 	}
 }
 
-func (m *backend) Update(name string, tci uint16) (crud.Handle, error) {
-	module, err := vlanshm.NewConfig(m.agent, name, tci)
+func (m *backend) Update(name string, config *vlanfb.UpdateConfigRequestT) (crud.Handle, error) {
+	module, err := vlanshm.NewConfig(m.agent, name, config.Tci, config.Devices)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create module config: %w", err)
 	}
