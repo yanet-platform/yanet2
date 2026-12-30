@@ -110,24 +110,20 @@ acl_handle_packets(
 	 * next batch.
 	 *
 	 * The scratch holds one batch: the packets with the rule each family
-	 * filter resolves for them, the batches of the two address families
-	 * and the batch of the protocol path in progress.
+	 * filter resolves for them and the two address family batches.
 	 */
 	struct packet *packets[ACL_HANDLE_MAX_BATCH];
 	uint32_t rules[ACL_HANDLE_MAX_BATCH];
 	uint8_t family_of[ACL_HANDLE_MAX_BATCH];
 	struct acl_family_batch ip4;
 	struct acl_family_batch ip6;
-	struct acl_path_batch paths;
 
 	struct packet *packet;
 	uint32_t count;
 	while ((count = packet_front_dequeue_input(
 			packet_front, packets, ACL_HANDLE_MAX_BATCH
 		)) != 0) {
-		// Every packet of the batch lands in the batch of its address
-		// family with the protocol path it takes there, and starts as
-		// matched by no rule of the family filters.
+		// Only packets that still need a family decision enter a batch.
 		ip4.count = 0;
 		ip6.count = 0;
 		for (uint32_t idx = 0; idx < count; ++idx) {
@@ -152,7 +148,9 @@ acl_handle_packets(
 				family_of[idx] = ACL_FAMILY_NONE;
 			}
 
-			if (family == NULL) {
+			// Rule zero always wins. Stateful actions still need
+			// the address family when classification stops here.
+			if (family == NULL || prepared->l2_rule == 0) {
 				continue;
 			}
 			family->packets[family->count] = packet;
@@ -162,81 +160,37 @@ acl_handle_packets(
 			++family->count;
 		}
 
-		// The family filters share their core classification: the core
-		// classes are computed once per family batch, the plain
-		// protocol and fragment suffixes are evaluated on their own
-		// and combined with the core classes through the joints of the
-		// final filters. The protocol paths combine the classes of
-		// their transport attributes with the core classes the same
-		// way.
+		// The network core selects an independent decision for each
+		// path.
 		if (ip4.count != 0) {
 			acl_classify_core4(
 				&acl_config->classifier_core4, prepared, &ip4
 			);
-			acl_classify_plain(
+			acl_classify_paths(
 				&acl_config->classifier_plain4,
+				&acl_config->classifier_ports4,
+				&acl_config->classifier_tcp4,
+				&acl_config->classifier_icmp4,
+				&acl_config->filter_ip4_udp.vac_rule_map,
 				&prepared->rows4,
 				prepared->frag4_classes,
 				&ip4,
 				rules
 			);
-			acl_classify_tcp(
-				&acl_config->classifier_ports4,
-				&acl_config->classifier_tcp4,
-				&prepared->rows4,
-				&ip4,
-				&paths,
-				rules
-			);
-			acl_classify_udp(
-				&acl_config->classifier_ports4,
-				&prepared->rows4,
-				&acl_config->filter_ip4_udp.vac_rule_map,
-				&ip4,
-				&paths,
-				rules
-			);
-			acl_classify_icmp(
-				&acl_config->classifier_icmp4,
-				&prepared->rows4,
-				&ip4,
-				&paths,
-				rules
-			);
 		}
-
 		if (ip6.count != 0) {
 			acl_classify_core6(
 				&acl_config->classifier_core6, prepared, &ip6
 			);
-			acl_classify_plain(
+			acl_classify_paths(
 				&acl_config->classifier_plain6,
+				&acl_config->classifier_ports6,
+				&acl_config->classifier_tcp6,
+				&acl_config->classifier_icmp6,
+				&acl_config->filter_ip6_udp.vac_rule_map,
 				&prepared->rows6,
 				prepared->frag6_classes,
 				&ip6,
-				rules
-			);
-			acl_classify_tcp(
-				&acl_config->classifier_ports6,
-				&acl_config->classifier_tcp6,
-				&prepared->rows6,
-				&ip6,
-				&paths,
-				rules
-			);
-			acl_classify_udp(
-				&acl_config->classifier_ports6,
-				&prepared->rows6,
-				&acl_config->filter_ip6_udp.vac_rule_map,
-				&ip6,
-				&paths,
-				rules
-			);
-			acl_classify_icmp(
-				&acl_config->classifier_icmp6,
-				&prepared->rows6,
-				&ip6,
-				&paths,
 				rules
 			);
 		}
@@ -245,15 +199,8 @@ acl_handle_packets(
 			packet = packets[idx];
 			struct acl_target *target = NULL;
 
-			// The action resolves to the first matching rule across
-			// the l2 filter and the family filters of the packet.
-			//
-			// A rule without networks matches every packet of its
-			// devices regardless of the protocol family, so its
-			// rule is one for the whole context. Every family
-			// filter left the first rule of its own projection in
-			// the slot of the packet, so the first match is the
-			// smallest of them.
+			// The earliest rule wins across L2 and family matches.
+			// A skipped family lookup leaves the miss sentinel.
 			uint32_t action = rules[idx];
 			if (prepared->l2_rule < action) {
 				action = prepared->l2_rule;
@@ -554,9 +501,11 @@ acl_module_commit_ectx(
 	prepared->mid4_row = value_rows_row(
 		&mid4, acl_lookup_device(&core4->dev_attr, device_id)
 	);
-	prepared->mid6_row = value_rows_row(
-		&mid6, acl_lookup_device(&core6->dev_attr, device_id)
-	);
+	uint32_t device6 = acl_lookup_device(&core6->dev_attr, device_id);
+	prepared->mid6_row = value_rows_row(&mid6, device6);
+	const struct value_rows dst_mid = value_table_rows(&core6->dst_mid);
+	const uint32_t *row = value_rows_row(&dst_mid, device6);
+	prepared->dst6_mid = row[0] ? row + 1 : NULL;
 	const struct value_rows frag4 = value_table_rows(
 		&acl_config->classifier_frag4.frag_attr.value_table
 	);
@@ -577,7 +526,14 @@ acl_module_commit_ectx(
 // its elements.
 static int
 acl_module_check(const struct acl_module_config *config) {
+	const struct acl_classifier_core6 *core6 = &config->classifier_core6;
+	if (!core6->dst_mid.v_dim ||
+	    core6->dst_mid.v_dim != core6->mid_joint.v_dim ||
+	    (uint64_t)core6->nets_joint.h_dim + 1 != core6->dst_mid.h_dim) {
+		return -EINVAL;
+	}
 	const struct value_table *joints[] = {
+		&core6->dst_mid,
 		&config->classifier_core4.nets_joint,
 		&config->classifier_core4.proto_joint,
 		&config->classifier_core4.mid_joint,

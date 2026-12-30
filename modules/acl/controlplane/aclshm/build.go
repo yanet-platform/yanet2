@@ -679,7 +679,11 @@ func buildIP6(config *layout.AclModuleConfig, set *ruleset) error {
 	if err := src.Commit(source); err != nil {
 		return err
 	}
-	return dst.Commit(destination)
+	if err := dst.Commit(destination); err != nil {
+		return err
+	}
+	return classify.ProjectColumns(&classifier.NetsJoint, &classifier.MidJoint,
+		&classifier.DstMid, &config.CpModule.Entity, "ip6:dst_mid")
 }
 
 // coreTables are where a family's core classifier and plain filter go.
@@ -850,10 +854,8 @@ func paths6(config *layout.AclModuleConfig) pathTables {
 	}
 }
 
-// buildPaths builds a family's protocol paths onto its core: the ports
-// pair over the port-restricted rules, the UDP, TCP and ICMP root rule
-// tables, and the without-ports tables of the vacuous port rules, each
-// only when it has members.
+// buildPaths compiles the local transport attributes, then combines
+// them with the network core in original rule order.
 func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, family []bool, tables pathTables) error {
 	context := &module.Entity.MemoryContext
 	name := func(role string) string { return tables.Prefix + ":" + role }
@@ -878,24 +880,6 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, fam
 		return err
 	}
 
-	// Only packets at fragment offset zero take a transport path. The
-	// core already matched device, addresses and protocol, so every
-	// plain rule left after excluding later fragments is a candidate.
-	// A later transport rule can never change that packet's winner.
-	whole := make([]bool, len(set.Rules))
-	for idx := range set.Rules {
-		whole[idx] = set.Plain.Members[idx] && set.Rules[idx].Fragment != classify.FragmentFrag
-	}
-	transport, err := core.Before(whole)
-	if err != nil {
-		return err
-	}
-
-	*tables.UDPCount = set.UDP.Count
-	if err := transport.JoinRules(ports, set.UDP.Members, tables.UDPRoot, &module.Entity, name("udp_root_joint")); err != nil {
-		return err
-	}
-
 	flags, err := classify.CompileLine(set.Lines(tcp, func(item *rule) []classify.LineRange { return item.TCPFlags }), lineDomain)
 	if err != nil {
 		return err
@@ -903,15 +887,6 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, fam
 	if err := flags.Commit(&tables.TCP.FlagsAttr, context, name("tcp_flags")); err != nil {
 		return err
 	}
-	tcpMid, err := ports.Join(flags.Stage(), &tables.TCP.FlagsJoint, &module.Entity, name("flags_joint"))
-	if err != nil {
-		return err
-	}
-	*tables.TCPCount = set.TCP.Count
-	if err := transport.JoinRules(tcpMid, set.TCP.Members, tables.TCPRoot, &module.Entity, name("tcp_root_joint")); err != nil {
-		return err
-	}
-
 	types, err := classify.CompileLine(set.ICMPLines(tables.ICMPProto), lineDomain)
 	if err != nil {
 		return err
@@ -920,19 +895,87 @@ func buildPaths(module *layout.CpModule, set *ruleset, core *classify.Stage, fam
 		return err
 	}
 	*tables.ICMPCount = set.ICMP.Count
-	if err := transport.JoinRules(types.Stage(), set.ICMP.Members, tables.ICMPRoot, &module.Entity, name("icmp_root_joint")); err != nil {
-		return err
+	*tables.TCPCount = set.TCP.Count
+	*tables.UDPCount = set.UDP.Count
+
+	// At offset zero the core has already matched the entire plain
+	// protocol range. Later fragments use the plain filter alone.
+	plain := make([]bool, len(family))
+	tcpAny := make([]bool, len(family))
+	var whole, tcpPorts, tcpFlags, udpPorts, icmp, tcpVac []uint32
+	for idx, present := range family {
+		if !present {
+			continue
+		}
+		item := &set.Rules[idx]
+		id := uint32(idx)
+		if set.Plain.Members[idx] && item.Fragment != classify.FragmentFrag {
+			whole = append(whole, id)
+			plain[idx] = true
+		}
+		allFlags := len(item.TCPFlags) == 1 && item.TCPFlags[0].From == 0 && item.TCPFlags[0].To == 255
+		if tcp[idx] && restricted[idx] {
+			if allFlags {
+				tcpPorts = append(tcpPorts, id)
+			} else {
+				tcpFlags = append(tcpFlags, id)
+			}
+		}
+		if set.TCPVacuous.Members[idx] {
+			tcpVac = append(tcpVac, id)
+			tcpAny[idx] = allFlags
+		}
+		if set.UDP.Members[idx] && restricted[idx] {
+			udpPorts = append(udpPorts, id)
+		}
+		if set.ICMP.Members[idx] {
+			icmp = append(icmp, id)
+		}
 	}
 
+	// Separate port-independent rules so each network fallback can
+	// share the same wide row of port decisions.
+	const (
+		networkNode = iota
+		portNode
+		flagNode
+		udpNode
+		icmpNode
+		flagOnlyNode
+	)
+	tree, err := classify.CompileTree([]classify.TreeNode{
+		networkNode:  {Parent: -1, Stage: core, Ends: whole},
+		portNode:     {Parent: networkNode, Stage: ports, Ends: tcpPorts, Before: tcpAny},
+		flagNode:     {Parent: portNode, Stage: flags.Stage(), Ends: tcpFlags},
+		udpNode:      {Parent: networkNode, Stage: ports, Ends: udpPorts, Before: set.UDPVacuous.Members},
+		icmpNode:     {Parent: networkNode, Stage: types.Stage(), Ends: icmp},
+		flagOnlyNode: {Parent: networkNode, Stage: flags.Stage(), Ends: tcpVac},
+	})
+	if err != nil {
+		return err
+	}
+	paths := []classify.TreePath{
+		{
+			Kind: flagNode, Root: tables.TCPRoot, Name: name("tcp_root_joint"),
+			Leaf: &tables.TCP.FlagsJoint, LeafName: name("flags_joint"),
+		},
+		{Kind: udpNode, Root: tables.UDPRoot, Name: name("udp_root_joint")},
+		{Kind: icmpNode, Root: tables.ICMPRoot, Name: name("icmp_root_joint")},
+	}
 	if set.TCPVacuous.Count > 0 {
-		if err := transport.JoinRules(flags.Stage(), set.TCPVacuous.Members, tables.TCPVac, &module.Entity, name("tcp_vac_joint")); err != nil {
-			return err
-		}
+		paths = append(paths, classify.TreePath{
+			Kind: flagOnlyNode, Root: tables.TCPVac, Name: name("tcp_vac_joint"), Bounded: true,
+		})
+	}
+	if err := tree.CommitPaths(&module.Entity, paths...); err != nil {
+		return err
 	}
 	if set.UDPVacuous.Count > 0 {
-		if err := transport.Decode(set.UDPVacuous.Members, tables.UDPVacMap, context, name("udp_vac_rules")); err != nil {
+		transport, err := core.Before(plain)
+		if err != nil {
 			return err
 		}
+		return transport.Decode(set.UDPVacuous.Members, tables.UDPVacMap, context, name("udp_vac_rules"))
 	}
 	return nil
 }
