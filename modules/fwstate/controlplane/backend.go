@@ -83,6 +83,12 @@ func syncSettings(config *fwstatefb.SyncConfig) fwstateshm.SyncConfig {
 			DstAddr: endpoint.DstAddr(&address).ToAddr().As16(),
 			Port:    uint16(endpoint.Port()),
 		}
+		if config.EndpointTargetsLength() != 0 {
+			var target fwstatefb.SyncTarget
+			config.EndpointTargets(&target, idx)
+			settings.Endpoints[idx].Device = string(target.Device())
+			settings.Endpoints[idx].Mode = fwstateshm.SyncMode(target.Mode())
+		}
 	}
 	var listener fwstatefb.SyncListenEndpoint
 	for idx := range settings.Listeners {

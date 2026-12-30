@@ -47,6 +47,12 @@ impl Serialize for IPv6Address {
     }
 }
 
+impl Serialize for fb::SyncMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.variant_name().unwrap_or("UNKNOWN"))
+    }
+}
+
 impl From<&args::SyncEndpoint> for fb::SyncEndpoint {
     fn from(endpoint: &args::SyncEndpoint) -> Self {
         Self::new(&endpoint.src.into(), &endpoint.dst.into(), u32::from(endpoint.port))
@@ -113,6 +119,15 @@ fn config_block(response: &fb::ShowConfigResponse<'_>) -> display::KeyValue {
             .row(&format!("endpoint {idx} src addr"), Ipv6Addr::from(endpoint.src_addr()))
             .row(&format!("endpoint {idx} dst addr"), Ipv6Addr::from(endpoint.dst_addr()))
             .row(&format!("endpoint {idx} port"), endpoint.port());
+        if let Some(targets) = sync_config.endpoint_targets().filter(|targets| idx < targets.len()) {
+            let target = targets.get(idx);
+            if let Some(device) = target.device() {
+                block = block.row(&format!("endpoint {idx} device"), device).row(
+                    &format!("endpoint {idx} mode"),
+                    target.mode().variant_name().unwrap_or("UNKNOWN"),
+                );
+            }
+        }
     }
     for (idx, listener) in sync_config.listeners().unwrap_or_default().iter().enumerate() {
         block = block
@@ -155,11 +170,29 @@ fn timeout(value: Option<Duration>) -> Result<Option<u64>, String> {
         .map_err(|_| "timeout exceeds 64 bits".to_owned())
 }
 
-/// The CLI always replaces both lists. Omitted scalar flags and map names
+/// The CLI always replaces all lists. Omitted scalar flags and map names
 /// keep their stored values, while an explicit empty name unlinks a map.
 fn update_request(cmd: &UpdateCmd, receive: bool) -> Result<FlatRequest<fb::UpdateConfigRequest<'static>>, String> {
     let mut builder = FlatBufferBuilder::new();
+    let endpoint_targets = if cmd.sync_endpoint.iter().any(|endpoint| endpoint.target.is_some()) {
+        let targets: Vec<_> = cmd
+            .sync_endpoint
+            .iter()
+            .map(|endpoint| {
+                let (mode, device) = match &endpoint.target {
+                    Some(args::SyncTarget::Input(device)) => (fb::SyncMode::IN, Some(builder.create_string(device))),
+                    Some(args::SyncTarget::Output(device)) => (fb::SyncMode::OUT, Some(builder.create_string(device))),
+                    None => (fb::SyncMode::PIPELINE, None),
+                };
+                fb::SyncTarget::create(&mut builder, &fb::SyncTargetArgs { device, mode })
+            })
+            .collect();
+        Some(builder.create_vector(&targets))
+    } else {
+        None
+    };
     let settings = fb::SyncConfigArgs {
+        endpoint_targets,
         endpoints: Some(builder.create_vector_from_iter(cmd.sync_endpoint.iter().map(fb::SyncEndpoint::from))),
         listeners: Some(builder.create_vector_from_iter(cmd.listen_endpoint.iter().map(fb::SyncListenEndpoint::from))),
         tcp_syn_ack: timeout(cmd.tcp_syn_ack)?,
@@ -396,11 +429,13 @@ mod tests {
         let mut cmd = update_cmd("fwstate0", Some("map4"), None);
         cmd.sync_endpoint = vec![
             args::SyncEndpoint {
+                target: None,
                 src: Ipv6Addr::LOCALHOST,
                 dst: Ipv6Addr::UNSPECIFIED,
                 port: 9999,
             },
             args::SyncEndpoint {
+                target: Some(args::SyncTarget::Output("ring0".into())),
                 src: Ipv6Addr::LOCALHOST,
                 dst: Ipv6Addr::LOCALHOST,
                 port: 10000,
@@ -420,6 +455,8 @@ mod tests {
             ("endpoint 1 src addr", "::1"),
             ("endpoint 1 dst addr", "::1"),
             ("endpoint 1 port", "10000"),
+            ("endpoint 1 device", "ring0"),
+            ("endpoint 1 mode", "OUT"),
             ("tcp timeout", "60000 ms"),
             ("sync suppress timeout", "0 ms"),
         ] {
@@ -492,6 +529,7 @@ mod tests {
             json!({
                 "name": "cfg", "receive": false, "map_name_v4": "", "map_name_v6": "map6",
                 "sync_config": {
+                    "endpoint_targets": [],
                     "endpoints": [
                         {"src_addr":"fd00::1","dst_addr":"ff02::1","port":9999},
                         {"src_addr":"fd00::1","dst_addr":"2001:db8::2","port":10000}
@@ -541,6 +579,7 @@ mod tests {
         use args::SyncEndpoint as Endpoint;
 
         let expected = Endpoint {
+            target: None,
             src: "fd00::1".parse().unwrap(),
             dst: "ff02::1".parse().unwrap(),
             port: 9999,
@@ -564,6 +603,24 @@ mod tests {
         assert_eq!(Ok(expected), args::parse_sync_listen_endpoint("ff02::1:9999"));
         assert_matches!(args::parse_sync_listen_endpoint("ff02::1"), Err(_));
         assert_matches!(args::parse_sync_listen_endpoint("ff02::1:0"), Err(_));
+    }
+
+    #[test]
+    fn test_sync_target_round_trip() {
+        let mut cmd = update_cmd("cfg", None, None);
+        for value in ["::1@ff02::1:9", "::1@ff02::1:9@IN: ", "::1@ff02::1:9@OUT:ring"] {
+            cmd.sync_endpoint.push(args::parse_sync_endpoint(value).unwrap());
+        }
+        let bytes = encoded(&cmd);
+        let request = flatbuffers::root::<fb::UpdateConfigRequest>(bytes.as_ref()).unwrap();
+        let targets = request.sync_config().unwrap().endpoint_targets().unwrap();
+        assert_eq!(targets.get(0).mode(), fb::SyncMode::PIPELINE);
+        assert_eq!(targets.get(1).mode(), fb::SyncMode::IN);
+        assert_eq!(targets.get(1).device(), Some(" "));
+        assert_eq!(targets.get(2).mode(), fb::SyncMode::OUT);
+        assert_eq!(targets.get(2).device(), Some("ring"));
+        assert!(args::parse_sync_endpoint("::1@ff02::1:9@OUT:").is_err());
+        assert!(args::parse_sync_endpoint("::1@ff02::1:9@BAD:ring").is_err());
     }
 
     #[test]

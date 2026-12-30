@@ -114,6 +114,31 @@ local writer after ACL even when there are no emission destinations. A CLI
 update replaces the selected module's endpoint list, including clearing it
 when omitted. A combined listener and emission update is rejected.
 
+**Upgrade** FWState endpoint storage changes the shared-memory layout to
+`0x0023`. Stop both planes, recreate shared memory and restart matching
+versions together. Existing endpoint lists continue to work unchanged.
+
+By default each locally generated copy continues through the current pipeline.
+Append `@IN:device` or `@OUT:device` to a sync endpoint to skip the remaining
+modules and enter that device's input or output pipeline. For example,
+`--sync-endpoint '2001:db8::1@ff02::1:9999@OUT:ring0'` selects ring0 output.
+The original packet and received sync traffic keep their usual paths.
+An unresolved target drops only its copy. For physical output, arrange for
+the destination path to set Ethernet addresses, which start at zero.
+
+In YAML, omit `endpoint_targets` for the default or provide one entry per
+endpoint in the same order. This example keeps the second copy in the pipeline.
+
+```yaml
+sync_config:
+  endpoints:
+    - {src_addr: "2001:db8::1", dst_addr: "ff02::1", port: 9999}
+    - {src_addr: "2001:db8::1", dst_addr: "ff02::2", port: 9999}
+  endpoint_targets:
+    - {mode: OUT, device: ring0}
+    - {mode: PIPELINE}
+```
+
 The stash size is set when the map is created: 0 selects room for 64 records,
 at most 1 MiB. Records past it are dropped and counted in
 `acl_sync_overflow`; the packet verdict does not change.

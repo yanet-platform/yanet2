@@ -139,7 +139,7 @@ func (m *UpdateConfigRequest) Merge(previous *ShowConfigResponse) *ShowConfigRes
 }
 
 // Only an omitted sync table keeps the old lists. A present table supplies
-// both replacements, including when it contains only a scalar.
+// all replacements, including when it contains only a scalar.
 func mergeSettings(builder *flatbuffers.Builder, update, stored *SyncConfig) flatbuffers.UOffsetT {
 	var endpoint SyncEndpoint
 	var source, destination commonfb.IPv6Address
@@ -163,7 +163,22 @@ func mergeSettings(builder *flatbuffers.Builder, update, stored *SyncConfig) fla
 	}
 	listeners := builder.EndVector(listenerCount)
 
+	var targets flatbuffers.UOffsetT
+	if count := update.EndpointTargetsLength(); count != 0 {
+		offsets := make([]flatbuffers.UOffsetT, count)
+		var target SyncTarget
+		for idx := range offsets {
+			update.EndpointTargets(&target, idx)
+			offsets[idx] = target.UnPack().Pack(builder)
+		}
+		SyncConfigStartEndpointTargetsVector(builder, count)
+		for idx := count - 1; idx >= 0; idx-- {
+			builder.PrependUOffsetT(offsets[idx])
+		}
+		targets = builder.EndVector(count)
+	}
 	SyncConfigStart(builder)
+	SyncConfigAddEndpointTargets(builder, targets)
 	SyncConfigAddEndpoints(builder, endpoints)
 	SyncConfigAddListeners(builder, listeners)
 	SyncConfigAddTcpSynAck(builder, *cmp.Or(update.TcpSynAck(), stored.TcpSynAck()))

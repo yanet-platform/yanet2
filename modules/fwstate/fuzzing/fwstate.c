@@ -339,13 +339,6 @@ fwstate_test_config(struct cp_module **cp_module) {
 	SET_OFFSET_OF(&fuzz_gen.config_gen_ectxs, &fuzz_gen_ectx_ptr);
 	fuzz_gen.config_gen_ectx_count = 1;
 	fuzz_params.module_ectx.abs_config_gen_ectx = &fuzz_gen_ectx;
-	int rc = fuzz_params.module->commit_ectx_handler(
-		&fuzz_params.module_ectx, &config->cp_module
-	);
-	if (rc != 0) {
-		return rc;
-	}
-
 	// Configure sync settings: one multicast emission endpoint and one
 	// listener on the same address, so the wrapper packets are received
 	// and the stash consumer emits.
@@ -381,6 +374,7 @@ fwstate_test_config(struct cp_module **cp_module) {
 		}
 		return -ENOMEM;
 	}
+	*endpoint = (struct fwstate_sync_endpoint){0};
 	memcpy(endpoint->src_addr, src_addr, 16);
 	memcpy(endpoint->dst_addr, multicast_addr, 16);
 	endpoint->port = rte_cpu_to_be_16(9999);
@@ -403,6 +397,13 @@ fwstate_test_config(struct cp_module **cp_module) {
 	// repeated frames for the same 5-tuple probe the fwmap without a write
 	// lock and may be discarded, covering the new code path.
 	config->sync_config.sync_suppress_timeout = 8000000000ULL;
+
+	int rc = fuzz_params.module->commit_ectx_handler(
+		&fuzz_params.module_ectx, &config->cp_module
+	);
+	if (rc != 0) {
+		return rc;
+	}
 
 	*cp_module = (struct cp_module *)config;
 	return 0;

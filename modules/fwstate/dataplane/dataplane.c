@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #include "lib/dataplane/packet/data.h"
 #include "lib/dataplane/packet/packet.h"
 #include "lib/dataplane/pipeline/econtext.h"
+#include "lib/dataplane/pipeline/schedule.h"
 #include "lib/dataplane/time/clock.h"
 #include "lib/dataplane/worker/worker.h"
 #include "lib/fwstate/stash.h"
@@ -466,8 +468,7 @@ fwstate_process_sync_v6(
 
 // Applied frames waiting to be packed into one wire packet.
 //
-// Frames pack up to the limit; the emitted packet continues the current
-// pipeline execution.
+// All destinations receive the same batch of frames.
 struct fwstate_sync_batch {
 	uint32_t count;
 	uint32_t limit;
@@ -487,69 +488,64 @@ struct fwstate_emitter {
 	// The config's endpoints, in configuration order; emission addresses
 	// one copy of every built packet to each one.
 	const struct fwstate_sync_endpoint *endpoints;
+	struct device_entry_ectx *const *entries;
 	uint32_t endpoint_count;
 	struct fwstate_sync_batch batch;
 };
 
-// Stamp one built sync packet for every endpoint and push the copies
-// to the output.
-//
-// The clones of every endpoint after the first are taken while the packet
-// is still destination-neutral; a clone or finalize failure loses only
-// that endpoint's copy.
+// Clone the next copy before handing off this one. A clone failure skips
+// the later endpoint and never changes a scheduled packet's redirect budget.
 static void
 fwstate_emit_sync_packet(
 	struct fwstate_emitter *emitter, struct packet *packet
 ) {
-	const uint16_t recirc_limit = emitter->module_ectx->packet_recirc_limit;
-	// The original packet serves the first endpoint that accepts it and
-	// every further endpoint gets a clone; a failed clone skips that
-	// endpoint's copy alone. A finalize failure is the packet's own
-	// shape, the same for every endpoint, so the first one frees the
-	// packet and ends the loop - and the original is freed when no
-	// endpoint consumed it.
-	bool consumed = false;
-	for (uint32_t idx = 0; idx < emitter->endpoint_count; ++idx) {
+	const uint16_t limit = emitter->module_ectx->packet_recirc_limit;
+	struct packet_front *front = emitter->packet_front;
+	uint32_t next = 0;
+	while (next < emitter->endpoint_count) {
+		const uint32_t idx = next++;
 		const struct fwstate_sync_endpoint *endpoint =
 			&emitter->endpoints[idx];
-
 		struct packet *copy = packet;
-		if (consumed) {
-			copy = worker_clone_packet(
-				emitter->dp_worker, packet, recirc_limit
+		while (next < emitter->endpoint_count) {
+			packet = worker_clone_packet(
+				emitter->dp_worker, copy, limit
 			);
-			if (unlikely(copy == NULL)) {
-				emitter->counters->sync_alloc_failed[0] += 1;
-				continue;
+			if (likely(packet != NULL)) {
+				break;
 			}
-			// The clone halves both lineages - the bound that keeps
-			// a recirculating fan-out finite. These copies are not
-			// a fan-out of one packet: each leaves the module as an
-			// independent one, so both restart at the full limit
-			// and no endpoint's copy runs out of redirects before
-			// the later ones are made.
-			packet->recirc_initialized = 0;
-			packet_recirc_init(packet, recirc_limit);
-			copy->recirc_initialized = 0;
-			packet_recirc_init(copy, recirc_limit);
+			emitter->counters->sync_alloc_failed[0] += 1;
+			++next;
 		}
 		if (!fwstate_finalize_internal_sync(copy, endpoint)) {
 			worker_packet_free(copy);
-			if (!consumed) {
-				// copy is the original: nothing downstream may
-				// touch it again.
-				return;
-			}
 			continue;
 		}
-		consumed = true;
+		// Each locally emitted endpoint starts an independent lineage.
+		copy->recirc_initialized = 0;
+		packet_recirc_init(copy, limit);
+		struct device_entry_ectx *entry = NULL;
+		if (endpoint->mode != FWSTATE_SYNC_PIPELINE) {
+			entry = emitter->entries[idx];
+			if (unlikely(entry == NULL)) {
+				packet_front_drop(front, copy);
+				continue;
+			}
+		}
 		emitter->counters->internal_forwarded[0] += 1;
 		emitter->counters->internal_forwarded[1] +=
 			packet_to_mbuf(copy)->pkt_len;
-		packet_front_output(emitter->packet_front, copy);
-	}
-	if (!consumed) {
-		worker_packet_free(packet);
+		if (endpoint->mode == FWSTATE_SYNC_IN) {
+			module_ectx_route_input(
+				emitter->module_ectx, front, entry, copy
+			);
+		} else if (endpoint->mode == FWSTATE_SYNC_OUT) {
+			module_ectx_route_output(
+				emitter->module_ectx, front, entry, copy
+			);
+		} else {
+			packet_front_output(front, copy);
+		}
 	}
 }
 
@@ -586,8 +582,7 @@ fwstate_sync_batch_flush(struct fwstate_emitter *emitter) {
 
 // Queue one applied record for emission.
 //
-// A full batch closes first; the emitted packet continues the current
-// pipeline execution, so whatever module follows decides its fate.
+// A full batch is sent to every endpoint before the next record is queued.
 static void
 fwstate_sync_batch_add(
 	struct fwstate_emitter *emitter,
@@ -878,6 +873,7 @@ fwstate_handle_packets(
 	emitter.counters = counters;
 	// Batching only needs to know whether any endpoint is configured at
 	// all; every entry in the list is live.
+	emitter.entries = prepared->entries;
 	emitter.endpoints = ADDR_OF(&sync_config->endpoints);
 	emitter.endpoint_count = sync_config->endpoint_count;
 	emitter.emit_any = emitter.endpoint_count > 0;
@@ -934,6 +930,66 @@ fwstate_handle_packets(
 struct fwstate_module {
 	struct module module;
 };
+
+// Only redirected sync traffic needs a per-worker destination table.
+//
+// Device links may be absent for one generation. A missing target drops
+// its own copy without sending it through the originating chain.
+static int
+fwstate_prepare_entries(
+	struct module_ectx *ctx,
+	struct fwstate_prepared *prepared,
+	const struct fwstate_sync_config *sync
+) {
+	prepared->entries = NULL;
+	const struct fwstate_sync_endpoint *endpoints =
+		ADDR_OF(&sync->endpoints);
+	for (uint32_t idx = 0; idx < sync->endpoint_count; ++idx) {
+		const struct fwstate_sync_endpoint *endpoint = &endpoints[idx];
+		if (endpoint->mode == FWSTATE_SYNC_PIPELINE) {
+			continue;
+		}
+		if (prepared->entries == NULL) {
+			struct dp_config *dp = module_ectx_dp_config(ctx);
+			if (dp == NULL) {
+				return -EINVAL;
+			}
+			prepared->arena = &dp->memory_context;
+			prepared->entries = memory_balloc(
+				prepared->arena,
+				sizeof(*prepared->entries) *
+					sync->endpoint_count
+			);
+			if (prepared->entries == NULL) {
+				return -ENOMEM;
+			}
+		}
+		struct module_device_target *target =
+			module_ectx_device_target(ctx, endpoint->device_id);
+		prepared->entries[idx] = target == NULL ? NULL
+					 : endpoint->mode == FWSTATE_SYNC_IN
+						 ? target->abs_input_entry
+						 : target->abs_output_entry;
+	}
+	return 0;
+}
+
+static void
+fwstate_release_ectx(struct module_ectx *ctx, struct cp_module *cp_module) {
+	struct fwstate_prepared *prepared = ctx->abs_module_prepared;
+	if (prepared == NULL || prepared->entries == NULL) {
+		return;
+	}
+	const struct fwstate_module_config *config = container_of(
+		cp_module, struct fwstate_module_config, cp_module
+	);
+	memory_bfree(
+		prepared->arena,
+		prepared->entries,
+		sizeof(*prepared->entries) * config->sync_config.endpoint_count
+	);
+	prepared->entries = NULL;
+}
 
 // Link an execution context to its worker's stashes in the linked maps,
 // to the config's read position for that worker and to the counters of
@@ -1006,7 +1062,9 @@ fwstate_module_commit_ectx(
 		&prepared->map[1]
 	);
 	prepared->position = has_position ? positions + worker_idx : NULL;
-	return 0;
+	return fwstate_prepare_entries(
+		module_ectx, prepared, &config->sync_config
+	);
 }
 
 static struct module *
@@ -1026,6 +1084,7 @@ new_fwstate_module(const char *name, module_handler handler) {
 	snprintf(module->module.name, sizeof(module->module.name), "%s", name);
 	module->module.handler = handler;
 	module->module.commit_ectx_handler = fwstate_module_commit_ectx;
+	module->module.release_ectx_handler = fwstate_release_ectx;
 	module->module.prepared_size = sizeof(struct fwstate_prepared);
 
 	return &module->module;

@@ -18,13 +18,22 @@ struct SyncEndpoint {
   port:uint;
 }
 
+enum SyncMode:ubyte { PIPELINE, IN, OUT }
+
+/// IN and OUT schedule the copy on the named device entry.
+/// PIPELINE keeps the copy in the current chain and takes no device.
+table SyncTarget {
+  device:string;
+  mode:SyncMode;
+}
+
 /// A listener claims incoming IPv6 UDP packets independently of emission.
 struct SyncListenEndpoint {
   dst_addr:common.commonfb.v1.IPv6Address (yaml_address_string);
   port:uint;
 }
 
-/// Supplying sync settings replaces both lists in full. An omitted or
+/// Supplying sync settings replaces all lists in full. An omitted or
 /// empty list clears it. Omitted scalars retain their previous values.
 ///
 /// Timeouts are in nanoseconds. Each effective timeout includes the
@@ -41,6 +50,9 @@ table SyncConfig {
   sync_suppress_timeout:ulong = null;
   /// Maximum IPv6 packet size in bytes, headers included. Zero selects 1500.
   sync_mtu:uint = null;
+  /// Optional, one target per emission endpoint in the same order.
+  /// An empty vector keeps all copies in the current chain.
+  endpoint_targets:[SyncTarget];
 }
 
 /// Set receive on every request targeting fwstate-receive.

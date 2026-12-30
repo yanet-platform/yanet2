@@ -402,3 +402,19 @@ func Test_DefaultSyncConfig_ReturnsIndependentConfigs(t *testing.T) {
 
 	require.Equal(t, want, got)
 }
+
+// Test_SyncConfig_ValidateMerged_EndpointTargets verifies that targets match
+// the endpoint count and only directed modes require a device.
+func Test_SyncConfig_ValidateMerged_EndpointTargets(t *testing.T) {
+	cfg := &fwstatefb.SyncConfigT{Endpoints: []*fwstatefb.SyncEndpointT{{
+		SrcAddr: commonfb.NewIPv6Address(netip.MustParseAddr("2001:db8::1").As16()),
+		DstAddr: commonfb.NewIPv6Address(netip.MustParseAddr("ff02::1").As16()), Port: 9999,
+	}}}
+	require.NoError(t, settings(cfg).ValidateMerged())
+	for _, targets := range [][]*fwstatefb.SyncTargetT{
+		{{}, {}}, {{Mode: fwstatefb.SyncModeIN}}, {{Device: "ring0"}}, {{Mode: 99}},
+	} {
+		cfg.EndpointTargets = targets
+		require.ErrorContains(t, settings(cfg).ValidateMerged(), "endpoint_targets")
+	}
+}

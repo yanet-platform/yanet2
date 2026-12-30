@@ -15,9 +15,16 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
 /// destination, and the destination port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncEndpoint {
+    pub target: Option<SyncTarget>,
     pub src: Ipv6Addr,
     pub dst: Ipv6Addr,
     pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncTarget {
+    Input(String),
+    Output(String),
 }
 
 /// Parse "DST:PORT"; accepts both "[dst]:port" and "dst:port".
@@ -57,12 +64,27 @@ pub(crate) fn parse_sync_listen_endpoint(value: &str) -> Result<SyncListenEndpoi
     Ok(SyncListenEndpoint { dst, port })
 }
 
-/// Parse "SRC@DST:PORT"; DST:PORT accepts both "[dst]:port" and "dst:port".
+/// Parse "SRC@DST:PORT[@MODE:DEVICE]" with optional brackets around DST.
 pub(crate) fn parse_sync_endpoint(value: &str) -> Result<SyncEndpoint, String> {
     let (src, rest) = value.split_once('@').ok_or("endpoint must be SRC@DST:PORT")?;
     let src: Ipv6Addr = src.parse().map_err(|err| format!("invalid source address: {err}"))?;
-    let (dst, port) = parse_destination_port("endpoint", rest)?;
-    Ok(SyncEndpoint { src, dst, port })
+    let (address, target) = match rest.split_once('@') {
+        None => (rest, None),
+        Some((address, route)) => {
+            let (mode, device) = route.split_once(':').ok_or("expected IN:DEVICE or OUT:DEVICE")?;
+            if device.is_empty() {
+                return Err("empty device name".into());
+            }
+            let target = match mode {
+                "IN" => SyncTarget::Input(device.to_owned()),
+                "OUT" => SyncTarget::Output(device.to_owned()),
+                _ => return Err("expected IN:DEVICE or OUT:DEVICE".into()),
+            };
+            (address, Some(target))
+        }
+    };
+    let (dst, port) = parse_destination_port("endpoint", address)?;
+    Ok(SyncEndpoint { src, dst, port, target })
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -121,7 +143,9 @@ pub struct UpdateCmd {
     /// update always replaces the whole list, so an update naming none
     /// clears it. Named --sync-endpoint because the shared global
     /// --endpoint names the gateway.
-    #[arg(long = "sync-endpoint", value_name = "SRC@DST:PORT", value_parser = parse_sync_endpoint)]
+    /// Append @IN:DEVICE or @OUT:DEVICE to send this copy to a device
+    /// instead of continuing through the current chain.
+    #[arg(long = "sync-endpoint", value_name = "SRC@DST:PORT[@MODE:DEVICE]", value_parser = parse_sync_endpoint)]
     pub sync_endpoint: Vec<SyncEndpoint>,
 
     /// Requires --receive. Incoming packets (e.g., "ff02::1:9999")

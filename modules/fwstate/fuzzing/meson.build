@@ -4,6 +4,7 @@ fuzzing_targets += {
     'source': files('fwstate.c'),
     'deps': [
       lib_packet_dp_dep,
+      lib_dp_zone_dep,
       lib_fwstate_dp_dep,
       lib_fwstate_objects_dep,
       lib_time_dp_dep,

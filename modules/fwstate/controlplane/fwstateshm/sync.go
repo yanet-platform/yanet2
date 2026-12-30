@@ -25,10 +25,21 @@ const (
 	DefaultTimeout uint64 = 16e9
 )
 
+// SyncMode selects the current chain or a linked device entry.
+type SyncMode uint8
+
+const (
+	SyncPipeline SyncMode = SyncMode(layout.FwstateSyncPipeline)
+	SyncIn       SyncMode = SyncMode(layout.FwstateSyncIn)
+	SyncOut      SyncMode = SyncMode(layout.FwstateSyncOut)
+)
+
 // SyncEndpoint is one synchronization destination: the source stamped on
 // packets emitted toward it, the destination address, and the destination
 // port in host byte order and must be nonzero.
 type SyncEndpoint struct {
+	Device  string
+	Mode    SyncMode
 	SrcAddr [16]byte
 	DstAddr [16]byte
 	Port    uint16

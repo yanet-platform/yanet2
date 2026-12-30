@@ -9,7 +9,7 @@ import { vector } from './filterWire';
 
 interface SyncConfig {
     // Supplying sync_config replaces both lists, even if either is omitted.
-    endpoints?: { src_addr: string; dst_addr: string; port: number }[];
+    endpoints?: { src_addr: string; dst_addr: string; port: number; mode?: 'PIPELINE' | 'IN' | 'OUT'; device?: string }[];
     listeners?: { dst_addr: string; port: number }[];
     tcp_syn_ack?: bigint;
     tcp_syn?: bigint;
@@ -60,10 +60,14 @@ const writeSyncConfig = (builder: Builder, sync: SyncConfig): Offset => {
         const dst = parseAddress(listener.dst_addr);
         fb.SyncListenEndpoint.createSyncListenEndpoint(builder, dst >> 64n, BigInt.asUintN(64, dst), uint32(listener.port));
     });
+    const targets = sync.endpoints?.some(e => e.mode && e.mode !== 'PIPELINE')
+        ? fb.SyncConfig.createEndpointTargetsVector(builder, sync.endpoints.map(e =>
+            fb.SyncTarget.createSyncTarget(builder, e.device ? builder.createString(e.device) : 0, fb.SyncMode[e.mode ?? 'PIPELINE'])))
+        : 0;
     return fb.SyncConfig.createSyncConfig(builder, endpoints, listeners,
         timeout(sync.tcp_syn_ack), timeout(sync.tcp_syn), timeout(sync.tcp_fin), timeout(sync.tcp),
         timeout(sync.udp), timeout(sync.default), timeout(sync.sync_suppress_timeout),
-        sync.sync_mtu === undefined ? null : uint32(sync.sync_mtu));
+        sync.sync_mtu === undefined ? null : uint32(sync.sync_mtu), targets);
 };
 
 export const fwstate = {

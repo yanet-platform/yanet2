@@ -846,3 +846,56 @@ func validIPv6UDPChecksum(ip6 *layers.IPv6, udp *layers.UDP) bool {
 	}
 	return udp.Checksum == binary.BigEndian.Uint16(buffer.Bytes()[6:8])
 }
+
+// Test_ACL_FWState_SyncEndpointDelivery verifies that direct copies bypass the
+// remaining chain and an unresolved target discards only its own copy.
+func Test_ACL_FWState_SyncEndpointDelivery(t *testing.T) {
+	h, agent, backend := setupACLFWStateSyncHarnessTopology(t, 1, []string{"port0", "port1", "port2"})
+	map4, map6 := publishSyncMaps(t, h, agent)
+
+	syncConfig := fwstateshm.DefaultSyncConfig()
+	syncSource := netip.MustParseAddr("2001:db8::1").As16()
+	syncMulticast := netip.MustParseAddr("ff02::1").As16()
+	syncConfig.Endpoints = []fwstateshm.SyncEndpoint{
+		{SrcAddr: syncSource, DstAddr: syncMulticast, Port: 9999, Mode: fwstateshm.SyncIn, Device: "port1"},
+		{SrcAddr: syncSource, DstAddr: syncMulticast, Port: 10000, Mode: fwstateshm.SyncOut, Device: "port1"},
+		{SrcAddr: syncSource, DstAddr: syncMulticast, Port: 10001},
+		{SrcAddr: syncSource, DstAddr: syncMulticast, Port: 10002, Mode: fwstateshm.SyncOut, Device: "missing"},
+	}
+	publishFWStateConfig(t, h, agent, "shared-fwstate", &syncConfig, map4.Name(), map6.Name())
+
+	aclConfig, err := backend.NewModule("shared-acl", createStateRules(), map4.Name(), map6.Name())
+	require.NoError(t, err)
+	h.RetainConfig(aclConfig.Free)
+	require.NoError(t, backend.UpdateModule(aclConfig))
+	wireACLFWStateSyncPipeline(t, h, agent, "shared-acl", "shared-fwstate")
+	forwardtest.PublishSink(t, h, agent, "redirect", []forwardshm.ForwardRule{{VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port2", Mode: forwardshm.ModeOut, Counter: "copy"}})
+	h.WireChain(t, "redirect", "redirect", []cpconfig.ChainModuleConfig{{Type: "forward", Name: "redirect"}})
+	dummy := []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}}
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: "port1", Input: []cpconfig.DevicePipelineConfig{{Name: "redirect", Weight: 1}}, Output: dummy}, cpconfig.DeviceConfig{Name: "port2", Output: dummy})
+	require.NoError(t, h.SetTime(time.Unix(1, 0)))
+	packet := syncStatePacket(t)
+	result, err := h.Round(0, 0, packet.Data())
+	require.NoError(t, err)
+	require.Len(t, result.Output, 4)
+	require.Len(t, result.Drop, 1)
+	_, _, dropped, _ := parseSyncPacket(t, result.Drop[0])
+	require.Equal(t, layers.UDPPort(10002), dropped.DstPort)
+	require.Contains(t, result.Output, packet.Data())
+	remaining := map[layers.UDPPort]uint16{}
+	for idx, raw := range result.Output {
+		if bytes.Equal(raw, packet.Data()) {
+			continue
+		}
+		_, ip, udp, payload := parseSyncPacket(t, raw)
+		require.True(t, validIPv6UDPChecksum(ip, udp))
+		require.Len(t, payload, fwstatemapshm.SyncFrameSize)
+		remaining[udp.DstPort] = result.OutputDescriptors[idx].RecircRemaining
+	}
+	// IN crosses the redirect module. OUT and the legacy sink each route once.
+	require.Len(t, remaining, 3)
+	require.Equal(t, remaining[10001], remaining[10000])
+	require.Equal(t, remaining[10000]-1, remaining[9999])
+	requireModuleCounterPackets(t, h, zone.ModulePosition{Device: "port0", Pipeline: "shared-acl", Function: "shared-acl", Chain: "shared-acl_chain", ModuleType: "forward", ModuleName: "shared-acl-sink"}, "rx", 2)
+	requireModuleCounterPackets(t, h, zone.ModulePosition{Device: "port1", Pipeline: "redirect", Function: "redirect", Chain: "redirect_chain", ModuleType: "forward", ModuleName: "redirect"}, "copy", 1)
+}
