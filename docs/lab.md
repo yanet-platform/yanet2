@@ -212,11 +212,12 @@ done
 
 The guest boot script creates a local CA and certificates for the gateway,
 checker and operators. The checker probes each HTTP listener once per VIP
-in the `l3b-reals` namespace and submits the results to the gateway over
-gRPC with mutual TLS. Health expires after one hour.
+in the `l3b-reals` namespace. If any probe fails, the checker exits without
+submitting a batch. Otherwise, it sends the gateway one batch over gRPC
+with mutual TLS. For each real, it submits operational `enabled=true`,
+the configured weight and a one-hour health deadline. Administratively
+disabled reals stay disabled.
 Recheck a VIP with `python3 /tmp/yanet/l3b-demo/demo.py health l3b-demo`.
-A successful check also enables all reals for that VIP and submits their
-configured weights.
 
 The host does not have a route to the VIPs. To run one request without an
 interactive shell, use `just lab --session l3b-demo exec -- curl` with the
