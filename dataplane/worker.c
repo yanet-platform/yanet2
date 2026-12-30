@@ -83,10 +83,11 @@
 // its service for the round.
 static void
 worker_rx_stage(struct dataplane_worker *worker) {
-	for (uint32_t asgn_idx = 0; asgn_idx < worker->assignment_count;
-	     ++asgn_idx) {
-		struct worker_assignment *assignment =
-			worker->assignments + asgn_idx;
+	const struct worker_assignment *end =
+		worker->assignments + worker->assignment_count;
+	for (struct worker_assignment *assignment = worker->assignments;
+	     assignment != end;
+	     ++assignment) {
 		struct worker_read_ctx *ctx = &assignment->read_ctx;
 
 		for (uint16_t burst = 0; burst < ctx->weight; ++burst) {
