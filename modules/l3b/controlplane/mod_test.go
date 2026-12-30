@@ -468,8 +468,8 @@ func Test_L3BModule_ClosedPublisher(t *testing.T) {
 	require.NoError(t, err)
 	publisher := module.Publisher()
 	_, err = publisher.UpdateModuleConfig(t.Context(), nil)
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.NoError(t, module.Close())
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	_, err = publisher.UpdateModuleConfig(t.Context(), nil)
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	_, err = publisher.PrepareCreate(t.Context(), &pb.PrepareCreateRequestT{
