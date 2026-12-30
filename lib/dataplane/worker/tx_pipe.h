@@ -114,7 +114,7 @@ worker_tx_pipe_collect(
 );
 
 // True while a pipe holds no mbuf for its consumer yet still has a slot to
-// free. Asked right after a reclaim of the pipe.
+// free. Asked before and after a reclaim of the pipe.
 //
 // A consumer may complete the transmit of what it read before it publishes
 // the read: a reclaim then releases those mbufs and frees none of their
