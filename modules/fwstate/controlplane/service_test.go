@@ -37,7 +37,10 @@ func Test_FWStateService_UpdateConfig_SetsAllFieldsAndClearsSync(t *testing.T) {
 	service := newTestService(harness, agent)
 	syncConfig := &fwstatefb.SyncConfigT{
 		Listeners: []*fwstatefb.SyncListenEndpointT{},
-
+		EndpointTargets: []*fwstatefb.SyncTargetT{
+			{Mode: fwstatefb.SyncModePIPELINE},
+			{Device: "port0", Mode: fwstatefb.SyncModeOUT},
+		},
 		Endpoints: []*fwstatefb.SyncEndpointT{
 			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: 9999},
 			{SrcAddr: syncTestAddr(), DstAddr: syncTestAddr(), Port: 10000},
@@ -58,6 +61,7 @@ func Test_FWStateService_UpdateConfig_SetsAllFieldsAndClearsSync(t *testing.T) {
 	require.Empty(t, stored.MapNameV6)
 	require.Equal(t, maps.v4Name(), stored.MapNameV4)
 	require.Empty(t, stored.SyncConfig.Endpoints)
+	require.Empty(t, stored.SyncConfig.EndpointTargets)
 	require.Equal(t, *syncConfig.Tcp, *stored.SyncConfig.Tcp)
 }
 

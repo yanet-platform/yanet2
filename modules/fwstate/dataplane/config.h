@@ -21,12 +21,18 @@
  * configuration names, with no fixed bound.
  */
 
+enum fwstate_sync_mode {
+	FWSTATE_SYNC_PIPELINE,
+	FWSTATE_SYNC_IN,
+	FWSTATE_SYNC_OUT,
+};
+
 /**
- * One emission endpoint: the source and destination IPv6 addresses and
- * the destination port of locally emitted sync packets.
+ * An emission endpoint selects the IPv6 addresses, destination port and
+ * optional device entry for one locally generated copy.
  *
- * The Ethernet header of emitted packets stays zeroed: the module
- * downstream of fwstate, route, resolves and stamps both MAC addresses.
+ * Ethernet addresses start at zero. The selected path must supply both
+ * addresses before physical transmission.
  */
 struct fwstate_sync_endpoint {
 	// IPv6 source stamped on packets emitted toward dst_addr.
@@ -43,6 +49,8 @@ struct fwstate_sync_endpoint {
 	 * zero port, so every entry emits.
 	 */
 	uint16_t port;
+	uint8_t mode;
+	uint64_t device_id;
 };
 
 /**
@@ -192,6 +200,8 @@ struct fwstate_counters {
 // context's own storage; the position is the config's own entry for that
 // worker and is never reset by the commit handler.
 struct fwstate_prepared {
+	struct device_entry_ectx **entries;
+	struct memory_context *arena;
 	struct fwstate_map_link map[2];
 	struct fwstate_counters counters;
 	struct fwstate_stash_position *position;

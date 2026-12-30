@@ -168,6 +168,25 @@ func (m *SyncConfig) ValidateMerged() error {
 }
 
 func (m *SyncConfig) validateEndpoints() error {
+	if count := m.EndpointTargetsLength(); count != 0 && count != m.EndpointsLength() {
+		return errors.New("endpoint_targets must be empty or have one entry per endpoint")
+	}
+	var target SyncTarget
+	for idx := range m.EndpointTargetsLength() {
+		m.EndpointTargets(&target, idx)
+		switch target.Mode() {
+		case SyncModePIPELINE:
+			if len(target.Device()) != 0 {
+				return fmt.Errorf("endpoint_targets[%d]: PIPELINE takes no device", idx)
+			}
+		case SyncModeIN, SyncModeOUT:
+			if err := commonfb.ValidateTargetName("device", target.Device(), commonfb.MaxDeviceNameLen); err != nil {
+				return fmt.Errorf("endpoint_targets[%d]: %w", idx, err)
+			}
+		default:
+			return fmt.Errorf("endpoint_targets[%d]: unknown mode %d", idx, target.Mode())
+		}
+	}
 	var endpoint SyncEndpoint
 	var listener SyncListenEndpoint
 	var address commonfb.IPv6Address

@@ -17,6 +17,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useConfigListCache, useSearchParamHelpers, usePageContribution, useContainerHeight, useTabCycle, useUnsavedChangesBlocker } from '@yanet/core/hooks';
 import { API, inventoryConfigNames, loadKnownConfigs, unionConfigNames } from '@yanet/core/api';
 import { decodeString } from '@yanet/core/api/fb';
+import { SyncMode } from '@yanet/flatbuffers/modules/fwstate/controlplane/fwstatefb/v1';
 import { formatSyncAddress } from '@yanet/core/api/fwstate';
 import {
     Direction, formatStateAddress, MapKind, type FwStateEntry, type ListEntriesRequest, type MapStats,
@@ -32,12 +33,14 @@ import './fwstate.scss';
 
 // One sync endpoint form entry: an all-empty entry is left unconfigured.
 interface DraftSyncEndpoint {
+    mode: 'PIPELINE' | 'IN' | 'OUT';
+    device: string;
     src: string;
     dst: string;
     port: string;
 }
 
-const emptyDraftSyncEndpoint = (): DraftSyncEndpoint => ({ src: '', dst: '', port: '' });
+const emptyDraftSyncEndpoint = (): DraftSyncEndpoint => ({ src: '', dst: '', port: '', mode: 'PIPELINE', device: '' });
 
 // One sync listener form entry: an all-empty entry is left unconfigured.
 interface DraftSyncListener {
@@ -135,7 +138,7 @@ const isValidEndpointSourceAddress = (value: string): boolean => {
 // An endpoint entry is configured when any of its fields is filled in; a
 // configured entry must then be complete to save.
 const isDraftEndpointConfigured = (endpoint: DraftSyncEndpoint): boolean => {
-    return endpoint.src.trim() !== '' || endpoint.dst.trim() !== '' || endpoint.port.trim() !== '';
+    return endpoint.mode !== 'PIPELINE' || endpoint.src.trim() !== '' || endpoint.dst.trim() !== '' || endpoint.port.trim() !== '';
 };
 
 // A listener entry is configured when any of its fields is filled in.
@@ -188,7 +191,10 @@ const toDraftConfig = (config: Awaited<ReturnType<typeof API.fwstate.showConfig>
         mapNameV6: decodeString(config?.mapNameV6(Encoding.UTF8_BYTES)),
         endpoints: sync ? Array.from({ length: sync.endpointsLength() }, (_, idx) => {
             const endpoint = sync.endpoints(idx)!;
+            const target = idx < sync.endpointTargetsLength() ? sync.endpointTargets(idx) : null;
             return {
+                mode: target?.mode() === SyncMode.IN ? 'IN' : target?.mode() === SyncMode.OUT ? 'OUT' : 'PIPELINE',
+                device: decodeString(target?.device(Encoding.UTF8_BYTES)),
                 src: formatSyncAddress(endpoint.srcAddr()!),
                 dst: formatSyncAddress(endpoint.dstAddr()!),
                 port: String(endpoint.port()),
@@ -1536,6 +1542,7 @@ const FWStateConfigs: React.FC<{ receive: boolean }> = ({ receive }) => {
         if (configuredEndpoints.some((endpoint) => (
             !isValidEndpointSourceAddress(endpoint.src) ||
             !isValidSyncAddress(endpoint.dst) ||
+            (endpoint.mode !== 'PIPELINE' && !endpoint.device) ||
             parseEndpointPort(endpoint.port) === null
         ))) return false;
         if (configuredListeners.some((listener) => (
@@ -1567,6 +1574,8 @@ const FWStateConfigs: React.FC<{ receive: boolean }> = ({ receive }) => {
                 src_addr: endpoint.src,
                 dst_addr: endpoint.dst,
                 port: parseEndpointPort(endpoint.port) ?? 0,
+                mode: endpoint.mode,
+                device: endpoint.mode === 'PIPELINE' ? undefined : endpoint.device,
             })),
             listeners: configuredListeners.map((listener) => ({
                 dst_addr: listener.dst,
@@ -1820,6 +1829,7 @@ const FWStateConfigs: React.FC<{ receive: boolean }> = ({ receive }) => {
             return {
                 src: !isValidEndpointSourceAddress(endpoint.src) ? 'Non-multicast IPv6 source required' : undefined,
                 dst: !isValidSyncAddress(endpoint.dst) ? 'Non-mapped IPv6 required' : undefined,
+                device: endpoint.mode !== 'PIPELINE' && !endpoint.device ? 'Required' : undefined,
                 port: parseEndpointPort(endpoint.port) === null ? 'Integer 1..65535' : undefined,
             };
         });
@@ -1925,6 +1935,17 @@ const FWStateConfigs: React.FC<{ receive: boolean }> = ({ receive }) => {
                                             <label className="fwstate-field">
                                                 <Text variant="caption-2" color="secondary">Port</Text>
                                                 <TextInput type="number" value={endpoint.port} onUpdate={(port) => updateEndpoint(index, { port })} error={endpointErrors[index]?.port} placeholder="9999" />
+                                            </label>
+                                            <label className="fwstate-field">
+                                                <Text variant="caption-2" color="secondary">Delivery</Text>
+                                                <Select value={[endpoint.mode]} options={['PIPELINE', 'IN', 'OUT'].map(value => ({ value, content: value }))}
+                                                    onUpdate={([mode]) => {
+                                                        if (mode === 'PIPELINE' || mode === 'IN' || mode === 'OUT') updateEndpoint(index, { mode });
+                                                    }} />
+                                            </label>
+                                            <label className="fwstate-field">
+                                                <Text variant="caption-2" color="secondary">Device</Text>
+                                                <TextInput disabled={endpoint.mode === 'PIPELINE'} value={endpoint.device} onUpdate={(device) => updateEndpoint(index, { device })} error={endpointErrors[index]?.device} />
                                             </label>
                                             <Button
                                                 size="s"

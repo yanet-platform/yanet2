@@ -71,7 +71,7 @@ describe('Firewall state configurations', () => {
             sync_config: {
                 endpoints: [
                     { src_addr: '2001:db8:1:2:3:4:5:6', dst_addr: 'ff02::1', port: 1 },
-                    { src_addr: '2001:db8::2', dst_addr: '2001:db8::3', port: 65535 },
+                    { src_addr: '2001:db8::2', dst_addr: '2001:db8::3', port: 65535, mode: 'OUT', device: 'ring0 ' },
                 ],
                 listeners: [{ dst_addr: 'ff02::2', port: 1234 }],
                 tcp_syn_ack: 100n, tcp_fin: 0n, tcp: 2n ** 48n - 1n, udp: 13n, default: 0n,
@@ -82,6 +82,10 @@ describe('Firewall state configurations', () => {
         expect(decodeString(request.mapNameV4(Encoding.UTF8_BYTES))).toBe('\uFEFFmap');
         const sync = request.syncConfig()!;
         expect(sync.endpointsLength()).toBe(2);
+        expect(sync.endpointTargetsLength()).toBe(2);
+        expect(sync.endpointTargets(0)!.mode()).toBe(fb.SyncMode.PIPELINE);
+        expect(sync.endpointTargets(1)!.mode()).toBe(fb.SyncMode.OUT);
+        expect(sync.endpointTargets(1)!.device()).toBe('ring0 ');
         expect(formatSyncAddress(sync.endpoints(0)!.srcAddr()!)).toBe('2001:db8:1:2:3:4:5:6');
         expect(formatSyncAddress(sync.endpoints(0)!.dstAddr()!)).toBe('ff02::1');
         expect(sync.endpoints(1)!.port()).toBe(65535);

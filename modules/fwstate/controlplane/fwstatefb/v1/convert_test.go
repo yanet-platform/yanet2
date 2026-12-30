@@ -10,7 +10,7 @@ import (
 )
 
 // Test_UpdateConfigRequest_Merge verifies that an update overwrites only the settings
-// it carries, and replaces both lists whenever it includes sync settings.
+// it carries, and replaces all lists whenever it includes sync settings.
 func Test_UpdateConfigRequest_Merge(t *testing.T) {
 	multicast := func() *commonfb.IPv6AddressT {
 		return commonfb.NewIPv6Address([16]byte{0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
@@ -33,6 +33,7 @@ func Test_UpdateConfigRequest_Merge(t *testing.T) {
 				endpoint(multicast(), 9999),
 				endpoint(unicast(), 10000),
 			},
+			EndpointTargets: []*fwstatefb.SyncTargetT{{Mode: fwstatefb.SyncModeOUT, Device: "ring0"}, {}},
 			Listeners: []*fwstatefb.SyncListenEndpointT{
 				listener(multicast(), 9999),
 				listener(unicast(), 10000),
@@ -53,11 +54,12 @@ func Test_UpdateConfigRequest_Merge(t *testing.T) {
 			want:   stored(),
 		},
 		{
-			name:   "empty update clears both lists and keeps the scalars",
+			name:   "empty update clears all lists and keeps the scalars",
 			update: &fwstatefb.SyncConfigT{},
 			want: func() *fwstatefb.SyncConfigT {
 				cfg := stored()
 				cfg.Endpoints = nil
+				cfg.EndpointTargets = nil
 				cfg.Listeners = nil
 				return cfg
 			}(),
@@ -68,6 +70,7 @@ func Test_UpdateConfigRequest_Merge(t *testing.T) {
 			want: func() *fwstatefb.SyncConfigT {
 				cfg := stored()
 				cfg.Endpoints = nil
+				cfg.EndpointTargets = nil
 				cfg.Listeners = nil
 				cfg.SyncSuppressTimeout = new(uint64(0))
 				return cfg
@@ -81,6 +84,7 @@ func Test_UpdateConfigRequest_Merge(t *testing.T) {
 			want: func() *fwstatefb.SyncConfigT {
 				cfg := stored()
 				cfg.Endpoints = []*fwstatefb.SyncEndpointT{endpoint(multicast(), 7777)}
+				cfg.EndpointTargets = nil
 				cfg.Listeners = nil
 				return cfg
 			}(),
@@ -91,6 +95,7 @@ func Test_UpdateConfigRequest_Merge(t *testing.T) {
 			want: func() *fwstatefb.SyncConfigT {
 				cfg := stored()
 				cfg.Endpoints = nil
+				cfg.EndpointTargets = nil
 				cfg.Listeners = nil
 				return cfg
 			}(),
@@ -104,6 +109,7 @@ func Test_UpdateConfigRequest_Merge(t *testing.T) {
 				cfg := stored()
 				cfg.Listeners = []*fwstatefb.SyncListenEndpointT{listener(multicast(), 7777)}
 				cfg.Endpoints = nil
+				cfg.EndpointTargets = nil
 				return cfg
 			}(),
 		},
@@ -116,6 +122,7 @@ func Test_UpdateConfigRequest_Merge(t *testing.T) {
 			want: func() *fwstatefb.SyncConfigT {
 				cfg := stored()
 				cfg.Endpoints = []*fwstatefb.SyncEndpointT{endpoint(multicast(), 7777)}
+				cfg.EndpointTargets = nil
 				cfg.Listeners = []*fwstatefb.SyncListenEndpointT{listener(unicast(), 10001)}
 				return cfg
 			}(),
@@ -128,6 +135,7 @@ func Test_UpdateConfigRequest_Merge(t *testing.T) {
 			next := updateRequest("fw", nil, nil, tc.update).Merge(current)
 			expected := updateRequest("fw", nil, nil, tc.want).Merge(nil)
 			require.Equal(t, expected.UnPack(), next.UnPack())
+			require.Equal(t, len(tc.want.EndpointTargets), next.SyncConfig(nil).EndpointTargetsLength())
 		})
 	}
 }

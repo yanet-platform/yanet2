@@ -157,6 +157,21 @@ func checkConfig(name string, sync *SyncConfig, mapV4, mapV6 string) error {
 		return nil
 	}
 	for idx, endpoint := range sync.Endpoints {
+		switch endpoint.Mode {
+		case SyncPipeline:
+			if endpoint.Device != "" {
+				return fmt.Errorf("%w: endpoint %d: pipeline mode takes no device", ErrInvalidConfig, idx)
+			}
+		case SyncIn, SyncOut:
+			if endpoint.Device == "" {
+				return fmt.Errorf("%w: endpoint %d: missing device", ErrInvalidConfig, idx)
+			}
+			if err := cpconfig.CheckDeviceName(endpoint.Device); err != nil {
+				return fmt.Errorf("%w: endpoint %d: %w", ErrInvalidConfig, idx, err)
+			}
+		default:
+			return fmt.Errorf("%w: endpoint %d: unknown mode %d", ErrInvalidConfig, idx, endpoint.Mode)
+		}
 		if endpoint.Port == 0 {
 			return fmt.Errorf("%w: fwstate module %q: endpoint %d: zero port", ErrInvalidConfig, name, idx)
 		}
@@ -223,11 +238,23 @@ func copyEndpoints(config *layout.FwstateModuleConfig, sync *SyncConfig) error {
 		if !ok {
 			return fmt.Errorf("allocate %d endpoints: %w", count, shmalloc.ErrNoMemory)
 		}
-		for idx, endpoint := range sync.Endpoints {
-			endpoints[idx] = layout.FwstateSyncEndpoint{SrcAddr: endpoint.SrcAddr, DstAddr: endpoint.DstAddr, Port: networkOrder(endpoint.Port)}
-		}
+		// Publish the allocation to destroy before linking a device can fail.
 		settings.Endpoints.Set(&endpoints[0])
 		settings.EndpointCount = uint32(count)
+		for idx, endpoint := range sync.Endpoints {
+			entry := &endpoints[idx]
+			*entry = layout.FwstateSyncEndpoint{
+				SrcAddr: endpoint.SrcAddr, DstAddr: endpoint.DstAddr,
+				Port: networkOrder(endpoint.Port), Mode: uint8(endpoint.Mode),
+			}
+			if endpoint.Mode != SyncPipeline {
+				id, err := cpconfig.LinkDevice(&config.CpModule, endpoint.Device)
+				if err != nil {
+					return fmt.Errorf("link endpoint %d device %q: %w", idx, endpoint.Device, err)
+				}
+				entry.DeviceId = id
+			}
+		}
 	}
 	if count := len(sync.Listeners); count > 0 {
 		listeners, ok := shmalloc.AllocArray[layout.FwstateSyncListenEndpoint](context, uint64(count))
