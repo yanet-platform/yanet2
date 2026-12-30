@@ -92,10 +92,15 @@ def sample(vip=VIP, *, concurrency=8):
         return asyncio.run(traffic.measure(vip, 18080, BATCH, concurrency, 1))
 
 
+def has_checks(state):
+    return any(row.get('health_eligible') is not None for row in state)
+
+
 def draw(state, counts, errors, rate, events, current):
     total = sum(counts)
+    label = 'LIVE' if has_checks(state) else 'STALE'
     lines = [
-        f'  {MINT}YANET₂{END}   /   L3 BALANCER · rev {current["revision"]}            {BLUE}LIVE  ·  QEMU{END}',
+        f'  {MINT}YANET₂{END}   /   L3 BALANCER · rev {current["revision"]}            {BLUE}{label}  ·  QEMU{END}',
         f'  {DIM}{"─" * 70}{END}',
         '',
         f'  HTTP  ───►  [{VIP}]:18080  ───►  {BLUE}WRR{END}  ───►  5 reals',
@@ -135,13 +140,18 @@ def run():
     if not TERMINAL_FENCE.exists() and fence('-C'):
         sys.exit('Existing WRR real-1 filter is not owned by this terminal')
     enabled = initial[0].get('admin_enabled', False)
+    healthy = initial[0].get('health_eligible')
+    if not has_checks(initial) or not adapter.valid_ms(initial):
+        sys.exit('STALE - waiting for current checks')
     events = deque(maxlen=3)
 
     def event(message):
         events.append(time.strftime('%H:%M:%S') + '   ' + message)
 
     try:
-        key = 'r'
+        if not healthy:
+            release_terminal()
+        key = 'r' if healthy else '1'
         while key != 'q':
             if key:
                 if key in 'r5':
@@ -182,7 +192,7 @@ def run():
             key = ''
             if select.select([sys.stdin], [], [], max(0, tick + 0.5 - time.monotonic()))[0]:
                 key = (os.read(sys.stdin.fileno(), 1) or b'q').decode('ascii', 'ignore')
-                if key not in '12345rq':
+                if key != 'q' and (key not in '12345r' or not has_checks(state) or not adapter.valid_ms(state)):
                     key = ''
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -195,6 +205,8 @@ def run():
                 adapter.state(SERVICE, demo.REALS[0], enabled)
             finally:
                 set_weights(original)
+                if healthy:
+                    observed(SERVICE, 1, True)
 
 
 if __name__ == '__main__':

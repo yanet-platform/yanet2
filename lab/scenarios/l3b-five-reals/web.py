@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 import uuid
 
 import adapter
@@ -22,13 +23,17 @@ def probes():
             yield listener, i
 
 
-def renew(deadline=None):
+def renew(deadline=None, *, read_only=False):
     now = demo.now()
     if deadline is not None and now >= int(LEASE.read_text() or 0):
+        if read_only:
+            return
         cleanup()
         raise RuntimeError('probe lease expired during exchange')
     if deadline is None or now < deadline:
-        LEASE.write_text(str(now + 30000))
+        temp = LEASE.with_suffix('.tmp')
+        temp.write_text(str(now + 30000))
+        temp.replace(LEASE)
 
 
 def cleanup():
@@ -117,14 +122,28 @@ def run(scheduler, action, index, weight, *, verify_only=False):
 
     stage = 'traffic'
     batch = live.sample(vip, concurrency=live.BATCH)
-    stage = 'revision'
-    data = adapter.current()
+    # The operator can confirm new weights before the guest replaces its snapshot.
+    for attempt in range(4):
+        try:
+            stage = 'revision'
+            data = adapter.current()
+            stage = 'status'
+            page = adapter.display_status(service)
+            if job and job['state'] == 'running':
+                stage = 'revision'
+                adapter.verify(data['identity'], data['revision'])
+            break
+        except adapter.RevisionMismatch:
+            if not job or job['state'] != 'running':
+                raise
+            if attempt == 3:
+                pending = current_job()
+                if pending and pending['state'] != 'failed':
+                    print(json.dumps(job))
+                    return 0
+                raise
+            time.sleep(0.05)
     stage = 'status'
-    page = adapter.display_status(service)
-    if job and job['state'] == 'running':
-        stage = 'revision'
-        adapter.verify(data['identity'], data['revision'])
-        stage = 'status'
     rows = {}
     for row, group in zip(page['reals'], page['groups'][1:], strict=True):
         packets = next(v['packets'] for v in group['values'] if v['metric'] == 'forwarded')
@@ -146,15 +165,33 @@ def run(scheduler, action, index, weight, *, verify_only=False):
 def exchange(scheduler, action, index, weight, *, verify_only=False):
     global stage
     stage = 'cleanup'
-    cleanup()
+    # Serialize lease updates with concurrent samples, not the whole mutation.
+    with open(adapter.__file__) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cleanup()
     deadline = run(scheduler, action, index, weight, verify_only=verify_only)
     stage = 'cleanup'
-    if LEASE.exists():
-        if action in ('restore', 'reset', 'fail') and not any(
-                live.fence('-C', listener, i) for listener, i in probes()):
-            LEASE.unlink()
-        else:
-            renew(deadline)
+    with open(adapter.__file__) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if LEASE.exists():
+            if action in ('restore', 'reset', 'fail') and not any(
+                    live.fence('-C', listener, i) for listener, i in probes()):
+                LEASE.unlink()
+            else:
+                renew(deadline)
+
+
+def sustain(deadline):
+    if not deadline or not LEASE.exists():
+        return
+    with open(adapter.__file__) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        job = current_job()
+        if job and job['state'] == 'running' and job.get('leased') and LEASE.exists():
+            renew(deadline, read_only=True)
 
 
 def save_job(job):
@@ -176,10 +213,11 @@ def start_change(args):
     job = current_job()
     if job and job['state'] == 'running':
         sys.exit('lab-stage:lock Change in progress')
-    job = dict(id=uuid.uuid4().hex, state='running', until=demo.now() + 95000)
+    job = dict(id=uuid.uuid4().hex, state='running', until=demo.now() + 95000,
+               leased=LEASE.exists() and demo.now() < int(LEASE.read_text() or 0))
     save_job(job)
     try:
-        subprocess.run(['systemd-run', '--no-block', '--quiet', '--collect', '--unit=l3b-live-change',
+        subprocess.run(['systemd-run', '--no-block', '--quiet', '--collect', f"--unit=l3b-live-change-{job['id']}",
                         '--property=RuntimeMaxSec=90', sys.executable, '-B', __file__,
                         'change', job['id'], *args], check=True, timeout=1)
     except (OSError, subprocess.SubprocessError):
@@ -192,12 +230,21 @@ def change(token, args):
     job = current_job()
     if not job or job['id'] != token or job['state'] != 'running':
         sys.exit('Change superseded')
+    remaining = job['until'] - demo.now()
+    if remaining <= 0:
+        sys.exit('Change expired')
+    signal.setitimer(signal.ITIMER_REAL, min(90, remaining / 1000))
     try:
         exchange(args[0], args[1], int(args[2]), int(args[3]), verify_only=True)
     except (Exception, SystemExit):
-        save_job(dict(id=token, state='failed', stage=stage))
+        if demo.now() < job['until']:
+            save_job(dict(id=token, state='failed', stage=stage))
         raise
-    save_job(dict(id=token, state='done'))
+    else:
+        if demo.now() < job['until']:
+            save_job(dict(id=token, state='done'))
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def main(args):
@@ -228,26 +275,28 @@ def main(args):
             except BlockingIOError:
                 sys.exit('lab-stage:lock Another demo holds the guest lock')
             read_only = True
-        if sampling and not read_only:
-            job = current_job()
-            read_only = bool(job and job['state'] == 'running')
-        if not read_only and live.TERMINAL_FENCE.exists():
+        job = current_job() if sampling else None
+        if job and job['state'] == 'running':
+            read_only = True
+        if not worker and not read_only and live.TERMINAL_FENCE.exists():
             live.release_terminal()
         try:
             if read_only:
-                run(args[0], 'sample', 1, 1)
+                sustain(run(args[0], 'sample', 1, 1))
             elif periodic:
                 cleanup()
             elif worker:
                 change(args[1], args[2:])
             elif sampling:
                 exchange(args[0], 'sample', 1, 1)
+                if job and job['state'] == 'failed':
+                    JOB.unlink(missing_ok=True)
             else:
                 start_change(args)
-        except (Exception, SystemExit):
-            if sampling and stage in ('traffic', 'revision', 'status'):
+        except (Exception, SystemExit) as error:
+            if sampling and isinstance(error, adapter.RevisionMismatch):
                 job = current_job()
-                if job and job['state'] == 'failed':
+                if job and job['state'] == 'failed' and job['stage'] in ('weights', 'reset', 'verification', 'timeout'):
                     print(json.dumps(job))
                     return
             print(f'lab-stage:{stage}', file=sys.stderr)

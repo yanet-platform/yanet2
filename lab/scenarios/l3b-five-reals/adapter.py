@@ -51,11 +51,16 @@ def snapshot(weights):
     return dict(virtual_services=services, policies=[dict(service_name='l3b-demo', ref=POLICY)])
 
 
+class RevisionMismatch(RuntimeError):
+    pass
+
+
 def verify(identity, revision):
     status = operator('GetStatus')
-    if any(status.get(k) != v for k, v in dict(**identity, accepted_revision=int(revision),
-                                               applied_revision=int(revision)).items()):
-        raise RuntimeError(f'expected {identity} revision {revision}, got {status}')
+    if any(status.get(k) != v for k, v in identity.items()):
+        raise RuntimeError(f'expected {identity}, got {status}')
+    if any(status.get(k) != int(revision) for k in ('accepted_revision', 'applied_revision')):
+        raise RevisionMismatch(f'expected {identity} revision {revision}, got {status}')
 
 
 def current():

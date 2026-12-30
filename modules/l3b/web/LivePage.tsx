@@ -36,6 +36,8 @@ interface Batch {
     }[];
 }
 
+const hasChecks = (batch: Batch) => batch.reals.some(real => real.health != null);
+
 const failure = (stage?: string) =>
     `Failed at ${stage}. Change may have applied. Check the current state and guest log.`;
 
@@ -82,7 +84,14 @@ const LivePage = () => {
         let sampling = false;
         let change: Command | undefined;
         let jobId: string | undefined;
+        let publishing: string | undefined;
+        let generation = 0;
         const controllers = new Set<AbortController>();
+
+        const expectedJob = () => {
+            const observed = latest?.job;
+            return change ? jobId : publishing ?? (observed?.state === 'running' ? observed.id : undefined);
+        };
 
         const request = async (command: Command) => {
             const controller = new AbortController();
@@ -100,7 +109,7 @@ const LivePage = () => {
                     const id = response.headers.get('X-Lab-Job');
                     const stage = response.headers.get('X-Lab-Stage');
                     if (!stopped && command.action === 'sample' && id && stage
-                        && (change ? id === jobId : !latest || id === latest.job?.id)) {
+                        && (id === expectedJob() || (!latest && !change && !publishing))) {
                         finish(failure(stage));
                         validUntil.current = 0;
                         setStale(true);
@@ -123,13 +132,21 @@ const LivePage = () => {
             setBusy(false);
         };
 
+        const uncertain = (reason: string) => {
+            generation++;
+            validUntil.current = 0;
+            setStale(true);
+            finish(reason);
+        };
+
         const display = (batch: Batch, started: number, reset: boolean) => {
             latest = batch;
             setMode(scheduler);
             setError('');
             const expired = performance.now() >= validUntil.current;
-            validUntil.current = started + batch.validMs;
-            const remaining = validUntil.current - performance.now();
+            const deadline = started + batch.validMs;
+            validUntil.current = hasChecks(batch) ? deadline : 0;
+            const remaining = deadline - performance.now();
             setStale(remaining <= 0);
             window.clearTimeout(expiry);
             expiry = window.setTimeout(() => setStale(true), Math.max(0, remaining));
@@ -145,7 +162,7 @@ const LivePage = () => {
             setActionError('');
             const before = latest;
             const started = performance.now();
-            limit = window.setTimeout(() => finish('Timed out. Check the current state before retrying.'), 110_000);
+            limit = window.setTimeout(() => uncertain('Timed out. Check the current state before retrying.'), 110_000);
             try {
                 const { status, data } = await request(command);
                 if (stopped || change !== command) return;
@@ -157,7 +174,7 @@ const LivePage = () => {
                 if (before === latest) display(data, started, true);
                 finish();
             } catch (reason) {
-                if (!stopped && change === command) finish(String(reason));
+                if (!stopped && change === command) uncertain(String(reason));
             }
         };
 
@@ -182,14 +199,22 @@ const LivePage = () => {
                 scheduler = command.scheduler;
             }
             sampling = true;
+            const before = generation;
             try {
                 const started = performance.now();
-                const { data: batch }: { data: Batch } = await request({ scheduler, action: 'sample' });
-                if (stopped) return;
+                const { status, data } = await request({ scheduler, action: 'sample' });
+                if (stopped || before !== generation) return;
+                if (status === 202) {
+                    publishing = data.id;
+                    validUntil.current = 0;
+                    setError('');
+                    setStale(true);
+                    return;
+                }
+                const batch: Batch = data;
                 const job = batch.job;
-                const observed = latest?.job;
-                const expected = change ? jobId : observed?.state === 'running' ? observed.id : undefined;
-                const completed = job && job.id === expected && job.state !== 'running';
+                const completed = job && job.id === expectedJob() && job.state !== 'running';
+                publishing = undefined;
                 if (!latest && !change && job?.state === 'failed') setActionError(failure(job.stage));
                 display(batch, started, !!command || !!completed);
                 if (completed && job) {
@@ -204,10 +229,11 @@ const LivePage = () => {
                     setMode(scheduler);
                     setHistory([]);
                 }
+            } finally {
+                sampling = false;
+                if (command) setBusy(false);
+                if (!stopped) timer = window.setTimeout(poll, pending.current ? 0 : 500);
             }
-            sampling = false;
-            if (command) setBusy(false);
-            timer = window.setTimeout(poll, pending.current ? 0 : 500);
         };
         wake.current = () => {
             if (sampling) return;
@@ -227,6 +253,7 @@ const LivePage = () => {
 
     if (!available) return <p>Open the local gateway in a VITE_L3B_LAB dev session.</p>;
     const batch = history[history.length - 1];
+    const unavailable = stale || (batch && !hasChecks(batch));
     const transitioning = batch?.job?.state === 'running';
     const applying = busy || (transitioning && !stale);
     const send = (action: Command['action'], index = 1, weight = 1, scheduler = mode) => {
@@ -269,12 +296,12 @@ const LivePage = () => {
                 <div><small>HTTP 200</small><b>{total.toLocaleString()}</b></div>
                 <div><small>ERRORS</small><b>{errors}</b></div>
                 <div><small>ELIGIBLE</small><b>{batch && !stale && batch.reals.every(r => r.enabled != null) ? batch.reals.filter(r => r.enabled).length : '—'} / 5</b></div>
-                <div role="status">{error ? 'Disconnected' : stale ? 'Stale' : applying ? 'Applying…' : batch ? '● Live' : 'Connecting…'}</div>
+                <div role="status">{error ? 'Disconnected' : unavailable ? 'Stale' : applying ? 'Applying…' : batch ? '● Live' : 'Connecting…'}</div>
             </div>
             {actionError && <p role="alert">{actionError}</p>}
             {fullscreenError && <p role="alert">{fullscreenError}</p>}
             {error && <p role="alert">{error}</p>}
-            {batch && <fieldset disabled={applying || stale || !!error}>
+            {batch && <fieldset disabled={applying || unavailable || !!error}>
                 <div className="l3-controls">
                     <strong>{modes[mode]}</strong>
                     <button onClick={() => send('equal')}>Equal weights</button>

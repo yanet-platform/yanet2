@@ -80,16 +80,18 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'JOB', Path(tmp) / 
     with patch.object(web, 'exchange'):
         web.change(web.current_job()['id'], args)
     disabled_sample()
-    web.save_job(dict(id=web.current_job()['id'], state='failed', stage='weights'))
+    web.save_job(dict(id=web.current_job()['id'], state='running', until=web.demo.now() + 95000))
     with patch.object(web, 'LEASE', Path(tmp) / 'lease'), patch.object(web.live, 'TERMINAL_FENCE', Path(tmp) / 'marker'):
-        with patch.object(web.live, 'sample', return_value={}), patch.object(web.adapter, 'current', side_effect=RuntimeError('revision')):
+        with patch.object(web.live, 'sample', return_value={}), patch.object(web.adapter, 'current', side_effect=web.adapter.RevisionMismatch('revision')):
+            web.main(['wrr', 'sample', '1', '1'])
+            web.save_job(dict(id=web.current_job()['id'], state='failed', stage='weights'))
             web.main(['wrr', 'sample', '1', '1'])
 `], {
         cwd: resolve(dirname(fileURLToPath(import.meta.url)), '../lab/scenarios/l3b-five-reals'),
         encoding: 'utf8',
         timeout: 5000,
     });
-    const [job, running, done, failed] = guest.trim().split('\n');
+    const [job, running, done, transition, failed] = guest.trim().split('\n');
     const launch = await request(2);
     const count = vi.mocked(execFile).mock.calls.length;
     const launchCall = vi.mocked(execFile).mock.calls.at(-1);
@@ -116,6 +118,12 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'JOB', Path(tmp) / 
         expect(response.end).toHaveBeenCalledWith(sample);
         expect(JSON.parse(sample).job).toMatchObject({ id: JSON.parse(job).id, state });
     }
+    const publishing = await request(1, undefined, 'sample');
+    const pending = vi.mocked(execFile).mock.calls.at(-1)?.[3];
+    if (typeof pending !== 'function') throw Error('missing callback');
+    pending(null, transition, '');
+    expect(JSON.parse(transition)).toMatchObject({ id: JSON.parse(job).id, state: 'running' });
+    expect(publishing.writeHead).toHaveBeenCalledWith(202, { 'Content-Type': 'application/json' });
     const unavailable = await request(1, undefined, 'sample');
     const reply = vi.mocked(execFile).mock.calls.at(-1)?.[3];
     if (typeof reply !== 'function') throw Error('missing callback');

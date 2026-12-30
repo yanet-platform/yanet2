@@ -55,6 +55,7 @@ class Operator(unittest.TestCase):
                 web.main(args)
                 job = json.loads(output.getvalue())
                 self.assertEqual(job['state'], 'running')
+                self.assertIn('--unit=l3b-live-change-' + job['id'], start.call_args.args[0])
                 self.assertIn('--no-block', start.call_args.args[0])
                 self.assertLessEqual(start.call_args.kwargs['timeout'], 1)
                 self.assertEqual(start.call_args.args[0][-6:], ['change', job['id'], *args])
@@ -74,6 +75,85 @@ class Operator(unittest.TestCase):
             self.assertEqual(web.current_job(), dict(id=job['id'], state='done'))
             with self.assertRaisesRegex(SystemExit, 'superseded'):
                 web.change(job['id'], args)
+
+    def test_publication_retries_metadata_without_replaying_the_burst(self):
+        old = dict(identity=self.identity, revision='1', weights=self.weights)
+        new = dict(old, revision='2')
+        page = dict(reals=[dict(health_eligible=False, checker_deadline_ms=3000)] * 5, vs_state={},
+                    groups=[{}] + [dict(values=[dict(metric='forwarded', packets=0)])] * 5)
+        for reads, checks in (([adapter.RevisionMismatch(), new], [None]), ([old, new], [adapter.RevisionMismatch(), None])):
+            with self.subTest(reads=reads), patch.object(web, 'current_job', return_value=dict(state='running')), \
+                    patch.object(web.live, 'sample', return_value=dict(total=40)) as sample, \
+                    patch.object(adapter, 'current', side_effect=reads), patch.object(adapter, 'verify', side_effect=checks), \
+                    patch.object(adapter, 'display_status', return_value=page), patch.object(web.live, 'fence', return_value=False), \
+                    patch.object(demo, 'address', side_effect=demo.REALS), patch.object(demo, 'now', return_value=1000), \
+                    patch('sys.stdout', io.StringIO()) as out, patch('time.sleep'):
+                web.run('wrr', 'sample', 1, 1)
+                sample.assert_called_once_with(web.live.VIP, concurrency=40)
+                self.assertEqual(json.loads(out.getvalue())['revision'], '2')
+
+    def test_expired_worker_cannot_touch_terminal_or_lease(self):
+        with patch.object(web, 'current_job', return_value=dict(id='old', state='running', until=1000)), \
+                patch.object(demo, 'now', return_value=1000), patch('signal.alarm'), patch('sys.stderr', io.StringIO()), \
+                patch.object(web.live, 'TERMINAL_FENCE'), patch.object(web.live, 'release_terminal') as release, \
+                patch.object(web, 'exchange') as exchange, patch.object(web, 'save_job') as save:
+            with self.assertRaisesRegex(SystemExit, 'expired'):
+                web.main(['change', 'old', 'wrr', 'reset', '1', '1'])
+            release.assert_not_called()
+            exchange.assert_not_called()
+            save.assert_not_called()
+
+    def test_late_worker_only_has_remaining_job_budget(self):
+        with patch.object(web, 'current_job', return_value=dict(id='one', state='running', until=1500)), \
+                patch.object(demo, 'now', return_value=1000) as clock, patch('signal.setitimer') as timer, \
+                patch.object(web, 'exchange', side_effect=lambda *a, **kw: setattr(clock, 'return_value', 1500)), \
+                patch.object(web, 'save_job') as save:
+            web.change('one', ['wrr', 'reset', '1', '1'])
+            self.assertEqual(timer.call_args_list[0], call(web.signal.ITIMER_REAL, 0.5))
+            save.assert_not_called()
+
+    def test_concurrent_samples_extend_only_a_live_preexisting_lease(self):
+        job = dict(state='running', leased=True)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'LEASE', Path(tmp) / 'lease'), \
+                patch.object(web, 'current_job', return_value=job), patch.object(demo, 'now', return_value=1000) as clock:
+            web.LEASE.write_text('1200')
+            web.sustain(0)
+            self.assertEqual(web.LEASE.read_text(), '1200')
+            with open(adapter.__file__) as worker:
+                web.fcntl.flock(worker, web.fcntl.LOCK_EX)
+                web.sustain(2000)
+                self.assertEqual(web.LEASE.read_text(), '1200')
+            web.sustain(2000)
+            self.assertEqual(web.LEASE.read_text(), '31000')
+            clock.return_value = 30000
+            job['leased'] = False
+            web.sustain(32000)
+            self.assertEqual(web.LEASE.read_text(), '31000')
+            job['leased'] = True
+            clock.return_value = 31000
+            web.sustain(32000)
+            self.assertEqual(web.LEASE.read_text(), '31000')
+            with patch.object(web.live, 'fence', return_value=False):
+                web.cleanup()
+            self.assertFalse(web.LEASE.exists())
+
+    def test_previous_failure_does_not_hide_unrelated_sampling_errors(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'LEASE', Path(tmp) / 'lease'), \
+                patch.object(web, 'current_job', return_value=dict(id='old', state='failed', stage='weights')), \
+                patch.object(web.live, 'sample', side_effect=TimeoutError), patch('signal.alarm'), \
+                patch('sys.stderr', io.StringIO()) as err, patch('sys.stdout', io.StringIO()) as out:
+            with self.assertRaises(TimeoutError):
+                web.main(['wrr', 'sample', '1', '1'])
+            self.assertIn('lab-stage:traffic', err.getvalue())
+            self.assertEqual(out.getvalue(), '')
+
+    def test_successful_read_retires_a_previously_failed_change(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'JOB', Path(tmp) / 'job'), \
+                patch.object(web, 'exchange') as exchange, patch('signal.alarm'):
+            web.save_job(dict(id='old', state='failed', stage='weights'))
+            web.main(['wrr', 'sample', '1', '1'])
+            exchange.assert_called_once_with('wrr', 'sample', 1, 1)
+            self.assertIsNone(web.current_job())
 
     def test_worker_verifies_health_without_sending_traffic(self):
         for health in (True, None):
@@ -161,7 +241,9 @@ class Operator(unittest.TestCase):
     def test_terminal_disconnect_restores_drained_real_and_custom_weights(self):
         live = web.live
         original = [9, 8, 3, 2, 1]
-        with patch.object(live, 'rows', return_value=[dict(admin_enabled=False)]), \
+        deadline = demo.now() + 3000
+        row = dict(admin_enabled=False, health_eligible=True, deadline_ms=deadline, checker_deadline_ms=deadline)
+        with patch.object(live, 'rows', return_value=[row]), \
                 patch.object(adapter, 'current', return_value=dict(weights={live.SERVICE: original})), \
                 patch('os.path.exists', return_value=False), patch.object(live, 'observed'), \
                 patch.object(live, 'fence', return_value=False), \
@@ -172,6 +254,40 @@ class Operator(unittest.TestCase):
         self.assertEqual(release.call_count, 2)
         self.assertEqual([c.args[-1] for c in state.call_args_list], [True, False])
         self.assertEqual(weights.call_args_list, [call(live.EQUAL), call(original)])
+
+    def test_terminal_without_checks_cannot_start_a_reset(self):
+        live = web.live
+        with patch.object(live, 'rows', return_value=[dict(health_eligible=None)] * 5), \
+                patch.object(adapter, 'current', return_value=dict(weights=self.weights)), \
+                patch('os.path.exists', return_value=False), patch.object(live, 'fence', return_value=False), \
+                patch.object(adapter, 'state') as state, patch.object(live, 'set_weights') as weights:
+            with self.assertRaisesRegex(SystemExit, 'STALE'):
+                live.run()
+            state.assert_not_called()
+            weights.assert_not_called()
+
+    def test_terminal_quit_after_isolate_waits_for_original_weight_only_if_previously_healthy(self):
+        live = web.live
+        for healthy in (True, False):
+            events = []
+            row = dict(admin_enabled=True, health_eligible=healthy, deadline_ms=3000, checker_deadline_ms=3000)
+            with self.subTest(healthy=healthy), patch.object(live, 'rows', return_value=[row] * 5), \
+                    patch.object(demo, 'now', return_value=1000), patch('signal.setitimer'), \
+                    patch.object(adapter, 'current', return_value=dict(weights={live.SERVICE: live.WEIGHTED})), \
+                    patch('os.path.exists', return_value=False), patch.object(live, 'fence', return_value=False), \
+                    patch.object(live, 'release_terminal', side_effect=lambda: events.append('release')), \
+                    patch.object(live, 'isolate', side_effect=lambda: events.append('isolate')), \
+                    patch.object(adapter, 'state', side_effect=lambda *args: events.append('admin')), \
+                    patch.object(live, 'set_weights', side_effect=events.append), \
+                    patch.object(live, 'observed', side_effect=lambda *args: events.append(args)), \
+                    patch.object(live, 'sample', return_value=dict(counts=[8] * 5, errors=0)), \
+                    patch.multiple(live, draw=lambda *args: None, expire_display=lambda: None), patch('sys.stdin'), \
+                    patch('select.select', return_value=([1], [], [])), patch('os.read', side_effect=[b'4', b'q']):
+                live.run()
+            expected = ['isolate', 'release', 'admin', live.WEIGHTED]
+            if healthy:
+                expected.append((live.SERVICE, 1, True))
+            self.assertEqual(events[events.index('isolate'):], expected)
 
     def test_isolation_waits_for_down_before_enabling_admin(self):
         live = web.live

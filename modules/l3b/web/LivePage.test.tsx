@@ -30,6 +30,68 @@ describe('Live lab polling', () => {
         vi.unstubAllGlobals();
     });
 
+    it('blocks changes without checks while still showing unexpired admission and known DOWN recovery', async () => {
+        const unknown = burst.reals.map(real => ({ ...real, health: null }));
+        const down = burst.reals.map(real => ({ ...real, health: false, enabled: false }));
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json({ ...burst, reals: unknown }))
+            .mockResolvedValueOnce(Response.json({ ...burst, reals: down })));
+        render(<LivePage />);
+        await tick(0);
+        expect(screen.getByRole('status')).toHaveTextContent('Stale');
+        expect(screen.getAllByText('STALE')).toHaveLength(5);
+        expect(screen.getByText('5 / 5')).toBeInTheDocument();
+        expect(screen.getByText('Reset VIP')).toBeDisabled();
+        await tick(500);
+        expect(screen.getByRole('status')).toHaveTextContent('Live');
+        expect(screen.getByText('0 / 5')).toBeInTheDocument();
+        expect(screen.getByText('Reset VIP')).toBeEnabled();
+    });
+
+    it('requires a measurement started after a lost write response before allowing another write', async () => {
+        const exchange = vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json(burst))
+            .mockImplementationOnce(() => new Promise((_, reject) => {
+                setTimeout(() => reject(Error('reply lost')), 600);
+            }))
+            .mockImplementationOnce(() => new Promise(resolve => {
+                setTimeout(() => resolve(Response.json(burst)), 200);
+            }))
+            .mockResolvedValueOnce(Response.json(burst));
+        vi.stubGlobal('fetch', exchange);
+        render(<LivePage />);
+        await tick(0);
+        fireEvent.click(screen.getByText('Reset VIP'));
+        await tick(700);
+        expect(screen.getByRole('alert')).toHaveTextContent('reply lost');
+        expect(screen.getByText('Reset VIP')).toBeDisabled();
+        await tick(500);
+        expect(screen.getByText('Reset VIP')).toBeEnabled();
+        expect(exchange.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).action))
+            .toEqual(['sample', 'reset', 'sample', 'sample']);
+    });
+
+    it('waits for coherent metadata without counting a pending publication as a burst', async () => {
+        const id = 'a'.repeat(32);
+        const pending = { id, state: 'running' };
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json(burst))
+            .mockResolvedValueOnce(Response.json(pending, { status: 202 }))
+            .mockResolvedValueOnce(Response.json(pending, { status: 202 }))
+            .mockResolvedValueOnce(Response.json({ ...burst, revision: '3', job: { id, state: 'done' } })));
+        render(<LivePage />);
+        await tick(0);
+        fireEvent.click(screen.getByText('Equal weights'));
+        await tick(500);
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(screen.getByRole('status')).not.toHaveTextContent('Disconnected');
+        expect(screen.getByText(/last 1 bursts/)).toBeInTheDocument();
+        expect(screen.getByText('Reset VIP')).toBeDisabled();
+        await tick(500);
+        expect(screen.getByText(/applied revision 3/)).toBeInTheDocument();
+        expect(screen.getByText('Reset VIP')).toBeEnabled();
+    });
+
     // Verifies that a slow command cannot stop bursts or overwrite a newer sample.
     it('sends Drain immediately and ignores its late synchronous reply', async () => {
         const exchange = vi.fn<typeof fetch>().mockImplementation(async (_, init) => {

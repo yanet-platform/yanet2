@@ -15,7 +15,7 @@ const responseStatus = (text: string, scheduler: string, action: string) => {
     if (action === 'sample' && validJob(batch) && batch.state === 'failed') {
         return { id: batch.id, stage: batch.stage };
     }
-    if (action !== 'sample' && validJob(batch) && batch.state === 'running') return 202;
+    if (validJob(batch) && batch.state === 'running') return 202;
     const suffix = scheduler === 'hash' ? '10' : scheduler === 'wrr' ? '11' : '12';
     const valid = batch.vip === '2001:db8:10::' + suffix && counter(batch.revision)
         && (batch.job == null || validJob(batch.job))
@@ -93,9 +93,10 @@ export const l3bLab = (session: string): Plugin => ({
                         return;
                     }
                     if (typeof status === 'object') {
+                        server.config.logger.error(`sample failed at revision after ${status.id}: ${status.stage}`);
                         res.writeHead(502, {
                             'X-Lab-Job': status.id, 'X-Lab-Stage': status.stage,
-                        }).end('Sample unavailable. Check the current state and guest log.');
+                        }).end('Sample failed at revision. Check the current state and guest log.');
                         return;
                     }
                     res.writeHead(status, { 'Content-Type': 'application/json' }).end(stdout);

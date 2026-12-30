@@ -152,24 +152,18 @@ Plaintext gateway permissions apply only inside this isolated guest. The standal
 runs in `l3b-reals` and probes the same twenty HTTP listeners as the clients,
 without traversing the VIPs.
 
-For replay, use the public demo patch and matching Linux guest assets from
-the same handoff. Verify the asset checksums before staging. Set `ASSETS`
+Run the commands below from the root of a clean checkout of this PR
+(or the merged revision). Use matching downstream Linux guest assets built
+against this checkout's schemas. Verify their checksums before staging. Set `ASSETS`
 to the absolute path of a local directory with both operators, the checker, the
 functional ACL submitter, its `acl.yaml` and the lab-only `l3b-lab` client.
 Build that client with the same generated FlatBuffers bindings as the services.
 Keep these artifacts out of source control.
 
-Starting from a clean public checkout, set `PATCH` and `PATCH_SHA256` from
-the handoff. Skip the patch step in an already prepared demo checkout.
 Docker may create `build/` as root. Give the current user ownership of just
 the staging directory, leaving all other build outputs alone.
 
 ```bash
-test -n "$PATCH" && test -n "$PATCH_SHA256" &&
-    printf '%s  %s\n' "$PATCH_SHA256" "$PATCH" | sha256sum -c - || exit 1
-test "$(git rev-parse HEAD)" = a07c16635a69dd2f6932ff9c3304d5867f0af7d3 &&
-    test -z "$(git status --porcelain --untracked-files=all --ignore-submodules=none)" &&
-    git apply --index "$PATCH" || exit 1
 git submodule update --init || exit 1
 just dsetup && just dbuild && just dcli || exit 1
 # Skip image preparation if YANET_QEMU_IMAGE points to a prepared image.
@@ -229,8 +223,9 @@ applied_revision for that same epoch. Both are null on a fresh boot.
 The controls serialize complete four-VIP snapshots and check both the initial
 apply result and the installed revision. A stale epoch or failed apply requires
 a fresh session. Drain and enable use the administrative API independently of
-health. After a checker restart, CHECK remains STALE for each real until its
-current assignment has a completed probe matching control-plane health.
+health. Without any confirmed checks both displays show STALE and block
+changes, even if dataplane admission is still valid. After a checker restart,
+CHECK remains STALE for each real until its current assignment has a completed probe matching control-plane health.
 Traffic admission still follows the control plane's live deadline.
 Weight is the requested static weight. During DOWN the checker accepts
 the new weight while the dataplane retains the previous one until recovery.
@@ -280,20 +275,22 @@ python3 -c 'import adapter; [print(mode, adapter.display_status("l3b-demo-v6-"+m
 ```
 
 To update a running lab, close the dashboard, wait for the current exchange to
-finish, replace `/tmp/yanet/l3b-demo/web.py` with this scenario's `web.py`,
-then restart Vite and reload the page. The VM does not need a restart.
+finish, copy this scenario's `adapter.py`, `live.py` and `web.py` into
+`/tmp/yanet/l3b-demo/` in the guest, then restart Vite and reload the page. The VM does not need a restart.
 
-Changes run one at a time in the guest's transient `l3b-live-change` unit.
+Changes run one at a time in the guest's transient `l3b-live-change-<id>` units.
 In Chromium's Network panel, match the HTTP 202 response ID to `job.id` in
 subsequent samples. While the change runs, each sample still sends 40 real
 requests. The page labels these bursts as transitional and excludes them
 from the confirmed distribution. Reloading the page during a change keeps
-the controls disabled. Only the worker checks health for lease renewal
-during a change; it sends no additional traffic through the VIP. Compare each
+writes disabled. A confirmed sample can extend a live lease that predates
+the change. The worker sends no additional traffic through the VIP.
+During revision publication a sample can return HTTP 202 without a burst
+to display. Wait for the next coherent measurement. Compare each
 sample's own request duration with its `validMs`, excluding time spent on
 earlier requests. Check the first fresh sample with `job.state=done` against
 guest health and admin state. For failures inspect
-`journalctl -u l3b-live-change` in the guest.
+`journalctl -u 'l3b-live-change-*'` in the guest.
 
 #### Terminal walkthrough
 
@@ -313,7 +310,8 @@ checks the listeners and enables real-1. **1** only equalizes weights;
 the VIP and checks the responder identity. The standalone checker runs continuously.
 
 Press **q** to remove the terminal fence and restore the previous WRR weights
-and real-1 admin setting. Stop Vite and run `just lab --session l3b-live down`
+and real-1 admin setting. If real-1 started UP, the terminal waits for
+its check and original dataplane weight before exiting. Stop Vite and run `just lab --session l3b-live down`
 on the host to discard the VM, including any remaining fences and services.
 Keep the staged files outside Git and remove them when the run is complete.
 
