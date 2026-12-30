@@ -1,10 +1,12 @@
 #include "config.h"
 
+#include <errno.h>
 #include <string.h>
 
 #include <rte_ether.h>
 #include <rte_ip.h>
 
+#include "common/memory.h"
 #include "filter_lookup.h"
 
 #include "lib/controlplane/config/econtext.h"
@@ -48,6 +50,15 @@ forward_merge_family(
 	}
 }
 
+// A vanished device drops even a no-mode match after charging its rule.
+#define FORWARD_DROP 255
+
+struct forward_destination {
+	struct device_entry_ectx *entry;
+	uint64_t *counters;
+	uint8_t mode;
+};
+
 /*
  * Places one run: consecutive packets that matched the same rule.
  *
@@ -59,11 +70,11 @@ static void
 forward_route_run(
 	struct module_ectx *module_ectx,
 	struct packet_front *packet_front,
-	struct forward_target *target,
+	const struct forward_destination *destination,
 	struct packet **packets,
 	uint32_t count
 ) {
-	if (target == NULL) {
+	if (destination == NULL) {
 		packet_front_output_run(packet_front, packets, count);
 		return;
 	}
@@ -73,32 +84,27 @@ forward_route_run(
 		bytes += packet_data_len(packets[idx]);
 	}
 
-	uint64_t *counters = counter_get_address(
-		target->counter_id, module_ectx->abs_counter_storage
-	);
-	counters[0] += count;
-	counters[1] += bytes;
+	destination->counters[0] += count;
+	destination->counters[1] += bytes;
 
-	struct module_device_target *device_target =
-		module_ectx_device_target(module_ectx, target->device_id);
-	if (device_target == NULL) {
+	if (destination->mode == FORWARD_DROP) {
 		packet_front_drop_run(packet_front, packets, count);
 		return;
 	}
 
-	if (target->mode == FORWARD_MODE_IN) {
+	if (destination->mode == FORWARD_MODE_IN) {
 		module_ectx_route_input_run(
 			module_ectx,
 			packet_front,
-			device_target->abs_input_entry,
+			destination->entry,
 			packets,
 			count
 		);
-	} else if (target->mode == FORWARD_MODE_OUT) {
+	} else if (destination->mode == FORWARD_MODE_OUT) {
 		module_ectx_route_output_run(
 			module_ectx,
 			packet_front,
-			device_target->abs_output_entry,
+			destination->entry,
 			packets,
 			count
 		);
@@ -219,15 +225,14 @@ forward_handle_packets(
 				++end;
 			}
 
-			struct forward_target *target = NULL;
+			const struct forward_destination *destination = NULL;
 			if (action != CLASSIFY_RULE_INVALID) {
-				target = ADDR_OF(&forward_config->targets) +
-					 action;
+				destination = &prepared->destinations[action];
 			}
 			forward_route_run(
 				module_ectx,
 				packet_front,
-				target,
+				destination,
 				packets + begin,
 				end - begin
 			);
@@ -241,18 +246,78 @@ struct forward_module {
 	struct module module;
 };
 
-/*
- * Fills the context's private buffer: the roots of the network trees, the
- * rows of the joints and the core classes of the context. The latter are the
- * row of the core joint of its device class, one class per VLAN id, so the
- * handler reads the core class of a packet with a single load.
- *
- * The device class is one for the whole context, so the commit reads it
- * once and keeps its row. A module that was never updated holds no
- * classifier and keeps no row, as its trees keep no roots. The module's
- * commit has checked every tree and table by then, so none can refuse the
- * context.
- */
+// Each worker has its own counters and device entries. Keep their
+// addresses only for the lifetime of this execution context.
+static int
+forward_prepare_destinations(
+	struct module_ectx *ctx,
+	const struct forward_module_config *config,
+	struct forward_prepared *prepared
+) {
+	prepared->destinations = NULL;
+	if (config->target_count == 0) {
+		return 0;
+	}
+	if (config->target_count >
+	    SIZE_MAX / sizeof(struct forward_destination)) {
+		return -EOVERFLOW;
+	}
+	struct dp_config *dp = module_ectx_dp_config(ctx);
+	if (dp == NULL) {
+		return -EINVAL;
+	}
+	prepared->arena = &dp->memory_context;
+	prepared->destinations = memory_balloc(
+		prepared->arena,
+		config->target_count * sizeof(struct forward_destination)
+	);
+	if (prepared->destinations == NULL) {
+		return -ENOMEM;
+	}
+	const struct forward_target *targets =
+		ADDR_OF_NONNULL(&config->targets);
+	for (uint64_t idx = 0; idx < config->target_count; ++idx) {
+		const struct forward_target *target = &targets[idx];
+		struct module_device_target *device =
+			module_ectx_device_target(ctx, target->device_id);
+		struct forward_destination *destination =
+			&prepared->destinations[idx];
+		*destination = (struct forward_destination){
+			.counters = counter_get_address(
+				target->counter_id, ctx->abs_counter_storage
+			),
+			.mode = device == NULL ? FORWARD_DROP : target->mode,
+		};
+		if (destination->mode == FORWARD_MODE_IN) {
+			destination->entry = device->abs_input_entry;
+		} else if (destination->mode == FORWARD_MODE_OUT) {
+			destination->entry = device->abs_output_entry;
+		}
+	}
+	return 0;
+}
+
+static void
+forward_module_release_ectx(
+	struct module_ectx *ctx, struct cp_module *cp_module
+) {
+	struct forward_prepared *prepared = ctx->abs_module_prepared;
+	if (prepared == NULL || prepared->destinations == NULL) {
+		return;
+	}
+	const struct forward_module_config *config = container_of(
+		cp_module, struct forward_module_config, cp_module
+	);
+	memory_bfree(
+		prepared->arena,
+		prepared->destinations,
+		config->target_count * sizeof(struct forward_destination)
+	);
+	prepared->destinations = NULL;
+}
+
+// The device class is fixed for the context. Its row resolves every
+// VLAN with a single load. An unconfigured module has no row.
 static int
 forward_module_commit_ectx(
 	struct module_ectx *module_ectx, struct cp_module *cp_module
@@ -290,7 +355,7 @@ forward_module_commit_ectx(
 		&core->dev_attr, module_ectx->module_device_id
 	);
 	prepared->core_by_vlan = value_rows_row(&core_joint, dev_class);
-	return 0;
+	return forward_prepare_destinations(module_ectx, config, prepared);
 }
 
 // Refuses the generation when a table or a tree of the module does not hold
@@ -361,6 +426,7 @@ new_module_forward() {
 	module->module.handler = forward_handle_packets;
 	module->module.commit_handler = forward_module_commit;
 	module->module.commit_ectx_handler = forward_module_commit_ectx;
+	module->module.release_ectx_handler = forward_module_release_ectx;
 	module->module.prepared_size = sizeof(struct forward_prepared);
 
 	return &module->module;
