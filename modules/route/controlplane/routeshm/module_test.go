@@ -160,7 +160,7 @@ func Test_FreeModule_RefusedWhilePublishedThenFreed(t *testing.T) {
 	dataplane := newRouteDataplane(t)
 	instance := dataplane.Instance()
 	free := shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator)
-	module, object := dataplane.publish(t, "route0", []string{"port1"})
+	module, object, _ := dataplane.publish(t, "route0", []string{"port1"})
 
 	require.ErrorIs(t, routeshm.FreeModule(module), cpconfig.ErrStillReferenced)
 

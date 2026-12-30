@@ -1241,9 +1241,12 @@ func TestUpdateFIB_EmptyNexthopEntryDoesNotDisplaceEarlierEntry(t *testing.T) {
 	require.Empty(t, fib.Entries[0].Nexthops[0].Counter, "uncounted nexthop must round-trip as empty, not a stale or garbage name")
 }
 
-// nexthopCounterLabels returns the "counter" label value of every
-// route_nexthop_packets series.
-func nexthopCounterLabels(all []metrics.Sample) []string {
+// scrapedNexthops returns the "counter" label value of every
+// route_nexthop_packets series a scrape with the tags reports.
+func scrapedNexthops(t *testing.T, service *route.RouteService, tags ...metrics.Label) []string {
+	t.Helper()
+	all, err := service.Metrics(tags...)
+	require.NoError(t, err)
 	var names []string
 	for _, metric := range all {
 		if metric.Name != "route_nexthop_packets" {
@@ -1263,8 +1266,9 @@ func nexthopCounterLabels(all []metrics.Sample) []string {
 // route_nexthop_* series, while the surviving nexthop's series does.
 //
 // It goes through RouteService.UpdateFIB and Metrics with the real backend:
-// only the real LPM resolves the overlap, and a fake ModuleCounters can't
-// reveal which names the metrics path actually asked the dataplane for.
+// only the real LPM resolves the overlap, and only the real read selects
+// names. A tag naming the shadowed nexthop's counter or one the module
+// counts elsewhere reads none.
 func TestUpdateFIB_ShadowedNexthopCounterExcludedFromMetrics(t *testing.T) {
 	shadowedHop := FIBNexthop{
 		DstMAC:  xerror.Unwrap(net.ParseMAC("de:ad:be:ef:00:07")),
@@ -1291,12 +1295,38 @@ func TestUpdateFIB_ShadowedNexthopCounterExcludedFromMetrics(t *testing.T) {
 
 	wirePipeline(t, h, agent, "port0", "test")
 
-	all, err := service.Metrics()
-	require.NoError(t, err)
+	require.Equal(t, []string{"nexthop_surviving"}, scrapedNexthops(t, service))
+	require.Equal(t, []string{"nexthop_surviving"}, scrapedNexthops(t, service, metrics.Label{Name: "counter", Value: "nexthop_surviving"}))
+	for _, name := range []string{"nexthop_shadowed", "route_forwarded_v4"} {
+		require.Empty(t, scrapedNexthops(t, service, metrics.Label{Name: "counter", Value: name}))
+	}
+}
 
-	names := nexthopCounterLabels(all)
-	require.NotContains(t, names, "nexthop_shadowed", "a fully shadowed nexthop must not be scraped")
-	require.Contains(t, names, "nexthop_surviving")
+// Test_RouteService_Metrics_FollowPublishedTable verifies that a scrape
+// between an update's publication and the service's own record of it
+// reports the nexthops of the published table and none it replaced.
+func Test_RouteService_Metrics_FollowPublishedTable(t *testing.T) {
+	replaced, published := routeNextHop, hostHop
+	replaced.Counter = "nexthop_replaced"
+	published.Counter = "nexthop_published"
+	published.Device = replaced.Device
+	entry := func(nexthop FIBNexthop) []FIBEntry {
+		return []FIBEntry{{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{nexthop}}}
+	}
+
+	h, agent, backend := setupRouteHarness(t, "port0")
+	service := route.NewRouteService(backend)
+	_, err := service.UpdateFIB(t.Context(), fibRequest(t, "test", entry(replaced), nil))
+	require.NoError(t, err)
+	wirePipeline(t, h, agent, "port0", "test")
+	require.Equal(t, []string{"nexthop_replaced"}, scrapedNexthops(t, service))
+
+	fib, err := backend.NewFIB("test", []string{"", "port0"}, tableEntries(t, entry(published)), tableHosts(nil))
+	require.NoError(t, err)
+	t.Cleanup(func() { freeTolerant(t, fib.Free) })
+	require.NoError(t, fib.Publish())
+
+	require.Equal(t, []string{"nexthop_published"}, scrapedNexthops(t, service))
 }
 
 // nexthopCounterPrefix mirrors the unexported prefix constant in service.go
@@ -2007,7 +2037,7 @@ func Test_Route_Host_NexthopsBeyondRouteListLimit(t *testing.T) {
 }
 
 // Test_Route_Host_SharesEntryNexthop verifies that a host keeps the shared
-// nexthop and its counter reachable even when it covers the entire route.
+// nexthop and its counter counting even when it covers the entire route.
 func Test_Route_Host_SharesEntryNexthop(t *testing.T) {
 	counted := hostHop
 	counted.Counter = "nexthop_shared"
@@ -2017,8 +2047,12 @@ func Test_Route_Host_SharesEntryNexthop(t *testing.T) {
 		host,
 	)
 	require.Equal(t, uint64(1), fib.RouteCount())
-	require.Equal(t, []string{counted.Counter}, fib.ActiveNexthopCounterNames())
-	requireHostForwardedVia(t, h, buildRouteIPv4Packet(t, host.Address.String(), 64), hostHop)
+	packet := buildRouteIPv4Packet(t, host.Address.String(), 64)
+	requireHostForwardedVia(t, h, packet, hostHop)
+	path := zone.ModulePosition{
+		Device: "port0", Pipeline: "test", Function: "test", Chain: "test_chain", ModuleType: "route", ModuleName: "test",
+	}
+	requireNexthopCounter(t, h, path, counted.Counter, 1, uint64(len(packet.Data())))
 }
 
 // Test_RouteService_ShowFIB_ReturnsHosts verifies that ShowFIB returns the

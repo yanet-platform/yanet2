@@ -4,10 +4,8 @@ package routeshm
 
 import (
 	"fmt"
-	"maps"
 	"net"
 	"net/netip"
-	"slices"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -128,27 +126,21 @@ type TableFacts struct {
 	// Routes includes shadowed hardware routes at build time. A snapshot
 	// can count only those still reachable through ranges or hosts.
 	Routes uint64
-	// CounterNames lists the sorted names of counters reachable through
-	// ranges or directly connected hosts.
-	CounterNames []string
 }
 
-// Facts measures a route table object NewFIB built.
-func Facts(object *layout.CpObject) TableFacts {
+// Seal measures a route table object NewFIB built and takes the counter
+// off every route no range or host reaches.
+//
+// The table then tells by its routes alone which nexthops can count. Seal
+// writes it, so it runs before the object is published.
+func Seal(object *layout.CpObject) TableFacts {
 	fibObject := fibObjectOf(object)
 	table := newTableReader(fibObject)
 	facts := TableFacts{Routes: fibObject.Fib.RouteCount}
-	names := map[string]struct{}{}
+	reached := map[*layout.Route]struct{}{}
 	seen := map[uint32]struct{}{}
-	recordCounter := func(route *layout.Route) {
-		if route != nil {
-			if name := table.CounterName(route.CounterId); name != "" {
-				names[name] = struct{}{}
-			}
-		}
-	}
 	table.Ranges(func(_ uint32, key []byte, route uint32) {
-		recordCounter(table.Route(uint64(route)))
+		reached[table.Route(uint64(route))] = struct{}{}
 		if len(key) == 4 {
 			facts.HostsV4++
 		} else {
@@ -165,11 +157,36 @@ func Facts(object *layout.CpObject) TableFacts {
 		}
 		seen[list] = struct{}{}
 		for _, route := range table.Members(list) {
-			recordCounter(route)
+			reached[route] = struct{}{}
 		}
 	})
-	facts.CounterNames = slices.Sorted(maps.Keys(names))
+	for idx := range facts.Routes {
+		route := table.Route(idx)
+		if _, ok := reached[route]; !ok {
+			route.CounterId = layout.CounterInvalid
+		}
+	}
 	return facts
+}
+
+// NexthopCounterNames returns the names the routes of a sealed table
+// object count under, each once, in route order.
+func NexthopCounterNames(object *layout.CpObject) []string {
+	fibObject := fibObjectOf(object)
+	table := newTableReader(fibObject)
+	names := []string{}
+	seen := map[uint64]struct{}{}
+	for idx := range fibObject.Fib.RouteCount {
+		id := table.Route(idx).CounterId
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		if name := table.CounterName(id); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // tableReader reads a route table object in place.

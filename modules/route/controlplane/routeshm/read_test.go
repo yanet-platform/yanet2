@@ -79,11 +79,10 @@ func Test_ReadFIB_RefusesUnknownConfig(t *testing.T) {
 // the ranges and nexthops it was built of, IPv4 first, with each
 // nexthop's device name and counter name.
 //
-// The facts of the table count the ranges of each family and its routes
-// and list the counter names its ranges reach.
+// The facts of the table count the ranges of each family and its routes.
 func Test_ReadFIB_WalksBackTable(t *testing.T) {
 	dataplane := newRouteDataplane(t)
-	_, object := dataplane.publish(t, "route0", []string{"port1", "port2"},
+	_, _, facts := dataplane.publish(t, "route0", []string{"port1", "port2"},
 		prefixEntry("10.0.0.0/24", hop(0x0a, "port1", "nexthop_a"), hop(0x0b, "port2", "")),
 		prefixEntry("fd00::/16", hop(0x0b, "port2", "")),
 	)
@@ -95,12 +94,7 @@ func Test_ReadFIB_WalksBackTable(t *testing.T) {
 		fibEntry(routeshm.AddressFamilyIPv4, "10.0.0.0", "10.0.0.255", fibHop(0x0a, "port1", "nexthop_a"), fibHop(0x0b, "port2", "")),
 		fibEntry(routeshm.AddressFamilyIPv6, "fd00::", "fd00:ffff:ffff:ffff:ffff:ffff:ffff:ffff", fibHop(0x0b, "port2", "")),
 	}, snapshot.Entries)
-	require.Equal(t, routeshm.TableFacts{
-		RangesV4:     1,
-		RangesV6:     1,
-		Routes:       2,
-		CounterNames: []string{"nexthop_a"},
-	}, routeshm.Facts(object))
+	require.Equal(t, routeshm.TableFacts{RangesV4: 1, RangesV6: 1, Routes: 2}, facts)
 }
 
 // Test_ReadFIB_WalksMaximalRanges verifies that the read merges the
@@ -113,7 +107,7 @@ func Test_ReadFIB_WalksBackTable(t *testing.T) {
 func Test_ReadFIB_WalksMaximalRanges(t *testing.T) {
 	a, b := hop(0x0a, "port1", ""), hop(0x0b, "port2", "")
 	dataplane := newRouteDataplane(t)
-	_, object := dataplane.publish(t, "route0", []string{"port1", "port2"},
+	_, _, facts := dataplane.publish(t, "route0", []string{"port1", "port2"},
 		prefixEntry("0.0.0.0/0", a),
 		prefixEntry("10.0.0.0/8", a, b),
 		prefixEntry("10.1.0.0/16", a),
@@ -135,7 +129,6 @@ func Test_ReadFIB_WalksMaximalRanges(t *testing.T) {
 		fibEntry(routeshm.AddressFamilyIPv4, "11.0.0.0", "255.255.255.255", fibHop(0x0a, "port1", "")),
 		fibEntry(routeshm.AddressFamilyIPv6, "2001:db8::1", "2001:db8::2", fibHop(0x0b, "port2", "")),
 	}, snapshot.Entries)
-	facts := routeshm.Facts(object)
 	require.EqualValues(t, 5, facts.RangesV4)
 	require.EqualValues(t, 1, facts.RangesV6)
 }
@@ -192,23 +185,19 @@ func Test_ReadFIB_OutOfRangeReadsEmpty(t *testing.T) {
 	}, snapshot.Entries)
 }
 
-// Test_Facts_CountsOwnedTable verifies that the facts of a table not yet
-// published count its routes, those no range reaches any more included,
-// and only the counter names its ranges reach.
-func Test_Facts_CountsOwnedTable(t *testing.T) {
-	object := newTable(t, newOwner(4*datasize.MB),
+// Test_Seal_KeepsReachedCounters verifies that sealing a table counts its
+// routes, those no range reaches any more included, and leaves counters to
+// the reached ones alone.
+func Test_Seal_KeepsReachedCounters(t *testing.T) {
+	object := (*layout.CpObject)(unsafe.Pointer(newTable(t, newOwner(4*datasize.MB),
 		prefixEntry("10.0.0.0/24", hop(0x0a, "port0", "nexthop_shadowed")),
 		prefixEntry("10.0.0.0/16", hop(0x0b, "port1", "nexthop_b")),
 		prefixEntry("fd00::/16", hop(0x0c, "port0", "nexthop_c")),
 		prefixEntry("fd01::/16", hop(0x0c, "port0", "nexthop_c")),
-	)
+	)))
 
-	facts := routeshm.Facts((*layout.CpObject)(unsafe.Pointer(object)))
+	facts := routeshm.Seal(object)
 
-	require.Equal(t, routeshm.TableFacts{
-		RangesV4:     1,
-		RangesV6:     1,
-		Routes:       3,
-		CounterNames: []string{"nexthop_b", "nexthop_c"},
-	}, facts)
+	require.Equal(t, routeshm.TableFacts{RangesV4: 1, RangesV6: 1, Routes: 3}, facts)
+	require.Equal(t, []string{"nexthop_b", "nexthop_c"}, routeshm.NexthopCounterNames(object))
 }

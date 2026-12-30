@@ -87,10 +87,3 @@ func (m *moduleHandle) Free() error {
 func (m *moduleHandle) Module() *layout.CpModule {
 	return m.module
 }
-
-// GetInfo returns the compile time and the rule counts the configuration
-// was built with.
-func (m *moduleHandle) GetInfo() *aclshm.ConfigInfo {
-	info := aclshm.Info(m.module)
-	return &info
-}

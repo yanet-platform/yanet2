@@ -86,6 +86,12 @@ cp_config_counter_storage_registry_insert(
 	yanet_error **err
 );
 
+// Refuses the tag predicates a find refuses, without a registry to search.
+int
+counter_tag_predicates_check(
+	const struct counter_tag *tags, size_t tag_count, yanet_error **err
+);
+
 struct cp_counter_storage **
 cp_config_counter_storage_registry_find(
 	struct cp_config_counter_storage_registry *registry,

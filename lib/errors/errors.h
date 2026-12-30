@@ -34,6 +34,9 @@ enum yanet_error_kind {
 	YANET_ERROR_INVALID_ARGUMENT,
 	// The pool the operation draws from has no room left for the request.
 	YANET_ERROR_RESOURCE_EXHAUSTED,
+	// Concurrent updates kept overtaking the operation, which can be
+	// repeated as is.
+	YANET_ERROR_ABORTED,
 };
 
 // Frees the whole chain.

@@ -18,6 +18,9 @@
 #include "api/agent.h"
 #include "api/counter.h"
 
+// Bounds the generations one counter read goes through.
+#define COUNTER_READ_ATTEMPTS 4
+
 struct counter_query {
 	struct counter_pattern_set patterns;
 };
@@ -141,11 +144,12 @@ counter_handle_fill_values(
 	*cursor += dst->size * sizeof(uint64_t);
 	dst->values = values;
 
-	struct counter_value_handle *handle =
-		counter_get_value_handle(idx, storage);
-	memcpy(values,
-	       counter_handle_get_value(handle),
-	       dst->size * sizeof(uint64_t));
+	const uint64_t *live =
+		counter_handle_get_value(counter_get_value_handle(idx, storage)
+		);
+	for (uint64_t slot = 0; slot < dst->size; ++slot) {
+		values[slot] = __atomic_load_n(&live[slot], __ATOMIC_RELAXED);
+	}
 }
 
 // Per-worker counter storages matching one tag predicate.
@@ -464,15 +468,59 @@ counter_worker_set_list_build(
 	return sets;
 }
 
+// Read every worker's matched counters through one generation.
+//
+// The generation MUST stay pinned by the caller for the whole call.
+static struct counter_worker_set_list *
+counter_worker_set_list_read(
+	struct cp_config_gen *config_gen,
+	uint64_t worker_count,
+	const struct counter_tag *tags,
+	size_t tag_count,
+	const struct counter_pattern_set *names,
+	yanet_error **err
+) {
+	struct worker_counter_matches matches = {
+		.by_worker = NULL,
+		.worker_count = 0,
+	};
+	struct counter_worker_set_list *sets = NULL;
+	if (worker_counter_matches_collect(
+		    config_gen, worker_count, tags, tag_count, &matches, err
+	    ) == 0) {
+		sets = counter_worker_set_list_build(&matches, names, err);
+	}
+	worker_counter_matches_free(&matches);
+	return sets;
+}
+
+// Tell whether a pinned generation is still the published one.
+//
+// Generations share the slots workers count into, so the values a walk
+// loaded belong to its generation only if this holds after the walk. A
+// publication stores the pointer under the lock taken here. One that comes
+// later acquires it after this check released it, and a worker counts under
+// the new generation only after acquiring what the publication released.
+// Every load of the walk thus happens before those increments and cannot
+// have seen one, whatever the memory order of the loads and the increments.
+// The pin keeps the address from being reused, so equal pointers name the
+// same generation.
+static bool
+config_gen_published(
+	struct cp_config *cp_config, const struct cp_config_gen *config_gen
+) {
+	spinlock_lock(&cp_config->gen_lock);
+	bool published = cp_config_current_gen(cp_config) == config_gen;
+	spinlock_unlock(&cp_config->gen_lock);
+	return published;
+}
+
 // Match the tag and name predicates against every worker's own counter
 // storage registry and return each worker's matched counters separately.
 //
-// The generation is pinned through the publication lock at the start
-// and the pin dropped at the end, both without the configuration lock.
-// The pin itself stays held for the whole call: matching, allocation and
-// the value copy all run unlocked against the pinned generation, so a
-// concurrent config update can retire and replace it mid-call without
-// disturbing this read.
+// Matching, allocation and the value copy run against a pinned generation
+// without a lock, so an update can replace it mid-walk. What the walk read
+// is then dropped and the published generation read instead.
 struct counter_worker_set_list *
 yanet_get_counters_by_tags_per_worker(
 	struct dp_config *dp_config,
@@ -488,29 +536,39 @@ yanet_get_counters_by_tags_per_worker(
 	const struct counter_pattern_set *names =
 		query != NULL ? &query->patterns : &any;
 
-	uint64_t worker_count = dp_config->worker_count;
-	struct cp_config_gen *config_gen = cp_config_gen_acquire(cp_config);
-
-	struct worker_counter_matches matches = {
-		.by_worker = NULL,
-		.worker_count = 0,
-	};
-	struct counter_worker_set_list *sets = NULL;
-
-	if (worker_counter_matches_collect(
-		    config_gen, worker_count, tags, tag_count, &matches, err
-	    )) {
-		goto out;
+	// A generation without worker contexts has no registry to refuse a
+	// bad predicate.
+	if (counter_tag_predicates_check(tags, tag_count, err) != 0) {
+		return NULL;
 	}
 
-	sets = counter_worker_set_list_build(&matches, names, err);
+	for (int attempt = 0; attempt < COUNTER_READ_ATTEMPTS; ++attempt) {
+		struct cp_config_gen *config_gen =
+			cp_config_gen_acquire(cp_config);
+		struct counter_worker_set_list *sets =
+			counter_worker_set_list_read(
+				config_gen,
+				dp_config->worker_count,
+				tags,
+				tag_count,
+				names,
+				err
+			);
+		bool published = config_gen_published(cp_config, config_gen);
+		cp_config_gen_release(cp_config, config_gen);
+		if (sets == NULL || published) {
+			return sets;
+		}
+		yanet_counter_worker_set_list_free(sets);
+	}
 
-out:
-	worker_counter_matches_free(&matches);
-
-	cp_config_gen_release(cp_config, config_gen);
-
-	return sets;
+	yanet_error_add_kind(
+		err,
+		YANET_ERROR_ABORTED,
+		"configuration updates overtook %d counter reads",
+		COUNTER_READ_ATTEMPTS
+	);
+	return NULL;
 }
 
 struct counter_worker_set *

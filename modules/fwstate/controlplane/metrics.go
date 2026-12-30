@@ -3,9 +3,12 @@ package fwstate
 import (
 	"context"
 
+	"google.golang.org/grpc/status"
+
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
@@ -112,7 +115,7 @@ func (m *FWStateService) collectDataplaneMetrics(tags []metrics.Label) ([]metric
 
 	views, err := m.backend.ModuleCounters(names)
 	if err != nil {
-		return nil, err
+		return nil, status.Errorf(crud.ReadCode(err), "failed to read module counters: %v", err)
 	}
 
 	result := make([]metrics.Sample, 0)

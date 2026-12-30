@@ -87,7 +87,10 @@ func run(path string) error {
 		if now, ok := instance.CurrentTime(); ok {
 			entry.CurrentTime = &now
 		}
-		if err := readGeneration(instance, &entry); err != nil {
+		entry, err = zone.ReadCurrent(instance.Pin, func(generation *zone.Generation) (InstanceReport, error) {
+			return readGeneration(generation, entry)
+		})
+		if err != nil {
 			return err
 		}
 		report.Instances = append(report.Instances, entry)
@@ -97,14 +100,8 @@ func run(path string) error {
 	return encoder.Encode(report)
 }
 
-// readGeneration fills in what the instance's published generation holds,
-// read under one pin.
-func readGeneration(instance *zone.Instance, entry *InstanceReport) error {
-	generation, err := instance.Pin()
-	if err != nil {
-		return err
-	}
-	defer generation.Release()
+// readGeneration returns the report with what a generation holds filled in.
+func readGeneration(generation *zone.Generation, entry InstanceReport) (InstanceReport, error) {
 	if generation.Gen != nil {
 		entry.Generation = generation.Gen.Gen
 	}
@@ -112,11 +109,8 @@ func readGeneration(instance *zone.Instance, entry *InstanceReport) error {
 	entry.Objects = orEmpty(generation.Objects())
 	entry.Functions = orEmpty(generation.Functions())
 	counters, err := generation.Counters(nil)
-	if err != nil {
-		return err
-	}
 	entry.Counters = orEmpty(counters)
-	return nil
+	return entry, err
 }
 
 // orEmpty returns an empty list for nil, so that it prints as [].

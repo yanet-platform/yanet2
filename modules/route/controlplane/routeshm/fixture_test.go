@@ -162,15 +162,16 @@ func (m *routeDataplane) deliver() cpconfig.UpdateOption {
 // publish builds and publishes the table of the entries over the module's
 // device table and, when the name has no published module yet, the
 // module linking the devices, the table first, as the service publishes
-// a first config.
-func (m *routeDataplane) publish(t *testing.T, name string, devices []string, entries ...routeshm.Entry) (*layout.CpModule, *layout.CpObject) {
+// a first config. It returns them with the facts of the table.
+func (m *routeDataplane) publish(t *testing.T, name string, devices []string, entries ...routeshm.Entry) (*layout.CpModule, *layout.CpObject, routeshm.TableFacts) {
 	t.Helper()
 	instance := m.Instance()
 	module, table, err := routeshm.NewModule(m.owner, name, devices)
 	require.NoError(t, err)
 	object, err := routeshm.NewFIB(m.owner, name, table, slices.Values(entries), nil)
 	require.NoError(t, err)
+	facts := routeshm.Seal(object)
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, m.deliver()))
 	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, m.deliver()))
-	return module, object
+	return module, object, facts
 }

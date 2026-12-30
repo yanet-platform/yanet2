@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"time"
 
 	flatbuffers "github.com/google/flatbuffers/go"
@@ -85,10 +83,6 @@ type configEntry struct {
 	// NexthopCount is the number of distinct hardware nexthops the config
 	// resolves its prefixes and hosts to.
 	NexthopCount uint64
-	// NexthopCounterNames is the deduplicated, sorted set of per-nexthop
-	// counter names reachable through this config, so the metrics path
-	// can query them without re-walking the FIB.
-	NexthopCounterNames []string
 	// UpdatedAt is when the FIB was applied to the dataplane, and backs
 	// the staleness gauge. Zero when this process did not apply it.
 	UpdatedAt time.Time
@@ -402,7 +396,6 @@ func (m *RouteService) UpdateFIB(
 				entry.HostCountV4 = current.HostCountV4
 				entry.HostCountV6 = current.HostCountV6
 				entry.NexthopCount = current.NexthopCount
-				entry.NexthopCounterNames = current.NexthopCounterNames
 				entry.UpdatedAt = current.UpdatedAt
 			} else if dumped, err := m.backend.DumpFIB(name); err == nil {
 				facts := measureTable(dumped)
@@ -411,7 +404,6 @@ func (m *RouteService) UpdateFIB(
 				entry.HostCountV4 = facts.HostsV4
 				entry.HostCountV6 = facts.HostsV6
 				entry.NexthopCount = facts.Routes
-				entry.NexthopCounterNames = facts.CounterNames
 			}
 			return entry, nil
 		}
@@ -432,16 +424,13 @@ func (m *RouteService) UpdateFIB(
 			current.Module = nil
 		}
 
-		// The immutable table records its counts and reachable counters
-		// at build time. A host can still use the counter of a covered
-		// route when they share a hardware nexthop.
+		// The immutable table records its counts at build time.
 		entry.FIB = fib
 		entry.FIBRangeCountV4 = fib.FIBRangeCountV4()
 		entry.FIBRangeCountV6 = fib.FIBRangeCountV6()
 		entry.HostCountV4 = fib.HostCountV4()
 		entry.HostCountV6 = fib.HostCountV6()
 		entry.NexthopCount = fib.RouteCount()
-		entry.NexthopCounterNames = fib.ActiveNexthopCounterNames()
 		// An apply that failed halfway keeps the previous apply time,
 		// nothing new runs whole.
 		entry.UpdatedAt = time.Now()
@@ -472,18 +461,13 @@ func (m *RouteService) discard(handle interface{ Free() error }) {
 	_ = handle.Free()
 }
 
-// measureTable measures a dumped table: ranges and hosts per family,
-// distinct hardware nexthops reachable through them and the sorted set of
-// counter names in use.
+// measureTable measures a dumped table: ranges and hosts per family and
+// the distinct hardware nexthops reachable through them.
 func measureTable(fib routeshm.FIB) routeshm.TableFacts {
 	facts := routeshm.TableFacts{}
 	seen := map[HardwareRoute]struct{}{}
-	names := map[string]struct{}{}
 	record := func(nh routeshm.FIBNexthop) {
 		seen[hardwareRoute(nh)] = struct{}{}
-		if nh.Counter != "" {
-			names[nh.Counter] = struct{}{}
-		}
 	}
 	for _, entry := range fib.Entries {
 		if entry.AddressFamily == routeshm.AddressFamilyIPv4 {
@@ -504,7 +488,6 @@ func measureTable(fib routeshm.FIB) routeshm.TableFacts {
 		record(host.Nexthop)
 	}
 	facts.Routes = uint64(len(seen))
-	facts.CounterNames = slices.Sorted(maps.Keys(names))
 	return facts
 }
 

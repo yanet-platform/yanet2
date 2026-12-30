@@ -47,7 +47,6 @@ loopindex:common/go/metrics/map_test.go:BenchmarkMetrics:i:1  # legacy: rename t
 loopindex:common/go/metrics/map_test.go:TestMetricMapConcurrent:i:1  # legacy: rename to idx
 loopindex:common/go/metrics/map_test.go:TestMetricMapMetrics:i:1  # legacy: rename to idx
 loopindex:common/go/xcfg/load.go:validate:i:1  # legacy: rename to idx
-maplit:modules/acl/controlplane/metrics.go:ACLService.collectDataplaneMetrics:map[string]struct{}:1  # legacy: use T{} instead of make(map...)
 maplit:operators/route/neigh/neigh.go:newOptions:map[string]string:1  # legacy: use T{} instead of make(map...)
 private:operators/route/internal/operator/operator.go:applyStaticSeed:routeSvc.getOrCreateRib:1  # legacy: encapsulate behind an exported method or field
 receiver:common/go/metrics/metric.go:Labels.Clone:1  # legacy: rename the receiver to m

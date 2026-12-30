@@ -131,8 +131,9 @@ func Test_CounterSelectionCache_QueryIsolationAndFreshValues(t *testing.T) {
 	require.ErrorIs(t, err, zone.ErrInvalidQuery)
 }
 
-// Test_CounterSelectionCache_GenerationIsolation verifies that old pins
-// remain readable and reused registry addresses cannot reuse stale indices.
+// Test_CounterSelectionCache_GenerationIsolation verifies that refused reads
+// of an old pin leave current selections alone and that reused registry
+// addresses cannot reuse stale indices.
 func Test_CounterSelectionCache_GenerationIsolation(t *testing.T) {
 	fixture := newCounterCacheFixture(t)
 	oldGeneration, _ := fixture.Publish([]string{"selected", "other"})
@@ -144,15 +145,13 @@ func Test_CounterSelectionCache_GenerationIsolation(t *testing.T) {
 	freshGeneration, storage := fixture.Publish([]string{"other", "selected"})
 	fresh, err := fixture.Instance.Pin()
 	require.NoError(t, err)
-	for _, pinned := range []*zone.Generation{fresh, old, fresh, old} {
-		groups, err := pinned.CountersByTags(nil, []string{"selected"})
+	for range 2 {
+		groups, err := fresh.CountersByTags(nil, []string{"selected"})
 		require.NoError(t, err)
-		want := uint64(1)
-		if pinned == fresh {
-			want = 2
-		}
 		require.Equal(t, "selected", groups[0].Counters[0].Name)
-		require.Equal(t, want, groups[0].Counters[0].Values[0][0])
+		require.Equal(t, uint64(2), groups[0].Counters[0].Values[0][0])
+		_, err = old.CountersByTags(nil, []string{"selected"})
+		require.ErrorIs(t, err, zone.ErrGenerationSuperseded)
 	}
 	fresh.Release()
 	old.Release()

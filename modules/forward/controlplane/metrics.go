@@ -3,13 +3,12 @@ package forward
 import (
 	"context"
 
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
-	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 )
 
 // metricsSource provides the module's metrics, filtered by tags.
@@ -63,19 +62,9 @@ func (m *ForwardService) Metrics(tags ...metrics.Label) ([]metrics.Sample, error
 func (m *ForwardService) collectDataplaneMetrics(tags []metrics.Label) ([]metrics.Sample, error) {
 	result := make([]metrics.Sample, 0)
 	for _, configName := range m.core.List() {
-		// A config deleted since the listing has no counters to read.
-		ruleSet, ok := m.core.Get(configName)
-		if !ok {
-			continue
-		}
-		names, read := metrics.Query(tags, metrics.WithEntryCounters(ruleCounterNames(ruleSet.Compiled)))
-		if !read {
-			continue
-		}
-
-		counters, err := m.backend.ModuleCounters(configName, names)
+		counters, err := m.backend.RuleCounters(configName, tags)
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to read counters of config %q: %v", configName, err)
+			return nil, status.Errorf(crud.ReadCode(err), "failed to read counters of config %q: %v", configName, err)
 		}
 		for _, counter := range counters {
 			var packets, bytes uint64
@@ -105,19 +94,4 @@ func (m *ForwardService) collectDataplaneMetrics(tags []metrics.Label) ([]metric
 	}
 
 	return result, nil
-}
-
-func ruleCounterNames(rules []forwardshm.ForwardRule) []string {
-	seen := make(map[string]struct{}, len(rules))
-	names := make([]string, 0, len(rules))
-	for idx := range rules {
-		name := rules[idx].Counter
-		if _, ok := seen[name]; ok {
-			continue
-		}
-		seen[name] = struct{}{}
-		names = append(names, name)
-	}
-
-	return names
 }

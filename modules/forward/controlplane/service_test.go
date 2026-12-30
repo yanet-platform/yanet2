@@ -26,6 +26,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	forward "github.com/yanet-platform/yanet2/modules/forward/controlplane"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
@@ -50,7 +51,7 @@ func (m *mockBackend) Delete(name string) error {
 	return cpconfig.ErrNotFound
 }
 
-func (m *mockBackend) ModuleCounters(name string, counterNames []string) ([]forward.CounterView, error) {
+func (m *mockBackend) RuleCounters(name string, tags []metrics.Label) ([]forward.CounterView, error) {
 	return nil, nil
 }
 
@@ -60,7 +61,7 @@ type blockingMetricsBackend struct {
 	release chan struct{}
 }
 
-func (m *blockingMetricsBackend) ModuleCounters(name string, counterNames []string) ([]forward.CounterView, error) {
+func (m *blockingMetricsBackend) RuleCounters(name string, tags []metrics.Label) ([]forward.CounterView, error) {
 	m.entered <- struct{}{}
 	<-m.release
 	return nil, nil
@@ -80,22 +81,6 @@ type recordingBackend struct {
 func (m *recordingBackend) Update(name string, payload forward.RuleSet) (crud.Handle, error) {
 	m.rules = payload.Compiled
 	return &mockModuleHandle{}, nil
-}
-
-// counterQueryBackend records every counterNames slice handed to
-// ModuleCounters and always answers with a single view named "rx", the
-// generic per-module counter every module registers alongside its own.
-type counterQueryBackend struct {
-	mockBackend
-
-	queries [][]string
-}
-
-func (m *counterQueryBackend) ModuleCounters(name string, counterNames []string) ([]forward.CounterView, error) {
-	m.queries = append(m.queries, counterNames)
-	return []forward.CounterView{
-		{Device: "dev0", Pipeline: "pipe0", Function: "func0", Chain: "chain0", Name: "rx", Values: [][]uint64{{1, 100}}},
-	}, nil
 }
 
 // Test_ForwardService_ShowConfig_UnknownConfig verifies that ShowConfig reports NotFound for
@@ -307,51 +292,38 @@ func Test_ForwardService_UpdateConfig_PreservesWithinFamilyNetworkOrder(t *testi
 	}, rule.Dst6s)
 }
 
-// Test_ForwardService_Metrics_ExactTagNeverReadsForeignCounter verifies that an exact
-// "counter" tag naming a counter outside a config's own rule set never
-// reaches the dataplane read, so a generic per-module counter such as "rx"
-// can never surface mislabeled under the forward_rule_* family.
-func Test_ForwardService_Metrics_ExactTagNeverReadsForeignCounter(t *testing.T) {
-	backend := &counterQueryBackend{}
-	svc := forward.NewForwardService(backend)
-
-	_, err := svc.UpdateConfig(t.Context(), fbtest.Receive(forwardfb.NewUpdateConfigRequest("config", []*forwardfb.RuleT{
-		{VlanRanges: []*filterfb.VlanRangeT{{To: 4095}}, Action: &forwardfb.ActionT{Target: "device0", Counter: "to_device0"}},
-	})))
-	require.NoError(t, err)
-
-	all, err := svc.Metrics(metrics.Label{Name: "counter", Value: "rx"})
-	require.NoError(t, err)
-
-	for _, metric := range all {
-		require.NotContains(t, metric.Name, "forward_rule")
-	}
-	require.Empty(t, backend.queries, "rx is not one of the config's own rule counters, so ModuleCounters must never be called")
-}
-
-// failingMetricsBackend fails every counter read, as a backend whose
-// generation pin is refused does.
+// failingMetricsBackend fails every counter read with its error.
 type failingMetricsBackend struct {
 	mockBackend
+
+	err error
 }
 
-func (m *failingMetricsBackend) ModuleCounters(name string, counterNames []string) ([]forward.CounterView, error) {
-	return nil, errors.New("pin refused")
+func (m *failingMetricsBackend) RuleCounters(name string, tags []metrics.Label) ([]forward.CounterView, error) {
+	return nil, m.err
 }
 
-// Test_ForwardService_MetricsReportsFailedReadAsInternal verifies that a
-// counter read the backend fails is reported as an internal error.
-func Test_ForwardService_MetricsReportsFailedReadAsInternal(t *testing.T) {
-	svc := forward.NewForwardService(&failingMetricsBackend{})
-	request := forwardfb.NewUpdateConfigRequest("test", []*forwardfb.RuleT{{
-		VlanRanges: []*filterfb.VlanRangeT{{To: 4095}},
-		Action:     &forwardfb.ActionT{Target: "port0", Counter: "rule"},
-	}})
-	_, err := svc.UpdateConfig(t.Context(), fbtest.Receive(request))
-	require.NoError(t, err)
+// Test_ForwardService_Metrics_ReportsFailedRead verifies that the status of
+// a failed counter read tells one worth repeating from any other.
+func Test_ForwardService_Metrics_ReportsFailedRead(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{name: "pin refused", err: errors.New("pin refused"), want: codes.Internal},
+		{name: "overtaken by updates", err: zone.ErrGenerationSuperseded, want: codes.Aborted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := forward.NewForwardService(&failingMetricsBackend{err: tc.err})
+			_, err := svc.UpdateConfig(t.Context(), fbtest.Receive(forwardfb.NewUpdateConfigRequest("test", nil)))
+			require.NoError(t, err)
 
-	_, err = svc.Metrics()
-	require.Equal(t, codes.Internal, status.Code(err))
+			_, err = svc.Metrics()
+			require.Equal(t, tc.want, status.Code(err))
+		})
+	}
 }
 
 // Test_ForwardService_ConcurrentMetrics_Reads verifies that concurrent metrics reads both reach

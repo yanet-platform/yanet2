@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -149,6 +150,32 @@ func Test_Generation_ReleaseContext(t *testing.T) {
 	_, err := agent.Attach(instance, "next", 1<<20)
 	require.NoError(t, err)
 	require.Zero(t, superseded(t, instance, "restarting"))
+}
+
+// Test_Generation_Published_StopsWaitingWithItsPin verifies that a check
+// blocked on the publication lock ends with the context of the pin and
+// does not take the generation for published.
+func Test_Generation_Published_StopsWaitingWithItsPin(t *testing.T) {
+	instance := newPublished(t).Instance
+	ctx, cancel := context.WithCancel(t.Context())
+	generation, err := instance.PinContext(ctx)
+	require.NoError(t, err)
+	defer generation.Release()
+	require.True(t, generation.Published())
+	lock := &instance.Cp.GenLock.Locked
+	shm.LockSpin(lock)
+	published := make(chan bool, 1)
+	go func() { published <- generation.Published() }()
+	cancel()
+	select {
+	case still := <-published:
+		require.False(t, still)
+		shm.UnlockSpin(lock)
+	case <-time.After(5 * time.Second):
+		shm.UnlockSpin(lock)
+		<-published
+		t.Error("the check outlived the context of its pin")
+	}
 }
 
 // publishDropPipeline publishes a function whose chain runs a blackhole
@@ -589,4 +616,295 @@ func Test_WorkerAdoption_InvalidCohort(t *testing.T) {
 	instance.Dp.WorkerCount = count
 	gen.ConfigGenEctxCount = count
 	require.Equal(t, zone.WorkersUnavailable, state)
+}
+
+// newSwappable returns the published topology with a blackhole pipeline on
+// either side of port0, "drop" on the input and "second" on the output, so
+// that port0 never sends a frame it received, however the two are placed.
+//
+// The function "pass" follows the blackhole in "drop" and sees no frame.
+func newSwappable(t *testing.T) *published {
+	t.Helper()
+	memory := newPublished(t)
+	require.NoError(t, cpconfig.UpdateFunctions(memory.Instance, []cpconfig.FunctionConfig{
+		{Name: "second", Chains: []cpconfig.FunctionChainConfig{blackholeChain("second_chain", 1, "second")}},
+		{Name: "pass", Chains: []cpconfig.FunctionChainConfig{blackholeChain("pass_chain", 1)}},
+	}, memory.Deliver()))
+	require.NoError(t, publishFunctions(memory, "drop", "drop", "pass"))
+	require.NoError(t, publishFunctions(memory, "second", "second"))
+	require.NoError(t, publishSides(memory, "drop", "second"))
+	return memory
+}
+
+// publishFunctions publishes a pipeline running the functions in order.
+func publishFunctions(memory *published, pipeline string, functions ...string) error {
+	return cpconfig.UpdatePipelines(
+		memory.Instance, []cpconfig.PipelineConfig{{Name: pipeline, Functions: functions}}, memory.Deliver(),
+	)
+}
+
+// publishSides publishes port0 with the pipelines on its input and output.
+func publishSides(memory *published, input, output string) error {
+	device, err := cpconfig.NewPlainDevice(memory.Owner, cpconfig.DeviceConfig{
+		Name:   "port0",
+		Input:  []cpconfig.DevicePipelineConfig{{Name: input, Weight: 1}},
+		Output: []cpconfig.DevicePipelineConfig{{Name: output, Weight: 1}},
+	})
+	if err != nil {
+		return err
+	}
+	return cpconfig.UpdateDevices(memory.Instance, []*layout.CpDevice{device}, memory.Deliver())
+}
+
+// receive runs frames into port0 on the first worker, which drops them.
+func receive(t *testing.T, memory *published, count int) {
+	t.Helper()
+	result, err := memory.Dataplane.Round(0, 0, slices.Repeat([][]byte{echoFrame(t)}, count)...)
+	require.NoError(t, err)
+	require.Len(t, result.Drop, count)
+}
+
+// deviceTags select the counters of port0's two sides.
+var deviceTags = []zone.CounterTag{{Key: "device", Value: "port0"}, {Key: "kind", Value: "device"}}
+
+// Test_ReadCurrent_RestartsOvertakenRead verifies that a read an update
+// overtakes returns the totals of the topology published last, whether the
+// update lands before, between or after the counter reads of an attempt.
+//
+// Each update moves slots the first attempt reads as one stage's traffic
+// to another stage, and frames follow it.
+func Test_ReadCurrent_RestartsOvertakenRead(t *testing.T) {
+	cases := []struct {
+		name   string
+		update func(t *testing.T, memory *published)
+		tags   []zone.CounterTag
+		want   map[string]uint64
+	}{
+		{
+			name: "pipelines swapped",
+			update: func(t *testing.T, memory *published) {
+				require.NoError(t, publishSides(memory, "second", "drop"))
+			},
+			tags: deviceTags,
+			want: map[string]uint64{"input_rx": 7, "input_drop": 7, "output_rx": 0, "output_drop": 0},
+		},
+		{
+			name: "pipelines swapped and swapped back",
+			update: func(t *testing.T, memory *published) {
+				require.NoError(t, publishSides(memory, "second", "drop"))
+				receive(t, memory, 3)
+				require.NoError(t, publishSides(memory, "drop", "second"))
+			},
+			tags: deviceTags,
+			want: map[string]uint64{"input_rx": 10, "input_drop": 10, "output_rx": 0, "output_drop": 0},
+		},
+		{
+			name: "functions reordered",
+			update: func(t *testing.T, memory *published) {
+				require.NoError(t, publishFunctions(memory, "drop", "pass", "drop"))
+			},
+			tags: inputPipelineTags,
+			want: map[string]uint64{"input": 7, "drop": 7, "output": 0},
+		},
+	}
+	for _, tc := range cases {
+		names := slices.Sorted(maps.Keys(tc.want))
+		for moment, overtaken := range map[string]int{
+			"before the first read": 0,
+			"between two reads":     1,
+			"after the last read":   len(names),
+		} {
+			t.Run(tc.name+" "+moment, func(t *testing.T) {
+				memory := newSwappable(t)
+				receive(t, memory, 2)
+				first, err := memory.Instance.Pin()
+				require.NoError(t, err)
+				defer first.Release()
+
+				attempts := 0
+				packets, err := zone.ReadCurrent(memory.Instance.Pin, func(generation *zone.Generation) (map[string]uint64, error) {
+					attempts++
+					packets := map[string]uint64{}
+					for idx := range len(names) + 1 {
+						if attempts == 1 && idx == overtaken {
+							tc.update(t, memory)
+							receive(t, memory, 5)
+						}
+						if idx == len(names) {
+							break
+						}
+						groups, err := generation.CountersByTags(tc.tags, names[idx:idx+1])
+						if err != nil {
+							return nil, err
+						}
+						require.Len(t, groups, 1)
+						require.Len(t, groups[0].Counters, 1)
+						packets[names[idx]] = groups[0].Counters[0].Values[0][0]
+					}
+					return packets, nil
+				})
+
+				require.NoError(t, err)
+				require.Equal(t, 2, attempts)
+				require.Equal(t, tc.want, packets)
+				require.Equal(t, uint64(1), atomic.LoadUint64(&first.Gen.Refcnt), "the overtaken attempt's pin is dropped")
+				requireUnpinned(t, memory)
+			})
+		}
+	}
+}
+
+// requireUnpinned fails unless the publication alone holds the published
+// generation.
+func requireUnpinned(t *testing.T, memory *published) {
+	t.Helper()
+	require.Equal(t, uint64(1), atomic.LoadUint64(&memory.Instance.Cp.CpConfigGen.Load().Refcnt), "the published generation is not pinned")
+}
+
+// Test_ReadCurrent_GivesUpWhenOutpaced verifies that a read overtaken on
+// every attempt fails as superseded after four, with no result and no
+// generation left pinned.
+//
+// The attempts read no counters, so nothing but the check that ends them
+// tells that they were overtaken.
+func Test_ReadCurrent_GivesUpWhenOutpaced(t *testing.T) {
+	memory := newSwappable(t)
+	var attempts []*zone.Generation
+
+	result, err := zone.ReadCurrent(memory.Instance.Pin, func(*zone.Generation) (string, error) {
+		// A pin of the test keeps the reference count readable.
+		pinned, err := memory.Instance.Pin()
+		require.NoError(t, err)
+		t.Cleanup(pinned.Release)
+		attempts = append(attempts, pinned)
+		require.NoError(t, publishSides(memory, "drop", "second"))
+		return "overtaken", nil
+	})
+
+	require.ErrorIs(t, err, zone.ErrGenerationSuperseded)
+	require.Empty(t, result)
+	require.Len(t, attempts, 4)
+	for idx, pinned := range attempts {
+		require.Equal(t, uint64(1), atomic.LoadUint64(&pinned.Gen.Refcnt), "attempt %d dropped its pin", idx)
+	}
+	requireUnpinned(t, memory)
+}
+
+// Test_ReadCurrent_KeepsQueryErrors verifies that a query refused for what
+// it asks fails at once with that error, even when an update overtook it.
+func Test_ReadCurrent_KeepsQueryErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		tags  []zone.CounterTag
+		query []string
+		want  error
+	}{
+		{name: "repeated tag key", tags: append(slices.Clone(deviceTags), deviceTags[0]), want: zone.ErrInvalidTag},
+		{name: "malformed name pattern", query: []string{"["}, want: zone.ErrInvalidQuery},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			memory := newSwappable(t)
+			attempts := 0
+
+			_, err := zone.ReadCurrent(memory.Instance.Pin, func(generation *zone.Generation) ([]zone.CounterGroup, error) {
+				attempts++
+				require.NoError(t, publishSides(memory, "second", "drop"))
+				return generation.CountersByTags(tc.tags, tc.query)
+			})
+
+			require.ErrorIs(t, err, tc.want)
+			require.NotErrorIs(t, err, zone.ErrGenerationSuperseded)
+			require.Equal(t, 1, attempts)
+			requireUnpinned(t, memory)
+		})
+	}
+}
+
+// The shape of the swap race: one writer swaps the pipelines of port0's
+// sides, another sends it frames, and readers read its counters, querying
+// a generation several times over as a scrape does.
+const (
+	swapRaceReaders = 2
+	swapRaceQueries = 16
+	swapRaceSwaps   = 1000
+)
+
+// Test_ReadCurrent_RacesSwaps verifies that reads racing traffic and
+// updates that swap the pipelines of the port receiving it never report a
+// received frame as sent, nor fewer received frames than an earlier read.
+func Test_ReadCurrent_RacesSwaps(t *testing.T) {
+	memory := newSwappable(t)
+	frame := echoFrame(t)
+	query := func(generation *zone.Generation) (groups []zone.CounterGroup, err error) {
+		for range swapRaceQueries {
+			if groups, err = generation.CountersByTags(deviceTags, []string{"input_rx", "output_rx"}); err != nil {
+				return nil, err
+			}
+		}
+		return groups, nil
+	}
+	var highest atomic.Uint64
+	var race readRace
+	race.Run(t, swapRaceReaders, func() error {
+		floor := highest.Load()
+		groups, err := zone.ReadCurrent(memory.Instance.Pin, query)
+		if errors.Is(err, zone.ErrGenerationSuperseded) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		received, sent := groups[0].Counters[0].Values[0][0], groups[0].Counters[1].Values[0][0]
+		if sent != 0 || received < floor {
+			return fmt.Errorf("read %d received and %d sent frames after a read of %d received", received, sent, floor)
+		}
+		for current := floor; received > current && !highest.CompareAndSwap(current, received); {
+			current = highest.Load()
+		}
+		return nil
+	}, func(writers *errgroup.Group) {
+		writers.Go(func() error {
+			input, output := "drop", "second"
+			for range race.Writes(swapRaceSwaps) {
+				input, output = output, input
+				if err := publishSides(memory, input, output); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		writers.Go(func() error {
+			for range race.Writes(swapRaceSwaps) {
+				if _, err := memory.Dataplane.Round(0, 0, frame); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
+	require.NotZero(t, highest.Load(), "a read among the frames succeeded")
+}
+
+// Test_Generation_Counters_RefusedOnceSuperseded verifies that a pinned
+// generation refuses counter reads once another is published, even one of
+// the same topology, and still answers for its configurations.
+func Test_Generation_Counters_RefusedOnceSuperseded(t *testing.T) {
+	memory := newSwappable(t)
+	first, err := memory.Instance.Pin()
+	require.NoError(t, err)
+	defer first.Release()
+	_, err = first.Counters(deviceTags)
+	require.NoError(t, err)
+	devices := first.Devices()
+
+	for _, sides := range [][2]string{{"second", "drop"}, {"drop", "second"}} {
+		require.NoError(t, publishSides(memory, sides[0], sides[1]))
+
+		groups, err := first.Counters(deviceTags)
+
+		require.ErrorIs(t, err, zone.ErrGenerationSuperseded)
+		require.Nil(t, groups)
+		require.Equal(t, devices, first.Devices())
+	}
 }

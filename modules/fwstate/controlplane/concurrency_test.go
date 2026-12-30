@@ -277,7 +277,8 @@ func TestFWStateConcurrentReadersUpdateAndDelete(t *testing.T) {
 				} else if status.Code(err) != codes.NotFound {
 					return err
 				}
-				if _, err := service.Metrics(); err != nil {
+				// The updates may overtake every attempt of one scrape.
+				if _, err := service.Metrics(); err != nil && status.Code(err) != codes.Aborted {
 					return err
 				}
 			}
@@ -298,6 +299,8 @@ func TestFWStateConcurrentReadersUpdateAndDelete(t *testing.T) {
 	})
 	close(start)
 	require.NoError(t, group.Wait())
-	_, err := service.ShowConfig(t.Context(), fbtest.Receive(fwstatefb.NewShowConfigRequest(name, false)))
+	_, err := service.Metrics()
+	require.NoError(t, err)
+	_, err = service.ShowConfig(t.Context(), fbtest.Receive(fwstatefb.NewShowConfigRequest(name, false)))
 	require.Equal(t, codes.NotFound, status.Code(err))
 }

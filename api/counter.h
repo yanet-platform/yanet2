@@ -250,6 +250,11 @@ struct counter_worker_set_list {
 // characters, since nothing is truncated on the way in; or tags
 // contains another predicate with the same key.
 //
+// The sets describe one configuration generation, still published after
+// the last counter was read. The read starts over when an update replaces
+// it, and fails with YANET_ERROR_ABORTED once updates have overtaken every
+// attempt.
+//
 // The returned list must be released with
 // yanet_counter_worker_set_list_free. On failure NULL is returned and
 // err is filled; a worker without a match yields an empty set, not

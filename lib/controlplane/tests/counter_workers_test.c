@@ -13,6 +13,11 @@
  * one worker's registry. The same live registry also exercises the
  * exact-resolution index: growth, rehash stability, duplicate rejection
  * and the split from the pattern query.
+ *
+ * Generations share the slots workers count into, so a read must not
+ * return what it walked under a generation an update has replaced. The
+ * overtaken reads publish from inside the walk, on the reading thread, so
+ * every interleaving is exact.
  */
 
 #include "api/agent.h"
@@ -32,6 +37,7 @@
 #include "lib/errors/errors.h"
 #include "lib/logging/log.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -945,6 +951,205 @@ test_stage_switch(struct cp_config *cp) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that a malformed tag query is refused for what it is before any
+// generation has worker contexts, whose registries it would search.
+static int
+test_invalid_tags_without_contexts(
+	struct dp_config *dp_config, struct cp_config *cp_config
+) {
+	TEST_ASSERT_NULL(
+		cp_config_gen_worker_ectx(cp_config_current_gen(cp_config), 0),
+		"the initial generation already has a worker context"
+	);
+
+	struct counter_tag tags[] = {
+		{.key = "kind", .value = "pipeline"},
+		{.key = "kind", .value = "device"},
+	};
+	yanet_error *err = NULL;
+	TEST_ASSERT_NULL(
+		yanet_get_counters_by_tags_per_worker(
+			dp_config, tags, 2, NULL, &err
+		),
+		"a duplicate tag key must be refused"
+	);
+	TEST_ASSERT_STR_CONTAINS(
+		err ? yanet_error_message(err) : "",
+		"duplicate key",
+		"the refusal must report its reason"
+	);
+	TEST_ASSERT_EQUAL(
+		yanet_error_kind(err),
+		YANET_ERROR_NONE,
+		"the refusal must not read as a retryable one"
+	);
+	yanet_error_free(err);
+	return TEST_SUCCESS;
+}
+
+// The updates that overtake the counter walks of a read.
+struct overtaking {
+	struct agent *agent;
+	// Updates left to publish, one per walk.
+	unsigned updates;
+	// Counters loaded so far.
+	uint64_t loads;
+	int result;
+};
+
+static struct overtaking overtaking;
+
+void
+__real_stage_counters_add(
+	struct cp_counter_storage *item, uint64_t index, uint64_t *values
+);
+
+// Publish an update once a walk has loaded its last counter, the latest
+// point at which it can be overtaken.
+//
+// Each update moves dev0 to the other pipeline. The walk is expected to
+// load one counter per worker.
+void
+__wrap_stage_counters_add(
+	struct cp_counter_storage *item, uint64_t index, uint64_t *values
+) {
+	__real_stage_counters_add(item, index, values);
+	++overtaking.loads;
+	if (overtaking.updates == 0 ||
+	    overtaking.loads % CW_WORKER_COUNT != 0) {
+		return;
+	}
+	--overtaking.updates;
+	overtaking.result |= install_device(
+		overtaking.agent,
+		agent_dp_config(overtaking.agent),
+		ADDR_OF(&overtaking.agent->cp_config),
+		"dev0",
+		overtaking.updates % 2 == 0 ? "pipe1" : "pipe0"
+	);
+}
+
+// Read the input counter of dev0's pipeline while updates overtake as many
+// walks, and check that the read leaves neither the generation it started
+// on nor the published one pinned.
+static int
+read_overtaken(
+	struct agent *agent,
+	unsigned updates,
+	struct counter_worker_set_list **sets,
+	yanet_error **err
+) {
+	struct dp_config *dp_config = agent_dp_config(agent);
+	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
+	struct counter_tag tags[] = {
+		{.key = "device", .value = "dev0"},
+		{.key = "kind", .value = "pipeline"},
+	};
+	const char *name = "input";
+	struct counter_query *query = NULL;
+	TEST_ASSERT_EQUAL(
+		yanet_counter_query_compile(&name, 1, &query, NULL),
+		YANET_COUNTER_QUERY_OK,
+		"failed to compile the counter query"
+	);
+
+	struct cp_config_gen *first = cp_config_gen_acquire(cp_config);
+	overtaking = (struct overtaking){.agent = agent, .updates = updates};
+	*sets = yanet_get_counters_by_tags_per_worker(
+		dp_config, tags, 2, query, err
+	);
+	overtaking.updates = 0;
+	yanet_counter_query_free(query);
+
+	TEST_ASSERT_SUCCESS(overtaking.result, "an overtaking update failed");
+	TEST_ASSERT_EQUAL(
+		cp_config_gen_pin_count(cp_config, first),
+		1,
+		"the read still pins the generation it started on"
+	);
+	cp_config_gen_release(cp_config, first);
+	TEST_ASSERT_EQUAL(
+		cp_config_gen_pin_count(
+			cp_config, cp_config_current_gen(cp_config)
+		),
+		1,
+		"the read still pins the published generation"
+	);
+	return TEST_SUCCESS;
+}
+
+// Verifies that a read an update overtakes starts over and returns the
+// pipeline the device runs now, without the one it walked first.
+static int
+test_overtaken_read_restarts(struct agent *agent) {
+	TEST_ASSERT_SUCCESS(
+		install_empty_pipeline(
+			agent_dp_config(agent),
+			ADDR_OF(&agent->cp_config),
+			"pipe1"
+		),
+		"failed to install pipe1"
+	);
+
+	struct counter_worker_set_list *sets = NULL;
+	yanet_error *err = NULL;
+	TEST_ASSERT_SUCCESS(
+		read_overtaken(agent, 1, &sets, &err), "overtaken read"
+	);
+	TEST_ASSERT_NOT_NULL(
+		sets,
+		"the read failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+	TEST_ASSERT_EQUAL(
+		overtaking.loads, 2 * CW_WORKER_COUNT, "loads of two walks"
+	);
+	for (uint64_t w_idx = 0; w_idx < CW_WORKER_COUNT; ++w_idx) {
+		struct counter_group_list *groups = sets->sets[w_idx].groups;
+		TEST_ASSERT_EQUAL(
+			groups->group_count,
+			1,
+			"worker %lu group count",
+			(unsigned long)w_idx
+		);
+		const char *pipeline = "";
+		for (size_t i = 0; i < groups->groups[0].tag_count; ++i) {
+			struct counter_tag *tag = &groups->groups[0].tags[i];
+			if (strcmp(tag->key, "pipeline") == 0) {
+				pipeline = tag->value;
+			}
+		}
+		TEST_ASSERT(
+			strcmp(pipeline, "pipe1") == 0,
+			"worker %lu reports pipeline '%s', expected 'pipe1'",
+			(unsigned long)w_idx,
+			pipeline
+		);
+	}
+	yanet_counter_worker_set_list_free(sets);
+	return TEST_SUCCESS;
+}
+
+// Verifies that a read overtaken on every attempt gives up after four
+// walks, reporting that it can be retried.
+static int
+test_outpaced_read_aborts(struct agent *agent) {
+	struct counter_worker_set_list *sets = NULL;
+	yanet_error *err = NULL;
+	TEST_ASSERT_SUCCESS(
+		read_overtaken(agent, UINT_MAX, &sets, &err), "outpaced read"
+	);
+	TEST_ASSERT_NULL(sets, "an outpaced read must return no sets");
+	TEST_ASSERT_EQUAL(
+		yanet_error_kind(err), YANET_ERROR_ABORTED, "error kind"
+	);
+	TEST_ASSERT_EQUAL(
+		overtaking.loads, 4 * CW_WORKER_COUNT, "loads of four walks"
+	);
+	yanet_error_free(err);
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("debug");
@@ -986,7 +1191,10 @@ main(void) {
 	struct dp_config *dp_config = agent_dp_config(agent);
 	struct cp_config *cp_config = ADDR_OF(&agent->cp_config);
 
-	int res = make_workers_diverge(agent, dp_config, cp_config);
+	int res = test_invalid_tags_without_contexts(dp_config, cp_config);
+	if (res == TEST_SUCCESS) {
+		res = make_workers_diverge(agent, dp_config, cp_config);
+	}
 	if (res == TEST_SUCCESS) {
 		res = test_per_worker_sets(dp_config);
 	}
@@ -1005,6 +1213,12 @@ main(void) {
 
 	if (res == TEST_SUCCESS) {
 		res = test_stage_switch(cp_config);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_overtaken_read_restarts(agent);
+	}
+	if (res == TEST_SUCCESS) {
+		res = test_outpaced_read_aborts(agent);
 	}
 	agent_detach(agent);
 	dataplane_ut_free(ut);

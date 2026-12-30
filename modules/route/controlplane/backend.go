@@ -3,8 +3,8 @@ package route
 import (
 	"fmt"
 	"iter"
-	"slices"
 
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -27,9 +27,6 @@ type ModuleHandle interface {
 type FIBHandle interface {
 	// Publish upserts the object into a new configuration generation.
 	Publish() error
-	// ActiveNexthopCounterNames returns the deduplicated, sorted set of
-	// per-nexthop counter names reachable through the resolved FIB.
-	ActiveNexthopCounterNames() []string
 	// RouteCount returns the number of distinct hardware nexthops the
 	// table holds, those no range reaches any more included.
 	RouteCount() uint64
@@ -95,11 +92,12 @@ type Backend interface {
 	// at which the named config is installed. The error reports a
 	// topology that cannot be read.
 	ModuleCounters(name string, counterNames []string) ([]CounterView, error)
-	// NexthopCounters reads the named per-nexthop counters, which the
-	// module counts on its link to the table object, from every position
-	// at which the named config is installed. The error reports a
-	// topology that cannot be read.
-	NexthopCounters(name string, counterNames []string) ([]CounterView, error)
+	// NexthopCounters reads the counters of the nexthops the published
+	// table reaches, restricted to those a "counter" tag selects. The
+	// module counts them on its link to the table object, and they are
+	// read from every position at which the named config is installed.
+	// The error reports a topology that cannot be read.
+	NexthopCounters(name string, tags []metrics.Label) ([]CounterView, error)
 }
 
 // ErrTooManyNexthops reports a FIB that resolves to more distinct hardware
@@ -146,13 +144,13 @@ func (m *backend) NewFIB(name string, devices []string, entries iter.Seq[routesh
 	if err != nil {
 		return nil, fmt.Errorf("failed to create fib object: %w", err)
 	}
-	// The table never changes once built, so its facts are measured once,
-	// by one walk of its trees.
+	// The table never changes once published, so its facts are measured
+	// once, by one walk of its trees.
 	return &fibHandle{
 		instance: m.agent.Instance,
 		options:  m.options,
 		object:   object,
-		facts:    routeshm.Facts(object),
+		facts:    routeshm.Seal(object),
 	}, nil
 }
 
@@ -171,37 +169,43 @@ func (m *backend) DeleteFIB(name string) error {
 }
 
 func (m *backend) ModuleCounters(name string, counterNames []string) ([]CounterView, error) {
-	return m.counters(name, func(generation *zone.Generation, position zone.ModulePosition) ([]zone.Counter, error) {
-		return generation.ModuleCounters(position, counterNames)
+	return zone.ReadCurrent(m.agent.Instance.Pin, func(generation *zone.Generation) ([]CounterView, error) {
+		return counterViews(generation, name, func(position zone.ModulePosition) ([]zone.Counter, error) {
+			return generation.ModuleCounters(position, counterNames)
+		})
 	})
 }
 
-func (m *backend) NexthopCounters(name string, counterNames []string) ([]CounterView, error) {
-	return m.counters(name, func(generation *zone.Generation, position zone.ModulePosition) ([]zone.Counter, error) {
-		return generation.ModuleObjectLinkCounters(position, fibObjectType, name, counterNames)
+func (m *backend) NexthopCounters(name string, tags []metrics.Label) ([]CounterView, error) {
+	return zone.ReadCurrent(m.agent.Instance.Pin, func(generation *zone.Generation) ([]CounterView, error) {
+		object := generation.LookupObject(fibObjectType, name)
+		if object == nil {
+			return nil, nil
+		}
+		names, read := metrics.Query(tags, metrics.WithEntryCounters(routeshm.NexthopCounterNames(object)))
+		if !read {
+			return nil, nil
+		}
+		return counterViews(generation, name, func(position zone.ModulePosition) ([]zone.Counter, error) {
+			return generation.ModuleObjectLinkCounters(position, fibObjectType, name, names)
+		})
 	})
 }
 
-// counters reads counters at every position the current generation runs
-// the named config, all from one pin of that generation, through the
-// supplied per-position read.
-func (m *backend) counters(
+// counterViews reads counters at every position a generation runs the
+// named config, through the supplied per-position read.
+func counterViews(
+	generation *zone.Generation,
 	name string,
-	read func(*zone.Generation, zone.ModulePosition) ([]zone.Counter, error),
+	read func(zone.ModulePosition) ([]zone.Counter, error),
 ) ([]CounterView, error) {
-	generation, err := m.agent.Instance.Pin()
-	if err != nil {
-		return nil, err
-	}
-	defer generation.Release()
-
 	var views []CounterView
 	for position := range generation.ModulePositions(moduleType) {
 		if position.ModuleName != name {
 			continue
 		}
 
-		counters, err := read(generation, position)
+		counters, err := read(position)
 		if err != nil {
 			return nil, err
 		}
@@ -264,10 +268,6 @@ func (m *fibHandle) Publish() error {
 		return fmt.Errorf("failed to publish fib object: %w", err)
 	}
 	return nil
-}
-
-func (m *fibHandle) ActiveNexthopCounterNames() []string {
-	return slices.Clone(m.facts.CounterNames)
 }
 
 func (m *fibHandle) RouteCount() uint64 {

@@ -12,6 +12,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // Test_PublishError_MapsFailures verifies that each failed update kind
@@ -49,5 +50,18 @@ func Test_PublishError_MapsFailures(t *testing.T) {
 			require.Equal(t, tc.code, status.Code(result))
 			require.Contains(t, result.Error(), err.Error())
 		})
+	}
+}
+
+// Test_ReadCode_ClassifiesFailedReads verifies that the code of a failed
+// read tells a query to correct and a read to repeat from other failures.
+func Test_ReadCode_ClassifiesFailedReads(t *testing.T) {
+	for err, want := range map[error]codes.Code{
+		zone.ErrInvalidQuery:         codes.InvalidArgument,
+		zone.ErrInvalidTag:           codes.InvalidArgument,
+		zone.ErrGenerationSuperseded: codes.Aborted,
+		errors.New("pin refused"):    codes.Internal,
+	} {
+		require.Equal(t, want, crud.ReadCode(fmt.Errorf("read counters: %w", err)), err)
 	}
 }
