@@ -93,6 +93,8 @@ struct acl_prepared {
 	// middle classes.
 	const uint32_t *mid4_row;
 	const uint32_t *mid6_row;
+	// NULL when every destination needs the source on this device.
+	const uint32_t *dst6_mid;
 	// The fragment classes of each family, of a packet that is no later
 	// fragment first.
 	uint32_t frag4_classes[2];
@@ -152,6 +154,7 @@ struct acl_classifier_ports {
 // no absent mark.
 struct acl_classifier_tcp {
 	struct classify_attr_line flags_attr;
+	// Only TCP decisions that still require flags have a row here.
 	struct value_table flags_joint;
 };
 
@@ -167,9 +170,8 @@ struct acl_classifier_icmp {
  * cross happens between the compact sides instead of against a
  * subtree already carrying the small attributes.
  *
- * The core carries no transport specific attribute: every packet
- * enters exactly one protocol path beside the plain filter, and the
- * path implies the transport header the path attribute reads.
+ * Each core class selects a tree decision for the packet's protocol.
+ * Later fragments and other protocols use the plain filter.
  */
 struct acl_classifier_core4 {
 	struct classify_attr_device dev_attr;
@@ -189,13 +191,16 @@ struct acl_classifier_core6 {
 	struct value_table nets_joint;
 	struct value_table mid_joint;
 	struct value_table proto_joint;
+	// Each device row starts with its count of direct answers.
+	// An all-ones destination entry requires a source lookup.
+	struct value_table dst_mid;
 };
 
 /*
- * Final filters: the l2 filter decodes the device classes, the family
- * root joints are decoded in place and carry the first-match rule
- * indices of the plain projection directly, and protocol-path joints
- * carry original first-match rule indices.
+ * L2 and plain family filters return rule numbers directly.
+ *
+ * Transport maps and TCP port rows carry tagged tree decisions.
+ * Each port-independent TCP flags row ends with its earliest winner.
  */
 struct acl_filter_l2 {
 	struct vline rule_map;
@@ -339,6 +344,6 @@ struct acl_module_config {
 };
 
 _Static_assert(
-	sizeof(struct acl_module_config) == 3896,
+	sizeof(struct acl_module_config) == 3952,
 	"the configuration changed size: pin the new one, at most 4096 bytes"
 );

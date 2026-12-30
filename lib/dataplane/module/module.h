@@ -145,7 +145,10 @@
 // back-references used only during those callbacks.
 // 80: forward family roots are rule tables with tagged terminal decisions
 // and compact continuation rows.
-#define YANET_MODULE_ABI_VERSION 80
+// 81: ACL transport class maps and TCP port rows use tagged tree
+// decisions. The flags joint holds only unresolved TCP flag rows.
+// The IPv6 ACL core shares destination decisions across workers.
+#define YANET_MODULE_ABI_VERSION 81
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

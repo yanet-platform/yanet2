@@ -86,6 +86,7 @@ func destroy(config *layout.AclModuleConfig) {
 	classify.FreeLine(&core6.IpprotoAttr)
 	classify.FreeJoin(&core6.NetsJoint)
 	classify.FreeJoin(&core6.MidJoint)
+	classify.FreeJoin(&core6.DstMid)
 	classify.FreeJoin(&core6.ProtoJoint)
 	classify.FreeFragment(&config.ClassifierFrag6.FragAttr)
 	classify.FreeLine(&config.ClassifierPlain6.IpprotoAttr)

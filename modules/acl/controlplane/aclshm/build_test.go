@@ -16,6 +16,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/filter"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
+	"github.com/yanet-platform/yanet2/controlplane/native/classify/classifytest"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
@@ -473,14 +474,14 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 			"device:line", "ipproto:line", "nets_joint:table", "mid_joint:table", "proto_joint:table",
 			"plain_ipproto:line", "plain_proto_joint:table", "ipfrag:table", "root_joint:table",
 			"src_port:line", "dst_port:line", "ports_joint:table", "udp_root_joint",
-			"tcp_flags:line", "flags_joint:table", "tcp_root_joint", "icmp_type:line", "icmp_root_joint",
+			"tcp_flags:line", "tcp_root_joint", "icmp_type:line", "icmp_root_joint",
 			"tcp_vac_joint", "udp_vac_rules",
 		} {
 			want = append(want, family+":"+role)
 		}
 	}
 	want = append(want, "ip4:net4_src:lpm", "ip4:net4_dst:lpm")
-	want = append(want, "ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:net6_dst:hi", "ip6:net6_dst:lo")
+	want = append(want, "ip6:dst_mid:table", "ip6:net6_src:hi", "ip6:net6_src:lo", "ip6:net6_dst:hi", "ip6:net6_dst:lo")
 	slices.Sort(want)
 	require.Equal(t, want, contextNames(&config.CpModule.Entity.MemoryContext))
 }
@@ -641,4 +642,29 @@ func Test_CatchAllRuleset_DistinctClasses(t *testing.T) {
 
 	require.Len(t, networks, catchAllVacuous)
 	require.Len(t, ports, catchAllRestricted)
+}
+
+// Test_NewConfig_IPv6DestinationDecisions verifies that only the destination
+// with an unconditional network winner can bypass the source lookup.
+func Test_NewConfig_IPv6DestinationDecisions(t *testing.T) {
+	config := newConfig(t, newOwner(), []aclshm.ACLRule{
+		{Kind: aclshm.RuleKindL3, Actions: allow, Src6s: any6, Dst6s: servers6, ProtoRanges: anyProtos},
+		{Kind: aclshm.RuleKindL3, Actions: deny, Src6s: clients6, Dst6s: any6, ProtoRanges: anyProtos},
+	}, "", "")
+	core := &config.ClassifierCore6
+	decisions := classifytest.Table(&core.DstMid)
+	require.Len(t, decisions, 1)
+	require.Len(t, decisions[0], 3)
+	require.EqualValues(t, 1, decisions[0][0])
+	pairs := classifytest.Table(&core.NetsJoint)
+	require.Len(t, pairs, 2)
+	middle := classifytest.Table(&core.MidJoint)[0]
+	for column, decision := range decisions[0][1:] {
+		first, second := middle[pairs[0][column]], middle[pairs[1][column]]
+		if first == second {
+			require.Equal(t, first, decision)
+		} else {
+			require.Equal(t, ^uint32(0), decision)
+		}
+	}
 }

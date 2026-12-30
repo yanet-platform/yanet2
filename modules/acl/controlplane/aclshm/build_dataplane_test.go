@@ -397,11 +397,41 @@ func Test_UpdateModules_RefusesSlicePastItsExtents(t *testing.T) {
 	// The host must precede the catch-all so both split tables survive.
 	rules := append([]aclshm.ACLRule{{
 		Kind: aclshm.RuleKindL3, ProtoRanges: anyProtos, Actions: counted(aclshm.ActionAllow), Src6s: host6, Dst6s: host6,
+	}, {
+		// Keep both flags tables populated after terminal port decisions
+		// have been removed from them.
+		Kind: aclshm.RuleKindL4, Actions: counted(aclshm.ActionAllow),
+		Src4s: any4, Dst4s: any4, Src6s: any6, Dst6s: any6,
+		Transports:    []aclshm.Transport{synHeader},
+		SrcPortRanges: anyPorts, DstPortRanges: filter.PortRanges{{From: 443, To: 443}},
 	}}, mixedRules()...)
 	module, err := aclshm.NewConfig(dataplane.owner, "acl0", rules, "", "")
 	require.NoError(t, err)
 
-	dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, 32)
+	dataplane.RequireModuleSliceChecks(t, dataplane.owner, module, 33)
+}
+
+// Test_UpdateModules_RefusesWrongDestinationStride verifies that an incorrect
+// destination stride prevents publication even when the cell count is valid.
+func Test_UpdateModules_RefusesWrongDestinationStride(t *testing.T) {
+	dataplane := newACLDataplane(t)
+	published, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	require.NoError(t, err)
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{published}, dataplane.deliver()))
+	dataplane.publishTopology(t)
+
+	module, err := aclshm.NewConfig(dataplane.owner, "acl0", mixedRules(), "", "")
+	require.NoError(t, err)
+	table := &configOf(module).ClassifierCore6.DstMid
+	rows, columns := table.VDim, table.HDim
+	require.Greater(t, columns, uint32(1))
+	table.VDim, table.HDim = uint32(table.Values.ElemLen), 1
+	err = cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver())
+	table.VDim, table.HDim = rows, columns
+	var refusal *cpconfig.PrepareError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, syscall.EINVAL, refusal.Errno)
+	require.NoError(t, aclshm.FreeConfig(module))
 }
 
 // Test_UpdateModules_RefusesRuleTableOfOtherDimensions verifies that a
