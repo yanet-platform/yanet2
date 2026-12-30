@@ -30,6 +30,225 @@ describe('Live lab polling', () => {
         vi.unstubAllGlobals();
     });
 
+    // Verifies that a slow command cannot stop bursts or overwrite a newer sample.
+    it('sends Drain immediately and ignores its late synchronous reply', async () => {
+        const exchange = vi.fn<typeof fetch>().mockImplementation(async (_, init) => {
+            if (JSON.parse(String(init?.body)).action === 'drain') {
+                await new Promise(resolve => setTimeout(resolve, 4000));
+                return Response.json({ ...burst, revision: '1' });
+            }
+            return Response.json({ ...burst, counts: [10, 8, 8, 8, 6] });
+        });
+        vi.stubGlobal('fetch', exchange);
+        render(<LivePage />);
+        await tick(0);
+        fireEvent.click(screen.getByRole('button', { name: 'Drain real-1' }));
+        expect(JSON.parse(String(exchange.mock.calls[1][1]?.body)).action).toBe('drain');
+        await tick(2600);
+        expect(screen.getByText(/last 6 bursts/)).toBeInTheDocument();
+        expect(screen.getByText('Reset VIP')).toBeDisabled();
+        expect(document.querySelector('.l3-live')).not.toHaveClass('is-paused');
+        await tick(1400);
+        expect(screen.getByText(/applied revision 2/)).toBeInTheDocument();
+        expect(screen.getByText('Reset VIP')).toBeEnabled();
+    });
+
+    // Verifies that a rejected poll cannot supersede a synchronous guest reply.
+    it('shows a polling outage and accepts the fresh synchronous result', async () => {
+        const exchange = vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json(burst))
+            .mockImplementationOnce(() => new Promise(resolve => {
+                setTimeout(() => resolve(Response.json({ ...burst, revision: '3' })), 800);
+            }))
+            .mockResolvedValueOnce(new Response('busy', { status: 409 }));
+        vi.stubGlobal('fetch', exchange);
+        render(<LivePage />);
+        await tick(0);
+        fireEvent.click(screen.getByText('Reset VIP'));
+        await tick(500);
+        expect(screen.getByRole('status')).toHaveTextContent('Disconnected');
+        expect(screen.getByRole('alert')).toHaveTextContent('409');
+        await tick(300);
+        expect(screen.getByText(/applied revision 3/)).toBeInTheDocument();
+        expect(screen.getByText('Reset VIP')).toBeEnabled();
+        expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    // Verifies that reloading during a change cannot enable another writer.
+    it('keeps transition bursts separate until a confirmed post-change sample', async () => {
+        const id = 'a'.repeat(32);
+        const running = { ...burst, job: { id, state: 'running' } };
+        const exchange = vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json(running))
+            .mockResolvedValueOnce(Response.json(running))
+            .mockResolvedValueOnce(Response.json({ ...burst, job: { id, state: 'done' } }));
+        vi.stubGlobal('fetch', exchange);
+        render(<LivePage />);
+        await tick(0);
+        expect(screen.getByText('Reset VIP')).toBeDisabled();
+        expect(screen.getByText('WLC')).toBeDisabled();
+        await tick(500);
+        expect(screen.getByText(/Transition/)).toBeInTheDocument();
+        expect(screen.queryByText(/applied revision/)).toBeNull();
+        expect(screen.getByText(/last 1 bursts/)).toBeInTheDocument();
+        await tick(500);
+        expect(screen.getByText(/last 1 bursts/)).toBeInTheDocument();
+        expect(screen.getByText('Reset VIP')).toBeEnabled();
+    });
+
+    // A failed readback can leave CURRENT behind the operator, including on reload.
+    it.each([false, true])('reports a failed job without a valid sample (reload: %s)', async reload => {
+        const id = 'd'.repeat(32);
+        const exchange = vi.fn<typeof fetch>();
+        if (!reload) {
+            exchange.mockResolvedValueOnce(Response.json(burst))
+                .mockResolvedValueOnce(Response.json({ id, state: 'running' }, { status: 202 }));
+        }
+        exchange.mockImplementation(async () => new Response('Sample unavailable', {
+            status: 502, headers: { 'X-Lab-Job': id, 'X-Lab-Stage': 'weights' },
+        }));
+        vi.stubGlobal('fetch', exchange);
+        render(<LivePage />);
+        await tick(0);
+        if (!reload) {
+            fireEvent.click(screen.getByText('Equal weights'));
+            await tick(500);
+        }
+        expect(screen.getByText(/Failed at weights\. Change may have applied/)).toBeInTheDocument();
+        expect(screen.getByRole('status')).toHaveTextContent('Disconnected');
+        expect(screen.getByText('WLC')).toBeEnabled();
+        expect(screen.queryByText('Reset VIP')).toBeNull();
+        await tick(500);
+        expect(exchange.mock.calls.filter(([, init]) => JSON.parse(String(init?.body)).action !== 'sample'))
+            .toHaveLength(reload ? 0 : 1);
+    });
+
+    it('warns when the first valid sample after reload already contains a failed job', async () => {
+        const job = { id: 'e'.repeat(32), state: 'failed', stage: 'weights' };
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ ...burst, job })));
+        render(<LivePage />);
+        await tick(0);
+        expect(screen.getByRole('alert')).toHaveTextContent('Failed at weights. Change may have applied');
+        expect(screen.getByRole('status')).toHaveTextContent('Live');
+    });
+
+    // Verifies that a failed confirmation after reload does not imply a rollback.
+    it('warns when a previously observed weight change fails after reload', async () => {
+        const id = 'a'.repeat(32);
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json({ ...burst, job: { id, state: 'running' } }))
+            .mockResolvedValueOnce(Response.json({ ...burst, job: { id, state: 'failed', stage: 'weights' } })));
+        render(<LivePage />);
+        await tick(0);
+        await tick(500);
+        expect(screen.getByRole('alert')).toHaveTextContent('Failed at weights. Change may have applied');
+        expect(screen.getByText('Reset VIP')).toBeEnabled();
+    });
+
+    // Verifies that a poll queued before acceptance can deliver the matching outcome.
+    it('recognizes the job ID received while a poll was in flight', async () => {
+        const id = 'b'.repeat(32);
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json(burst))
+            .mockImplementationOnce(() => new Promise(resolve => {
+                setTimeout(() => resolve(Response.json({ id, state: 'running' }, { status: 202 })), 600);
+            }))
+            .mockImplementationOnce(() => new Promise(resolve => {
+                const job = { id, state: 'failed', stage: 'mutation' };
+                setTimeout(() => resolve(Response.json({ ...burst, job })), 200);
+            })));
+        render(<LivePage />);
+        await tick(0);
+        fireEvent.click(screen.getByRole('button', { name: 'Drain real-1' }));
+        await tick(700);
+        expect(screen.getByRole('alert')).toHaveTextContent('Failed at mutation. Change may have applied');
+        expect(screen.getByText('Reset VIP')).toBeEnabled();
+    });
+
+    // Verifies that a stale running marker cannot trap the user on an unreachable VIP.
+    it('allows switching after timeout but keeps stale writes disabled', async () => {
+        const id = 'c'.repeat(32);
+        vi.stubGlobal('fetch', vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json(burst))
+            .mockResolvedValueOnce(Response.json({ id, state: 'running' }, { status: 202 }))
+            .mockResolvedValueOnce(Response.json({ ...burst, job: { id, state: 'running' } }))
+            .mockRejectedValue(Error('disconnected')));
+        render(<LivePage />);
+        await tick(0);
+        fireEvent.click(screen.getByText('Reset VIP'));
+        await tick(109_900);
+        expect(screen.getByText('WLC')).toBeDisabled();
+        await tick(100);
+        expect(screen.getByText(/Timed out/)).toBeInTheDocument();
+        expect(screen.getByText('WLC')).toBeEnabled();
+        expect(screen.getByText('Reset VIP')).toBeDisabled();
+    });
+
+    // Verifies that a missing completion cannot lock the controls indefinitely.
+    it('releases the controls after timeout without replaying the write', async () => {
+        const exchange = vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json(burst))
+            .mockResolvedValueOnce(Response.json({ id: 'a'.repeat(32), state: 'running' }, { status: 202 }))
+            .mockImplementation(async () => Response.json(burst));
+        vi.stubGlobal('fetch', exchange);
+        render(<LivePage />);
+        await tick(0);
+        fireEvent.click(screen.getByText('Reset VIP'));
+        await tick(109_900);
+        expect(screen.getByText('Reset VIP')).toBeDisabled();
+        await tick(100);
+        expect(screen.getByRole('alert')).toHaveTextContent('Timed out');
+        expect(screen.getByText('Reset VIP')).toBeEnabled();
+        expect(exchange.mock.calls.filter(([, init]) => JSON.parse(String(init?.body)).action === 'reset')).toHaveLength(1);
+    });
+
+    // Verifies that only the matching result ends the mutation and freshness is per burst.
+    it('keeps measuring and expires health independently during a guest change', async () => {
+        const id = 'a'.repeat(32);
+        const exchange = vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json(burst))
+            .mockResolvedValueOnce(Response.json({ id, state: 'running' }, { status: 202 }))
+            .mockResolvedValueOnce(Response.json({ ...burst, job: { id: 'b'.repeat(32), state: 'done' } }))
+            .mockResolvedValueOnce(Response.json({ ...burst, validMs: 200, job: { id, state: 'running' } }))
+            .mockResolvedValueOnce(Response.json({
+                ...burst, validMs: 400, job: { id, state: 'done' }, counts: [0, 10, 10, 10, 10],
+                reals: burst.reals.map((real, i) => i ? real : { ...real, admin: false, enabled: false }),
+            }));
+        vi.stubGlobal('fetch', exchange);
+        render(<LivePage />);
+        await tick(0);
+        fireEvent.click(screen.getByRole('button', { name: 'Drain real-1' }));
+        await tick(500);
+        expect(screen.getByText('Reset VIP')).toBeDisabled();
+        await tick(700);
+        expect(screen.getByRole('status')).toHaveTextContent('Stale');
+        expect(document.querySelector('.l3-live')).toHaveClass('is-paused');
+        await tick(300);
+        expect(screen.getByRole('button', { name: 'Enable real-1' })).toBeEnabled();
+        expect(screen.getByRole('status')).toHaveTextContent('Live');
+        expect(screen.getByText(/last 1 bursts/)).toBeInTheDocument();
+        await tick(400);
+        expect(screen.getByRole('status')).toHaveTextContent('Stale');
+    });
+
+    // Verifies that a failed worker releases controls without replaying the write.
+    it('reports the guest failure and accepts another command', async () => {
+        const id = 'c'.repeat(32);
+        const exchange = vi.fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json(burst))
+            .mockResolvedValueOnce(Response.json({ id, state: 'running' }, { status: 202 }))
+            .mockResolvedValueOnce(Response.json({ ...burst, job: { id, state: 'failed', stage: 'reset' } }));
+        vi.stubGlobal('fetch', exchange);
+        render(<LivePage />);
+        await tick(0);
+        fireEvent.click(screen.getByText('Reset VIP'));
+        await tick(500);
+        expect(screen.getByRole('alert')).toHaveTextContent('Failed at reset');
+        expect(screen.getByText('Reset VIP')).toBeEnabled();
+        expect(exchange.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).action))
+            .toEqual(['sample', 'reset', 'sample']);
+    });
+
     // Verifies that a slow exchange cannot extend a sample or pollute recovery.
     it('sends JSON, expires in flight and recovers on a fresh same-VIP timeout burst', async () => {
         const disabled = {
@@ -112,12 +331,12 @@ describe('Live lab polling', () => {
         render(<LivePage />);
         await tick(0);
         fireEvent.click(screen.getByText('WLC'));
-        await tick(500);
+        await tick(0);
         expect(JSON.parse(String(exchange.mock.calls[1][1]?.body))).toMatchObject({ scheduler: 'wlc', action: 'sample' });
         expect(screen.getByText(/WLC · \[2001:db8:10::12\]/)).toBeInTheDocument();
         expect(screen.getByText(/last 1 bursts/)).toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: 'Drain real-2' }));
-        await tick(500);
+        await tick(0);
         expect(JSON.parse(String(exchange.mock.calls[2][1]?.body))).toEqual({
             scheduler: 'wlc', action: 'drain', index: 2, weight: 1,
         });
@@ -142,11 +361,11 @@ describe('Live lab polling', () => {
         render(<LivePage />);
         await tick(0);
         fireEvent.click(screen.getByText('WLC'));
-        await tick(500);
+        await tick(0);
         const input = screen.getByLabelText('Weight real-3');
         fireEvent.change(input, { target: { value: '17' } });
         fireEvent.keyDown(input, { key: 'Enter' });
-        await tick(500);
+        await tick(0);
         expect(JSON.parse(String(exchange.mock.calls[2][1]?.body))).toEqual({
             scheduler: 'wlc', action: 'weight', index: 3, weight: 17,
         });
@@ -176,7 +395,7 @@ describe('Live lab polling', () => {
         expect(screen.getByText('— / 5')).toBeInTheDocument();
         expect(screen.getByText(/→ —/)).toBeInTheDocument();
         fireEvent.click(screen.getByText('HASH'));
-        await tick(500);
+        await tick(0);
         expect(screen.queryByRole('alert')).toBeNull();
         expect(screen.getByText(/HASH · \[2001:db8:10::10\]/)).toBeInTheDocument();
     });

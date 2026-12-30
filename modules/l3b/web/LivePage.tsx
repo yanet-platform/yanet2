@@ -15,6 +15,7 @@ interface Command {
     weight?: number;
 }
 interface Batch {
+    job?: { id: string; state: 'running' | 'done' | 'failed'; stage?: string } | null;
     validMs: number;
     vip: string;
     counts: number[];
@@ -35,8 +36,12 @@ interface Batch {
     }[];
 }
 
+const failure = (stage?: string) =>
+    `Failed at ${stage}. Change may have applied. Check the current state and guest log.`;
+
 const samePool = (a: Batch, b: Batch) =>
-    a.vip === b.vip && a.revision === b.revision && a.reals.every((real, i) => {
+    a.job?.state !== 'running' && b.job?.state !== 'running'
+    && a.vip === b.vip && a.revision === b.revision && a.reals.every((real, i) => {
         const other = b.reals[i];
         return real.blocked === other.blocked && real.admin === other.admin
             && real.health === other.health && real.enabled === other.enabled;
@@ -47,6 +52,7 @@ const LivePage = () => {
     const available = import.meta.env.DEV && import.meta.env.VITE_L3B_LAB && !activeGateway?.baseUrl;
     const root = useRef<HTMLDivElement>(null);
     const pending = useRef<{ command: Command; expiresAt: number; source?: Batch } | null>(null);
+    const wake = useRef<(() => void) | null>(null);
     const validUntil = useRef(0);
     const [mode, setMode] = useState<Scheduler>('wrr');
     const [history, setHistory] = useState<Batch[]>([]);
@@ -62,6 +68,9 @@ const LivePage = () => {
         let scheduler: Scheduler = 'wrr';
         setMode(scheduler);
         setBusy(false);
+        setError('');
+        setStale(false);
+        setActionError('');
         setHistory([]);
         pending.current = null;
         validUntil.current = 0;
@@ -69,87 +78,163 @@ const LivePage = () => {
         let stopped = false;
         let timer: number;
         let expiry: number;
-        let controller: AbortController | undefined;
+        let limit: number;
+        let sampling = false;
+        let change: Command | undefined;
+        let jobId: string | undefined;
+        const controllers = new Set<AbortController>();
+
+        const request = async (command: Command) => {
+            const controller = new AbortController();
+            controllers.add(controller);
+            const timeout = window.setTimeout(() => controller.abort(), 110_000);
+            try {
+                const response = await fetch('/api/l3b-lab/Exchange', {
+                    method: 'POST',
+                    mode: 'same-origin',
+                    signal: controller.signal,
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ index: 1, weight: 1, ...command }),
+                });
+                if (!response.ok) {
+                    const id = response.headers.get('X-Lab-Job');
+                    const stage = response.headers.get('X-Lab-Stage');
+                    if (!stopped && command.action === 'sample' && id && stage
+                        && (change ? id === jobId : !latest || id === latest.job?.id)) {
+                        finish(failure(stage));
+                        validUntil.current = 0;
+                        setStale(true);
+                    }
+                    const detail = await response.text();
+                    throw new Error(`HTTP ${response.status}: ${detail || response.statusText}`);
+                }
+                return { status: response.status, data: await response.json() };
+            } finally {
+                window.clearTimeout(timeout);
+                controllers.delete(controller);
+            }
+        };
+
+        const finish = (reason?: string) => {
+            window.clearTimeout(limit);
+            setActionError(reason && change ? `${scheduler.toUpperCase()} ${change.action}: ${reason}` : reason ?? '');
+            change = undefined;
+            jobId = undefined;
+            setBusy(false);
+        };
+
+        const display = (batch: Batch, started: number, reset: boolean) => {
+            latest = batch;
+            setMode(scheduler);
+            setError('');
+            const expired = performance.now() >= validUntil.current;
+            validUntil.current = started + batch.validMs;
+            const remaining = validUntil.current - performance.now();
+            setStale(remaining <= 0);
+            window.clearTimeout(expiry);
+            expiry = window.setTimeout(() => setStale(true), Math.max(0, remaining));
+            setHistory(previous => {
+                const last = previous[previous.length - 1];
+                if (reset || expired || remaining <= 0 || !last || !samePool(last, batch)) return [batch];
+                return [...previous.slice(-19), batch];
+            });
+        };
+
+        const submit = async (command: Command) => {
+            change = command;
+            setActionError('');
+            const before = latest;
+            const started = performance.now();
+            limit = window.setTimeout(() => finish('Timed out. Check the current state before retrying.'), 110_000);
+            try {
+                const { status, data } = await request(command);
+                if (stopped || change !== command) return;
+                if (status === 202) {
+                    jobId = data.id;
+                    return;
+                }
+                // During a rolling upgrade the old guest still replies with a synchronous burst.
+                if (before === latest) display(data, started, true);
+                finish();
+            } catch (reason) {
+                if (!stopped && change === command) finish(String(reason));
+            }
+        };
+
         const poll = async () => {
             const queued = pending.current;
             const command = queued?.command;
             pending.current = null;
-            if (queued && queued.command.action !== 'sample'
-                && (performance.now() >= Math.min(queued.expiresAt, validUntil.current)
-                    || !queued.source || !latest || !samePool(queued.source, latest))) {
-                setActionError('Sample expired or pool changed. Retry after the next live update.');
-                setBusy(false);
-                timer = window.setTimeout(poll, 0);
+            if (queued && queued.command.action !== 'sample') {
+                if (performance.now() >= Math.min(queued.expiresAt, validUntil.current)
+                    || !queued.source || !latest || !samePool(queued.source, latest)) {
+                    setActionError('Sample expired or pool changed. Retry after the next live update.');
+                    setBusy(false);
+                    timer = window.setTimeout(poll, 0);
+                    return;
+                }
+                void submit(queued.command);
+                timer = window.setTimeout(poll, 500);
                 return;
             }
             if (command) {
                 if (command.scheduler !== scheduler) setActionError('');
                 scheduler = command.scheduler;
             }
-            controller = new AbortController();
-            const timeout = window.setTimeout(() => controller?.abort(), 110_000);
+            sampling = true;
             try {
                 const started = performance.now();
-                const response = await fetch('/api/l3b-lab/Exchange', {
-                    method: 'POST',
-                    mode: 'same-origin',
-                    signal: controller.signal,
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ scheduler, action: 'sample', index: 1, weight: 1, ...command }),
-                });
-                if (!response.ok) {
-                    const detail = await response.text();
-                    throw new Error(`HTTP ${response.status}: ${detail || response.statusText}`);
-                }
-                const batch: Batch = await response.json();
+                const { data: batch }: { data: Batch } = await request({ scheduler, action: 'sample' });
                 if (stopped) return;
-                latest = batch;
-                setMode(scheduler);
-                setError('');
-                const expired = performance.now() >= validUntil.current;
-                validUntil.current = started + batch.validMs;
-                const remaining = validUntil.current - performance.now();
-                setStale(remaining <= 0);
-                window.clearTimeout(expiry);
-                expiry = window.setTimeout(() => setStale(true), Math.max(0, remaining));
-                if (command && command.action !== 'sample') setActionError('');
-                setHistory(previous => {
-                    const last = previous[previous.length - 1];
-                    if (command || expired || remaining <= 0 || !last || !samePool(last, batch)) return [batch];
-                    return [...previous.slice(-19), batch];
-                });
+                const job = batch.job;
+                const observed = latest?.job;
+                const expected = change ? jobId : observed?.state === 'running' ? observed.id : undefined;
+                const completed = job && job.id === expected && job.state !== 'running';
+                if (!latest && !change && job?.state === 'failed') setActionError(failure(job.stage));
+                display(batch, started, !!command || !!completed);
+                if (completed && job) {
+                    finish(job.state === 'failed' ? failure(job.stage) : undefined);
+                }
             } catch (reason) {
                 if (stopped) return;
-                validUntil.current = 0;
-                window.clearTimeout(expiry);
-                setMode(scheduler);
-                if (command && command.action !== 'sample') {
-                    setActionError(`${scheduler.toUpperCase()} ${command.action}: ${String(reason)}`);
-                } else {
-                    setError(String(reason));
+                setError(String(reason));
+                if (!change && latest?.job?.state !== 'running') {
+                    validUntil.current = 0;
+                    window.clearTimeout(expiry);
+                    setMode(scheduler);
+                    setHistory([]);
                 }
-                setHistory([]);
-            } finally {
-                window.clearTimeout(timeout);
             }
+            sampling = false;
             if (command) setBusy(false);
             timer = window.setTimeout(poll, pending.current ? 0 : 500);
+        };
+        wake.current = () => {
+            if (sampling) return;
+            window.clearTimeout(timer);
+            void poll();
         };
         timer = window.setTimeout(poll, 0);
         return () => {
             stopped = true;
-            controller?.abort();
+            wake.current = null;
+            for (const controller of controllers) controller.abort();
             window.clearTimeout(timer);
+            window.clearTimeout(limit);
             window.clearTimeout(expiry);
         };
     }, [available]);
 
     if (!available) return <p>Open the local gateway in a VITE_L3B_LAB dev session.</p>;
     const batch = history[history.length - 1];
+    const transitioning = batch?.job?.state === 'running';
+    const applying = busy || (transitioning && !stale);
     const send = (action: Command['action'], index = 1, weight = 1, scheduler = mode) => {
+        if (applying || pending.current) return;
         if (action !== 'sample' && (stale || performance.now() >= validUntil.current)) return;
         pending.current = { command: { scheduler, action, index, weight }, expiresAt: validUntil.current, source: batch };
         setBusy(true);
+        wake.current?.();
     };
     const total = history.reduce((n, b) => n + b.total - b.errors, 0);
     const errors = history.reduce((n, b) => n + b.errors, 0);
@@ -163,7 +248,7 @@ const LivePage = () => {
                 <div><small>YANET₂　 /　 QEMU LAB</small><h1>L3 Balancer</h1></div>
                 <div className="l3-switch">
                     {(Object.keys(modes) as Scheduler[]).map(key =>
-                        <button key={key} aria-pressed={mode === key} disabled={busy}
+                        <button key={key} aria-pressed={mode === key} disabled={applying}
                             onClick={() => send('sample', 1, 1, key)}>{key.toUpperCase()}</button>)}
                 </div>
                 <button onClick={() => setPaused(!paused)}>{paused ? 'Animate' : 'Pause motion'}</button>
@@ -184,17 +269,18 @@ const LivePage = () => {
                 <div><small>HTTP 200</small><b>{total.toLocaleString()}</b></div>
                 <div><small>ERRORS</small><b>{errors}</b></div>
                 <div><small>ELIGIBLE</small><b>{batch && !stale && batch.reals.every(r => r.enabled != null) ? batch.reals.filter(r => r.enabled).length : '—'} / 5</b></div>
-                <div role="status">{busy ? 'Applying…' : error ? 'Disconnected' : stale ? 'Stale' : batch ? '● Live' : 'Connecting…'}</div>
+                <div role="status">{error ? 'Disconnected' : stale ? 'Stale' : applying ? 'Applying…' : batch ? '● Live' : 'Connecting…'}</div>
             </div>
             {actionError && <p role="alert">{actionError}</p>}
             {fullscreenError && <p role="alert">{fullscreenError}</p>}
             {error && <p role="alert">{error}</p>}
-            {batch && <fieldset disabled={busy || stale}>
+            {batch && <fieldset disabled={applying || stale || !!error}>
                 <div className="l3-controls">
                     <strong>{modes[mode]}</strong>
                     <button onClick={() => send('equal')}>Equal weights</button>
                     <button onClick={() => send('weighted')}>10 : 5 : 3 : 1 : 1</button>
-                    <span>{stale ? 'Last applied' : 'Operator · applied'} revision {batch.revision}</span>
+                    <span>{transitioning ? 'Transition · last burst only' :
+                        `${stale ? 'Last applied' : 'Operator · applied'} revision ${batch.revision}`}</span>
                     <button onClick={() => send('reset')}>Reset VIP</button>
                 </div>
                 <div className="l3-map">
