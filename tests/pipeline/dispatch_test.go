@@ -24,6 +24,8 @@
 package pipeline_test
 
 import (
+	"fmt"
+	"math"
 	"net"
 	"testing"
 
@@ -61,6 +63,14 @@ const (
 func dispatchUDPPacket(t *testing.T) gopacket.Packet {
 	t.Helper()
 
+	return dispatchUDPPacketFrom(t, 12345)
+}
+
+// dispatchUDPPacketFrom builds the packet of dispatchUDPPacket with the
+// source port given, which tells packets of one batch apart.
+func dispatchUDPPacketFrom(t *testing.T, source layers.UDPPort) gopacket.Packet {
+	t.Helper()
+
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
 		DstMAC:       xerror.Unwrap(net.ParseMAC("11:22:33:44:55:66")),
@@ -73,7 +83,7 @@ func dispatchUDPPacket(t *testing.T) gopacket.Packet {
 		SrcIP:    net.ParseIP("192.0.2.1"),
 		DstIP:    net.ParseIP("10.0.0.1"),
 	}
-	udp := layers.UDP{SrcPort: 12345, DstPort: 80}
+	udp := layers.UDP{SrcPort: source, DstPort: 80}
 	require.NoError(t, udp.SetNetworkLayerForChecksum(&ip4))
 	return xpacket.LayersToPacket(t, &eth, &ip4, &udp)
 }
@@ -687,6 +697,123 @@ func Test_HashDemuxDeviceEntry_RunsEachPipelineOnItsOwnFront(t *testing.T) {
 	require.Equal(t, uint64(rounds*3), passing["reschedule"], "and routes them to the output entry")
 	require.Equal(t, uint64(rounds*2), blocking["input"], "the blocking pipeline counts its packets")
 	require.Equal(t, uint64(rounds*2), blocking["drop"], "and drops them")
+}
+
+// Test_HashDemux_SelectsByWeightShares verifies that a hash selects the
+// child whose share of the hash range holds it, whatever divisor the
+// weights have in common, for the chains of a function and the pipelines
+// of a device entry.
+//
+// The expected child is the one a run per unit of the configured weight
+// gives the hash. The hashes stand on both sides of every edge between
+// two children and at both ends of the range. Odd children drop what they
+// run and even ones forward it, and the module counters of each child must
+// add up to its packets.
+func Test_HashDemux_SelectsByWeightShares(t *testing.T) {
+	weights := [][]uint64{
+		{2000, 4000},
+		{1, 2},
+		{2001, 4000},
+		{0, 20, 0, 10},
+		{0, 65535},
+		{13107, 52428},
+		{32767, 32768},
+	}
+	for _, weights := range weights {
+		t.Run(fmt.Sprint(weights), func(t *testing.T) {
+			sum := uint64(0)
+			for _, weight := range weights {
+				sum += weight
+			}
+			hashes := []uint32{0, math.MaxUint32}
+			edge := uint64(0)
+			for _, weight := range weights[:len(weights)-1] {
+				edge += weight
+				first := (edge<<32 + sum - 1) / sum
+				hashes = append(hashes, uint32(first), uint32(max(first, 1)-1))
+			}
+			want := make([]uint64, len(weights))
+			var forwarded []uint16
+			packets := make([]gopacket.Packet, len(hashes))
+			for idx, hash := range hashes {
+				slot := uint64(hash) * sum >> 32
+				child := 0
+				for slot >= weights[child] {
+					slot -= weights[child]
+					child++
+				}
+				want[child]++
+				port := uint16(1000 + idx)
+				packets[idx] = dispatchUDPPacketFrom(t, layers.UDPPort(port))
+				if child%2 == 0 {
+					forwarded = append(forwarded, port)
+				}
+			}
+
+			for _, level := range []string{"function", "device"} {
+				t.Run(level, func(t *testing.T) {
+					h, owner, backend := setupACLBackend(t, "shares", "forward")
+					publishMatchAllACL(t, h, backend, "allow", aclshm.ActionAllow)
+					publishMatchAllACL(t, h, backend, "deny", aclshm.ActionDeny)
+					publishDemuxForwarder(t, h, owner, "send")
+					var chains []cpconfig.FunctionChainConfig
+					for idx, weight := range weights {
+						modules := []cpconfig.ChainModuleConfig{{Type: "acl", Name: "allow"}, {Type: "forward", Name: "send"}}
+						if idx%2 == 1 {
+							modules = []cpconfig.ChainModuleConfig{{Type: "acl", Name: "deny"}}
+						}
+						chains = append(chains, cpconfig.FunctionChainConfig{
+							Weight: weight,
+							Chain:  cpconfig.ChainConfig{Name: fmt.Sprintf("child%d", idx), Modules: modules},
+						})
+					}
+					functions := []cpconfig.FunctionConfig{{Name: "parent", Chains: chains}}
+					input := []cpconfig.DevicePipelineConfig{{Name: "parent", Weight: 1}}
+					if level == "device" {
+						functions, input = nil, nil
+						for idx, chain := range chains {
+							chain.Weight = 1
+							functions = append(functions, cpconfig.FunctionConfig{
+								Name: chain.Chain.Name, Chains: []cpconfig.FunctionChainConfig{chain},
+							})
+							input = append(input, cpconfig.DevicePipelineConfig{Name: chain.Chain.Name, Weight: weights[idx]})
+						}
+					}
+					for _, function := range functions {
+						require.NoError(t, h.UpdateFunction(function))
+						require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
+							Name: function.Name, Functions: []string{function.Name},
+						}))
+					}
+					require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "dummy"}))
+					h.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{
+						Name: "port0", Input: input,
+						Output: []cpconfig.DevicePipelineConfig{{Name: "dummy", Weight: 1}},
+					})
+
+					result, err := h.HandlePacketsWithHashes(hashes, packets...)
+
+					require.NoError(t, err)
+					var output []uint16
+					for _, packet := range result.Output {
+						output = append(output, packet.SrcPort)
+					}
+					require.ElementsMatch(t, forwarded, output, "the packets the even children forward")
+					for idx, count := range want {
+						child, acl := fmt.Sprintf("child%d", idx), "allow"
+						if idx%2 == 1 {
+							acl = "deny"
+						}
+						parent := child
+						if level == "function" {
+							parent = "parent"
+						}
+						require.Equal(t, count, moduleCounterPackets(t, h, parent, parent, child, "acl", acl, "rx"), "packets of %s", child)
+					}
+				})
+			}
+		})
+	}
 }
 
 // Test_ZeroWeightChains_DropAllPackets verifies that a function of two

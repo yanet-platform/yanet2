@@ -723,6 +723,18 @@ error:
 	return NULL;
 }
 
+// Returns the greatest common divisor of two weights, zero only when both
+// are zero.
+static uint64_t
+weight_common_divisor(uint64_t first, uint64_t second) {
+	while (second != 0) {
+		uint64_t rest = first % second;
+		first = second;
+		second = rest;
+	}
+	return first;
+}
+
 static void
 function_ectx_free(
 	struct cp_config_gen *cp_config_gen, struct function_ectx *function_ectx
@@ -793,6 +805,7 @@ function_ectx_create(
 	// The accumulation is checked against the documented bound, which
 	// also keeps the sum from wrapping.
 	uint64_t weight_sum = 0;
+	uint64_t divisor = 0;
 	for (uint64_t idx = 0; idx < cp_function->chain_count; ++idx) {
 		uint64_t weight = cp_function->chains[idx].weight;
 		if (weight > YANET_MAX_WEIGHT_SUM - weight_sum) {
@@ -806,12 +819,15 @@ function_ectx_create(
 			return NULL;
 		}
 		weight_sum += weight;
+		divisor = weight_common_divisor(divisor, weight);
 	}
+	divisor = divisor != 0 ? divisor : 1;
+	uint64_t map_size = weight_sum / divisor;
 
 	// The product and the header addition stay checked even with the
 	// bound in place, as pure arithmetic defense.
-	if (weight_sum > (SIZE_MAX - sizeof(struct function_ectx)) /
-				 sizeof(struct chain_ectx *)) {
+	if (map_size > (SIZE_MAX - sizeof(struct function_ectx)) /
+			       sizeof(struct chain_ectx *)) {
 		yanet_error_add(
 			err,
 			"execution context size of function '%s' overflows",
@@ -821,7 +837,7 @@ function_ectx_create(
 	}
 
 	size_t ectx_size = sizeof(struct function_ectx) +
-			   sizeof(struct chain_ectx *) * weight_sum;
+			   sizeof(struct chain_ectx *) * map_size;
 
 	struct function_ectx *function_ectx = (struct function_ectx *)
 		memory_balloc(memory_context, ectx_size);
@@ -836,7 +852,7 @@ function_ectx_create(
 
 	memset(function_ectx, 0, ectx_size);
 	SET_OFFSET_OF(&function_ectx->cp_function, cp_function);
-	function_ectx->chain_map_size = weight_sum;
+	function_ectx->chain_map_size = map_size;
 	// The count lands before the arrays, so a failure on the second array
 	// still frees the first at its real size.
 	function_ectx->chain_count = cp_function->chain_count;
@@ -964,9 +980,8 @@ function_ectx_create(
 			chain_ectx
 		);
 
-		for (uint64_t weight_idx = 0;
-		     weight_idx < cp_function->chains[idx].weight;
-		     ++weight_idx) {
+		uint64_t run = cp_function->chains[idx].weight / divisor;
+		for (uint64_t run_idx = 0; run_idx < run; ++run_idx) {
 			SET_OFFSET_OF(
 				function_ectx->chain_map + pos, chain_ectx
 			);
@@ -1262,6 +1277,7 @@ device_entry_ectx_create(
 	// The accumulation is checked against the documented bound, which
 	// also keeps the sum from wrapping.
 	uint64_t weight_sum = 0;
+	uint64_t divisor = 0;
 	for (uint64_t idx = 0; idx < cp_device_entry->pipeline_count; ++idx) {
 		uint64_t weight = cp_device_entry->pipelines[idx].weight;
 		if (weight > YANET_MAX_WEIGHT_SUM - weight_sum) {
@@ -1275,12 +1291,15 @@ device_entry_ectx_create(
 			return NULL;
 		}
 		weight_sum += weight;
+		divisor = weight_common_divisor(divisor, weight);
 	}
+	divisor = divisor != 0 ? divisor : 1;
+	uint64_t map_size = weight_sum / divisor;
 
 	// The product and the header addition stay checked even with the
 	// bound in place, as pure arithmetic defense.
-	if (weight_sum > (SIZE_MAX - sizeof(struct device_entry_ectx)) /
-				 sizeof(struct pipeline_ectx *)) {
+	if (map_size > (SIZE_MAX - sizeof(struct device_entry_ectx)) /
+			       sizeof(struct pipeline_ectx *)) {
 		yanet_error_add(
 			err,
 			"execution context size of device '%s' overflows",
@@ -1290,7 +1309,7 @@ device_entry_ectx_create(
 	}
 
 	size_t ectx_size = sizeof(struct device_entry_ectx) +
-			   sizeof(struct pipeline_ectx *) * weight_sum;
+			   sizeof(struct pipeline_ectx *) * map_size;
 
 	struct device_entry_ectx *device_entry_ectx =
 		(struct device_entry_ectx *)memory_balloc(
@@ -1308,7 +1327,7 @@ device_entry_ectx_create(
 	memset(device_entry_ectx, 0, ectx_size);
 	// The map size lands before the arrays, so a failed array frees the
 	// entry at the size it was allocated with.
-	device_entry_ectx->pipeline_map_size = weight_sum;
+	device_entry_ectx->pipeline_map_size = map_size;
 
 	device_entry_ectx->pipeline_count = cp_device_entry->pipeline_count;
 
@@ -1393,9 +1412,8 @@ device_entry_ectx_create(
 			pipeline_ectx
 		);
 
-		for (uint64_t weight_idx = 0;
-		     weight_idx < cp_device_entry->pipelines[idx].weight;
-		     ++weight_idx) {
+		uint64_t run = cp_device_entry->pipelines[idx].weight / divisor;
+		for (uint64_t run_idx = 0; run_idx < run; ++run_idx) {
 			SET_OFFSET_OF(
 				device_entry_ectx->pipeline_map + pos,
 				pipeline_ectx

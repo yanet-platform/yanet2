@@ -15,7 +15,8 @@
 // array of one.
 //
 // A generation retired by a device update returns every pointer array
-// its contexts of several children took.
+// its contexts of several children took, and their selection maps hold the
+// weights divided by their common divisor.
 
 #include <errno.h>
 #include <stdint.h>
@@ -411,11 +412,11 @@ prepare_test_publish_wide_stages(
 	struct cp_function_config *wide = cp_function_config_create("wide", 2);
 	TEST_ASSERT_NOT_NULL(wide, "function_config_create failed");
 	TEST_ASSERT_SUCCESS(
-		cp_function_config_set_chain(wide, 0, triple, 1),
+		cp_function_config_set_chain(wide, 0, triple, 2000),
 		"set_chain failed"
 	);
 	TEST_ASSERT_SUCCESS(
-		cp_function_config_set_chain(wide, 1, single, 1),
+		cp_function_config_set_chain(wide, 1, single, 4000),
 		"set_chain failed"
 	);
 	struct cp_function_config *funcs[] = {wide};
@@ -448,7 +449,7 @@ prepare_test_publish_wide_stages(
 }
 
 // Installs a plain device whose input entry runs the pipeline of one
-// function and the wide one, at weight one each.
+// function and the wide one, at twice its weight.
 static int
 prepare_test_install_wide_device(
 	struct agent *agent,
@@ -457,8 +458,8 @@ prepare_test_install_wide_device(
 	yanet_error **err
 ) {
 	struct bare_device_pipeline inputs[] = {
-		{.name = "pipe0", .weight = 1},
-		{.name = "wide", .weight = 1},
+		{.name = "pipe0", .weight = 2000},
+		{.name = "wide", .weight = 4000},
 	};
 	return prepare_test_install_device_of(
 		agent, dp_config, cp_config, "dev-wide", inputs, 2, err
@@ -840,6 +841,46 @@ run_retired_generation_returns_arrays_test(struct prepare_test_env *env) {
 	return TEST_SUCCESS;
 }
 
+// Verifies that an entry of two pipelines and a function of two chains at
+// weights 2000 and 4000 select through three prepared map entries, one for
+// the first child and two for the second.
+static int
+run_selection_maps_divided_test(struct prepare_test_env *env) {
+	struct config_gen_ectx *ectx = cp_config_gen_worker_ectx(env->gen, 0);
+	TEST_ASSERT_NOT_NULL(ectx, "worker 0 execution context must exist");
+	struct device_entry_ectx *entry = NULL;
+	for (uint64_t idx = 0; idx < ectx->device_count; ++idx) {
+		struct device_ectx *device_ectx =
+			config_gen_ectx_get_device(ectx, idx);
+		if (device_ectx != NULL &&
+		    device_ectx->abs_input_pipelines->pipeline_count == 2) {
+			entry = device_ectx->abs_input_pipelines;
+		}
+	}
+	TEST_ASSERT_NOT_NULL(entry, "the entry of two pipelines");
+
+	struct pipeline_ectx **pipelines = entry->abs_pipelines;
+	TEST_ASSERT_EQUAL(entry->pipeline_map_size, 3, "entry map size");
+	TEST_ASSERT(
+		entry->pipeline_map[0] == pipelines[0] &&
+			entry->pipeline_map[1] == pipelines[1] &&
+			entry->pipeline_map[2] == pipelines[1],
+		"the entry's map gives the pipelines runs of one and two"
+	);
+
+	struct function_ectx *function = pipelines[1]->abs_functions[1];
+	struct chain_ectx **chains = function->abs_chains;
+	TEST_ASSERT_EQUAL(function->chain_map_size, 3, "function map size");
+	TEST_ASSERT(
+		function->chain_map[0] == chains[0] &&
+			function->chain_map[1] == chains[1] &&
+			function->chain_map[2] == chains[1],
+		"the function's map gives the chains runs of one and two"
+	);
+
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("info");
@@ -887,6 +928,7 @@ main(void) {
 		 run_null_handler_buffer_without_call_test},
 		{"retired_generation_returns_arrays",
 		 run_retired_generation_returns_arrays_test},
+		{"selection_maps_divided", run_selection_maps_divided_test},
 	};
 
 	size_t total = sizeof(tests) / sizeof(tests[0]);

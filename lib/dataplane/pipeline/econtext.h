@@ -313,10 +313,13 @@ struct function_ectx {
 
 	// The function's chains, indexed by packet hash for the demux.
 	//
+	// Each chain takes a run of its weight divided by the common divisor
+	// of the weights. The demux scales the hash to the map's size, so
+	// every hash selects the chain that undivided runs would give it.
 	// Creation writes relative addresses; the publishing process
-	// recodes them to absolute ones in place, re-deriving the
-	// weighted expansion from the chains array and the controlplane
-	// weights so repeated passes stay correct.
+	// recodes them to absolute ones in place, re-deriving the runs from
+	// the chains array, the controlplane weights and the map's size so
+	// repeated passes stay correct.
 	struct chain_ectx *chain_map[];
 };
 
@@ -487,10 +490,11 @@ struct device_entry_ectx {
 
 	// The entry's pipelines, indexed by packet hash for the demux.
 	//
+	// The runs follow the weights as those of a function's chains do.
 	// Creation writes relative addresses; the publishing process
-	// recodes them to absolute ones in place, re-deriving the
-	// weighted expansion from the pipelines array and the
-	// controlplane weights so repeated passes stay correct.
+	// recodes them to absolute ones in place, re-deriving the runs from
+	// the pipelines array, the controlplane weights and the map's size
+	// so repeated passes stay correct.
 	struct pipeline_ectx *pipeline_map[];
 };
 

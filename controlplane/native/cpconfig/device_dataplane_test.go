@@ -70,8 +70,8 @@ func deviceContext(t *testing.T, memory *publishedFixture, name string) *layout.
 // published one.
 //
 // The device's entries hold their weighted pipelines, the input entry's
-// context spreads packets over the forty weights of its pipeline, and the
-// device's counters continue from the replaced device's.
+// context gives its only pipeline one map entry for its forty weights, and
+// the device's counters continue from the replaced device's.
 func Test_UpdateDevices_DataplaneRunsGoDevice(t *testing.T) {
 	memory := newPublishedFixture(t)
 	handlePackets(t, memory, icmpPackets(t, 3))
@@ -89,7 +89,7 @@ func Test_UpdateDevices_DataplaneRunsGoDevice(t *testing.T) {
 	require.Equal(t, uint64(40), pipelines[0].Weight)
 	require.Equal(t, uint64(1), device.OutputPipelines.Get().PipelineCount)
 	require.Same(t, device, deviceContext(t, memory, "port0").CpDevice.Get())
-	require.Equal(t, uint64(40), deviceContext(t, memory, "port0").InputPipelines.Get().PipelineMapSize)
+	require.Equal(t, uint64(1), deviceContext(t, memory, "port0").InputPipelines.Get().PipelineMapSize)
 
 	require.Len(t, handlePackets(t, memory, icmpPackets(t, 5)), 5, "the device's input pipeline drops every packet")
 	require.Equal(t, before+5, counterTotal(t, memory, "input_rx", deviceTags...), "device counters continue")
