@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/yanet-platform/yanet2/common/go/operator"
+	"github.com/yanet-platform/yanet2/common/go/xcfg"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 	op "github.com/yanet-platform/yanet2/operators/pipeline/internal/operator"
@@ -40,6 +41,7 @@ func Test_Operator_Registration(t *testing.T) {
 
 	gateway, endpoint := startFakeGateway(t)
 	config := op.DefaultConfig()
+	config.Server.Endpoint = xcfg.MustNonEmptyString("127.0.0.1:0")
 	config.Gateways = []operator.GatewayConfig{endpoint}
 	app, err := op.NewOperator(config)
 	require.NoError(t, err)

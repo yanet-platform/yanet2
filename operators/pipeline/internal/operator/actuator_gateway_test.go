@@ -127,7 +127,7 @@ func (m *fakeGateway) receivedPlainDevice(name string) *commonfb.DeviceT {
 func startFakeGateway(t *testing.T) (*fakeGateway, operator.GatewayConfig) {
 	t.Helper()
 
-	listener, err := net.Listen("tcp", "[::1]:0")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	gateway := &fakeGateway{
