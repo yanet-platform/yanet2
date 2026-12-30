@@ -6,10 +6,8 @@
 
 // Counter ids of a single address family.
 //
-// The ethertype test already selects a family per packet, so the handler
-// points at the matching set there and the shared tail stays family agnostic.
-// The sets live in the config so that selecting one costs a pointer and the
-// handler builds nothing per invocation.
+// The ethertype test already selects a family per packet, so each context
+// resolves both sets of counter addresses before processing packets.
 struct route_family_counter_ids {
 	uint64_t forwarded;
 	uint64_t drop_no_route;
@@ -21,8 +19,7 @@ struct route_family_counter_ids {
 // The forwarding table lives in a shared object the module links by name,
 // so a table update publishes the object alone.
 //
-// The handler resolves the link once per batch and reads the table
-// through the object.
+// Each execution context resolves the link when its generation commits.
 struct route_module_config {
 	struct cp_module cp_module;
 

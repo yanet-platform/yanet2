@@ -1,5 +1,6 @@
 #include "config.h"
 
+#include <errno.h>
 #include <string.h>
 
 #include <rte_ether.h>
@@ -27,6 +28,145 @@ struct route_module {
 	struct module module;
 };
 
+struct route_destination {
+	struct device_entry_ectx *output;
+	uint64_t *counter;
+	struct ether_addr dst_addr;
+	struct ether_addr src_addr;
+};
+
+struct route_family_counters {
+	uint64_t *forwarded;
+	uint64_t *drop_no_route;
+	uint64_t *drop_ttl_expired;
+	uint64_t *drop_empty_route_list;
+	uint64_t *drop_device_unresolved;
+};
+
+// The FIB can be replaced independently of the module. Bind its addresses
+// and the worker's counters to the generation that links them together.
+struct route_prepared {
+	const struct route_fib *fib;
+	const struct route_list *lists;
+	const uint64_t *indexes;
+	const struct route_host *hosts;
+	struct route_destination *destinations;
+	struct memory_context *arena;
+	struct route_family_counters ipv4;
+	struct route_family_counters ipv6;
+	uint64_t *drop_non_ip;
+};
+
+static struct route_family_counters
+route_prepare_counters(
+	struct counter_storage *storage,
+	const struct route_family_counter_ids *ids
+) {
+	return (struct route_family_counters){
+		.forwarded = counter_get_address(ids->forwarded, storage),
+		.drop_no_route =
+			counter_get_address(ids->drop_no_route, storage),
+		.drop_ttl_expired =
+			counter_get_address(ids->drop_ttl_expired, storage),
+		.drop_empty_route_list = counter_get_address(
+			ids->drop_empty_route_list, storage
+		),
+		.drop_device_unresolved = counter_get_address(
+			ids->drop_device_unresolved, storage
+		),
+	};
+}
+
+static int
+route_module_commit_ectx(struct module_ectx *ctx, struct cp_module *cp_module) {
+	struct route_prepared *prepared = ctx->abs_module_prepared;
+	if (prepared == NULL) {
+		return -EINVAL;
+	}
+	const struct route_module_config *config =
+		container_of(cp_module, struct route_module_config, cp_module);
+	struct module_object_link_ectx *link =
+		object_link_get_address(ctx, config->fib_link_idx);
+	*prepared = (struct route_prepared){0};
+	if (link == NULL) {
+		return 0;
+	}
+	struct route_fib_object *object = container_of(
+		link->abs_object_ectx->abs_cp_object,
+		struct route_fib_object,
+		cp_object
+	);
+	struct route_fib *fib = &object->fib;
+	prepared->fib = fib;
+	prepared->lists = ADDR_OF(&fib->route_lists);
+	prepared->indexes = ADDR_OF(&fib->route_indexes);
+	prepared->hosts = ADDR_OF(&object->hosts);
+	prepared->ipv4 = route_prepare_counters(
+		ctx->abs_counter_storage, &config->counters_v4
+	);
+	prepared->ipv6 = route_prepare_counters(
+		ctx->abs_counter_storage, &config->counters_v6
+	);
+	prepared->drop_non_ip = counter_get_address(
+		config->drop_non_ip_counter_id, ctx->abs_counter_storage
+	);
+	if (fib->route_count == 0) {
+		return 0;
+	}
+	if (fib->route_count > SIZE_MAX / sizeof(struct route_destination)) {
+		return -EOVERFLOW;
+	}
+	struct dp_config *dp = module_ectx_dp_config(ctx);
+	if (dp == NULL) {
+		return -EINVAL;
+	}
+	prepared->arena = &dp->memory_context;
+	prepared->destinations = memory_balloc(
+		prepared->arena,
+		fib->route_count * sizeof(struct route_destination)
+	);
+	if (prepared->destinations == NULL) {
+		return -ENOMEM;
+	}
+	const struct route *routes = ADDR_OF_NONNULL(&fib->routes);
+	for (uint64_t idx = 0; idx < fib->route_count; ++idx) {
+		const struct route *route = &routes[idx];
+		struct module_device_target *device =
+			module_ectx_device_target(ctx, route->device_id);
+		struct route_destination *destination =
+			&prepared->destinations[idx];
+		*destination = (struct route_destination){
+			.output = device == NULL ? NULL
+						 : device->abs_output_entry,
+			.dst_addr = route->dst_addr,
+			.src_addr = route->src_addr,
+		};
+		if (device != NULL && route->counter_id != COUNTER_INVALID) {
+			destination->counter = counter_get_address(
+				route->counter_id, link->abs_counter_storage
+			);
+		}
+	}
+	return 0;
+}
+
+static void
+route_module_release_ectx(
+	struct module_ectx *ctx, struct cp_module *cp_module
+) {
+	(void)cp_module;
+	struct route_prepared *prepared = ctx->abs_module_prepared;
+	if (prepared->destinations != NULL) {
+		memory_bfree(
+			prepared->arena,
+			prepared->destinations,
+			prepared->fib->route_count *
+				sizeof(struct route_destination)
+		);
+		prepared->destinations = NULL;
+	}
+}
+
 // Why a packet could not be routed.
 //
 // Meaningful only when route_handle_v4 or route_handle_v6 return
@@ -38,12 +178,7 @@ enum route_drop_reason {
 };
 
 static inline void
-route_count_packet(
-	struct counter_storage *counter_storage,
-	uint64_t counter_id,
-	struct packet *packet
-) {
-	uint64_t *counters = counter_get_address(counter_id, counter_storage);
+route_count_packet(uint64_t *counters, struct packet *packet) {
 	counters[0] += 1;
 	counters[1] += packet_data_len(packet);
 }
@@ -105,7 +240,9 @@ route_handle_v6(
 }
 
 static void
-route_set_packet_destination(struct packet *packet, struct route *route) {
+route_set_packet_destination(
+	struct packet *packet, const struct route_destination *route
+) {
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
 
 	/*
@@ -159,21 +296,10 @@ route_handle_packets(
 ) {
 	(void)dp_worker;
 
-	struct route_module_config *route_config = container_of(
-		module_ectx->abs_cp_module,
-		struct route_module_config,
-		cp_module
-	);
-
-	struct counter_storage *counter_storage =
-		module_ectx->abs_counter_storage;
-
-	// The table and its per-nexthop counters sit behind the module's
-	// object link, resolved once per batch.
-	struct module_object_link_ectx *link = object_link_get_address(
-		module_ectx, route_config->fib_link_idx
-	);
-	if (link == NULL) {
+	const struct route_prepared *prepared =
+		module_ectx->abs_module_prepared;
+	const struct route_fib *fib = prepared->fib;
+	if (fib == NULL) {
 		struct packet *packet;
 		while ((packet = packet_list_pop(&packet_front->input)) != NULL
 		) {
@@ -181,45 +307,32 @@ route_handle_packets(
 		}
 		return;
 	}
-	struct route_fib_object *fib_object = container_of(
-		link->abs_object_ectx->abs_cp_object,
-		struct route_fib_object,
-		cp_object
-	);
-	const struct route_fib *fib = &fib_object->fib;
-	struct counter_storage *routes_storage = link->abs_counter_storage;
-
 	struct packet *packet;
 	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
 		uint32_t route_list_id = 0;
 		// Nothing makes the helpers assign a reason, so keep the
 		// historical one by default rather than misattribute a drop.
 		enum route_drop_reason drop_reason = ROUTE_DROP_NO_ROUTE;
-		const struct route_family_counter_ids *counters;
+		const struct route_family_counters *counters;
 
 		if (packet->network_header.type ==
 		    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
 			route_list_id =
 				route_handle_v4(fib, packet, &drop_reason);
-			counters = &route_config->counters_v4;
+			counters = &prepared->ipv4;
 		} else if (packet->network_header.type ==
 			   rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV6)) {
 			route_list_id =
 				route_handle_v6(fib, packet, &drop_reason);
-			counters = &route_config->counters_v6;
+			counters = &prepared->ipv6;
 		} else {
-			route_count_packet(
-				counter_storage,
-				route_config->drop_non_ip_counter_id,
-				packet
-			);
+			route_count_packet(prepared->drop_non_ip, packet);
 			packet_front_drop(packet_front, packet);
 			continue;
 		}
 
 		if (route_list_id == LPM_VALUE_INVALID) {
 			route_count_packet(
-				counter_storage,
 				drop_reason == ROUTE_DROP_TTL_EXPIRED
 					? counters->drop_ttl_expired
 					: counters->drop_no_route,
@@ -232,62 +345,43 @@ route_handle_packets(
 		uint64_t route_index;
 		if (route_list_id >= fib->route_list_count) {
 			uint64_t host = route_list_id - fib->route_list_count;
-			route_index = ADDR_OF(&fib_object->hosts)[host].route;
+			route_index = prepared->hosts[host].route;
 		} else {
-			struct route_list *route_list =
-				ADDR_OF(&fib->route_lists) + route_list_id;
+			const struct route_list *route_list =
+				&prepared->lists[route_list_id];
 			if (route_list->count == 0) {
 				route_count_packet(
-					counter_storage,
-					counters->drop_empty_route_list,
-					packet
+					counters->drop_empty_route_list, packet
 				);
 				packet_front_drop(packet_front, packet);
 				continue;
 			}
 
-			// TODO: Route selection should be based on hash/NUMA/dp
-			// instance/etc
-			//
-			// The high word of the 32-bit packet hash scaled by the
-			// list size spreads the hash uniformly over the list.
-			route_index = ADDR_OF(&fib->route_indexes
-			)[route_list->start +
-			  (((uint64_t)packet->hash * route_list->count) >> 32)];
+			// The high word spreads the packet hash over the list.
+			uint64_t offset =
+				((uint64_t)packet->hash * route_list->count) >>
+				32;
+			route_index =
+				prepared->indexes[route_list->start + offset];
 		}
 
-		struct route *route = ADDR_OF(&fib->routes) + route_index;
-
-		// An index past the module's device table, or a device absent
-		// from this generation, resolves nothing.
-		struct module_device_target *device_target =
-			module_ectx_device_target(
-				module_ectx, route->device_id
-			);
-		if (device_target == NULL) {
+		const struct route_destination *destination =
+			&prepared->destinations[route_index];
+		if (destination->output == NULL) {
 			route_count_packet(
-				counter_storage,
-				counters->drop_device_unresolved,
-				packet
+				counters->drop_device_unresolved, packet
 			);
 			packet_front_drop(packet_front, packet);
 			continue;
 		}
 
-		route_set_packet_destination(packet, route);
-		route_count_packet(
-			counter_storage, counters->forwarded, packet
-		);
-		if (route->counter_id != COUNTER_INVALID) {
-			route_count_packet(
-				routes_storage, route->counter_id, packet
-			);
+		route_set_packet_destination(packet, destination);
+		route_count_packet(counters->forwarded, packet);
+		if (destination->counter != NULL) {
+			route_count_packet(destination->counter, packet);
 		}
 		module_ectx_route_output(
-			module_ectx,
-			packet_front,
-			device_target->abs_output_entry,
-			packet
+			module_ectx, packet_front, destination->output, packet
 		);
 	}
 }
@@ -345,6 +439,9 @@ new_module_route() {
 		module->module.name, sizeof(module->module.name), "%s", "route"
 	);
 	module->module.handler = route_handle_packets;
+	module->module.commit_ectx_handler = route_module_commit_ectx;
+	module->module.release_ectx_handler = route_module_release_ectx;
+	module->module.prepared_size = sizeof(struct route_prepared);
 
 	return &module->module;
 }

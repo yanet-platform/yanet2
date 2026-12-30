@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -30,6 +31,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
@@ -1805,6 +1807,73 @@ var hostHop = FIBNexthop{
 	DstMAC: xerror.Unwrap(net.ParseMAC("de:ad:00:00:00:77")),
 	SrcMAC: xerror.Unwrap(net.ParseMAC("ca:fe:00:00:00:77")),
 	Device: "port1",
+}
+
+// Test_Route_DestinationArena verifies that a refused FIB replacement preserves
+// forwarding and a successful replacement refreshes destinations and counters.
+func Test_Route_DestinationArena(t *testing.T) {
+	h, owner, backend := setupRouteHarness(t, "port0", "port1")
+	original, replacement := routeNextHop, hostHop
+	original.Counter = "original"
+	replacement.Counter = "replacement"
+	entries := func(first, second FIBNexthop) []FIBEntry {
+		return []FIBEntry{
+			{Prefix: netip.MustParsePrefix("192.0.2.0/24"), Nexthops: []FIBNexthop{first}},
+			{Prefix: netip.MustParsePrefix("198.51.100.0/24"), Nexthops: []FIBNexthop{second}},
+		}
+	}
+	applyFIB(t, backend, "test", entries(original, hostHop))
+	wireTwoPorts(t, h, owner)
+	published, err := backend.Published("test")
+	require.NoError(t, err)
+	publish := func() error {
+		table, err := backend.NewFIB("test", published.Devices, tableEntries(t, entries(replacement, routeNextHop)), tableHosts(nil))
+		require.NoError(t, err)
+		t.Cleanup(func() { freeTolerant(t, table.Free) })
+		return table.Publish()
+	}
+	arena := &owner.Instance.Dp.MemoryContext
+	live := func() uint64 { return arena.BallocSize - arena.BfreeSize }
+	before := live()
+	// Leave room for just one of the two input contexts. The second
+	// allocation must fail and release the first context's table.
+	func() {
+		allocator := arena.BlockAllocator.Get()
+		const tableSize = 64
+		reserved := shmalloc.Alloc(allocator, tableSize)
+		require.NotNil(t, reserved)
+		for size := uintptr(datasize.MB); size >= tableSize; size /= 2 {
+			for {
+				block := shmalloc.Alloc(allocator, size)
+				if block == nil {
+					break
+				}
+				defer shmalloc.Free(allocator, block, size)
+			}
+		}
+		shmalloc.Free(allocator, reserved, tableSize)
+		allocated := arena.BallocCount
+		err := publish()
+		var refusal *cpconfig.PrepareError
+		require.ErrorAs(t, err, &refusal)
+		require.Equal(t, "route", refusal.Type)
+		require.ErrorIs(t, err, syscall.ENOMEM)
+		require.Greater(t, arena.BallocCount, allocated)
+		require.Equal(t, before, live())
+	}()
+	check := func(hop FIBNexthop) {
+		t.Helper()
+		packet := buildRouteIPv4Packet(t, "192.0.2.7", 64)
+		requireHostForwardedVia(t, h, packet, hop)
+		path := zone.ModulePosition{
+			Device: "port0", Pipeline: "test", Function: "test", Chain: "test_chain", ModuleType: "route", ModuleName: "test",
+		}
+		requireNexthopCounter(t, h, path, hop.Counter, 1, uint64(len(packet.Data())))
+	}
+	check(original)
+	require.NoError(t, publish())
+	require.Equal(t, before, live())
+	check(replacement)
 }
 
 // setupTwoPortFIB publishes one table with independently observable egress ports.
