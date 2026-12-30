@@ -1145,7 +1145,7 @@ func normalizeForComparison(service *pb.VirtualServiceT) {
 }
 
 func (m *ModulePublisher) replaceVirtualService(base identity.RealUpdateBase, request *pb.UpdateVirtualServiceRequestT) ([]byte, error) {
-	current, slots, states, err := pb.DecodeVirtualState(base.Export)
+	current, slots, states, err := base.Decode()
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "invalid accepted service")
 	}
@@ -1228,14 +1228,17 @@ func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, respon
 	if err != nil {
 		return nil, err
 	}
-	candidate, err := apply(identity.RealUpdateBase{Token: page.Accepted.Token, Export: page.Chunk})
+	previous, _, err := m.virtualView(generation, name)
+	if err != nil {
+		return nil, err
+	}
+	candidate, err := apply(identity.RealUpdateBase{Token: page.Accepted.Token, Export: page.Chunk, States: previous.States})
 	if err != nil {
 		return nil, err
 	}
 	if candidate == nil {
 		return page.Accepted, nil
 	}
-	previous := m.views[name]
 	accepted, err := m.publishVirtual(ctx, generation, name, page.Accepted.Incarnation, candidate, virtualUpdate{})
 	if err == nil && response != nil {
 		response.CreatedReals = m.views[name].CreatedStates(previous)

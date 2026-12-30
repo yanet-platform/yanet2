@@ -3,6 +3,7 @@ package identity
 import (
 	"bytes"
 	"crypto/rand"
+	"slices"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,12 +18,26 @@ func NewToken() []byte {
 	return identity
 }
 
-// RealUpdateBase is the accepted export and token held by the owning publisher.
+// RealUpdateBase pairs a topology snapshot with the current real weights.
 //
 // The publisher must keep the same version current through publication.
 type RealUpdateBase struct {
 	Token  []byte
 	Export []byte
+	States []pb.AcceptedRealT
+}
+
+// Decode returns read-only real states from the pinned projection when present.
+// Operational weights can change without changing the topology export.
+func (m RealUpdateBase) Decode() (*pb.VirtualServiceT, uint32, []pb.AcceptedRealT, error) {
+	if m.States == nil {
+		return pb.DecodeVirtualState(m.Export)
+	}
+	view, err := pb.DecodeVirtualServiceExport(m.Export)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return view.Vs(nil).UnPack(), view.ActualSlots(), m.States, nil
 }
 
 // EndpointKey distinguishes an absent port from an explicit zero.
@@ -100,12 +115,14 @@ func ReconcileRealStates(
 
 // ApplyRealUpdate applies validated administrative targets to one accepted version.
 func ApplyRealUpdate(base RealUpdateBase, name string, token []byte, states []*pb.SetStateT) ([]byte, error) {
-	service, slots, reals, err := pb.DecodeVirtualState(base.Export)
+	service, slots, reals, err := base.Decode()
 	if err != nil || len(base.Token) == 0 || len(base.Token) > 256 ||
 		service.Name != name || service.Validate() != nil ||
 		len(service.Reals.Members) != len(reals) {
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted virtual service")
 	}
+	// Replace flags on private rows, never on a published projection.
+	reals = slices.Clone(reals)
 	byKey, err := IndexRealStates(reals)
 	if err != nil {
 		return nil, err
@@ -118,7 +135,7 @@ func ApplyRealUpdate(base RealUpdateBase, name string, token []byte, states []*p
 	if !bytes.Equal(token, base.Token) {
 		return nil, status.Error(codes.Aborted, "stale virtual service token")
 	}
-	// Only the freshly decoded copy is edited. Resolve in request order.
+	changed := false
 	for idx, change := range states {
 		target := change.Real
 		real := byKey[Endpoint(target.Key)]
@@ -128,17 +145,20 @@ func ApplyRealUpdate(base RealUpdateBase, name string, token []byte, states []*p
 		if !bytes.Equal(real.Real.Incarnation, target.Incarnation) {
 			return nil, status.Errorf(codes.Aborted, "targets[%d]: stale real incarnation", idx)
 		}
-		real.AdminEnabled = new(pb.Value(change.Enabled))
+		if *real.AdminEnabled != pb.Value(change.Enabled) {
+			real.AdminEnabled = new(pb.Value(change.Enabled))
+			changed = true
+		}
 	}
 	if err := CheckRealReservation(pb.Value(service.Scheduler), reals); err != nil {
 		return nil, err
 	}
+	if !changed {
+		return nil, nil
+	}
 	candidate, err := pb.EncodeVirtualState(service, slots, reals)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "cannot encode virtual service")
-	}
-	if bytes.Equal(candidate, base.Export) {
-		return nil, nil
 	}
 	return candidate, nil
 }
