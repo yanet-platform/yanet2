@@ -22,6 +22,7 @@ import (
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
+// bufferModuleCounts pairs packet and byte totals by metric for one module.
 func bufferModuleCounts(t *testing.T, instance *zone.Instance, module string, metrics []string) map[string][2]uint64 {
 	t.Helper()
 	counts := make(map[string][2]uint64, len(metrics))
@@ -37,6 +38,7 @@ func bufferModuleCounts(t *testing.T, instance *zone.Instance, module string, me
 	return counts
 }
 
+// bufferRequireDelta checks packet and byte deltas against a module snapshot.
 func bufferRequireDelta(
 	t *testing.T,
 	instance *zone.Instance,
@@ -59,6 +61,7 @@ func bufferRequireDelta(
 	}
 }
 
+// bufferServiceCounts pairs packets with bytes on ingress, forward and drop.
 func bufferServiceCounts(t *testing.T, harness *nativetest.Dataplane, service string) map[string][2]uint64 {
 	t.Helper()
 	counts := map[string][2]uint64{}
@@ -69,6 +72,7 @@ func bufferServiceCounts(t *testing.T, harness *nativetest.Dataplane, service st
 	return counts
 }
 
+// bufferRequireServiceDelta compares packet and byte totals for the same VS.
 func bufferRequireServiceDelta(
 	t *testing.T,
 	harness *nativetest.Dataplane,
@@ -146,6 +150,7 @@ func publishBufferModule(t *testing.T, agent *testAgent, service string) *testMo
 	return module
 }
 
+// bufferTunnelPrepend counts outer IP and optional GRE bytes without Ethernet.
 func bufferTunnelPrepend(outer4, gre bool) int {
 	prepend := 20
 	if !outer4 {
@@ -262,6 +267,7 @@ func Test_L3b_EncapBuffer_HeadroomBatchAndIndirect(t *testing.T) {
 	}
 }
 
+// bufferLargeFrame sizes the UDP frame by IP length, excluding Ethernet.
 func bufferLargeFrame(inner6 bool, total int) []byte {
 	if inner6 {
 		return classifyFrame(

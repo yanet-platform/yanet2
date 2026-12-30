@@ -170,10 +170,12 @@ func l3bTrafficConfig(t *testing.T, machine *framework.TestFramework) string {
 `, 1)
 }
 
+// runTrafficStep returns the guest action's output even on failure.
 func runTrafficStep(machine *framework.TestFramework, step string) (string, error) {
 	return machine.ExecuteCommandWithTimeout("L3B_TRAFFIC="+step+" /run/traffic -test.run '^Test_L3B_Traffic$' -test.v", time.Minute)
 }
 
+// trafficStep requires an explicit pass to catch an empty guest test run.
 func trafficStep(t *testing.T, machine *framework.TestFramework, step string) {
 	t.Helper()
 	output, err := runTrafficStep(machine, step)
@@ -932,6 +934,7 @@ func testL3B(testFramework *framework.TestFramework) {
 	})
 }
 
+// checkDeniedUDP expects the ACL to pass the datagram and L3B to drop it.
 func checkDeniedUDP(t *testing.T, machine *framework.TestFramework, marker string) {
 	t.Helper()
 	checkUDPDelivery(t, machine, marker, "")

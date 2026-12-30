@@ -13,6 +13,7 @@ import (
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v2"
 )
 
+// waitModuleAdoption returns workers and cohort from one adopted publication.
 func waitModuleAdoption(t *testing.T, ctx context.Context, client *pb.L3bServiceClient, name string, version *pb.AcceptedVersionT) (map[string]bool, []byte) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)

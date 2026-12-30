@@ -38,6 +38,8 @@ var icmpFamilies = []icmpFamily{
 	{"IPv6", "2001:db8:c::7", "2001:db8:a::20", "2001:db8:d::1", "::", 40, 58, 128, 129, []byte{1, 2, 3, 4}},
 }
 
+// echo builds a checksummed request with sequence 0x5678 and preserves the
+// supplied code so tests can check that replies reset it to zero.
 func (m icmpFamily) echo(client, vip string, code byte, payload []byte) []byte {
 	frame := classifyFrame(client, vip, 0, 0, m.protocol, m.request, payload)
 	offset := ethHeaderLen + m.header
@@ -223,6 +225,8 @@ func Test_L3b_PacketEcho(t *testing.T) {
 	}
 }
 
+// quotedError uses code 255 and quotes a reply from VIP:443 to client:53001.
+// Fragment quotes stop after the ports (24 bytes for IPv4, 52 for IPv6).
 func (m icmpFamily) quotedError(protocol, kind byte, variant string) []byte {
 	reply := classifyFrame(m.vip, m.client, 443, 53001, protocol, 16, []byte("response"))
 	quote := reply[ethHeaderLen:]

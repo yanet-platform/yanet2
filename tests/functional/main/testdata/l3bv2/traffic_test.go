@@ -674,6 +674,7 @@ func Test_L3B_Traffic(t *testing.T) {
 	t.Logf("UDP pin %s, expiry %d", step, row.ExpiresAtMs)
 }
 
+// trafficServices pins one revision covering both VS on a single page.
 func trafficServices(t *testing.T, ctx context.Context, c *pb.L3bServiceClient) *pb.ServiceListT {
 	t.Helper()
 	r, err := pb.Call(ctx, c.GetService, &pb.GetServiceRequestT{Name: "l3b-svc"})
@@ -686,6 +687,7 @@ func trafficServices(t *testing.T, ctx context.Context, c *pb.L3bServiceClient) 
 	return &pb.ServiceListT{Members: []*pb.ServiceBindingT{{Service: ref, MembershipRevision: list.Page.MembershipRevision}}}
 }
 
+// createInventory leaves the module unbound to the new UDP and TCP services.
 func createInventory(t *testing.T, ctx context.Context, c *pb.L3bServiceClient) {
 	t.Helper()
 	permit := func(kind pb.Kind, name string) []byte {

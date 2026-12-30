@@ -84,4 +84,5 @@ func Test_Gateway_L3BClosedPublisherPrecedence(t *testing.T) {
 
 type unavailableService struct{ *l3b.ServiceV2 }
 
+// Endpoint is unused because the gateway hosts the service in process.
 func (unavailableService) Endpoint() string { return "" }

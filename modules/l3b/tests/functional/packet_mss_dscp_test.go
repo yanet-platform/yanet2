@@ -70,6 +70,7 @@ func newMSSDSCHarness(t *testing.T, outer4 bool, limit uint16, dscpConfig dscpsh
 	return &mssDSCPHarness{h: harness, agent: agent, clamp: clamp, l3b: l3bModule, dscp: dscpModule}
 }
 
+// setDSCP changes the marking policy without replacing the clamp or L3B.
 func (m *mssDSCPHarness) setDSCP(t *testing.T, config dscpshm.Config) {
 	t.Helper()
 	module, err := dscpshm.NewConfig(m.agent.Native, "mark", config)
@@ -97,6 +98,7 @@ func mssDSCPSnapshot(t *testing.T, harness *mssDSCPHarness) map[string]map[strin
 	}
 }
 
+// mssDSCPRequireForward counts tunnel bytes only from L3B output onward.
 func mssDSCPRequireForward(
 	t *testing.T,
 	harness *mssDSCPHarness,
@@ -123,6 +125,7 @@ func mssDSCPRequireForward(
 	})
 }
 
+// mssDSCPRequireClampDrop expects only the clamp to count the rejected frame.
 func mssDSCPRequireClampDrop(
 	t *testing.T,
 	harness *mssDSCPHarness,
@@ -149,6 +152,7 @@ func mssDSCPRequireClampDrop(
 	}
 }
 
+// mssDSCPRound checks that processing one frame leaves the pool count intact.
 func mssDSCPRound(t *testing.T, harness *mssDSCPHarness, frame []byte) *nativetest.RoundResult {
 	t.Helper()
 	poolBefore, err := harness.h.PoolCount()
@@ -159,6 +163,7 @@ func mssDSCPRound(t *testing.T, harness *mssDSCPHarness, frame []byte) *nativete
 	return result
 }
 
+// mssDSCPInternetChecksum requires even lengths except for the final chunk.
 func mssDSCPInternetChecksum(chunks ...[]byte) uint16 {
 	var sum uint32
 	for _, chunk := range chunks {
@@ -176,6 +181,7 @@ func mssDSCPInternetChecksum(chunks ...[]byte) uint16 {
 	return ^uint16(sum)
 }
 
+// mssDSCPIPv6TCPChecksum assumes TCP follows the fixed IPv6 header directly.
 func mssDSCPIPv6TCPChecksum(ip []byte) uint16 {
 	payloadLen := int(binary.BigEndian.Uint16(ip[4:6]))
 	var pseudo [40]byte
@@ -186,6 +192,7 @@ func mssDSCPIPv6TCPChecksum(ip []byte) uint16 {
 	return mssDSCPInternetChecksum(pseudo[:], ip[40:40+payloadLen])
 }
 
+// mssDSCPIPv4TCPChecksum assumes a 20-byte IPv4 header without options.
 func mssDSCPIPv4TCPChecksum(ip []byte) uint16 {
 	tcpLen := int(binary.BigEndian.Uint16(ip[2:4])) - 20
 	var pseudo [12]byte
@@ -196,6 +203,7 @@ func mssDSCPIPv4TCPChecksum(ip []byte) uint16 {
 	return mssDSCPInternetChecksum(pseudo[:], ip[20:20+tcpLen])
 }
 
+// mssDSCPBuildIPv6TCP targets port 443 and requires 4-byte option alignment.
 func mssDSCPBuildIPv6TCP(
 	t *testing.T,
 	sourcePort uint16,
@@ -234,6 +242,7 @@ func mssDSCPBuildIPv6TCP(
 	return frame
 }
 
+// mssDSCPBuildIPv4TCP targets port 443 and requires 4-byte option alignment.
 func mssDSCPBuildIPv4TCP(
 	t *testing.T,
 	sourcePort uint16,
@@ -275,6 +284,7 @@ func mssDSCPBuildIPv4TCP(
 	return frame
 }
 
+// mssDSCPOptionMSS encodes the four-byte MSS option in network order.
 func mssDSCPOptionMSS(value uint16) []byte {
 	return []byte{2, 4, byte(value >> 8), byte(value)}
 }
@@ -491,6 +501,7 @@ func Test_L3b_MSSBeforeEncap_ExplicitZeroAndMalformed(t *testing.T) {
 	})
 }
 
+// mssDSCPPolicyConfig targets only the tunnel destination with DSCP 40.
 func mssDSCPPolicyConfig(mode string, outer4 bool) dscpshm.Config {
 	config := dscpshm.Config{Mark: 40}
 	switch mode {
