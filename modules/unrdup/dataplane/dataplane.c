@@ -1536,6 +1536,7 @@ unrdup_handle_packets(
 				);
 				if (service == NULL) {
 					if (config->bound &&
+					    config->service_count &&
 					    failure ==
 						    config->unserved_counter_id &&
 					    !l3b_distribution_ready(module_ectx

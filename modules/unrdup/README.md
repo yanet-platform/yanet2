@@ -39,8 +39,10 @@ not IPv4-mapped IPv6. Both `locals` and `peers` are required and may be
 empty. Set a positive rate and burst. The burst must cover all distinct
 nonlocal peers. One service owns each VIP and port pair. It can serve both
 TCP and UDP on that port, each once. Ports range from 1 through 65535.
-Sending `{}` clears the services and sources. A failed replacement leaves
-the previous configuration in effect.
+Sending `{}` clears the services and sources. Original ICMP errors then drop
+as unserved and ICMP tunnels from former peers drop as untrusted. Neither
+triggers fanout. A failed replacement leaves the previous configuration
+in effect.
 
 The generic operator takes the name from its entry. Use the FlatBuffers
 [update request](controlplane/unrdupfb/v1/unrdup.fbs) with a top-level

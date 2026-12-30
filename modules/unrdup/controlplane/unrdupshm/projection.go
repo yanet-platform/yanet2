@@ -19,7 +19,7 @@ func MatchesProjection(record *layout.UnrdupModuleConfig, source4 xnetip.Network
 	setSources(&expected, source4, source6)
 	if record.Source4 != expected.Source4 || record.Source6 != expected.Source6 ||
 		record.ServiceCount != uint64(len(services)) || record.Services.IsNil() != (len(services) == 0) ||
-		record.Bound > 1 || (record.Bound == 1) != (len(services) > 0) {
+		record.Bound != 1 {
 		return false
 	}
 	indices := map[string]uint64{"": 0}

@@ -73,6 +73,7 @@ func (m *backend) candidate(name string, payload *unrdupconfig.Config, domain [3
 		record.AcceptedExport.Set(&storage[0])
 		record.ExportSize = uint64(len(data))
 	}
+	record.Bound = 1
 	record.ClockDomain = domain
 	rand.Read(record.Revision[:])
 	return record, nil
@@ -322,7 +323,7 @@ func (m *backend) Apply(ctx context.Context, name string, payload *unrdupconfig.
 	}))
 	if deleting {
 		err = cpconfig.DeleteModule(m.agent.Instance, moduleType, name, options...)
-	} else if next.Bound == 0 {
+	} else if next.ServiceCount == 0 {
 		err = cpconfig.UpdateModules(m.agent.Instance, []*layout.CpModule{&next.CpModule}, options...)
 	} else {
 		err = l3bshm.PublishLinked(ctx, m.agent, generation, &next.CpModule, options...)
