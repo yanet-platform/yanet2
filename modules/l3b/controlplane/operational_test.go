@@ -58,13 +58,18 @@ func Test_OperationalInputs(t *testing.T) {
 	}
 	// Refused conversions leave the old generation and input token available for retry.
 	original := dataplane.Instance().Cp.CpConfigGen.Load()
-	for _, tc := range []struct{ worker, until uint64 }{
-		{0, now + 60000},
-		{4_000_000_000_000, math.MaxUint64},
-		{4_000_000_000_000, now + 15_000_000_000_000},
+	for _, tc := range []struct {
+		worker, until uint64
+		weights       [2]uint32
+		code          codes.Code
+	}{
+		{0, now + 60000, [2]uint32{12, 1}, codes.Unavailable},
+		{4_000_000_000_000, math.MaxUint64, [2]uint32{12, 1}, codes.Unavailable},
+		{4_000_000_000_000, now + 15_000_000_000_000, [2]uint32{12, 1}, codes.Unavailable},
+		{4_000_000_000_000, 1, [2]uint32{101, 100}, codes.InvalidArgument},
 	} {
 		setWorkerMillis(t, dataplane, tc.worker)
-		request := operationalBatch(ref, created.CreatedReals, now+60000, 12, 1)
+		request := operationalBatch(ref, created.CreatedReals, now+60000, tc.weights[:]...)
 		targets := request.Groups[0].Targets
 		targets[0].ValidUntilMs = &tc.until
 		if tc.worker == 0 {
@@ -74,7 +79,7 @@ func Test_OperationalInputs(t *testing.T) {
 		resp, err := pb.Call(ctx, client.BatchUpdateRealServerState, request)
 		require.NoError(t, err)
 		require.NotNil(t, resp.Results[0].Error, "worker=%d until=%d", tc.worker, tc.until)
-		require.EqualValues(t, codes.Unavailable, resp.Results[0].Error.Code)
+		require.EqualValues(t, tc.code, resp.Results[0].Error.Code)
 		require.Len(t, resp.Results[0].Targets, 2)
 		for _, result := range resp.Results[0].Targets {
 			require.True(t, result.NotApplied)
