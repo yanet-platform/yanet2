@@ -143,24 +143,18 @@ func (m *GatewayActuator) applyPipeline(
 	return nil
 }
 
-// applyDevice pushes one device to the device adapter its kind selects.
+// applyDevice publishes both directions in one plain device update.
 func (m *GatewayActuator) applyDevice(ctx context.Context, device DeviceConfig) error {
-	switch device.Kind {
-	case DeviceKindPlain:
-		_, err := m.plain.UpdateDevice(ctx, plainfb.NewUpdateDevicePlainRequest(device.Name, deviceBindings(device)))
-		m.metrics.OnResourceUpdated(kindDevicePlain, err)
-		if err != nil {
-			return fmt.Errorf("update plain device %q: %w", device.Name, err)
-		}
-
-		m.log.Debug("applied plain device",
-			zap.String("device", device.Name),
-			zap.Strings("input", devicePipelineRefStrings(device.Input)),
-			zap.Strings("output", devicePipelineRefStrings(device.Output)),
-		)
-	default:
-		return fmt.Errorf("apply device %q: unknown kind %q", device.Name, device.Kind)
+	_, err := m.plain.UpdateDevice(ctx, plainfb.NewUpdateDevicePlainRequest(device.Name, deviceBindings(device)))
+	m.metrics.OnResourceUpdated(kindDevicePlain, err)
+	if err != nil {
+		return fmt.Errorf("update plain device %q: %w", device.Name, err)
 	}
 
+	m.log.Debug("applied plain device",
+		zap.String("device", device.Name),
+		zap.Strings("input", devicePipelineRefStrings(device.Input)),
+		zap.Strings("output", devicePipelineRefStrings(device.Output)),
+	)
 	return nil
 }

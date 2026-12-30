@@ -43,22 +43,23 @@ gateways:
 	require.ErrorContains(t, err, `duplicate gateway name "numa0"`)
 }
 
-// Test_Config_DecodesUnifiedDeviceList verifies that several plain devices
-// decode from one kind-annotated list.
-func Test_Config_DecodesUnifiedDeviceList(t *testing.T) {
+// Test_Config_DecodesDeviceBindings verifies that devices need only a name
+// and their weighted input or output pipelines.
+func Test_Config_DecodesDeviceBindings(t *testing.T) {
 	raw := `
 gateways: [{name: numa0, endpoint: "[::1]:8080"}]
 pipelines:
   - {name: main, functions: ["fn:route"]}
 devices:
-  - {kind: plain, name: eth0, input: [{name: main, weight: 1}]}
-  - {kind: plain, name: eth0.100, output: [{name: main, weight: 2}]}
+  - {name: eth0, input: [{name: main, weight: 1}]}
+  - {name: eth0.100, output: [{name: main, weight: 2}]}
 `
 	cfg := operator.DefaultConfig()
 	require.NoError(t, xcfg.Decode([]byte(raw), cfg))
-	require.Equal(t, operator.DeviceKindPlain, cfg.Devices[0].Kind)
-	require.Equal(t, operator.DeviceKindPlain, cfg.Devices[1].Kind)
-	require.Equal(t, "main", cfg.Devices[1].Output[0].Name)
+	require.Equal(t, []operator.DeviceConfig{
+		{Name: "eth0", Input: []operator.PipelineRefConfig{{Name: "main", Weight: 1}}},
+		{Name: "eth0.100", Output: []operator.PipelineRefConfig{{Name: "main", Weight: 2}}},
+	}, cfg.Devices)
 }
 
 // Test_Config_RejectsInvalidDevices verifies that a device entry breaking
@@ -70,15 +71,10 @@ func Test_Config_RejectsInvalidDevices(t *testing.T) {
 		err  string
 	}{
 		{
-			name: "unknown kind",
-			raw:  "devices: [{kind: vxlan, name: eth0}]",
-			err:  `unknown kind "vxlan"`,
-		},
-		{
 			name: "dangling input ref",
 			raw: `
 devices:
-  - {kind: plain, name: eth0, input: [{name: main, weight: 1}]}
+  - {name: eth0, input: [{name: main, weight: 1}]}
 `,
 			err: `references undeclared pipeline "main"`,
 		},
@@ -87,7 +83,7 @@ devices:
 			raw: `
 pipelines: [{name: main, functions: []}]
 devices:
-  - {kind: plain, name: eth0, output: [{name: bypass, weight: 1}]}
+  - {name: eth0, output: [{name: bypass, weight: 1}]}
 `,
 			err: `references undeclared pipeline "bypass"`,
 		},
@@ -96,8 +92,8 @@ devices:
 			raw: `
 pipelines: [{name: main, functions: []}]
 devices:
-  - {kind: plain, name: eth0, input: [{name: main, weight: 1}]}
-  - {kind: plain, name: eth0, input: [{name: main, weight: 1}]}
+  - {name: eth0, input: [{name: main, weight: 1}]}
+  - {name: eth0, input: [{name: main, weight: 1}]}
 `,
 			err: `duplicate device name "eth0" at index 1`,
 		},

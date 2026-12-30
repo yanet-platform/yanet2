@@ -58,8 +58,7 @@ pipelines:
     functions: []
 
 devices:
-  - kind: plain
-    name: virtio_user_kni0
+  - name: virtio_user_kni0
     input:
       - name: main
         weight: 1
