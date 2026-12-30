@@ -547,6 +547,9 @@ l3b_icmp_echo_reply(struct packet *packet) {
 		return -1;
 	}
 	struct rte_mbuf *mbuf = packet_to_mbuf(packet);
+	if (!RTE_MBUF_DIRECT(mbuf) || rte_mbuf_refcnt_read(mbuf) != 1) {
+		return -1;
+	}
 
 	if (packet->network_header.type ==
 	    rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4)) {
