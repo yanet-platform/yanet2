@@ -66,6 +66,8 @@ func Test_L3BModule_ServiceLifecycleThroughGateway(t *testing.T) {
 	require.NoError(t, err)
 	vs.Parent = &pb.ObjectRefT{Name: name, Incarnation: parent.Incarnation}
 	vs.MaxSessionSlots = new(uint32(1024))
+	assignReals(vs)
+	vs.Reals.Members[0].InitialWeight = new(uint32(150))
 	list := func() []*pb.ObjectRefT {
 		t.Helper()
 		result, err := pb.Call(ctx, client.ListVirtualServices, &pb.ListVirtualServicesRequestT{Parent: vs.Parent, Limit: 1})
@@ -100,6 +102,7 @@ func Test_L3BModule_ServiceLifecycleThroughGateway(t *testing.T) {
 		require.Equal(t, new(false), state.AdminEnabled)
 	}
 	next.Metadata = "updated"
+	next.Reals.Members = next.Reals.Members[:1]
 	update := &pb.UpdateVirtualServiceRequestT{Vs: next, ExpectedToken: created.Accepted.Token}
 	changed, err := pb.Call(ctx, client.UpdateVirtualService, update)
 	require.NoError(t, err)
@@ -113,7 +116,24 @@ func Test_L3BModule_ServiceLifecycleThroughGateway(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.True(t, pb.Equal(parent, read()))
 	require.Len(t, list(), 1)
-	retiredchanged, err := pb.Call(ctx, client.RetireVirtualService, &pb.RetireVirtualServiceRequestT{Name: vs.Name, ExpectedToken: changed.Accepted.Token})
+	ref := &pb.ObjectRefT{Name: vs.Name, Incarnation: changed.Accepted.Incarnation}
+	admin := &pb.UpdateRealServerStateRequestT{
+		Name: vs.Name, ExpectedToken: changed.Accepted.Token,
+		Targets: []*pb.SetStateT{{Real: created.CreatedReals[0].Real, Enabled: new(false)}},
+	}
+	snapshot, err := pb.Call(ctx, client.GetVirtualService, &pb.GetVirtualServiceRequestT{Name: vs.Name})
+	require.NoError(t, err)
+	publishReals(t, client, ref, 100)
+	unchanged, err := pb.Call(ctx, client.UpdateRealServerState, admin)
+	require.NoError(t, err)
+	require.True(t, pb.Equal(changed.Accepted, unchanged.Accepted))
+	current, err := pb.Call(ctx, client.GetVirtualService, &pb.GetVirtualServiceRequestT{Name: vs.Name})
+	require.NoError(t, err)
+	require.Equal(t, snapshot.Page.Chunk, current.Page.Chunk)
+	admin.Targets[0].Enabled = new(true)
+	enabled, err := pb.Call(ctx, client.UpdateRealServerState, admin)
+	require.NoError(t, err)
+	retiredchanged, err := pb.Call(ctx, client.RetireVirtualService, &pb.RetireVirtualServiceRequestT{Name: vs.Name, ExpectedToken: enabled.Accepted.Token})
 	require.NoError(t, err)
 	_, err = pb.Call(ctx, client.DeleteVirtualService, &pb.DeleteVirtualServiceRequestT{Name: vs.Name, ExpectedToken: retiredchanged.Accepted.Token})
 	require.NoError(t, err)

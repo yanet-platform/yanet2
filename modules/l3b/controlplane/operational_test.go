@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v2"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
@@ -35,6 +36,8 @@ func Test_OperationalInputs(t *testing.T) {
 		r.InitialAdminEnabled = new(true)
 		r.AssignmentId = bytes.Repeat([]byte{byte(idx + 1)}, 32)
 	}
+	vs.Reals.Members[0].InitialWeight = new(uint32(150))
+	vs.Reals.Members[1].InitialWeight = new(uint32(0))
 	created, err := pb.Call(ctx, client.CreateVirtualService, &pb.CreateVirtualServiceRequestT{Vs: vs, InitialSessionSlots: new(uint32(64)), Permit: prepare(pb.KindVirtualService, vs.Name)})
 	require.NoError(t, err)
 	require.Len(t, created.CreatedReals, 2)
@@ -187,10 +190,24 @@ func Test_OperationalInputs(t *testing.T) {
 			require.True(t, pb.Equal(group.Targets[0].Conflict, current))
 		}
 	}
+	// The zero-port real comes last in the snapshot but first in the descriptor.
+	publishReals(t, client, ref, 150, 50)
+	prior := read()
+	require.EqualValues(t, 50, prior.Weight)
+	shrunk := pb.Clone(vs, pb.GetRootAsVirtualService)
+	shrunk.Reals.Members = shrunk.Reals.Members[1:]
+	shrunk.Reals.Members[0].AssignmentId = bytes.Repeat([]byte{4}, 32)
+	_, err = pb.Call(ctx, client.UpdateVirtualService, &pb.UpdateVirtualServiceRequestT{Vs: shrunk, ExpectedToken: changed.Accepted.Token})
+	require.Equal(t, codes.InvalidArgument, grpcstatus.Code(err))
 	vs.Reals.Members[0].AssignmentId = bytes.Repeat([]byte{3}, 32)
 	reassigned, err := pb.Call(ctx, client.UpdateVirtualService, &pb.UpdateVirtualServiceRequestT{Vs: vs, ExpectedToken: changed.Accepted.Token})
 	require.NoError(t, err)
-	require.False(t, read().Enabled)
+	reset := read()
+	require.False(t, reset.Enabled)
+	require.Zero(t, reset.ValidUntilMs)
+	require.Zero(t, reset.Sequence)
+	require.NotEqual(t, prior.Token, reset.Token)
+	require.Equal(t, prior.Weight, reset.Weight)
 	require.EqualValues(t, codes.FailedPrecondition, apply().Error.Code)
 	vs.Reals.Members[0].AssignmentId = row.AssignmentId
 	_, err = pb.Call(ctx, client.UpdateVirtualService, &pb.UpdateVirtualServiceRequestT{Vs: vs, ExpectedToken: reassigned.Accepted.Token})
