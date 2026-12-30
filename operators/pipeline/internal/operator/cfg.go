@@ -75,16 +75,8 @@ func (m *Config) Validate() error {
 	return nil
 }
 
-// validateDevice checks one device entry: a known kind, the subtype
-// constraints of that kind, and pipeline refs that resolve to a declared
-// pipeline, because only declared pipelines are ever applied.
+// validateDevice checks that both directions reference declared pipelines.
 func validateDevice(device DeviceConfig, pipelineNames map[string]struct{}) error {
-	switch device.Kind {
-	case DeviceKindPlain:
-	default:
-		return fmt.Errorf("unknown kind %q", device.Kind)
-	}
-
 	for _, refs := range [][]PipelineRefConfig{device.Input, device.Output} {
 		for _, ref := range refs {
 			if _, ok := pipelineNames[ref.Name]; !ok {

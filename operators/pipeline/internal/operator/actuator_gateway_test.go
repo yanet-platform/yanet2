@@ -193,12 +193,10 @@ func Test_GatewayActuator_Apply_AppliesPipelinesPerDeviceOnceEach(t *testing.T) 
 		},
 		Devices: []op.DeviceConfig{
 			{
-				Kind:  op.DeviceKindPlain,
 				Name:  "eth0",
 				Input: []op.PipelineRefConfig{{Name: "main", Weight: 1}},
 			},
 			{
-				Kind: op.DeviceKindPlain,
 				Name: "eth0.100",
 				Input: []op.PipelineRefConfig{
 					{Name: "main", Weight: 1},
@@ -230,7 +228,6 @@ func Test_GatewayActuator_Apply_SkipsUnlinkedPipelines(t *testing.T) {
 		},
 		Devices: []op.DeviceConfig{
 			{
-				Kind:  op.DeviceKindPlain,
 				Name:  "eth0",
 				Input: []op.PipelineRefConfig{{Name: "linked", Weight: 1}},
 			},
@@ -256,12 +253,10 @@ func Test_GatewayActuator_Apply_StopsAtFirstDeviceFailure(t *testing.T) {
 		},
 		Devices: []op.DeviceConfig{
 			{
-				Kind:  op.DeviceKindPlain,
 				Name:  "eth0",
 				Input: []op.PipelineRefConfig{{Name: "main", Weight: 1}},
 			},
 			{
-				Kind:  op.DeviceKindPlain,
 				Name:  "eth1",
 				Input: []op.PipelineRefConfig{{Name: "extra", Weight: 1}},
 			},
@@ -285,7 +280,6 @@ func Test_GatewayActuator_Apply_StopsAtPipelineFailure(t *testing.T) {
 		Pipelines: []op.PipelineConfig{{Name: "main", Functions: []string{}}},
 		Devices: []op.DeviceConfig{
 			{
-				Kind:  op.DeviceKindPlain,
 				Name:  "eth0",
 				Input: []op.PipelineRefConfig{{Name: "main", Weight: 1}},
 			},
@@ -307,7 +301,6 @@ func Test_GatewayActuator_Apply_RejectsUndeclaredPipelineRef(t *testing.T) {
 	state := &op.StateConfig{
 		Devices: []op.DeviceConfig{
 			{
-				Kind:  op.DeviceKindPlain,
 				Name:  "eth0",
 				Input: []op.PipelineRefConfig{{Name: "main", Weight: 1}},
 			},
@@ -332,13 +325,11 @@ func Test_GatewayActuator_Apply_SendsConfiguredPayloads(t *testing.T) {
 		},
 		Devices: []op.DeviceConfig{
 			{
-				Kind:   op.DeviceKindPlain,
 				Name:   "eth0",
 				Input:  []op.PipelineRefConfig{{Name: "main", Weight: 1}},
 				Output: []op.PipelineRefConfig{{Name: "bypass", Weight: 2}},
 			},
 			{
-				Kind:   op.DeviceKindPlain,
 				Name:   "eth0.100",
 				Input:  []op.PipelineRefConfig{{Name: "main", Weight: 3}},
 				Output: []op.PipelineRefConfig{{Name: "bypass", Weight: 4}},
