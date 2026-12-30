@@ -363,10 +363,13 @@ func Test_SelectionMaps_SurviveRepeatedPreparation(t *testing.T) {
 	refusing.RefusingWorker = 1
 	var refused error
 	again := cpconfig.WithDelivery(func(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
+		if gen.Verdict.State != layout.CpConfigGenVerdictPrepare {
+			return memory.Deliver(dp, gen)
+		}
 		require.NoError(t, memory.ProbePrepare("blackhole", refusing))
 		refused = memory.Deliver(dp, gen)
 		require.NoError(t, memory.ProbePrepare("blackhole", recordingProbe))
-		atomic.StoreUint32(&gen.Verdict.State, layout.CpConfigGenVerdictPending)
+		atomic.StoreUint32(&gen.Verdict.State, layout.CpConfigGenVerdictPrepare)
 		return memory.Deliver(dp, gen)
 	})
 
