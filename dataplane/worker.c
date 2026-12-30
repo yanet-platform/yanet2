@@ -132,11 +132,18 @@ static void
 worker_process_staged(
 	struct dataplane_worker *worker, struct config_gen_ectx *config_gen_ectx
 ) {
-	for (uint32_t asgn_idx = 0; asgn_idx < worker->assignment_count;
-	     ++asgn_idx) {
-		struct worker_assignment *assignment =
-			worker->assignments + asgn_idx;
+	// A worker may poll many idle queues, so passing an empty batch takes
+	// only a step of the pointer.
+	const struct worker_assignment *end =
+		worker->assignments + worker->assignment_count;
+	for (struct worker_assignment *assignment = worker->assignments;
+	     assignment != end;
+	     ++assignment) {
 		struct worker_read_ctx *ctx = &assignment->read_ctx;
+
+		if (ctx->staged_count == 0) {
+			continue;
+		}
 
 		// The whole batch enters on one device: the registry slot this
 		// assignment's physical device backs, resolved at build through
