@@ -17,6 +17,16 @@ import (
 // Test_NewConfig_ProtocolLayers verifies that L4 requires a header for
 // every spelling of the full port domain. L3 only needs the IP header.
 func Test_NewConfig_ProtocolLayers(t *testing.T) {
+	for _, classifier := range []aclshm.Classifier{aclshm.ClassifierRFC, aclshm.ClassifierDAG} {
+		t.Run(string(classifier), func(t *testing.T) {
+			checkProtocolLayers(t, classifier)
+		})
+	}
+}
+
+// checkProtocolLayers distinguishes IP protocol matches from header matches.
+func checkProtocolLayers(t *testing.T, classifier aclshm.Classifier) {
+	t.Helper()
 	tcp := filter.ProtoRanges{{From: 6, To: 6}}
 	for _, tc := range []struct {
 		name         string
@@ -36,7 +46,7 @@ func Test_NewConfig_ProtocolLayers(t *testing.T) {
 			rule := tc.rule
 			rule.Src4s, rule.Dst4s = any4, any4
 			rule.Actions, rule.Counter = counted(aclshm.ActionAllow), "match"
-			module, err := aclshm.NewConfig(dataplane.owner, "acl0", []aclshm.ACLRule{rule}, "", "")
+			module, err := aclshm.NewConfig(dataplane.owner, "acl0", []aclshm.ACLRule{rule}, "", "", aclshm.WithClassifier(classifier))
 			require.NoError(t, err)
 			require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), []*layout.CpModule{module}, dataplane.deliver()))
 			dataplane.publishTopology(t)
