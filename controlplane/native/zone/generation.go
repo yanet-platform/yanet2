@@ -3,9 +3,13 @@
 package zone
 
 import (
+	"context"
 	"fmt"
 	"iter"
+	"os"
 	"sync/atomic"
+	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
@@ -17,10 +21,8 @@ import (
 // Generation is a published configuration generation this process
 // pinned: its registries and configurations stay valid until Release.
 type Generation struct {
-	Gen *layout.CpConfigGen
-	// cp is the control-plane zone of the instance the generation was
-	// pinned in.
-	cp                *layout.CpConfig
+	Gen               *layout.CpConfigGen
+	instance          *Instance
 	counterSelections *counterSelectionCache
 }
 
@@ -48,8 +50,62 @@ func (m *Instance) PublishedGeneration() (uint64, error) {
 // instance is refused before the increment touches it; its alignment is
 // not checked (attach: trust).
 func (m *Instance) Pin() (*Generation, error) {
-	shm.LockSpin(&m.Cp.GenLock.Locked)
+	return m.PinContext(context.Background())
+}
+
+// PinContext stops waiting for publication when ctx is cancelled.
+func (m *Instance) PinContext(ctx context.Context) (*Generation, error) {
+	if !m.LockContext(ctx, &m.Cp.GenLock.Locked) {
+		return nil, ctx.Err()
+	}
 	defer shm.UnlockSpin(&m.Cp.GenLock.Locked)
+	return m.pinLocked()
+}
+
+// LockConfig returns nil on cancellation.
+func (m *Instance) LockConfig(ctx context.Context) *shm.PidLock {
+	pid := int32(os.Getpid())
+	if ctx.Done() == nil {
+		return shm.LockPid(&m.Cp.ConfigLock, pid)
+	}
+	alive := func() bool { return ctx.Err() == nil }
+	lock := shm.LockPidWhile(&m.Cp.ConfigLock, pid, alive)
+	if lock != nil && !alive() {
+		lock.Unlock()
+		return nil
+	}
+	return lock
+}
+
+// LockContext stops waiting on cancellation.
+func (m *Instance) LockContext(ctx context.Context, lock *uint32) bool {
+	if ctx.Done() == nil {
+		shm.LockSpin(lock)
+		return true
+	}
+	for !atomic.CompareAndSwapUint32(lock, 0, 1) {
+		if ctx.Err() != nil {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if ctx.Err() != nil {
+		shm.UnlockSpin(lock)
+		return false
+	}
+	return true
+}
+
+// TryPin returns EBUSY rather than waiting on another publisher.
+func (m *Instance) TryPin() (*Generation, error) {
+	if !atomic.CompareAndSwapUint32(&m.Cp.GenLock.Locked, 0, 1) {
+		return nil, syscall.EBUSY
+	}
+	defer shm.UnlockSpin(&m.Cp.GenLock.Locked)
+	return m.pinLocked()
+}
+
+func (m *Instance) pinLocked() (*Generation, error) {
 	gen := m.Cp.CpConfigGen.Load()
 	if gen == nil {
 		return &Generation{}, nil
@@ -58,7 +114,7 @@ func (m *Instance) Pin() (*Generation, error) {
 		return nil, fmt.Errorf("instance %d: published generation lies outside the instance", m.Index)
 	}
 	atomic.AddUint64(&gen.Refcnt, 1)
-	return &Generation{Gen: gen, cp: m.Cp, counterSelections: &m.counterSelections}, nil
+	return &Generation{Gen: gen, instance: m, counterSelections: &m.counterSelections}, nil
 }
 
 // Release drops the reference Pin took, as cp_config_gen_release does; a
@@ -70,12 +126,23 @@ func (m *Instance) Pin() (*Generation, error) {
 // takes the agent lock, which the caller must not hold. A generation no
 // pin produced is left alone.
 func (m *Generation) Release() {
+	m.ReleaseContext(context.Background())
+}
+
+// ReleaseContext always drops the pin. Cancellation can defer the
+// agent sweep until the next attachment or publication.
+func (m *Generation) ReleaseContext(ctx context.Context) {
 	gen := m.Gen
 	m.Gen = nil
-	if gen == nil || m.cp == nil {
+	if gen == nil || m.instance == nil {
 		return
 	}
-	teardown.ReleaseGeneration(m.cp, gen)
+	cp := m.instance.Cp
+	if !teardown.ReleaseGeneration(cp, gen) || !m.instance.LockContext(ctx, &cp.AgentLock.Locked) {
+		return
+	}
+	defer shm.UnlockSpin(&cp.AgentLock.Locked)
+	teardown.SweepAgentsLocked(cp)
 }
 
 // LookupModule returns the module configuration of a type and name the
@@ -154,6 +221,31 @@ func (m *Generation) ModulePositions(moduleType string) iter.Seq[ModulePosition]
 	}
 }
 
+// NamedModulePositions returns the distinct counter paths for one configuration.
+func (m *Generation) NamedModulePositions(moduleType, name string) []ModulePosition {
+	paths, _ := m.NamedModulePositionsContext(context.Background(), moduleType, name, 0)
+	return paths
+}
+
+// NamedModulePositionsContext stops after limit distinct paths, or collects all for zero.
+func (m *Generation) NamedModulePositionsContext(ctx context.Context, moduleType, name string, limit int) ([]ModulePosition, error) {
+	var paths []ModulePosition
+	seen := map[ModulePosition]bool{}
+	for path := range m.ModulePositions(moduleType) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if path.ModuleName == name && !seen[path] {
+			seen[path] = true
+			paths = append(paths, path)
+			if len(paths) == limit {
+				break
+			}
+		}
+	}
+	return paths, ctx.Err()
+}
+
 // pipelinePositions yields the positions of a module type in the pipeline
 // the position names, and reports whether the walk goes on.
 func (m *Generation) pipelinePositions(position ModulePosition, moduleType string, yield func(ModulePosition) bool) bool {
@@ -186,4 +278,52 @@ func (m *Generation) pipelinePositions(position ModulePosition, moduleType strin
 		}
 	}
 	return true
+}
+
+// Adoption describes whether workers have installed a published generation.
+type Adoption uint8
+
+const (
+	WorkersUnavailable Adoption = iota
+	WorkersPending
+	WorkersAdopted
+)
+
+// WorkerAdoption checks each context and acknowledgement while the caller pins the generation.
+// A malformed registry invalidates all observations, including earlier callbacks.
+func WorkerAdoption(config *layout.DpConfig, generation *layout.CpConfigGen, observe func(int, *layout.DpWorker, Adoption)) Adoption {
+	if config == nil {
+		return WorkersUnavailable
+	}
+	count := config.WorkerCount
+	if count == 0 || generation == nil || generation.ConfigGenEctxCount != count ||
+		config.Workers.Get() == nil || generation.ConfigGenEctxs.Get() == nil {
+		return WorkersUnavailable
+	}
+	workers := unsafe.Slice(config.Workers.Get(), count)
+	roots := unsafe.Slice(generation.ConfigGenEctxs.Get(), count)
+	seen := map[*layout.ConfigGenEctx]bool{}
+	result := WorkersAdopted
+	for idx := range workers {
+		worker, expected := workers[idx].Get(), roots[idx].Get()
+		if worker == nil || atomic.LoadUint64(&worker.Idx) != uint64(idx) || expected == nil || seen[expected] || expected.CpConfigGen.Get() != generation {
+			return WorkersUnavailable
+		}
+		seen[expected] = true
+		state := WorkersAdopted
+		if !WorkerAdopted(config, worker, expected, generation) {
+			state = WorkersPending
+			result = state
+		}
+		if observe != nil {
+			observe(idx, worker, state)
+		}
+	}
+	return result
+}
+
+// WorkerAdopted checks the installed context and, for autonomous workers, its acknowledgement.
+func WorkerAdopted(config *layout.DpConfig, worker *layout.DpWorker, expected *layout.ConfigGenEctx, generation *layout.CpConfigGen) bool {
+	return worker.ConfigGenEctx.Load() == expected &&
+		(config.ExternalWorkerRounds || atomic.LoadUint64(&worker.Gen) == generation.Gen)
 }

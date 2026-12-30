@@ -1,5 +1,10 @@
 # l3b Full MVP Specification
 
+> For current ownership, policy publication, operational updates, health,
+> quorum and UNRDUP, see the [operator overview](l3b-operator-overview.md).
+> The [FlatBuffers v2 schema](../modules/l3b/controlplane/l3bfb/v2/l3b_v2.fbs)
+> defines the sole registered L3B service. Legacy health RPCs are superseded.
+
 Status: **candidate; accountable approval outstanding; runtime evidence NOT RUN**.
 This is the integration spine, not a smaller fixed-topology MVP or a production
 pilot. It does not close an issue, select production grants or authorize a run.
@@ -459,7 +464,7 @@ cross-process correctness certificate from source inspection.
 Session updates reuse the current session-table boundary but must realize the
 contract's exact-key front authority/back suppression. Preparation precedes each
 bounded final validation/commit. A competing winner is reclassified, never blindly
-overwritten; reprepare if full real key or incarnation changes. A front write and
+overwritten. Prepare only for the validated real key and incarnation. A front write and
 suppression become authoritative together. Suppression outlives front expiry/reuse
 until the affected back retires safely. Resize has one capacity/chain/token outcome,
 one front and at most one physical back; an empty observation is not a proof that

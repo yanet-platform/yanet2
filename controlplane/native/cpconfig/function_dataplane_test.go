@@ -627,6 +627,20 @@ func Test_DeleteFunction_ExhaustedZoneFreesCandidate(t *testing.T) {
 	})
 }
 
+// requireStageDrops checks packet and byte totals for both workers and stages.
+func requireStageDrops(t *testing.T, generation *zone.Generation, packets, frameSize uint64) {
+	t.Helper()
+	for _, kind := range []string{"function", "pipeline"} {
+		groups, err := generation.CountersByTags([]zone.CounterTag{
+			{Key: "pipeline", Value: "drop"}, {Key: "kind", Value: kind},
+		}, []string{"drop"})
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Len(t, groups[0].Counters, 1)
+		require.Equal(t, [][]uint64{{packets, packets * frameSize}, {0, 0}}, groups[0].Counters[0].Values, kind)
+	}
+}
+
 // Test_UpdateFunctions_RetainsStageDrops verifies that each worker keeps
 // packet and byte totals across module removal, local drops and re-addition.
 //
@@ -641,15 +655,7 @@ func Test_UpdateFunctions_RetainsStageDrops(t *testing.T) {
 
 	check := func(generation *zone.Generation, packets uint64) {
 		t.Helper()
-		for _, kind := range []string{"function", "pipeline"} {
-			groups, err := generation.CountersByTags([]zone.CounterTag{
-				{Key: "pipeline", Value: "drop"}, {Key: "kind", Value: kind},
-			}, []string{"drop"})
-			require.NoError(t, err)
-			require.Len(t, groups, 1)
-			require.Len(t, groups[0].Counters, 1)
-			require.Equal(t, [][]uint64{{packets, packets * uint64(len(frames[0]))}, {0, 0}}, groups[0].Counters[0].Values, kind)
-		}
+		requireStageDrops(t, generation, packets, uint64(len(frames[0])))
 	}
 	check(first, 3)
 	for idx, chains := range [][]cpconfig.FunctionChainConfig{
@@ -695,4 +701,42 @@ func Test_UpdateFunctions_ReorderedModules(t *testing.T) {
 		packets += uint64(len(frames))
 		check()
 	}
+}
+
+// Test_UpdateFunctions_StageHandoff verifies that publication freezes the old
+// subtotal until the worker switches and adds its final old round exactly once.
+func Test_UpdateFunctions_StageHandoff(t *testing.T) {
+	memory := newPublishedFixture(t)
+	frames := icmpPackets(t, 3)
+	require.Len(t, handlePackets(t, memory, frames), 3)
+	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
+		Name: "drop", Chains: []cpconfig.FunctionChainConfig{chainOf("drop_chain", 1, "b")},
+	}))
+
+	check := func(packets uint64) {
+		t.Helper()
+		current, err := memory.Instance().Pin()
+		require.NoError(t, err)
+		defer current.Release()
+		requireStageDrops(t, current, packets, uint64(len(frames[0])))
+	}
+	deliver := cpconfig.WithDelivery(func(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
+		switch gen.Verdict.State {
+		case layout.CpConfigGenVerdictPrepare:
+			if err := memory.Deliver(dp, gen); err != nil {
+				return err
+			}
+			require.Len(t, handlePackets(t, memory, frames[:2]), 2)
+			return nil
+		case layout.CpConfigGenVerdictAccepted:
+			require.Len(t, handlePackets(t, memory, frames[:1]), 1)
+			check(5)
+		}
+		return memory.Deliver(dp, gen)
+	})
+	err := cpconfig.UpdateFunctions(memory.Instance(), []cpconfig.FunctionConfig{{
+		Name: "drop", Chains: []cpconfig.FunctionChainConfig{chainOf("drop_chain", 1, "a")},
+	}}, deliver)
+	require.NoError(t, err)
+	check(6)
 }

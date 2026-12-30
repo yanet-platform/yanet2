@@ -7,26 +7,20 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
-	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
 )
 
 // ReleaseGeneration drops a reference to a generation, as
 // cp_config_gen_release does outside the configuration lock.
 //
-// The last reference frees the generation and then reclaims the
-// superseded agents the free left unreferenced: a retired generation is
-// published nowhere, so no later holder may come to do it. The caller
-// holds neither the agent lock nor an allocator lock.
-func ReleaseGeneration(cp *layout.CpConfig, gen *layout.CpConfigGen) {
+// A true result means the last reference was dropped and the caller
+// should sweep superseded agents after acquiring the agent lock.
+func ReleaseGeneration(cp *layout.CpConfig, gen *layout.CpConfigGen) bool {
 	if atomic.AddUint64(&gen.Refcnt, ^uint64(0)) != 0 {
-		return
+		return false
 	}
 	FreeGeneration(cp, gen)
-
-	shm.LockSpin(&cp.AgentLock.Locked)
-	defer shm.UnlockSpin(&cp.AgentLock.Locked)
-	SweepAgentsLocked(cp)
+	return true
 }
 
 // SweepAgentsLocked frees the superseded agents no generation holds any

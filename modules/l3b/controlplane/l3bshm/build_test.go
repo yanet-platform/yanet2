@@ -22,10 +22,10 @@ import (
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
-// moduleOwner attaches a native owner to a helper that knows both L3B object types.
+// moduleOwner attaches a native owner to a helper that knows all L3B object types.
 func moduleOwner(t *testing.T) (*agent.Agent, *nativetest.Dataplane) {
 	t.Helper()
-	dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"l3b"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table"}, CPMemory: uint64(128 * datasize.MB)})
+	dataplane := nativetest.NewDataplane(t, nativetest.Config{Modules: []string{"l3b"}, ObjectTypes: []string{"l3b_virtual_service", "l3b_session_table", "l3b_ownership"}, CPMemory: uint64(128 * datasize.MB)})
 	owner, err := agent.Attach(dataplane.Instance(), "l3b", uint64(32*datasize.MB))
 	require.NoError(t, err)
 	return owner, dataplane
@@ -68,7 +68,7 @@ func Test_NewConfig_LinksAndEachAllocationFailure(t *testing.T) {
 			counter := cpconfig.LookupCounter(&service.Object().LinkCounterRegistry, "packets")
 			require.NotEqual(t, layout.CounterInvalid, counter)
 			require.Equal(t, []uint64{counter, counter, layout.CounterInvalid}, unsafe.Slice(config.RuleLinkCounterIds.Get(), 3))
-			require.NoError(t, l3bshm.Free(module))
+			require.NoError(t, l3bshm.Free(owner.Instance, module))
 		}
 		require.Equal(t, free, shmalloc.FreeSize(&owner.Agent.BlockAllocator))
 		require.Equal(t, beforeBytes, context.BallocSize-context.BfreeSize)
@@ -83,9 +83,9 @@ func Test_NewConfig_LinksAndEachAllocationFailure(t *testing.T) {
 	previous, err := owner.Instance.Pin()
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.DeleteModule(owner.Instance, "l3b", "published", options...))
-	require.ErrorIs(t, l3bshm.Free(module), cpconfig.ErrStillReferenced)
+	require.ErrorIs(t, l3bshm.Free(owner.Instance, module), cpconfig.ErrStillReferenced)
 	previous.Release()
-	require.NoError(t, l3bshm.Free(module))
+	require.NoError(t, l3bshm.Free(owner.Instance, module))
 	require.NoError(t, cpconfig.DeleteObject(owner.Instance, objectshm.VirtualServiceObjectType, "svc", options...))
 	require.NoError(t, cpconfig.DeleteObject(owner.Instance, objectshm.SessionTableObjectType, "svc", options...))
 	require.NoError(t, service.Free())
@@ -120,5 +120,5 @@ func Test_NewConfig_NamesMemoryContexts(t *testing.T) {
 	}
 	slices.Sort(want)
 	require.Equal(t, want, contextNames(&module.Entity.MemoryContext))
-	require.NoError(t, l3bshm.Free(module))
+	require.NoError(t, l3bshm.Free(owner.Instance, module))
 }

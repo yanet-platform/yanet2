@@ -8,7 +8,7 @@
  * queried, and the zeroed execution context resolves no linked virtual
  * service. Parsed inputs therefore exercise the module's own guards —
  * fragment exclusion, transport eligibility, head residency, the
- * unmatched-transport drop and the unmatched-Echo pass-through — while
+ * unmatched transport and Echo drops — while
  * destination classification and service dispatch, which need a
  * published generation carrying rules and a linked service, stay out
  * of this target's reach.
@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "common/strutils.h"
+#include "lib/dataplane/config/zone.h"
 
 #include "modules/l3b/dataplane/config.h"
 #include "modules/l3b/dataplane/dataplane.h"
@@ -63,6 +64,8 @@ fuzz_setup() {
 		return EXIT_FAILURE;
 	}
 
+	static struct dp_worker worker = {.current_time = 1000000};
+	fuzz_params.worker = &worker;
 	return l3b_test_config(&fuzz_params.cp_module);
 }
 

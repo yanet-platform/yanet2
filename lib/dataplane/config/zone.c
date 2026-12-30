@@ -38,7 +38,7 @@ dp_worker_ectx_and_gen_observed(
 	struct dp_worker *worker, struct config_gen_ectx *expected, uint64_t gen
 ) {
 	return ATOMIC_ADDR_OF(&worker->config_gen_ectx) == expected &&
-	       __atomic_load_n(&worker->gen, __ATOMIC_ACQUIRE) >= gen;
+	       __atomic_load_n(&worker->gen, __ATOMIC_ACQUIRE) == gen;
 }
 
 // Fixed sleep of the waits once their yield phase is exhausted.
@@ -154,9 +154,11 @@ dp_config_prepare_workers(
 	return 0;
 }
 
-int
-dp_config_prepare_gen(
-	struct dp_config *dp_config, struct cp_config_gen *config_gen
+static int
+prepare_generation(
+	struct dp_config *dp_config,
+	struct cp_config_gen *config_gen,
+	bool commit
 ) {
 	if (config_gen == NULL) {
 		return 0;
@@ -166,14 +168,19 @@ dp_config_prepare_gen(
 	const uint64_t gen_seq = config_gen->gen + 1;
 
 	pthread_mutex_lock(&commit_lock);
-	if (dp_config->committed_gen_seq == gen_seq) {
+	if (dp_config->committed_gen_seq == gen_seq &&
+	    ADDR_OF(&dp_config->committed_gen) == config_gen) {
 		pthread_mutex_unlock(&commit_lock);
 		return 0;
+	}
+	struct cp_config_gen_verdict *verdict = &config_gen->verdict;
+	if (commit && __atomic_load_n(&verdict->state, __ATOMIC_ACQUIRE) ==
+			      CP_CONFIG_GEN_VERDICT_ACCEPTED) {
+		goto record;
 	}
 
 	// The state stays as the publisher set it: only the answer to a
 	// proposal stores it.
-	struct cp_config_gen_verdict *verdict = &config_gen->verdict;
 	verdict->error = 0;
 	verdict->worker = -1;
 	verdict->kind = CP_CONFIG_GEN_VERDICT_GENERATION;
@@ -187,6 +194,13 @@ dp_config_prepare_gen(
 		return -(int)verdict->error;
 	}
 
+	// A late control-plane check can still reject the prepared proposal.
+	// Only assignment may retain its address beyond the verdict.
+	if (!commit) {
+		pthread_mutex_unlock(&commit_lock);
+		return 0;
+	}
+record:
 	// Plain store: the record is touched only under this lock, by
 	// this process's assigner threads or harness round driver. No
 	// reader in another process exists.
@@ -196,8 +210,12 @@ dp_config_prepare_gen(
 	return 0;
 }
 
-static void
-dp_config_switch_worker_ectxs(struct dp_config *, struct cp_config_gen *);
+int
+dp_config_prepare_gen(
+	struct dp_config *dp_config, struct cp_config_gen *config_gen
+) {
+	return prepare_generation(dp_config, config_gen, true);
+}
 
 // Seed history before publication, then include the last increments
 // from workers that were still processing the old generation.
@@ -234,8 +252,19 @@ stage_counters_update(
 // publisher must keep both generations alive through the last release.
 static int
 dp_config_answer(struct dp_config *dp, struct cp_config_gen *gen) {
+	uint32_t state = __atomic_load_n(&gen->verdict.state, __ATOMIC_ACQUIRE);
+	if (state == CP_CONFIG_GEN_VERDICT_ABORT) {
+		release_workers(dp, gen, dp->worker_count);
+		__atomic_store_n(
+			&gen->verdict.state,
+			CP_CONFIG_GEN_VERDICT_NONE,
+			__ATOMIC_RELEASE
+		);
+		return 0;
+	}
 	struct cp_config_gen *previous = ADDR_OF(&dp->committed_gen);
-	int rc = dp_config_prepare_gen(dp, gen);
+	bool prepare = state == CP_CONFIG_GEN_VERDICT_PREPARE;
+	int rc = prepare_generation(dp, gen, !prepare);
 	if (rc != 0) {
 		__atomic_store_n(
 			&gen->verdict.state,
@@ -244,9 +273,23 @@ dp_config_answer(struct dp_config *dp, struct cp_config_gen *gen) {
 		);
 		return rc;
 	}
-	stage_counters_update(gen, previous, dp->external_worker_rounds);
+	// Only a single-phase external delivery excludes old rounds all
+	// the way from preparation through publication.
+	if (state != CP_CONFIG_GEN_VERDICT_ACCEPTED) {
+		stage_counters_update(
+			gen, previous, !prepare && dp->external_worker_rounds
+		);
+	}
+	if (prepare) {
+		__atomic_store_n(
+			&gen->verdict.state,
+			CP_CONFIG_GEN_VERDICT_ACCEPTED,
+			__ATOMIC_RELEASE
+		);
+		return 0;
+	}
 	struct cp_config *cp = ADDR_OF(&dp->cp_config);
-	if (cp != NULL) {
+	if (cp != NULL && state != CP_CONFIG_GEN_VERDICT_ACCEPTED) {
 		// Keep expensive tag lookups outside the pin lock. Only
 		// boundaries that changed need a sample at publication.
 		spinlock_lock(&cp->gen_lock);
@@ -317,15 +360,11 @@ dp_config_prepare_proposal(struct dp_config *dp_config) {
 	}
 	struct cp_config_gen *proposal =
 		(struct cp_config_gen *)((uintptr_t)offset + (uintptr_t)slot);
-	if (__atomic_load_n(&proposal->verdict.state, __ATOMIC_ACQUIRE) !=
-	    CP_CONFIG_GEN_VERDICT_PENDING) {
-		return;
-	}
 	dp_config_answer(dp_config, proposal);
 }
 
 // Switches each worker to its context of a prepared generation.
-static void
+void
 dp_config_switch_worker_ectxs(
 	struct dp_config *dp_config, struct cp_config_gen *config_gen
 ) {
@@ -344,6 +383,13 @@ dp_config_switch_worker_ectxs(
 		// switch, and re-issuing it on every assignment pass would
 		// make the field flap for readers that are content.
 		if (ADDR_OF(&worker->config_gen_ectx) != expected) {
+			// External rounds may resume only after the old
+			// contexts have been released. Sample them now.
+			if (dp_config->external_worker_rounds && expected) {
+				stage_counters_switch(ADDR_OF(
+					&expected->counter_storage_registry
+				));
+			}
 			ATOMIC_SET_OFFSET_OF(
 				&worker->config_gen_ectx, expected
 			);
@@ -417,7 +463,9 @@ dp_config_wait_for_gen(
 		pthread_mutex_lock(round_lock);
 		// A pinned reassign request may have lost the round lock to
 		// a newer submission. Never reactivate its retired contexts.
-		if (dp_config->committed_gen_seq <= config_gen->gen + 1) {
+		struct cp_config_gen *active =
+			ADDR_OF(&dp_config->committed_gen);
+		if (active == NULL || active == config_gen) {
 			dp_config_assign_worker_ectxs(dp_config, config_gen);
 		}
 		pthread_mutex_unlock(round_lock);

@@ -63,6 +63,8 @@ worker_clone_packet_prefix(
 	// the clone to the full limit on its first redirect.
 	packet_recirc_init(packet, packet_recirc_limit);
 	rte_memcpy(packet_clone, packet, sizeof(struct packet));
+	// The copy carries neither the headroom proof nor peer bypass rights.
+	packet_invalidate_quote(packet_clone);
 	packet_clone->mbuf = mbuf;
 	packet_clone->next = NULL;
 	packet_clone->recirc_remaining = packet->recirc_remaining / 2;

@@ -184,9 +184,24 @@ test_jumbo(struct rte_mempool *pool) {
 	TEST_ASSERT_EQUAL(clone->recirc_remaining, 2, "clone gets half");
 	worker_packet_free(clone);
 
+	const uint16_t other = 1u << PACKET_FLAG_FWSTATE_SYNC_INTERNAL;
+	const uint16_t marked = other | (1u << PACKET_FLAG_REVERSE_TCP);
+	src->flags = marked;
 	clone = worker_clone_packet_prefix(&worker, src, 5, cap + 1);
 	TEST_ASSERT_NULL(clone, "oversized prefix must fail");
+	TEST_ASSERT_EQUAL(src->flags, marked, "lost handoff on failure");
 	TEST_ASSERT_EQUAL(src->recirc_remaining, 3, "spent credits on failure");
+
+	// Verifies that only the original retains a handoff, even with no
+	// credits.
+	src->recirc_remaining = 0;
+	clone = worker_clone_packet_prefix(&worker, src, 5, cap);
+	TEST_ASSERT_NOT_NULL(clone, "marked prefix");
+	TEST_ASSERT_EQUAL(src->flags, marked, "original handoff");
+	TEST_ASSERT_EQUAL(
+		clone->flags, other | PACKET_REVERSE_FLAGS, "invalid copy"
+	);
+	worker_packet_free(clone);
 	worker_packet_free(src);
 	return TEST_SUCCESS;
 }

@@ -23,6 +23,8 @@ lib_l3b_dp_dep = declare_dependency(
   link_args: [
     '-Wl,--require-defined=new_module_l3b',
     '-Wl,--export-dynamic-symbol=new_module_l3b',
+    '-Wl,--require-defined=new_module_set_mss',
+    '-Wl,--export-dynamic-symbol=new_module_set_mss',
     '-Wl,--require-defined=new_object_l3b_virtual_service',
     '-Wl,--export-dynamic-symbol=new_object_l3b_virtual_service',
     '-Wl,--require-defined=new_object_l3b_session_table',
@@ -31,3 +33,10 @@ lib_l3b_dp_dep = declare_dependency(
 )
 
 dataplane_module_deps += lib_l3b_dp_dep
+
+# Compile checkpoints only into the native helper.
+lib_l3b_dp_test_dep = declare_dependency(
+  sources: dp_sources,
+  dependencies: dp_dependencies,
+  compile_args: ['-DYANET_DATAPLANE_UT'],
+)

@@ -23,7 +23,14 @@ enum packet_flag {
 	// A sync packet emitted by a local fwstate; a downstream fwstate
 	// passes it through instead of applying it as external sync.
 	PACKET_FLAG_FWSTATE_SYNC_INTERNAL,
+	// A locally emitted peer tunnel is not an input for reverse delivery.
+	PACKET_FLAG_PEER_TUNNEL,
+	PACKET_FLAG_REVERSE_TCP,
+	PACKET_FLAG_REVERSE_UDP,
 };
+
+#define PACKET_REVERSE_FLAGS                                                   \
+	((1u << PACKET_FLAG_REVERSE_TCP) | (1u << PACKET_FLAG_REVERSE_UDP))
 
 struct rte_mbuf;
 
@@ -71,6 +78,16 @@ struct packet {
 	struct network_header network_header;
 	struct transport_header transport_header;
 };
+
+// Both bits together reject delivery without repeating fanout.
+static inline void
+packet_invalidate_quote(struct packet *packet) {
+	if (packet->flags &
+	    (PACKET_REVERSE_FLAGS | (1u << PACKET_FLAG_PEER_TUNNEL))) {
+		packet->flags &= ~(1u << PACKET_FLAG_PEER_TUNNEL);
+		packet->flags |= PACKET_REVERSE_FLAGS;
+	}
+}
 
 // Declared transport protocol of a packet: the protocol number from the IP
 // header, meaningful even when the transport header itself is unavailable

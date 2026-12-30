@@ -2,6 +2,7 @@ package yanetsnap_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -803,12 +804,12 @@ func Test_FlatBuffers_Unrdup(t *testing.T) {
 		CpConfigs: []*ynfb.CPConfigInfoT{{Type: "unrdup", Name: "edge"}},
 	}}
 	settings := unrdupconfig.Config{
-		SourceV4: xnetip.MustParseNetwork4("10.0.0.0/30"),
-		SourceV6: xnetip.MustParseNetwork6("2001:db8:a::/96"),
+		SourceV4: xnetip.MustParseNetwork4("10.0.0.1/32"),
+		SourceV6: xnetip.MustParseNetwork6("2001:db8:a::1/128"),
 		Services: []unrdupconfig.Service{{
-			VIP:       netip.MustParseAddr("192.0.2.1"),
+			Incarnation: sha256.Sum256([]byte{192, 0, 2, 1}), ModuleIncarnation: [32]byte{1}, Ingress: "port0", FanoutRate: 1, FanoutBurst: 2, Locals: []netip.Addr{}, VIP: netip.MustParseAddr("192.0.2.1"),
 			Peers:     []netip.Addr{netip.MustParseAddr("2001:db8:b::11"), netip.MustParseAddr("10.0.0.10")},
-			Endpoints: []unrdupconfig.Endpoint{{Port: 443, Proto: unix.IPPROTO_TCP}, {Port: 443, Proto: unix.IPPROTO_UDP}},
+			Endpoints: []unrdupconfig.Endpoint{{VSIncarnation: [32]byte{2}, Port: 443, Proto: unix.IPPROTO_TCP}, {VSIncarnation: [32]byte{2}, Port: 443, Proto: unix.IPPROTO_UDP}},
 		}},
 	}
 	service := &binaryUnrdup{settings: settings, writes: make(chan *unrdupfb.UpdateConfigRequest, 1)}

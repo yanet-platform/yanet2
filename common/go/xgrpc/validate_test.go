@@ -58,6 +58,35 @@ func Test_ValidateUnaryInterceptor_Recovery(t *testing.T) {
 	require.Equal(t, 1, request.calls)
 }
 
+type validatingServer struct{}
+
+func (validatingServer) ValidatesUnaryRequests() bool { return true }
+
+// Test_ValidateUnaryInterceptor_HandlerValidation verifies that a service
+// validates each input once, including a second request in the same call.
+func Test_ValidateUnaryInterceptor_HandlerValidation(t *testing.T) {
+	request := &fakeValidatable{}
+	other := &fakeValidatable{err: errors.New("bad request")}
+	info := &grpc.UnaryServerInfo{Server: validatingServer{}}
+	_, err := xgrpc.ValidateUnaryInterceptor()(t.Context(), request, info, func(ctx context.Context, req any) (any, error) {
+		require.Same(t, request, req)
+		require.NoError(t, xgrpc.ValidateRequest(request))
+		return nil, xgrpc.ValidateRequest(other)
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(t, 1, request.calls)
+	require.Equal(t, 1, other.calls)
+	request.err = errors.New("invalid direct call")
+	require.Equal(t, codes.InvalidArgument, status.Code(xgrpc.ValidateRequest(request)))
+}
+
+// Test_ValidateRequest_MissingRequest verifies that both a nil interface and
+// a nil request pointer are rejected before calling the validator.
+func Test_ValidateRequest_MissingRequest(t *testing.T) {
+	require.Equal(t, codes.InvalidArgument, status.Code(xgrpc.ValidateRequest(nil)))
+	require.Equal(t, codes.InvalidArgument, status.Code(xgrpc.ValidateRequest((*fakeValidatable)(nil))))
+}
+
 // fakeServerStream is a minimal grpc.ServerStream stub, enough to drive
 // ValidateStreamInterceptor's RecvMsg wrapping without a real connection.
 //

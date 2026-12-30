@@ -1,5 +1,10 @@
 # l3b Packet Contract
 
+> For current ownership, policy publication, operational updates, health,
+> quorum and UNRDUP, see the [operator overview](l3b-operator-overview.md).
+> The [FlatBuffers v2 schema](../modules/l3b/controlplane/l3bfb/v2/l3b_v2.fbs)
+> defines the sole registered L3B service. Legacy health RPCs are superseded.
+
 Normative packet companion to the [main l3b contract](l3b-contract.md).
 This is the complete normative content formerly in its section 12, including
 the vectors embedded there. The main contract retains section 12's navigation
@@ -10,8 +15,8 @@ This specifies target behavior, not implementation or executed evidence.
 Every conformance vector is **NOT RUN**. Ordinary forwarding validates the IPv4
 header checksum, not the complete TCP/UDP checksum; the selected policy is below.
 
-The external distributor's projected-service budget remains its own identity;
-it is not automatically the new l3b Service incarnation or a group-wide session.
+UNRDUP tracks the fanout budget by VIP, independently of the L3B Service
+incarnation and the session table.
 
 ## Contents
 
@@ -50,8 +55,8 @@ it does not add drop reasons. Management RPC precedence is unchanged.
 | S2 Family admission | IPv4: real-fragment floor, then options in wire order, then upper-protocol dispatch (including unsupported AH/ESP). In one option, bounds/length/pointer validation precedes remaining-route semantics. IPv6: walk the chain in wire order; a ninth supported extension is rejected without reading its body. Within each supported header, bounds/length precede HBH-position and applicable Fragment, Routing or TLV semantics; TLVs follow wire order. Encountered AH/ESP/No Next Header or unsupported upper protocol rejects using the validated protocol tag, without inspecting an unsupported body. Then dispatch the admitted upper protocol. |
 | S3 ICMP integrity | Bounds-check the required ICMP header/message first; for IPv4 validate the enclosing IPv4 header checksum, then the complete ICMP message checksum. ICMPv6 validates its complete message/pseudo-header checksum. Integrity precedes type, Echo roles and quote parsing. |
 | S4 Branch admission | Reject unsupported ICMP types. Echo: addressed-VIP reply-source role, then request-source/reply-destination role, then acquire required coherent eligibility authority before deciding whether the VIP is linked and active/inactive; acquisition failure is not no-match, an unclaimed VIP uses no-matching-VS, and an all-empty linked set uses Echo-inactive. Only then prepare and hand off the reply, counting any construction failure without a partial reply. No ordinary TCP/UDP VS admission, session resolution, real selection or MSS. Error: bounded quote parsing, including structural headers and required fields in wire order, before association/query. Quoted action bits and remaining routes retain their nonexecuting rules. |
-| S5 Ordinary forwarding | Bounds-check required TCP/UDP fields and UDP declared length, then validate applicable IPv4 header checksum before dependent lookup. Do not validate the complete ordinary TCP/UDP checksum. Acquire descriptor/configuration authority before establishing VS match/absence: inability to evaluate is not no-match. Then session-branch choice and eligible-real selection, encapsulation representable length then headroom/buffer, required atomic session commit, handoff. Initial SYN bypasses lookup but requires a pin write; UDP OPS accesses no sessions. MSS belongs to a separate preceding step. Preserve operation-specific dependencies, bounded revalidation/repreparation and no-rollback rules. |
-| S6 External association and delivery | Preserve trusted ingress binding. Complete quote validation and compare the quoted source with the IP destination carrying the ICMP error before association/query. For clones use the post-decapsulation header. Count and drop a mismatch. If association authority cannot be established, classify unprovable rather than fabricate multiple/stale/absent. With established authority, distinguish multiple candidates, a stale-only association, or no association. Query only a valid unique association; indeterminate counted-drops before delivery/fanout. Owned uses local l3b delivery: acquire required authority, resolve the session and validate its live pin, prepare encapsulation with representable length before headroom/buffer, then any required atomic permitted refresh/copy-forward commit and handoff. Preserve operation-specific deadline, suppression and bounded revalidation/repreparation rules; no creation, MSS, reselection, rebind, requery or refanout. Fanout readiness is not a delivery gate. Not-owned counts and drops a received clone without reservation. Only a not-owned original checks unknown peer configuration, missing needed source, peers-above-burst, then credit/reservation. |
+| S5 Ordinary forwarding | Bounds-check required TCP/UDP fields and UDP declared length, then validate applicable IPv4 header checksum before dependent lookup. Do not validate the complete ordinary TCP/UDP checksum. Acquire descriptor/configuration authority before establishing VS match/absence: inability to evaluate is not no-match. Then session-branch choice and eligible-real selection, encapsulation representable length then headroom/buffer, required atomic session commit, handoff. Initial SYN bypasses lookup but requires a pin write; UDP OPS accesses no sessions. MSS belongs to a separate preceding step. Preserve operation-specific dependencies, bounded revalidation and no-rollback rules. |
+| S6 External association and delivery | Preserve trusted ingress binding. Complete quote validation and compare the quoted source with the IP destination carrying the ICMP error before association/query. For clones use the post-decapsulation header. Count and drop a mismatch. If association authority cannot be established, classify unprovable rather than fabricate multiple/stale/absent. With established authority, distinguish multiple candidates, a stale-only association, or no association. Query only a valid unique association; indeterminate counted-drops before delivery/fanout. Owned uses local l3b delivery: acquire required authority, resolve the session and validate its live pin, prepare encapsulation with representable length before headroom/buffer, then any required atomic permitted refresh/copy-forward commit and handoff. Preserve operation-specific deadline, suppression and bounded revalidation rules; no creation, MSS, reselection, rebind, requery or refanout. Fanout readiness is not a delivery gate. Not-owned counts and drops a received clone without reservation. Only a not-owned original checks unknown peer configuration, missing needed source, peers-above-burst, then credit/reservation. |
 | S7 Funded peer attempts | Independently for each funded peer: allocation, complete-copy, representable length, then headroom. Stop that failed attempt only; attempt all remaining funded peers without retries/refunds. These failures are not original terminal drops. |
 
 **Selected ordinary integrity and UDP-length policy:**
@@ -271,8 +276,16 @@ their separate S7 attempts, not a global stop after the first failed peer.
   `not-owned` or `indeterminate`, never real identity or table memory.
   `owned` permits a separate handoff of the unchanged error to the same VS for
   reverse-session delivery to its enabled real; it is not a permanent delivery
-  guarantee across expiry or state changes. Disabled, removed or reincarnated
-  real hits counted-drop without rescheduling. Permitted delivery refreshes
+  guarantee across expiry or state changes.
+  Between distribution and L3B, ACLs may deny traffic, mirrors may copy it,
+  and redirects may cross pipelines within the usual credit limit. Only the
+  original marked packet retains its local handoff or outgoing peer bypass.
+  A mirror copy reaching L3B is dropped without retry or fanout.
+  Intervening stages must preserve the ICMP error, its quote, the saved
+  association in headroom and any outgoing peer envelope. Keep NAT64,
+  decapsulation and other semantic rewrites outside this interval.
+  Hits on disabled, removed or reincarnated reals counted-drop without
+  rescheduling. Permitted delivery refreshes
   to now plus `other`, unless OPS suppresses refresh for actual quoted UDP;
   mixed-VS TCP still refreshes. It creates no session,
   selects no new real, rebinds no affinity and revives no expired record.
@@ -307,9 +320,10 @@ their separate S7 attempts, not a global stop after the first failed peer.
   A newly created budget starts full. A surviving service/dataplane budget
   keeps its credit across control-plane restart, takeover and configuration
   replacement; none of those events creates a fresh burst.
-  A rate/capacity change first accrues under the old rate up to the transition,
-  then carries credit capped by the new capacity. Peer-set changes do not refill
-  it. Accrual, policy transition and reservation have one consistent ordering:
+  On a direct update, credit accrues until the transition at the old rate,
+  capped at the old burst. The new budget inherits that balance up to the
+  new burst. Peer-set changes do not refill it.
+  Accrual, policy transition and reservation have one consistent ordering:
   a packet uses one policy and peer set, never mixed old/new values. For `n`
   eligible peers it atomically reserves `n` tokens or none. With insufficient
   credit it counted-drops without partial fanout; with no peers it spends none.
@@ -368,13 +382,17 @@ the original, emit no clones and spend no tokens. Valid empty peers spend no cre
 the empty-success outcome. Preserve burst>=n, all-or-none reservation, no refunds,
 one attempt per funded peer, mandatory remaining attempts and original consumption.
 
-Budget identity is external deployment plus projected-service incarnation.
-Replacement, restart, takeover and detach/reattach preserve credit. Only actual
-retirement followed by a new incarnation can start full, after fencing the old
-reservation authority. Uncertain recovery is unavailable, never reset/refill.
-Preserve monotonic fractional credit, old-rate accrual then carry/clamp on policy
-change, and no peer-churn refill. The clock domain cannot silently change beneath
-surviving state. Clock-source/precision, safe arithmetic and recovery proofs remain
+Within a deployment, [UNRDUP](l3b-operator-overview.md#unrdup) tracks credit
+by VIP. Removing a VIP fences the old reservation authority. The control plane
+keeps history only for partially filled budgets. While the VIP is absent,
+credit accrues at the old rate up to the old burst. If the VIP returns before
+the budget fills, it keeps the accrued credit capped at the new burst. If the
+budget was full at removal or filled while absent, the VIP returns with the
+entire new burst. Restarting the control plane clears this removal history.
+
+Uncertain recovery of a live budget makes it unavailable rather than refilling
+it. The clock domain cannot silently change beneath surviving state.
+Clock-source/precision, safe arithmetic and recovery proofs remain
 preactivation obligations; the semantic absolute-time unit is uint64 milliseconds,
 not a selected physical layout.
 

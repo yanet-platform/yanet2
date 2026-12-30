@@ -38,10 +38,13 @@ enum cp_config_gen_verdict_state {
 	CP_CONFIG_GEN_VERDICT_NONE = 0,
 	// Submitted and awaiting completion.
 	CP_CONFIG_GEN_VERDICT_PENDING = 1,
-	// Published, with the old contexts released.
+	// Prepared for installation, or published for a single-step submission.
 	CP_CONFIG_GEN_VERDICT_ACCEPTED = 2,
 	// Refused, with nothing of it left in the dataplane.
 	CP_CONFIG_GEN_VERDICT_REFUSED = 3,
+	// A staged publisher revalidates ownership before switching workers.
+	CP_CONFIG_GEN_VERDICT_PREPARE = 4,
+	CP_CONFIG_GEN_VERDICT_ABORT = 5,
 };
 
 // What a refusal names: the whole generation or an individual configuration
@@ -53,13 +56,14 @@ enum cp_config_gen_verdict_kind {
 	CP_CONFIG_GEN_VERDICT_DEVICE = 3,
 };
 
-// The dataplane's verdict on a proposed generation.
+// A one-step proposal starts pending. A staged proposal starts with
+// preparation, which can accept the generation without publishing it.
 //
-// The publisher resets it to pending before proposing the generation, and
-// the dataplane fills a refusal in, then stores the state last with
-// release ordering. By then the dataplane keeps nothing of a refused
-// generation, so the publisher may free it once it reads the state with
-// acquire ordering.
+// After preparation the publisher may abort or publish and request
+// a switch. Only the instance's completion acknowledgement permits
+// retirement of the previous generation. On refusal the dataplane
+// releases all references before storing the verdict with release
+// ordering. An acquire read then lets the publisher free the proposal.
 struct cp_config_gen_verdict {
 	uint32_t state;
 	// Positive errno of a refusal, zero otherwise.
@@ -74,9 +78,9 @@ struct cp_config_gen_verdict {
 
 _Static_assert(
 	CP_MODULE_TYPE_LEN == CP_OBJECT_TYPE_LEN &&
-		CP_MODULE_NAME_LEN == CP_OBJECT_NAME_LEN &&
+		CP_MODULE_NAME_LEN >= CP_OBJECT_NAME_LEN &&
 		CP_MODULE_TYPE_LEN == CP_DEVICE_TYPE_LEN &&
-		CP_MODULE_NAME_LEN == CP_DEVICE_NAME_LEN,
+		CP_OBJECT_NAME_LEN == CP_DEVICE_NAME_LEN,
 	"all item kinds must fit the verdict"
 );
 
@@ -86,11 +90,13 @@ cp_config_gen_verdict_name(
 	struct cp_config_gen_verdict *verdict,
 	uint32_t kind,
 	const char type[CP_MODULE_TYPE_LEN],
-	const char name[CP_MODULE_NAME_LEN]
+	const char *name
 ) {
 	verdict->kind = kind;
 	memcpy(verdict->type, type, sizeof(verdict->type));
-	memcpy(verdict->name, name, sizeof(verdict->name));
+	size_t len = kind == CP_CONFIG_GEN_VERDICT_MODULE ? CP_MODULE_NAME_LEN
+							  : CP_OBJECT_NAME_LEN;
+	memcpy(verdict->name, name, len);
 }
 
 /*
@@ -139,6 +145,9 @@ struct cp_config_gen {
 	// The dataplane's verdict on the generation as its publisher
 	// proposed it.
 	struct cp_config_gen_verdict verdict;
+
+	// High word of the publication number.
+	uint64_t publication_wraps;
 };
 
 /*
@@ -237,14 +246,13 @@ struct cp_config {
 	 */
 	struct cp_agent_registry *agent_registry;
 
-	// Relative pointer to the generation a publisher proposes, NULL when
-	// none waits.
+	// Relative pointer to the next request, or NULL when none waits.
 	//
-	// The publisher stores it with release ordering, holding the config
-	// lock, after resetting the generation's verdict to pending. The
-	// dataplane's assigner takes it out by an exchange with NULL, so it
-	// never reads a generation the publisher freed, and answers through
-	// the generation's verdict.
+	// Under the config lock the publisher sets the phase before the
+	// release store. The assigner takes the request by exchanging
+	// the pointer with NULL. Pending requests run in one step.
+	// Staged requests prepare contexts, abort them or switch workers
+	// to the accepted generation after publication.
 	struct cp_config_gen *proposal;
 };
 
