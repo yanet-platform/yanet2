@@ -1,4 +1,5 @@
 """One bounded web interaction, executed in the guest by the lab dev server."""
+from contextlib import suppress
 import fcntl
 import json
 from pathlib import Path
@@ -169,15 +170,29 @@ def exchange(scheduler, action, index, weight, *, verify_only=False):
     with open(adapter.__file__) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         cleanup()
-    deadline = run(scheduler, action, index, weight, verify_only=verify_only)
+        if verify_only and action == 'fail' and not LEASE.exists():
+            job = current_job()
+            if job and job.get('leased'):
+                save_job(dict(job, leased=False))
+    filters = action in ('restore', 'reset', 'fail')
+    try:
+        deadline = run(scheduler, action, index, weight, verify_only=verify_only)
+    except (Exception, SystemExit):
+        if filters:
+            with suppress(Exception, SystemExit):
+                reconcile(filters, None)
+        raise
     stage = 'cleanup'
+    reconcile(filters, deadline)
+
+
+def reconcile(filters, deadline):
     with open(adapter.__file__) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if LEASE.exists():
-            if action in ('restore', 'reset', 'fail') and not any(
-                    live.fence('-C', listener, i) for listener, i in probes()):
+            if filters and not any(live.fence('-C', listener, i) for listener, i in probes()):
                 LEASE.unlink()
-            else:
+            elif deadline is not None:
                 renew(deadline)
 
 

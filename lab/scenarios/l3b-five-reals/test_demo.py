@@ -137,6 +137,54 @@ class Operator(unittest.TestCase):
                 web.cleanup()
             self.assertFalse(web.LEASE.exists())
 
+    def test_sample_during_fail_renews_only_the_original_lease(self):
+        args = ['wrr', 'fail', '2', '1']
+        data = dict(identity=self.identity, revision='1', weights=self.weights)
+        page = dict(reals=[dict(health_eligible=False, checker_deadline_ms=3000)] * 5, vs_state={},
+                    groups=[{}] + [dict(values=[dict(metric='forwarded', packets=0)])] * 5)
+
+        def fence(action, listener, index):
+            if action == '-C':
+                return (listener, index) in blocked
+            if action == '-I':
+                blocked.add((listener, index))
+            else:
+                blocked.remove((listener, index))
+
+        def pending(*args):
+            self.assertEqual(web.LEASE.read_text(), '1200' if start == 1100 else '31400')
+            clock.return_value = sample
+            with patch.object(web, 'stage'):
+                web.main(['wrr', 'sample', '1', '1'])
+            self.assertEqual(web.LEASE.read_text(), str(expiry))
+            raise TimeoutError('confirmation')
+
+        for start, sample, expiry, remaining in ((1100, 1100, 31100, [1, 2]), (1400, 1800, 31400, [2])):
+            blocked = {(web.live.LISTENER, 1)}
+            with self.subTest(start=start), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(web, 'JOB', Path(tmp) / 'job'), patch.object(web, 'LEASE', Path(tmp) / 'lease'), \
+                    patch.object(web.live, 'TERMINAL_FENCE', Path(tmp) / 'marker'), patch('subprocess.run'), \
+                    patch('signal.alarm'), patch('signal.setitimer'), \
+                    patch('sys.stdout', io.StringIO()), patch('sys.stderr', io.StringIO()), \
+                    patch.object(demo, 'now', return_value=1100) as clock, patch.object(demo, 'address', side_effect=demo.REALS), \
+                    patch.object(adapter, 'current', return_value=data), patch.object(adapter, 'verify'), \
+                    patch.object(adapter, 'display_status', return_value=page), patch.object(web.live, 'sample', return_value={}), \
+                    patch.object(web.live, 'fence', side_effect=fence), patch.object(web.live, 'observed', side_effect=pending):
+                web.LEASE.write_text('1200')
+                web.main(args)
+                job = web.current_job()
+                self.assertTrue(job['leased'])
+                clock.return_value = start
+                with self.assertRaisesRegex(TimeoutError, 'confirmation'):
+                    web.main(['change', job['id'], *args])
+                clock.return_value = max(1200, sample)
+                web.cleanup()
+                self.assertEqual(blocked, {(web.live.LISTENER, i) for i in remaining})
+                clock.return_value = expiry
+                web.cleanup()
+                self.assertFalse(blocked)
+                self.assertFalse(web.LEASE.exists())
+
     def test_previous_failure_does_not_hide_unrelated_sampling_errors(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'LEASE', Path(tmp) / 'lease'), \
                 patch.object(web, 'current_job', return_value=dict(id='old', state='failed', stage='weights')), \
@@ -328,7 +376,7 @@ class Operator(unittest.TestCase):
 
     def test_failed_poll_does_not_extend_fence(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(web, 'LEASE', Path(tmp) / 'lease'), \
-                patch.object(web, 'run', side_effect=RuntimeError('revision')):
+                patch.object(web, 'run', side_effect=RuntimeError('revision')), patch.object(web.live, 'fence', return_value=True):
             stamp = str(demo.now() + 20000)
             web.LEASE.write_text(stamp)
             for action in ('sample', 'fail'):
@@ -579,6 +627,22 @@ class Operator(unittest.TestCase):
                 web.exchange('hash', 'sample', 1, 1)
             self.assertFalse(blocked)
             self.assertFalse(web.LEASE.exists())
+
+            blocked.update((demo.ALL_VIPS['l3b-demo-v6-' + mode][2], 1) for mode in ('wrr', 'wlc'))
+            with patch.object(demo, 'now', return_value=1100), patch.object(adapter, 'current'), \
+                    patch.object(web.live, 'observed', side_effect=TimeoutError('confirmation')):
+                web.LEASE.write_text('1200')
+                with self.assertRaisesRegex(TimeoutError, 'confirmation'):
+                    web.exchange('wrr', 'restore', 1, 1)
+                self.assertEqual(blocked, {(demo.ALL_VIPS['l3b-demo-v6-wlc'][2], 1)})
+                self.assertEqual(web.LEASE.read_text(), '1200')
+                with self.assertRaisesRegex(TimeoutError, 'confirmation'):
+                    web.exchange('wlc', 'restore', 1, 1)
+                self.assertFalse(blocked)
+                self.assertFalse(web.LEASE.exists())
+                with patch.object(web, 'run', return_value=2000):
+                    web.exchange('wlc', 'sample', 1, 1)
+                self.assertFalse(web.LEASE.exists())
 
     def test_expired_cleanup_continues_after_inspection_error(self):
         def inspect(action, listener, index):
