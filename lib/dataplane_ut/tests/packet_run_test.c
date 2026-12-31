@@ -65,7 +65,7 @@ packet_run_test_fill(
 	}
 }
 
-// Builds the routing target: the entry sits on the generation's home
+// Builds the routing target: the entry sits on the generation's armed
 // list with an empty schedule, counting its recirculation drops in the
 // counter of the target, whose module context routes under the
 // generation.
@@ -78,11 +78,11 @@ packet_run_test_target_init(
 	memset(target, 0, sizeof(*target));
 	memset(gen, 0, sizeof(*gen));
 	memset(entry, 0, sizeof(*entry));
-	rlist_init(&gen->entry_list);
+	rlist_init(&gen->armed_list);
 	rlist_init(&gen->ready_list);
 	packet_inbox_init(&entry->schedule);
-	rlist_add(&gen->entry_list, &entry->schedule_node);
-	entry->schedule_list = device_entry_schedule_home;
+	rlist_add(&gen->armed_list, &entry->schedule_node);
+	entry->schedule_list = device_entry_schedule_armed;
 	entry->counter_packet = (struct counter_value_handle *)target->counters;
 	target->module.packet_recirc_limit = 4;
 	target->module.abs_config_gen_ectx = gen;
@@ -390,7 +390,7 @@ run_packet_run_route_output_test(void) {
 		entry.schedule_list,
 		"the entry is ready for the round"
 	);
-	TEST_ASSERT(rlist_empty(&gen.entry_list), "and left the home list");
+	TEST_ASSERT(rlist_empty(&gen.armed_list), "and left the armed list");
 	TEST_ASSERT(!rlist_empty(&gen.ready_list), "for the ready list");
 
 	TEST_ASSERT_EQUAL(
@@ -472,7 +472,7 @@ run_packet_run_route_input_test(void) {
 }
 
 // A run of no packet, given as no array at all, routes nothing: the
-// entry stays on its home list and the front counts no reschedule.
+// entry stays on the armed list and the front counts no reschedule.
 static int
 run_packet_run_route_empty_test(void) {
 	struct packet_front front;
@@ -486,9 +486,9 @@ run_packet_run_route_empty_test(void) {
 	module_ectx_route_output_run(&target.module, &front, &entry, NULL, 0);
 
 	TEST_ASSERT_EQUAL(
-		device_entry_schedule_home,
+		device_entry_schedule_armed,
 		entry.schedule_list,
-		"the entry stays on its home list"
+		"the entry stays on the armed list"
 	);
 	TEST_ASSERT(rlist_empty(&gen.ready_list), "nothing is ready");
 	TEST_ASSERT(
@@ -669,9 +669,9 @@ run_packet_route_input_exhausted_test(void) {
 	module_ectx_route_input(&target.module, &front, &entry, batch[0]);
 
 	TEST_ASSERT_EQUAL(
-		device_entry_schedule_home,
+		device_entry_schedule_armed,
 		entry.schedule_list,
-		"the entry stays on its home list"
+		"the entry stays on the armed list"
 	);
 	TEST_ASSERT(rlist_empty(&gen.ready_list), "nothing is ready");
 	TEST_ASSERT(

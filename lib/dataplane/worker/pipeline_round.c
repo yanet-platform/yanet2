@@ -59,10 +59,10 @@ worker_pipeline_round_arm_due(
 		return;
 	}
 
-	struct rlist *home = &config_gen_ectx->entry_list;
+	struct rlist *armed = &config_gen_ectx->armed_list;
 	uint64_t nearest = DEVICE_ENTRY_DEADLINE_NEVER;
-	struct rlist *node = rlist_first(home);
-	while (node != home) {
+	struct rlist *node = rlist_first(armed);
+	while (node != armed) {
 		struct rlist *next = node->next;
 		struct device_entry_ectx *device_entry_ectx = container_of(
 			node, struct device_entry_ectx, schedule_node

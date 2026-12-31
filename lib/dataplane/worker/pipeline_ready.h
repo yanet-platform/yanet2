@@ -69,10 +69,9 @@ worker_pipeline_round_process_ready(
 	/*
 	 * Run the ready entries until the packets are exhausted.
 	 *
-	 * Each entry moves back to the home list before running,
-	 * so a packet routed into it while it runs moves it to
-	 * the tail of ready and it runs again within the same
-	 * round.
+	 * Each entry leaves the list before running, so a packet
+	 * routed into it while it runs moves it to the tail of
+	 * ready and it runs again within the same round.
 	 */
 	bool landed = false;
 	while (!rlist_empty(&config_gen_ectx->ready_list)) {
@@ -82,8 +81,7 @@ worker_pipeline_round_process_ready(
 		struct device_entry_ectx *device_entry_ectx = container_of(
 			node, struct device_entry_ectx, schedule_node
 		);
-		rlist_add(&config_gen_ectx->entry_list, node);
-		device_entry_ectx->schedule_list = device_entry_schedule_home;
+		device_entry_ectx->schedule_list = device_entry_schedule_idle;
 
 		landed |= worker_run_entry(
 			dp_worker,

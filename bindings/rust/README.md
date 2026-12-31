@@ -545,8 +545,9 @@ callback returns its initialized value. C must not reassign a context while
 a callback is live, even when reassignment would write identical values.
 Redirect temporarily reborrows the exclusive front and changes pointed-to
 scheduling state, not the referenced execution-context or target-table bytes.
-Arming the executing device entry likewise lowers only the pointed-to entry
-and generation deadlines, through a shared context.
+Arming the executing device entry likewise changes only pointed-to scheduling
+state, the deadlines and list links of the generation and its entries, through
+a shared context.
 The runtime never borrows the whole generation or mutable scheduling entries
 as shared references.
 

@@ -157,7 +157,10 @@
 // single way through it, ahead of what the control plane keeps.
 // 85: struct module_ectx and struct device_entry_ectx start with the fields
 // that most calls and every scheduled packet read. Their sizes stay.
-#define YANET_MODULE_ABI_VERSION 85
+// 86: A device entry that is not queued is on a list only while it has a
+// deadline. The scheduling code inlined into modules has to follow the
+// same rule.
+#define YANET_MODULE_ABI_VERSION 86
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

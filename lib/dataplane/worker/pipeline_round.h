@@ -27,7 +27,7 @@ worker_entry_terminal_egress(
 
 // Move the entries whose deadline has arrived onto the ready list.
 //
-// Scans the home list when the cached earliest deadline is due at the
+// Scans the armed list when the cached earliest deadline is due at the
 // round's time, moving entries due at or before that time onto the ready
 // list and recomputing the cached earliest deadline from the survivors.
 // Exposed separately so the test harness can drive the sweep without the
@@ -42,7 +42,7 @@ worker_pipeline_round_arm_due(
 // Expects a snapshotted live execution context, an updated worker clock
 // and iteration counter, and receive packets already scheduled onto their
 // target entries. Only entries with queued packets or a due deadline run;
-// idle entries stay on the home list untouched. On return the context's
+// the others stay untouched. On return the context's
 // scratch front holds the round's output and rejected packets, every entry
 // schedule is empty, and the caller drains the front before the next round.
 // Returns true when a terminal landed a packet in a transmit bucket, so

@@ -8,9 +8,11 @@
  * Rounds skip idle entries without an arrived deadline, the due sweep
  * moves exactly the entries whose deadline arrived onto the ready list
  * without consuming it and recomputes the earliest deadline, and a packet
- * wakes an idle entry. The entries are armed directly, as their handlers
- * arm them, and the blackhole module's handler is replaced by one that
- * logs the entry it runs in and passes its packets on.
+ * wakes an idle entry. An entry that is not ready is listed only while it
+ * has a deadline, and entries due together become ready in the order they
+ * were armed. The entries are armed directly, as their handlers arm them,
+ * and the blackhole module's handler is replaced by one that logs the
+ * entry it runs in and passes its packets on.
  */
 
 #include "api/agent.h"
@@ -282,8 +284,27 @@ entry_deadline_sweep(
 	return TEST_SUCCESS;
 }
 
+// Whether the list holds the entries, in this order and linked both ways,
+// and no other.
+static bool
+entry_deadline_listed(
+	struct rlist *list,
+	struct device_entry_ectx *const entries[],
+	size_t count
+) {
+	struct rlist *last = list;
+	for (size_t idx = 0; idx < count; ++idx) {
+		struct rlist *node = &entries[idx]->schedule_node;
+		if (last->next != node || node->prev != last) {
+			return false;
+		}
+		last = node;
+	}
+	return last->next == list && list->prev == last;
+}
+
 // Verifies every deadline rule of the scheduler on the published
-// generation, in one sequence over the input entry of dev0.
+// generation, in one sequence over the two entries of dev0.
 static int
 run_entry_deadline_test(struct dataplane_ut *ut) {
 	const uint64_t now = ENTRY_DEADLINE_TEST_NOW;
@@ -315,10 +336,14 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 		context->nearest_deadline_ns == 0,
 		"the earliest deadline is not zero on apply"
 	);
+	struct device_entry_ectx *const both[] = {input, output};
+	TEST_ASSERT(
+		entry_deadline_listed(&context->armed_list, both, 2),
+		"the entries are not listed in device order on apply"
+	);
 
-	// An invocation by a packet far before the deadline consumes it, and
-	// the module sees the entry it runs in.
-	device_entry_ectx_arm(context, input, now + 100000);
+	// An invocation by a packet consumes the deadline, and the module sees
+	// the entry it runs in.
 	if (entry_deadline_stage(ut, false) != TEST_SUCCESS) {
 		return TEST_FAILED;
 	}
@@ -342,13 +367,23 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 		context->current_entry == NULL,
 		"an entry executes after the invocation"
 	);
+	TEST_ASSERT(
+		entry_deadline_listed(&context->armed_list, &output, 1),
+		"an entry without a deadline stays listed"
+	);
 
-	// From the never deadline an arm only lowers it.
+	// From the never deadline an arm only lowers it, and lists the entry
+	// once.
 	device_entry_ectx_arm(context, input, now + 1000);
 	device_entry_ectx_arm(context, input, now + 500);
 	device_entry_ectx_arm(context, input, now + 900);
 	TEST_ASSERT(
 		input->deadline_ns == now + 500, "an arm raises the deadline"
+	);
+	struct device_entry_ectx *const rearmed[] = {output, input};
+	TEST_ASSERT(
+		entry_deadline_listed(&context->armed_list, rearmed, 2),
+		"an armed entry is not listed once, behind the earlier one"
 	);
 	TEST_ASSERT(
 		context->nearest_deadline_ns == 0,
@@ -370,6 +405,10 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 	TEST_ASSERT(
 		context->nearest_deadline_ns == DEVICE_ENTRY_DEADLINE_NEVER,
 		"the sweep does not recompute the earliest deadline"
+	);
+	TEST_ASSERT(
+		rlist_empty(&context->armed_list),
+		"a due invocation leaves its entry listed"
 	);
 	entry_deadline_take(NULL);
 
@@ -408,7 +447,7 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 		return TEST_FAILED;
 	}
 	TEST_ASSERT(
-		input->schedule_list == device_entry_schedule_home,
+		input->schedule_list == device_entry_schedule_armed,
 		"a later deadline moves its entry"
 	);
 	TEST_ASSERT(
@@ -429,7 +468,7 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 		"the sweep consumes the deadline"
 	);
 	TEST_ASSERT(
-		output->schedule_list == device_entry_schedule_home,
+		output->schedule_list == device_entry_schedule_idle,
 		"an entry without an arm moves"
 	);
 	TEST_ASSERT(
@@ -471,6 +510,77 @@ run_entry_deadline_test(struct dataplane_ut *ut) {
 		"a packet does not wake an idle entry"
 	);
 	TEST_ASSERT(call.entry == input, "another entry runs");
+
+	// Entries due together become ready in the order they were armed,
+	// whichever deadline is earlier.
+	device_entry_ectx_arm(context, input, now + 5000);
+	device_entry_ectx_arm(context, output, now + 4000);
+	if (entry_deadline_sweep(ut, context, now + 5000) != TEST_SUCCESS) {
+		return TEST_FAILED;
+	}
+	TEST_ASSERT(
+		entry_deadline_listed(&context->ready_list, both, 2),
+		"the due entries are not ready in the order they were armed"
+	);
+
+	// An arm leaves a ready entry where it is.
+	device_entry_ectx_arm(context, input, now + 3500);
+	TEST_ASSERT(
+		entry_deadline_listed(&context->ready_list, both, 2) &&
+			rlist_empty(&context->armed_list),
+		"an arm moves a ready entry"
+	);
+	TEST_ASSERT_SUCCESS(
+		entry_deadline_round(ut, now + 5000, false),
+		"round of the ready entries failed"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)entry_deadline_take(NULL),
+		1L,
+		"a ready entry does not run once"
+	);
+
+	// A packet that wakes an idle entry leaves an armed one listed.
+	device_entry_ectx_arm(context, output, now + 9000);
+	TEST_ASSERT_SUCCESS(
+		entry_deadline_round(ut, now + 5000, true),
+		"wake round beside an armed entry failed"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)entry_deadline_take(NULL),
+		1L,
+		"the packet does not run its entry once"
+	);
+	TEST_ASSERT(
+		entry_deadline_listed(&context->armed_list, &output, 1),
+		"waking an idle entry changes the armed list"
+	);
+
+	// A packet that wakes an armed entry early consumes its deadline.
+	device_entry_ectx_arm(context, input, now + 8000);
+	TEST_ASSERT_SUCCESS(
+		entry_deadline_round(ut, now + 5000, true),
+		"early wake round failed"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)entry_deadline_take(NULL),
+		1L,
+		"the packet does not run the armed entry once"
+	);
+	TEST_ASSERT(
+		input->deadline_ns == DEVICE_ENTRY_DEADLINE_NEVER &&
+			entry_deadline_listed(&context->armed_list, &output, 1),
+		"an early wake leaves its entry armed"
+	);
+	TEST_ASSERT_SUCCESS(
+		entry_deadline_round(ut, now + 8000, false),
+		"round at the consumed deadline failed"
+	);
+	TEST_ASSERT_EQUAL(
+		(long)entry_deadline_take(NULL),
+		0L,
+		"a consumed deadline runs its entry"
+	);
 	return TEST_SUCCESS;
 }
 

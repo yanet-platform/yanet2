@@ -309,8 +309,9 @@ impl ModuleEctx {
     #[inline]
     pub fn arm(&self, deadline: u64) {
         // SAFETY: attach: call, frozen. The shim reads this context's frozen
-        // generation pointer and lowers only the executing entry's and the
-        // generation's deadlines, scheduling state no Rust reference covers.
+        // generation pointer and writes only scheduling state, the deadlines
+        // and list links of the generation and its entries, which no Rust
+        // reference covers.
         unsafe { bindings::yanet_sys_dp_arm(self.as_ptr(), deadline) }
     }
 

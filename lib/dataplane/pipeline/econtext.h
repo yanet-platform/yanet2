@@ -387,13 +387,13 @@ enum device_entry_direction {
 
 // Worklist state of a device entry, for the owning worker only.
 //
-// The ready state rides the generation's ready list and the home
-// state its home list. The scheduling path moves an entry to ready
-// from the home list, and the round works every ready entry back
-// home.
+// A scheduled entry rides the generation's ready list. Any other entry
+// rides the armed list while it has a deadline and no list without one, so
+// running an entry without a timer touches the ready list alone.
 enum device_entry_schedule_state {
 	device_entry_schedule_ready = 0,
-	device_entry_schedule_home = 1,
+	device_entry_schedule_armed = 1,
+	device_entry_schedule_idle = 2,
 };
 
 // The counters of a device entry, in the order they stand in the counter
@@ -439,9 +439,10 @@ struct device_entry_ectx {
 
 	// Worker-side worklist membership and round dispatch.
 	//
-	// The node links this entry into one of the generation's two
-	// worklists. The direction selects input or output processing.
-	// Only the owning worker changes the list links.
+	// The node links this entry into the list its state names. An idle
+	// entry is on no list and its links are stale. The direction selects
+	// input or output processing. Only the owning worker changes the
+	// list links.
 	struct rlist schedule_node;
 	uint8_t schedule_list;
 	uint8_t direction;
@@ -706,21 +707,23 @@ struct config_gen_ectx {
 	// front merges.
 	struct packet_front packet_front;
 
-	// The device-entry home list.
+	// The entries that have a deadline and are not queued, the least
+	// recently run first.
 	//
-	// At rest every entry is linked onto it. The first build links
-	// each device's input entry before its output one; entries that
-	// run in a round return to the tail, while idle entries stay in
-	// place. Links are raw pointers built only by the owning worker,
-	// which also raises the ready flag on first build; the control
-	// plane leaves these fields zeroed.
-	struct rlist entry_list;
+	// The due-entry sweep walks it in this order. The first build arms
+	// every entry, each device's input one before its output one. Later
+	// an entry joins at the tail when it arms itself, which it does only
+	// while it runs, and leaves when it is scheduled. Links are raw
+	// pointers built only by the owning worker, which also raises the
+	// ready flag on first build; the control plane leaves these fields
+	// zeroed.
+	struct rlist armed_list;
 	// The queue of entries scheduled to run this round.
 	//
 	// Filled by packet scheduling and the due-entry sweep, and
-	// drained by the round, which moves each entry back to the home
-	// list before running it; empty between rounds. Shares the link
-	// contract of the home list.
+	// drained by the round, which takes each entry off before running
+	// it; empty between rounds. Shares the link contract of the armed
+	// list.
 	struct rlist ready_list;
 	uint8_t schedules_ready;
 

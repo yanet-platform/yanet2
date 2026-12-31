@@ -95,14 +95,14 @@ dataplane_ut_run_stage(
 	struct device_entry_ectx *entry = stage->output
 						  ? device->abs_output_pipelines
 						  : device->abs_input_pipelines;
-	// An entry the caller already queued onto the ready list — by an
-	// arm-due sweep or a route — must not run twice: this direct
-	// invocation replaces its queued run, so dequeue it back home
-	// before the process-ready drain below reaches it again.
-	if (entry->schedule_list == device_entry_schedule_ready) {
+	// The entry leaves its list before it runs, as in a round.
+	//
+	// This direct invocation replaces the queued run of an entry that an
+	// arm-due sweep or a route made ready, which must not run twice, and
+	// consumes the deadline of an armed one.
+	if (entry->schedule_list != device_entry_schedule_idle) {
 		rlist_remove(&entry->schedule_node);
-		rlist_add(&context->entry_list, &entry->schedule_node);
-		entry->schedule_list = device_entry_schedule_home;
+		entry->schedule_list = device_entry_schedule_idle;
 	}
 	struct packet *packet;
 	while ((packet = packet_list_pop(input)) != NULL) {

@@ -25,19 +25,17 @@ device_entry_ectx_count_recirc_drop(
 // Build the generation's device-entry worklists once.
 //
 // Must run on the owning worker before any packet is scheduled. Every
-// entry is linked onto the home list, each device's input entry
-// before its output one, and armed with deadline zero so the whole
-// generation fires once right after it applies. After the first build
-// the lists are permanent state and preparation does nothing: entries
-// move from the home list to the ready list when scheduled and return
-// home when run.
+// entry is linked onto the armed list, each device's input entry
+// before its output one, with deadline zero so the whole generation
+// fires once right after it applies. After the first build the lists
+// are permanent state and preparation does nothing.
 static inline void
 config_gen_ectx_schedules_prepare(struct config_gen_ectx *config_gen_ectx) {
 	if (config_gen_ectx->schedules_ready) {
 		return;
 	}
 
-	rlist_init(&config_gen_ectx->entry_list);
+	rlist_init(&config_gen_ectx->armed_list);
 	rlist_init(&config_gen_ectx->ready_list);
 	config_gen_ectx->nearest_deadline_ns = 0;
 
@@ -49,19 +47,19 @@ config_gen_ectx_schedules_prepare(struct config_gen_ectx *config_gen_ectx) {
 		}
 
 		rlist_add(
-			&config_gen_ectx->entry_list,
+			&config_gen_ectx->armed_list,
 			&device_ectx->abs_input_pipelines->schedule_node
 		);
 		device_ectx->abs_input_pipelines->schedule_list =
-			device_entry_schedule_home;
+			device_entry_schedule_armed;
 		device_ectx->abs_input_pipelines->deadline_ns = 0;
 
 		rlist_add(
-			&config_gen_ectx->entry_list,
+			&config_gen_ectx->armed_list,
 			&device_ectx->abs_output_pipelines->schedule_node
 		);
 		device_ectx->abs_output_pipelines->schedule_list =
-			device_entry_schedule_home;
+			device_entry_schedule_armed;
 		device_ectx->abs_output_pipelines->deadline_ns = 0;
 	}
 
@@ -71,27 +69,30 @@ config_gen_ectx_schedules_prepare(struct config_gen_ectx *config_gen_ectx) {
 // Move an entry that is not queued onto the tail of the ready list.
 //
 // The list-move half of scheduling, shared by the packet path and the
-// due-entry sweep: an entry on the home list moves to the tail of ready;
-// an entry already queued stays where it is.
+// due-entry sweep: an armed entry leaves its list, an idle one is on
+// none, and an entry already queued stays where it is.
 static inline void
 device_entry_ectx_move_ready(
 	struct config_gen_ectx *config_gen_ectx,
 	struct device_entry_ectx *device_entry_ectx
 ) {
-	if (device_entry_ectx->schedule_list != device_entry_schedule_ready) {
-		rlist_remove(&device_entry_ectx->schedule_node);
-		rlist_add(
-			&config_gen_ectx->ready_list,
-			&device_entry_ectx->schedule_node
-		);
-		device_entry_ectx->schedule_list = device_entry_schedule_ready;
+	uint8_t state = device_entry_ectx->schedule_list;
+	if (state == device_entry_schedule_ready) {
+		return;
 	}
+	device_entry_ectx->schedule_list = device_entry_schedule_ready;
+
+	struct rlist *node = &device_entry_ectx->schedule_node;
+	if (state == device_entry_schedule_armed) {
+		rlist_remove(node);
+	}
+	rlist_add(&config_gen_ectx->ready_list, node);
 }
 
 // Schedule a packet onto a device entry's input list, moving the entry
 // onto the round's ready list when needed.
 //
-// An entry on the home list moves to the tail of ready so the round
+// An entry that is not queued moves to the tail of ready so the round
 // runs it, reproducing the recirculation semantics; an entry already
 // queued stays where it is. Packets are only scheduled from inside a
 // worker round, whose preparation built the worklists before any of
@@ -134,8 +135,10 @@ device_entry_ectx_schedule_run(
 //
 // The deadline only decreases — a later arm never postpones an earlier
 // one — and the generation's cached earliest deadline follows the same
-// rule, so both are plain stores on the owning worker. An arm at or
-// below the current time leaves the entry due for the next sweep.
+// rule. An arm at or below the current time leaves the entry due for the
+// next sweep. Handlers arm the entry they run in, and the first arm of a
+// run lists it unless it is already queued to run again, so the armed
+// entries are listed in the order they ran.
 static inline void
 device_entry_ectx_arm(
 	struct config_gen_ectx *config_gen_ectx,
@@ -144,6 +147,15 @@ device_entry_ectx_arm(
 ) {
 	if (deadline_ns < device_entry_ectx->deadline_ns) {
 		device_entry_ectx->deadline_ns = deadline_ns;
+		if (device_entry_ectx->schedule_list ==
+		    device_entry_schedule_idle) {
+			rlist_add(
+				&config_gen_ectx->armed_list,
+				&device_entry_ectx->schedule_node
+			);
+			device_entry_ectx->schedule_list =
+				device_entry_schedule_armed;
+		}
 	}
 	if (deadline_ns < config_gen_ectx->nearest_deadline_ns) {
 		config_gen_ectx->nearest_deadline_ns = deadline_ns;
