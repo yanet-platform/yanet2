@@ -739,7 +739,9 @@ func Test_UpdateFunctions_StageHandoff(t *testing.T) {
 	}()
 	proposal := awaitProposal(t, memory, done, &publication)
 	require.NoError(t, memory.Deliver(instance.Dp, proposal))
-	require.Same(t, proposal, awaitGeneration(t, memory, old.Gen, done, &publication))
+	// The publisher proposes the generation again once it is published.
+	require.Same(t, proposal, awaitProposal(t, memory, done, &publication))
+	require.Same(t, proposal, instance.Cp.CpConfigGen.Load())
 
 	_, err = old.CountersByTags(nil, []string{"drop"})
 	require.ErrorIs(t, err, zone.ErrGenerationSuperseded)

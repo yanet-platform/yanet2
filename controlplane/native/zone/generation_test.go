@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -618,8 +620,9 @@ func publishFunctions(memory *published, pipeline string, functions ...string) e
 	)
 }
 
-// publishSides publishes port0 with the pipelines on its input and output.
-func publishSides(memory *published, input, output string) error {
+// publishSides publishes port0 with the pipelines on its input and output,
+// under the options.
+func publishSides(memory *published, input, output string, options ...cpconfig.UpdateOption) error {
 	device, err := cpconfig.NewPlainDevice(memory.Owner, cpconfig.DeviceConfig{
 		Name:   "port0",
 		Input:  []cpconfig.DevicePipelineConfig{{Name: input, Weight: 1}},
@@ -628,7 +631,8 @@ func publishSides(memory *published, input, output string) error {
 	if err != nil {
 		return err
 	}
-	return cpconfig.UpdateDevices(memory.Instance, []*layout.CpDevice{device}, memory.Deliver())
+	options = append([]cpconfig.UpdateOption{memory.Deliver()}, options...)
+	return cpconfig.UpdateDevices(memory.Instance, []*layout.CpDevice{device}, options...)
 }
 
 // receive runs frames into port0 on the first worker, which drops them.
@@ -883,11 +887,17 @@ const (
 	swapRaceReaders = 2
 	swapRaceQueries = 16
 	swapRaceSwaps   = 1000
+	// swapRaceBurst is the length of a run of swaps whose first one waits for
+	// a read.
+	swapRaceBurst = 100
 )
 
 // Test_ReadCurrent_RacesSwaps verifies that reads racing traffic and
 // updates that swap the pipelines of the port receiving it never report a
 // received frame as sent, nor fewer received frames than an earlier read.
+//
+// Swaps can outpace every read, so the first of each burst stays proposed
+// but unpublished until a read succeeds that counts a frame sent since.
 func Test_ReadCurrent_RacesSwaps(t *testing.T) {
 	memory := newSwappable(t)
 	frame := echoFrame(t)
@@ -899,45 +909,91 @@ func Test_ReadCurrent_RacesSwaps(t *testing.T) {
 		}
 		return groups, nil
 	}
-	var highest atomic.Uint64
-	var race readRace
-	race.Run(t, swapRaceReaders, func() error {
-		floor := highest.Load()
-		groups, err := zone.ReadCurrent(memory.Instance.Pin, query)
-		if errors.Is(err, zone.ErrGenerationSuperseded) {
-			return nil
-		}
+	// The frames received, how many of them a read that begins now has to
+	// count, and the most a read counted.
+	var frames, settled, highest atomic.Uint64
+	race, ctx := errgroup.WithContext(t.Context())
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	// sending is held until the frame is counted, so that a read reaches the
+	// new count only by counting this frame.
+	var sending sync.Mutex
+	send := func() (uint64, error) {
+		sending.Lock()
+		defer sending.Unlock()
+		_, err := memory.Dataplane.Round(0, 0, frame)
+		return frames.Add(1), err
+	}
+	// awaitRead returns once a read counted a frame sent since the call.
+	awaitRead := func() error {
+		count, err := send()
 		if err != nil {
 			return err
 		}
-		received, sent := groups[0].Counters[0].Values[0][0], groups[0].Counters[1].Values[0][0]
-		if sent != 0 || received < floor {
-			return fmt.Errorf("read %d received and %d sent frames after a read of %d received", received, sent, floor)
-		}
-		for current := floor; received > current && !highest.CompareAndSwap(current, received); {
-			current = highest.Load()
+		settled.Store(count)
+		waiting, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		for ; highest.Load() < count; runtime.Gosched() {
+			if err := waiting.Err(); err != nil {
+				return fmt.Errorf("no read counted the %d frames received: %w", count, err)
+			}
 		}
 		return nil
-	}, func(writers *errgroup.Group) {
-		writers.Go(func() error {
-			input, output := "drop", "second"
-			for range race.Writes(swapRaceSwaps) {
-				input, output = output, input
-				if err := publishSides(memory, input, output); err != nil {
+	}
+
+	for range swapRaceReaders {
+		race.Go(func() error {
+			for ; ctx.Err() == nil; runtime.Gosched() {
+				floor := max(highest.Load(), settled.Load())
+				groups, err := zone.ReadCurrent(memory.Instance.Pin, query)
+				if errors.Is(err, zone.ErrGenerationSuperseded) {
+					continue
+				}
+				if err != nil {
 					return err
+				}
+				received, sent := groups[0].Counters[0].Values[0][0], groups[0].Counters[1].Values[0][0]
+				if sent != 0 || received < floor {
+					return fmt.Errorf("read %d received and %d sent frames, at least %d were received", received, sent, floor)
+				}
+				for current := highest.Load(); received > current && !highest.CompareAndSwap(current, received); {
+					current = highest.Load()
 				}
 			}
 			return nil
 		})
-		writers.Go(func() error {
-			for range race.Writes(swapRaceSwaps) {
-				if _, err := memory.Dataplane.Round(0, 0, frame); err != nil {
-					return err
-				}
+	}
+	race.Go(func() error {
+		for ctx.Err() == nil {
+			if _, err := send(); err != nil {
+				return err
 			}
-			return nil
-		})
+		}
+		return nil
 	})
+	race.Go(func() error {
+		defer stop()
+		input, output := "drop", "second"
+		for idx := range swapRaceSwaps {
+			held := idx%swapRaceBurst == 0
+			deliver := func(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
+				if held {
+					held = false
+					if err := awaitRead(); err != nil {
+						return err
+					}
+				}
+				return memory.Dataplane.Deliver(dp, gen)
+			}
+			input, output = output, input
+			if err := publishSides(memory, input, output, cpconfig.WithDelivery(deliver)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	require.NoError(t, race.Wait())
 	require.NotZero(t, highest.Load(), "a read among the frames succeeded")
 }
 
