@@ -454,7 +454,11 @@ device_entry_ectx_run_calls(
 
 	while (true) {
 		struct module_ectx *module_ectx = call->abs_module_ectx;
-		++call;
+		// While this call runs, the first cache line of the next one's
+		// context is loaded. The last call has no next one and names
+		// its own again.
+		call += ends > 1;
+		__builtin_prefetch(call->abs_module_ectx);
 		module_ectx_process(dp_worker, module_ectx, active);
 
 		bool function_ends = ends & 1;

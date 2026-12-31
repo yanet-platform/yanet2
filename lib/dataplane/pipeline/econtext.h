@@ -46,6 +46,8 @@ struct module_device_target {
 	struct device_entry_ectx *abs_output_entry;
 };
 
+// What most module calls read comes first and fits one cache line, down to
+// the private buffer of the module.
 struct module_ectx {
 	// The module's packet handler.
 	module_handler handler;
@@ -62,22 +64,7 @@ struct module_ectx {
 	// context is released to workers; they are zero until then.
 	struct counter_value_handle *rx_counter;
 	struct counter_value_handle *tx_counter;
-	struct counter_value_handle *drop_counter;
 	struct counter_value_handle *reschedule_counter;
-
-	// The module's counter storage, as an absolute address for the packet
-	// hot path.
-	struct counter_storage *abs_counter_storage;
-
-	// The module's per-worker storages for its runtime counter registries,
-	// as absolute addresses for the packet hot path.
-	//
-	// The storages run parallel to the configuration's runtime counter
-	// registries: the count bounds an index into the array, which the
-	// publishing process fills from the relative addresses the control
-	// plane keeps, and which is zero until then.
-	uint64_t runtime_counter_storage_count;
-	struct counter_storage **abs_runtime_counter_storages_base;
 
 	// The owning generation, as an absolute address for the packet hot
 	// path.
@@ -102,6 +89,32 @@ struct module_ectx {
 	// the module — the classifiers' fallback id.
 	uint32_t module_device_id;
 
+	// The module's private per-context buffer, as an absolute address for
+	// the packet hot path.
+	//
+	// Allocated zeroed by the control plane when the module declares a
+	// size. Opaque to the control plane; filled by the module's
+	// execution-context commit handler during the absolutization pass.
+	void *abs_module_prepared;
+
+	// The drop counter, like the counters above. It stands apart from them,
+	// because only a call that drops packets reads it.
+	struct counter_value_handle *drop_counter;
+
+	// The module's counter storage, as an absolute address for the packet
+	// hot path.
+	struct counter_storage *abs_counter_storage;
+
+	// The module's per-worker storages for its runtime counter registries,
+	// as absolute addresses for the packet hot path.
+	//
+	// The storages run parallel to the configuration's runtime counter
+	// registries: the count bounds an index into the array, which the
+	// publishing process fills from the relative addresses the control
+	// plane keeps, and which is zero until then.
+	uint64_t runtime_counter_storage_count;
+	struct counter_storage **abs_runtime_counter_storages_base;
+
 	uint64_t device_target_count;
 	// The module's per-device routing targets, as an absolute address for
 	// the packet hot path.
@@ -118,14 +131,6 @@ struct module_ectx {
 	// execution context.
 	uint64_t object_link_count;
 	struct module_object_link_ectx *abs_object_links;
-
-	// The module's private per-context buffer, as an absolute address for
-	// the packet hot path.
-	//
-	// Allocated zeroed by the control plane when the module declares a
-	// size. Opaque to the control plane; filled by the module's
-	// execution-context commit handler during the absolutization pass.
-	void *abs_module_prepared;
 
 	// What the control plane keeps: the addresses of everything above by
 	// relative address, and the address of the array of absolute storage
@@ -453,6 +458,25 @@ struct device_entry_ectx {
 	// marks the last call of all, and an entry without calls has none.
 	uint16_t call_ends;
 
+	// The input side of the entry's stage: its inbox for packets awaiting
+	// processing.
+	//
+	// The worker detaches each batch onto a front of its own before
+	// invoking the entry, so packets routed back here during processing
+	// remain queued for the next traversal. Routing a packet here touches
+	// nothing behind it and so one cache line of the entry.
+	struct packet_inbox schedule;
+
+	// The module calls of the entry, in order.
+	//
+	// The publishing process prepares them when every batch takes the same
+	// calls and all of them fit. The entry then has one pipeline of
+	// positive weight, and each function of it one chain of positive weight
+	// with at least one module. Any other entry has none. The calls start
+	// no later than the second cache line, so eight of them never need a
+	// third one.
+	struct device_entry_call calls[DEVICE_ENTRY_CALLS_MAX];
+
 	// The entry's counters, as one absolute address for the packet hot
 	// path: of the first, the packets the entry received.
 	//
@@ -483,22 +507,6 @@ struct device_entry_ectx {
 	// pointer above, so a walk over the pipelines by index reads the
 	// same either way.
 	struct pipeline_ectx **abs_pipelines;
-
-	// The input side of the entry's stage: its inbox for packets awaiting
-	// processing.
-	//
-	// The worker detaches each batch onto a front of its own before
-	// invoking the entry, so packets routed back here during processing
-	// remain queued for the next traversal.
-	struct packet_inbox schedule;
-
-	// The module calls of the entry, in order.
-	//
-	// The publishing process prepares them when every batch takes the same
-	// calls and all of them fit. The entry then has one pipeline of
-	// positive weight, and each function of it one chain of positive weight
-	// with at least one module. Any other entry has none.
-	struct device_entry_call calls[DEVICE_ENTRY_CALLS_MAX];
 
 	// The control plane keeps relative addresses for the pipelines.
 	//
