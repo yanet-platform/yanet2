@@ -155,7 +155,9 @@
 // config_gen_ectx.pending_object. Reverse ownership uses an object link.
 // 84: struct device_entry_ectx keeps the module calls of an entry with a
 // single way through it, ahead of what the control plane keeps.
-#define YANET_MODULE_ABI_VERSION 84
+// 85: struct module_ectx and struct device_entry_ectx start with the fields
+// that most calls and every scheduled packet read. Their sizes stay.
+#define YANET_MODULE_ABI_VERSION 85
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

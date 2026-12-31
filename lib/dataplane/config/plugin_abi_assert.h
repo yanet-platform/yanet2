@@ -43,6 +43,12 @@ _Static_assert(
 	sizeof(struct module_ectx) == 200,
 	"struct module_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
+// The fields that most module calls read end with the private buffer.
+_Static_assert(
+	offsetof(struct module_ectx, abs_module_prepared) <
+		YANET_CACHE_LINE_SIZE,
+	"the fields most module calls read grew past one cache line"
+);
 _Static_assert(
 	sizeof(struct module_object_link_ectx) == 32,
 	"struct module_object_link_ectx size changed, bump "
@@ -78,13 +84,12 @@ _Static_assert(
 	sizeof(struct device_entry_ectx) == 248,
 	"struct device_entry_ectx size changed, bump YANET_MODULE_ABI_VERSION"
 );
-// The prepared calls of a device entry start within its first two cache
-// lines, behind everything else the worker reads of an entry of one
-// pipeline. An entry of several pipelines reads its hash map behind them.
+// Scheduling an entry stays within its first cache line, and its prepared
+// calls start no later than the second.
 _Static_assert(
-	offsetof(struct device_entry_ectx, calls) < 2 * YANET_CACHE_LINE_SIZE,
-	"the prepared calls of struct device_entry_ectx start past two cache "
-	"lines"
+	offsetof(struct device_entry_ectx, calls) <= YANET_CACHE_LINE_SIZE,
+	"the fields ahead of the prepared calls of struct device_entry_ectx "
+	"grew past one cache line"
 );
 _Static_assert(
 	sizeof(struct device_ectx) == 72,
