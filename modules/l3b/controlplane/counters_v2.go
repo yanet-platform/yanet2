@@ -137,7 +137,7 @@ func (m counterSource) Group(semantic string, metrics ...string) *pb.CounterGrou
 			writeWord(uint64(offset))
 		}
 	}
-	if !m.generation.Published() {
+	if m.generation.CheckPublished() != nil {
 		return group
 	}
 	for idx, metric := range metrics {

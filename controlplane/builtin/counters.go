@@ -101,7 +101,8 @@ func (m *Counters) ByTags(
 		query[idx] = string(request.Query(idx))
 	}
 
-	groups, err := zone.ReadCurrent(m.instance.Pin, func(generation *zone.Generation) ([]zone.CounterGroup, error) {
+	pin := func() (*zone.Generation, error) { return m.instance.PinContext(ctx) }
+	groups, err := zone.ReadCurrent(pin, func(generation *zone.Generation) ([]zone.CounterGroup, error) {
 		return generation.CountersByTags(tags, query)
 	})
 	if err != nil {

@@ -217,8 +217,8 @@ func (m *Generation) counters(
 			}
 		}
 	}
-	if !m.Published() {
-		return nil, ErrGenerationSuperseded
+	if err := m.CheckPublished(); err != nil {
+		return nil, err
 	}
 	for _, group := range groups {
 		for _, counter := range group.Counters {

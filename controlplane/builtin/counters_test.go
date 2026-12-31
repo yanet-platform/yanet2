@@ -1,12 +1,15 @@
 package builtin_test
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"math"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 	"unsafe"
 
 	flatbuffers "github.com/google/flatbuffers/go"
@@ -329,6 +332,46 @@ func Test_Counters_ByTagsRereadsValuesAndPublications(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, read().GroupsLength())
 	require.Equal(t, uint64(1), inputPackets(first))
+}
+
+// Test_Counters_ByTagsEndsWithItsRequest verifies that a request whose
+// context ends while an update publishes reports which way it ended.
+//
+// The wait passes in the fake time of a synctest bubble.
+func Test_Counters_ByTagsEndsWithItsRequest(t *testing.T) {
+	harness := newCountersHarness(t, 1)
+	service := builtin.NewCounters(harness.Instance())
+	builder := flatbuffers.NewBuilder(16)
+	builder.Finish((&ynfb.CountersByTagsRequestT{}).Pack(builder))
+	request := ynfb.GetRootAsCountersByTagsRequest(builder.FinishedBytes(), 0)
+	lock := &harness.Instance().Cp.GenLock.Locked
+	unlock := func() { shm.UnlockSpin(lock) }
+	for want, bound := range map[codes.Code]func(context.Context) (context.Context, context.CancelFunc){
+		codes.Canceled: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			time.AfterFunc(time.Second, cancel)
+			return ctx, cancel
+		},
+		codes.DeadlineExceeded: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, time.Second)
+		},
+	} {
+		t.Run(want.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// A request that outlives its context gets the lock after all.
+				defer time.AfterFunc(time.Minute, unlock).Stop()
+				defer unlock()
+				ctx, cancel := bound(t.Context())
+				defer cancel()
+				shm.LockSpin(lock)
+
+				response, err := service.ByTags(ctx, request)
+
+				require.Nil(t, response)
+				require.Equal(t, want, status.Code(err))
+			})
+		})
+	}
 }
 
 // Test_Counters_ByTagsReadFailureIsInternal verifies that an invalid publication

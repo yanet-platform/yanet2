@@ -1,6 +1,7 @@
 package crud_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -54,12 +55,15 @@ func Test_PublishError_MapsFailures(t *testing.T) {
 }
 
 // Test_ReadCode_ClassifiesFailedReads verifies that the code of a failed
-// read tells a query to correct and a read to repeat from other failures.
+// read tells a query to correct, a read to repeat and one its caller ended
+// from other failures.
 func Test_ReadCode_ClassifiesFailedReads(t *testing.T) {
 	for err, want := range map[error]codes.Code{
 		zone.ErrInvalidQuery:         codes.InvalidArgument,
 		zone.ErrInvalidTag:           codes.InvalidArgument,
 		zone.ErrGenerationSuperseded: codes.Aborted,
+		context.Canceled:             codes.Canceled,
+		context.DeadlineExceeded:     codes.DeadlineExceeded,
 		errors.New("pin refused"):    codes.Internal,
 	} {
 		require.Equal(t, want, crud.ReadCode(fmt.Errorf("read counters: %w", err)), err)

@@ -36,7 +36,8 @@ type Generation struct {
 	Gen               *layout.CpConfigGen
 	instance          *Instance
 	counterSelections *counterSelectionCache
-	// ctx is the pin's, which bounds the wait of Published too.
+	// ctx is the pin's context, which bounds the wait of a check and that of
+	// a release given no other.
 	ctx context.Context
 }
 
@@ -138,7 +139,8 @@ func (m *Instance) pinLocked(ctx context.Context) (*Generation, error) {
 // A result a publication overtook is dropped and read runs again on a new
 // pin, so everything returned belongs to one generation. Once publications
 // overtook every attempt the read fails with ErrGenerationSuperseded. Any
-// other error ends it at once. A failed read returns the zero value.
+// other error, that of the pin's context included, ends it at once. A
+// failed read returns the zero value.
 func ReadCurrent[T any](pin func() (*Generation, error), read func(*Generation) (T, error)) (T, error) {
 	for range currentReadAttempts - 1 {
 		result, err := readPinned(pin, read)
@@ -158,8 +160,8 @@ func readPinned[T any](pin func() (*Generation, error), read func(*Generation) (
 	}
 	defer generation.Release()
 	result, err := read(generation)
-	if err == nil && !generation.Published() {
-		err = ErrGenerationSuperseded
+	if err == nil {
+		err = generation.CheckPublished()
 	}
 	if err != nil {
 		return none, err
@@ -167,26 +169,30 @@ func readPinned[T any](pin func() (*Generation, error), read func(*Generation) (
 	return result, nil
 }
 
-// Published reports whether the instance still publishes the generation,
-// and false if the pin's context ends before that can be told.
+// CheckPublished returns nil while the instance still publishes the
+// generation and ErrGenerationSuperseded once a newer one replaced it.
 //
-// The publication lock orders the counter loads made so far against the
+// If the pin's context ends first, its error is returned instead. The
+// publication lock orders the counter loads made so far against the
 // workers of the generation that replaces this one. While this one is
 // published, the loads happen before that publication and so before every
 // increment made by a worker that adopted it, which none of them can then
 // have seen. The loads and the increments themselves need no ordering. The
 // pin keeps the address from being reused. The empty generation of an
 // instance that published nothing has nothing to supersede.
-func (m *Generation) Published() bool {
+func (m *Generation) CheckPublished() error {
 	if m.Gen == nil || m.instance == nil {
-		return true
+		return nil
 	}
 	cp := m.instance.Cp
 	if !m.instance.LockContext(m.ctx, &cp.GenLock.Locked) {
-		return false
+		return m.ctx.Err()
 	}
 	defer shm.UnlockSpin(&cp.GenLock.Locked)
-	return cp.CpConfigGen.Load() == m.Gen
+	if cp.CpConfigGen.Load() != m.Gen {
+		return ErrGenerationSuperseded
+	}
+	return nil
 }
 
 // Release drops the reference Pin took, as cp_config_gen_release does; a
@@ -195,10 +201,11 @@ func (m *Generation) Published() bool {
 // A publication that retired the generation while it was pinned left it
 // to the last reference, so the release that drops it frees the
 // generation and then reclaims the superseded agents only it held. It
-// takes the agent lock, which the caller must not hold. A generation no
-// pin produced is left alone.
+// takes the agent lock, which the caller must not hold, and stops waiting
+// for it once the pin's context ends. A generation no pin produced is left
+// alone.
 func (m *Generation) Release() {
-	m.ReleaseContext(context.Background())
+	m.ReleaseContext(m.ctx)
 }
 
 // ReleaseContext always drops the pin. Cancellation can defer the

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -150,32 +151,6 @@ func Test_Generation_ReleaseContext(t *testing.T) {
 	_, err := agent.Attach(instance, "next", 1<<20)
 	require.NoError(t, err)
 	require.Zero(t, superseded(t, instance, "restarting"))
-}
-
-// Test_Generation_Published_StopsWaitingWithItsPin verifies that a check
-// blocked on the publication lock ends with the context of the pin and
-// does not take the generation for published.
-func Test_Generation_Published_StopsWaitingWithItsPin(t *testing.T) {
-	instance := newPublished(t).Instance
-	ctx, cancel := context.WithCancel(t.Context())
-	generation, err := instance.PinContext(ctx)
-	require.NoError(t, err)
-	defer generation.Release()
-	require.True(t, generation.Published())
-	lock := &instance.Cp.GenLock.Locked
-	shm.LockSpin(lock)
-	published := make(chan bool, 1)
-	go func() { published <- generation.Published() }()
-	cancel()
-	select {
-	case still := <-published:
-		require.False(t, still)
-		shm.UnlockSpin(lock)
-	case <-time.After(5 * time.Second):
-		shm.UnlockSpin(lock)
-		<-published
-		t.Error("the check outlived the context of its pin")
-	}
 }
 
 // publishDropPipeline publishes a function whose chain runs a blackhole
@@ -788,6 +763,86 @@ func Test_ReadCurrent_GivesUpWhenOutpaced(t *testing.T) {
 		require.Equal(t, uint64(1), atomic.LoadUint64(&pinned.Gen.Refcnt), "attempt %d dropped its pin", idx)
 	}
 	requireUnpinned(t, memory)
+}
+
+// Test_ReadCurrent_EndsWithItsContext verifies that a read whose context
+// ends while it waits for a lock fails with the error of that context. It
+// neither takes the generation for superseded and pins another one nor
+// stays pinned.
+//
+// The waits pass in the fake time of a synctest bubble.
+func Test_ReadCurrent_EndsWithItsContext(t *testing.T) {
+	memory := newSwappable(t)
+	publication, agents := &memory.Instance.Cp.GenLock.Locked, &memory.Instance.Cp.AgentLock.Locked
+	unlock := func() {
+		shm.UnlockSpin(publication)
+		shm.UnlockSpin(agents)
+	}
+	cases := []struct {
+		name string
+		// locked takes the publication lock before the pin. Otherwise read
+		// takes the lock its attempt then waits for.
+		locked bool
+		read   func(generation *zone.Generation) ([]zone.CounterGroup, error)
+		pins   int
+	}{
+		{name: "at the pin", locked: true, pins: 1},
+		{name: "during the walk", read: func(generation *zone.Generation) ([]zone.CounterGroup, error) {
+			shm.LockSpin(publication)
+			return generation.Counters(deviceTags)
+		}, pins: 1},
+		{name: "after the walk", read: func(generation *zone.Generation) ([]zone.CounterGroup, error) {
+			groups, err := generation.Counters(deviceTags)
+			shm.LockSpin(publication)
+			return groups, err
+		}, pins: 1},
+		// This read is superseded first, so another pin finds the context
+		// ended.
+		{name: "at the release of a replaced generation", read: func(*zone.Generation) ([]zone.CounterGroup, error) {
+			err := publishSides(memory, "second", "drop")
+			shm.LockSpin(agents)
+			return nil, err
+		}, pins: 2},
+	}
+	ends := map[error]func(context.Context) (context.Context, context.CancelFunc){
+		context.Canceled: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			time.AfterFunc(time.Second, cancel)
+			return ctx, cancel
+		},
+		context.DeadlineExceeded: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, time.Second)
+		},
+	}
+	for _, tc := range cases {
+		for want, bound := range ends {
+			t.Run(tc.name+" "+want.Error(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					// A read that outlives its context gets the lock after all.
+					defer time.AfterFunc(time.Minute, unlock).Stop()
+					defer unlock()
+					ctx, cancel := bound(t.Context())
+					defer cancel()
+					began, pins := time.Now(), 0
+					if tc.locked {
+						shm.LockSpin(publication)
+					}
+
+					groups, err := zone.ReadCurrent(func() (*zone.Generation, error) {
+						pins++
+						return memory.Instance.PinContext(ctx)
+					}, tc.read)
+
+					require.ErrorIs(t, err, want)
+					require.NotErrorIs(t, err, zone.ErrGenerationSuperseded)
+					require.Nil(t, groups)
+					require.Equal(t, tc.pins, pins)
+					require.Less(t, time.Since(began), 2*time.Second)
+					requireUnpinned(t, memory)
+				})
+			})
+		}
+	}
 }
 
 // Test_ReadCurrent_KeepsQueryErrors verifies that a query refused for what

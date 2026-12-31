@@ -1,6 +1,7 @@
 package crud
 
 import (
+	"context"
 	"errors"
 
 	"google.golang.org/grpc/codes"
@@ -49,13 +50,16 @@ func PublishCode(err error, invalid ...error) codes.Code {
 //
 // A counter query the reader refuses reports InvalidArgument.
 // Publications that kept overtaking the read report Aborted, which a
-// caller may retry. Anything else reports Internal.
+// caller may retry. A read whose context ended reports Canceled or
+// DeadlineExceeded. Anything else reports Internal.
 func ReadCode(err error) codes.Code {
 	switch {
 	case errors.Is(err, zone.ErrInvalidQuery), errors.Is(err, zone.ErrInvalidTag):
 		return codes.InvalidArgument
 	case errors.Is(err, zone.ErrGenerationSuperseded):
 		return codes.Aborted
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return status.FromContextError(err).Code()
 	}
 	return codes.Internal
 }
