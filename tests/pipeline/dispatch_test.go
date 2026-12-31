@@ -22,6 +22,9 @@
 //
 //  6. A function finds no drop of an earlier function on its front, also when
 //     the first function runs on the front of the device entry itself.
+//
+//  7. The worker counts every dropped packet once, whether a chain, a
+//     zero-weight function or a zero-weight device entry drops it.
 package pipeline_test
 
 import (
@@ -187,6 +190,7 @@ func TestZeroWeightFunctionDropsAllPackets(t *testing.T) {
 		"zero-weight function must not forward any packet to output")
 	require.Len(t, result.Drop, packetCount,
 		"zero-weight function must drop all packets")
+	requireDisposed(t, h, packetCount)
 	require.Zero(t, moduleCounterPackets(t, h, configName, configName, configName+"_chain", "acl", configName, "rx"))
 }
 
@@ -248,6 +252,7 @@ func TestSequentialSingleChainFunctions(t *testing.T) {
 		"allow-then-deny pipeline must not forward any packet to egress")
 	require.Len(t, result.Drop, packetCount,
 		"allow-then-deny pipeline must drop all packets")
+	requireDisposed(t, h, packetCount)
 
 	// The funcB input counter must equal N: the single-chain fast path handed
 	// funcA's forwarded packets to funcB intact.
@@ -302,6 +307,7 @@ func TestZeroWeightDeviceEntryDropsAllPackets(t *testing.T) {
 		"zero-weight device entry must not forward any packet to output")
 	require.Len(t, result.Drop, packetCount,
 		"zero-weight device entry must drop all packets")
+	requireDisposed(t, h, packetCount)
 	require.Zero(t, moduleCounterPackets(t, h, configName, configName, configName+"_chain", "acl", configName, "rx"))
 }
 
@@ -491,6 +497,16 @@ func TestEmptyPipelineDeviceDropsAllPackets(t *testing.T) {
 		"device entry with no pipeline must not forward any packet")
 	require.Len(t, result.Drop, packetCount,
 		"device entry with no pipeline must drop all packets")
+}
+
+// requireDisposed verifies that worker zero has counted exactly so many
+// dropped packets since the dataplane started.
+func requireDisposed(t *testing.T, harness *nativetest.Dataplane, packets int) {
+	t.Helper()
+
+	workers, err := harness.Instance().WorkerCounters()
+	require.NoError(t, err)
+	require.Equal(t, uint64(packets), workers[0].Disposed)
 }
 
 // demuxHashes are the hashes of one batch through a parent of two children
@@ -806,6 +822,7 @@ func Test_HashDemux_SelectsByWeightShares(t *testing.T) {
 						output = append(output, packet.SrcPort)
 					}
 					require.ElementsMatch(t, forwarded, output, "the packets the even children forward")
+					requireDisposed(t, h, len(packets)-len(forwarded))
 					for idx, count := range want {
 						child, acl := fmt.Sprintf("child%d", idx), "allow"
 						if idx%2 == 1 {
@@ -973,6 +990,7 @@ func Test_Dispatch_LaterFunctionSeesNoEarlierDrops(t *testing.T) {
 	result, err := capture.Round(0, 0, frames...)
 	require.NoError(t, err)
 	require.Len(t, result.Drop, len(frames))
+	requireDisposed(t, capture.Dataplane, len(frames))
 
 	skipped := moduleCounterPackets(t, capture.Dataplane, "capture", "capture", "capture", pdumpshm.ModuleType, pdumptest.Name, "pdump_rate_skipped")
 	require.Equal(t, uint64(1), skipped, "the capture must count the drops of its own chain only")

@@ -1055,6 +1055,7 @@ dispatch_locked(
 
 	packet_list_concat(&result->output, &packet_front->output);
 	packet_list_concat(&result->drop, &packet_front->drop);
+	*dp_worker->disposed_count += packet_front->drop_count;
 	packet_front_init(packet_front);
 
 	// The write stage a real worker runs is absent here, so the
