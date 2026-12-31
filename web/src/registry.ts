@@ -7,7 +7,7 @@ const SECTION_ORDER: Record<NavSection, number> = {
     Operators: 2,
 };
 
-const discovered = import.meta.glob<PageManifest>(
+const discovered = import.meta.glob<PageManifest | undefined>(
     [
         '../builtin/*/manifest.ts',
         '../../modules/*/web/manifest.ts',
@@ -18,10 +18,12 @@ const discovered = import.meta.glob<PageManifest>(
 );
 
 /** All page manifests discovered across the web roots, ordered for the sidebar. */
-export const manifests: PageManifest[] = Object.values(discovered).sort((a, b) => {
-    const bySection = SECTION_ORDER[a.section] - SECTION_ORDER[b.section];
-    return bySection !== 0 ? bySection : a.navOrder - b.navOrder;
-});
+export const manifests: PageManifest[] = Object.values(discovered)
+    .filter((manifest) => manifest !== undefined)
+    .sort((a, b) => {
+        const bySection = SECTION_ORDER[a.section] - SECTION_ORDER[b.section];
+        return bySection !== 0 ? bySection : a.navOrder - b.navOrder;
+    });
 
 /** A discovered page paired with its lazily-loaded body component.
  *

@@ -34,6 +34,8 @@ func Test_Lab_RPC(t *testing.T) {
 		labCall(t, client.PrepareCreate, new(fb.PrepareCreateRequestT))
 	case "CreateService":
 		labCall(t, client.CreateService, new(fb.CreateServiceRequestT))
+	case "BatchGetServicePolicies":
+		labCall(t, client.BatchGetServicePolicies, new(fb.BatchGetServicePoliciesRequestT))
 	case "ApplyServicePolicy":
 		labCall(t, client.ApplyServicePolicy, new(fb.ApplyServicePolicyRequestT))
 	case "ListSessions":

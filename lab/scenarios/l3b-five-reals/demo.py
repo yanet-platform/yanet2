@@ -3,6 +3,7 @@ import base64
 import errno
 import json
 import os
+from pathlib import Path
 import secrets
 import socket
 import subprocess
@@ -15,10 +16,11 @@ VIPS = {
     'l3b-demo-v6-hash': ('2001:db8:10::10', 'hash', '[2001:db8:20::1]'),
     'l3b-demo-v6-wrr': ('2001:db8:10::11', 'wrr', '[2001:db8:20::2]'),
 }
+ALL_VIPS = {**VIPS, 'l3b-demo-v6-wlc': ('2001:db8:10::12', 'wlc', '[2001:db8:20::3]')}
 REALS = [f'192.0.2.{i}' for i in range(11, 16)]
 
 
-def cli(*args, document=None):
+def cli(*args, document=None, timeout=None):
     with tempfile.NamedTemporaryFile(mode='w') as f:
         if document is not None:
             json.dump(document, f)
@@ -30,7 +32,7 @@ def cli(*args, document=None):
             '--client-cert', '/run/l3b/l3b-operator.pem', '--client-key', '/run/l3b/l3b-operator.key',
         ]
         try:
-            output = subprocess.check_output(command)
+            output = subprocess.check_output(command, timeout=timeout)
         except subprocess.CalledProcessError as error:
             raise SystemExit(error.output.decode()) from error
         return json.loads(output)
@@ -43,21 +45,27 @@ def create(kind, name, document=None):
     return {'name': name, 'incarnation': permit['planned_incarnation']}
 
 
-def rpc(method, owner='checker', **body):
+def rpc(method, owner='checker', *, timeout=15, **body):
+    if method == 'BatchUpdateRealServerState' and Path('/run/l3b/operator-mode').exists():
+        raise RuntimeError('operational state belongs to the operator')
     output = subprocess.check_output(
         ['/run/l3b/guest', '-test.run=^Test_Lab_RPC$'],
         env=dict(os.environ, L3B_LAB_OWNER=owner, L3B_LAB_METHOD=method),
-        input=json.dumps(body), text=True, timeout=15,
+        input=json.dumps(body), text=True, timeout=timeout,
     )
     return json.loads(output.splitlines()[0])
+
+
+def service_policies(timeout=10):
+    return rpc('BatchGetServicePolicies', owner='acl-operator', names=['l3b-demo'], timeout=timeout)
 
 
 def address(row):
     return socket.inet_ntoa(base64.b64decode(row['real']['key']['destination_address']))
 
 
-def status(name):
-    page = rpc('GetVirtualServiceStatus', name=name)['page']
+def status(name, timeout=10):
+    page = rpc('GetVirtualServiceStatus', name=name, timeout=timeout)['page']
     if not page['end'].get('complete') or sorted(map(address, page['reals'])) != REALS:
         raise ValueError('expected one complete five-real status page')
     return page
@@ -110,7 +118,7 @@ def state(name, destination, enabled):
     row = next(row for row in page['reals'] if address(row) == destination)
     real = dict(destination=destination, incarnation=row['real']['incarnation'])
     cli('vs', 'set-real-state', '--name', name, '--expected-token', page['accepted_token'],
-        document=dict(targets=[dict(real=real, enabled=enabled)]))
+        document=dict(targets=[dict(real=real, enabled=enabled)]), timeout=10)
 
 
 def weights(name, *assignments):
@@ -205,6 +213,8 @@ def snapshot(name):
 
 if __name__ == '__main__':
     command, *args = sys.argv[1:]
+    if Path('/run/l3b/operator-mode').exists():
+        raise SystemExit('Use live.py or web.py in operator mode')
     if command == 'policy':
         policy(*args)
     elif command == 'publish':

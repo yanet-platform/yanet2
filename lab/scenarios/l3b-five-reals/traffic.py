@@ -7,24 +7,36 @@ import socket
 import sys
 import time
 
-from demo import VIPS
+from demo import ALL_VIPS
 
 REQUEST = b"GET / HTTP/1.0\r\nHost: vip\r\n\r\n"
 
 
-async def send_one(loop, family, address):
+class ConnectTimeout(asyncio.TimeoutError):
+    pass
+
+
+async def send_one(loop, family, address, timeout):
     with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.setblocking(False)
-        await loop.sock_connect(sock, address)
-        await loop.sock_sendall(sock, REQUEST)
-        response = bytearray()
-        while True:
-            data = await loop.sock_recv(sock, 4096)
-            if not data:
-                break
-            response.extend(data)
-            if len(response) > 8192:
-                raise ValueError("response exceeds 8192 bytes")
+        deadline = loop.time() + timeout
+        try:
+            await asyncio.wait_for(loop.sock_connect(sock, address), timeout)
+        except asyncio.TimeoutError as error:
+            raise ConnectTimeout() from error
+        return await asyncio.wait_for(http_request(loop, sock), deadline - loop.time())
+
+
+async def http_request(loop, sock):
+    await loop.sock_sendall(sock, REQUEST)
+    response = bytearray()
+    while True:
+        data = await loop.sock_recv(sock, 4096)
+        if not data:
+            break
+        response.extend(data)
+        if len(response) > 8192:
+            raise ValueError("response exceeds 8192 bytes")
     headers, separator, body = bytes(response).partition(b"\r\n\r\n")
     status, *fields = headers.split(b"\r\n")
     if not separator or not status.startswith((b"HTTP/1.0 200 ", b"HTTP/1.1 200 ")):
@@ -46,33 +58,41 @@ async def measure(host, port, count, concurrency, timeout):
     address = (host, port, 0, 0) if ipv6 else (host, port)
     loop = asyncio.get_running_loop()
     counts = {f"real-{index}": 0 for index in range(1, 6)}
-    listeners = {vip: listener for vip, _, listener in VIPS.values()}
+    listeners = {vip: listener for vip, _, listener in ALL_VIPS.values()}
     endpoints = [listeners[host]] if host in listeners else listeners.values()
     expected = {
         f"{name} ({endpoint}:{18080 + index})\n".encode(): name
         for endpoint in endpoints for index, name in enumerate(counts, 1)
     }
     errors = 0
+    invalid_http = 0
+    timeouts = connect_timeouts = 0
     done = 0
     next_index = 0
     tty = sys.stderr.isatty()
 
     async def worker():
-        nonlocal done, errors, next_index
+        nonlocal done, errors, next_index, invalid_http, timeouts, connect_timeouts
         while True:
             index = next_index
             next_index += 1
             if index >= count:
                 return
             try:
-                body = await asyncio.wait_for(send_one(loop, family, address), timeout)
+                body = await send_one(loop, family, address, timeout)
                 if body not in expected:
                     raise ValueError(f"unexpected response {body[:80]!r}")
                 counts[expected[body]] += 1
-            except (OSError, asyncio.TimeoutError, ValueError) as error:
+            except (ConnectionError, asyncio.TimeoutError, ValueError) as error:
                 if not errors:
                     print(f"request {index + 1}: {error!r}", file=sys.stderr)
                 errors += 1
+                if isinstance(error, ValueError):
+                    invalid_http += 1
+                elif isinstance(error, asyncio.TimeoutError):
+                    timeouts += 1
+                    if isinstance(error, ConnectTimeout):
+                        connect_timeouts += 1
             done += 1
             if tty and (done % 500 == 0 or done == count):
                 print(f"\r  progress: {done}/{count}", end="", file=sys.stderr, flush=True)
@@ -86,12 +106,15 @@ async def measure(host, port, count, concurrency, timeout):
     elapsed = time.monotonic() - start
     if done != count or sum(counts.values()) + errors != done:
         raise RuntimeError("inconsistent completed request count")
-    print(json.dumps(dict(
+    return dict(
         counts=[counts[f"real-{index}"] for index in range(1, 6)],
         total=done,
         errors=errors,
-        elapsed=round(elapsed, 2),
-    )))
+        invalid_http=invalid_http,
+        timeouts=timeouts,
+        connect_timeouts=connect_timeouts,
+        elapsed=elapsed,
+    )
 
 
 def main():
@@ -103,7 +126,7 @@ def main():
     timeout = float(sys.argv[5]) if len(sys.argv) > 5 else 5.0
     if not 1 <= port <= 65535 or count <= 0 or concurrency <= 0 or not math.isfinite(timeout) or timeout <= 0:
         raise SystemExit("expected a valid port, positive count and concurrency, and finite positive timeout")
-    asyncio.run(measure(host, port, count, concurrency, timeout))
+    print(json.dumps(asyncio.run(measure(host, port, count, concurrency, timeout))))
 
 
 if __name__ == "__main__":

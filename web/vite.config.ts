@@ -2,6 +2,7 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { l3bLab } from './l3bLab';
 
 const ReactCompilerConfig = {};
 
@@ -51,6 +52,7 @@ const spaHtmlFallback = (): Plugin => ({
 
 export default defineConfig({
     plugins: [
+        process.env.VITE_L3B_LAB && l3bLab(process.env.VITE_L3B_LAB),
         spaHtmlFallback(),
         react({
             babel: {
@@ -95,7 +97,7 @@ export default defineConfig({
         },
     },
     server: {
-        host: '::',
+        host: process.env.VITE_L3B_LAB ? '127.0.0.1' : '::',
         port: devPort,
         allowedHosts: ['yanet-dev-esafronov.vla.yp-c.yandex.net'],
         // Allow the dev server to read co-located module web sources above
