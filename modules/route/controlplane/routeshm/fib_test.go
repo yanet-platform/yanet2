@@ -62,7 +62,7 @@ func Test_NewFIB_RefusesBeforeAllocating(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := routeshm.NewFIB(&agent.Agent{}, tc.object, tableDevices, tc.entries, nil)
+			_, _, err := routeshm.NewFIB(&agent.Agent{}, tc.object, tableDevices, tc.entries, nil)
 
 			require.ErrorIs(t, err, tc.want)
 		})
@@ -127,7 +127,7 @@ func Test_NewFIB_RefusedTableGivesBackEveryByte(t *testing.T) {
 			owner := newOwner(16 * datasize.MB)
 			free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 
-			object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(append(exhaustingEntries(), tc.entry)), nil)
+			object, _, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(append(exhaustingEntries(), tc.entry)), nil)
 
 			require.ErrorIs(t, err, tc.want)
 			require.Nil(t, object)
@@ -146,7 +146,7 @@ func Test_NewFIB_RefusesRoutesPastTheLimit(t *testing.T) {
 	entries := distinctRoutes(routeshm.MaxRoutes + 1)
 	// Reject the excess route before registering its counter.
 	entries[routeshm.MaxRoutes].Nexthops[0].Counter = strings.Repeat("x", len(layout.Counter{}.Name))
-	object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(entries), nil)
+	object, _, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(entries), nil)
 
 	require.ErrorIs(t, err, routeshm.ErrTooManyNexthops)
 	require.Nil(t, object)
@@ -188,6 +188,27 @@ func Test_NewFIB_MapsEveryEntryOfALargeTable(t *testing.T) {
 		got = append(got, list)
 	})
 	require.Equal(t, want, got)
+}
+
+// Test_NewFIB_TakesUnreachedCountersOffRoutes verifies that a table keeps
+// and counts a route no range reaches any more but takes its counter off
+// it, and that the counter stays registered for a later table to go on with.
+func Test_NewFIB_TakesUnreachedCountersOffRoutes(t *testing.T) {
+	object, facts, err := routeshm.NewFIB(newOwner(4*datasize.MB), "route0", tableDevices, slices.Values([]routeshm.Entry{
+		prefixEntry("10.0.0.0/24", hop(0x0a, "port0", "nexthop_covered")),
+		prefixEntry("10.0.0.0/16", hop(0x0b, "port1", "nexthop_covering")),
+		prefixEntry("fd00::/16", hop(0x0c, "port0", "nexthop_v6")),
+	}), nil)
+	require.NoError(t, err)
+
+	require.Equal(t, routeshm.TableFacts{RangesV4: 1, RangesV6: 1, Routes: 3}, facts)
+	fib := &fibObjectOf(object).Fib
+	var counters []uint64
+	for _, route := range sliceOf(fib.Routes.Get(), fib.RouteCount) {
+		counters = append(counters, route.CounterId)
+	}
+	require.Equal(t, []uint64{layout.CounterInvalid, 1, 2}, counters)
+	require.Equal(t, []string{"nexthop_covered", "nexthop_covering", "nexthop_v6"}, counterNames(&object.LinkCounterRegistry))
 }
 
 // Test_NewFIB_WritesRoutesAndListsInEntryOrder verifies that the table
@@ -292,7 +313,7 @@ func Test_NewFIB_ExhaustedAgentFreesEverything(t *testing.T) {
 	entries := exhaustingEntries()
 
 	nativetest.FailEachAllocation(t, &owner.Agent.BlockAllocator, func() error {
-		object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(entries), nil)
+		object, _, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(entries), nil)
 		if err == nil {
 			err = routeshm.FreeFIB(object)
 		}
@@ -329,7 +350,7 @@ func Test_NewFIB_ExhaustedTreeFreesEverything(t *testing.T) {
 			defer restore()
 			free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
 
-			_, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values([]routeshm.Entry(nil)), nil)
+			_, _, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values([]routeshm.Entry(nil)), nil)
 
 			require.ErrorIs(t, err, shmalloc.ErrNoMemory)
 			requireAgentAsFound(t, owner, free)
@@ -363,7 +384,7 @@ func Test_FreeFIB_GivesAgentBackEveryByte(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			owner := newOwner(16 * datasize.MB)
 			free := shmalloc.FreeSize(&owner.Agent.BlockAllocator)
-			object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(tc.entries), slices.Values(tc.hosts))
+			object, _, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(tc.entries), slices.Values(tc.hosts))
 			require.NoError(t, err)
 
 			require.NoError(t, routeshm.FreeFIB(object))
@@ -380,7 +401,7 @@ func Test_FreeFIB_RefusedWhilePublishedThenFreed(t *testing.T) {
 	dataplane := newRouteDataplane(t)
 	instance := dataplane.Instance()
 	free := shmalloc.FreeSize(&dataplane.owner.Agent.BlockAllocator)
-	object, err := routeshm.NewFIB(dataplane.owner, "route0", tableDevices, slices.Values(exhaustingEntries()), nil)
+	object, _, err := routeshm.NewFIB(dataplane.owner, "route0", tableDevices, slices.Values(exhaustingEntries()), nil)
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
 	generation, err := instance.Pin()
@@ -433,7 +454,7 @@ func Test_FreeFIB_SplitTreesGiveBackEveryByte(t *testing.T) {
 	pages, entries, want := splitTable(instance.Dp.VmapPageSize)
 	module, table, err := routeshm.NewModule(dataplane.owner, "route0", []string{"port0"})
 	require.NoError(t, err)
-	object, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries), nil)
+	object, _, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries), nil)
 	require.NoError(t, err)
 	fib := &fibObjectOf(object).Fib
 	require.EqualValues(t, pages, fib.LpmV4.Pages.ElemLen, "IPv4 tree pages")
@@ -506,11 +527,11 @@ func Test_UpdateObjects_RefusesTreePastItsView(t *testing.T) {
 			entries := tc.entries(instance.Dp.VmapPageSize)
 			module, table, err := routeshm.NewModule(dataplane.owner, "route0", []string{"port0"})
 			require.NoError(t, err)
-			published, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries), nil)
+			published, _, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries), nil)
 			require.NoError(t, err)
 			require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{published}, dataplane.deliver()))
 			require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, dataplane.deliver()))
-			object, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries), nil)
+			object, _, err := routeshm.NewFIB(dataplane.owner, "route0", table, slices.Values(entries), nil)
 			require.NoError(t, err)
 			tree := tc.tree(&fibObjectOf(object).Fib)
 			pages := &tree.Pages
@@ -580,7 +601,7 @@ func Benchmark_NewFIB(b *testing.B) {
 	entries := fullTableShape(1000, 63, 250, 31)
 	owner := newOwner(64 * datasize.MB)
 	for b.Loop() {
-		object, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(entries), nil)
+		object, _, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(entries), nil)
 		require.NoError(b, err)
 		b.StopTimer()
 		require.NoError(b, routeshm.FreeFIB(object))
@@ -602,7 +623,7 @@ func Benchmark_UpdateObjects(b *testing.B) {
 	var published *layout.CpObject
 	for b.Loop() {
 		b.StopTimer()
-		object, err := routeshm.NewFIB(dataplane.owner, "route0", tableDevices, slices.Values(entries), nil)
+		object, _, err := routeshm.NewFIB(dataplane.owner, "route0", tableDevices, slices.Values(entries), nil)
 		require.NoError(b, err)
 		b.StartTimer()
 		require.NoError(b, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))

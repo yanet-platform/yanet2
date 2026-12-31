@@ -140,17 +140,15 @@ func (m *backend) NewModule(name string, devices []string) (ModuleHandle, []stri
 }
 
 func (m *backend) NewFIB(name string, devices []string, entries iter.Seq[routeshm.Entry], hosts iter.Seq[routeshm.Host]) (FIBHandle, error) {
-	object, err := routeshm.NewFIB(m.agent, name, devices, entries, hosts)
+	object, facts, err := routeshm.NewFIB(m.agent, name, devices, entries, hosts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create fib object: %w", err)
 	}
-	// The table never changes once published, so its facts are measured
-	// once, by one walk of its trees.
 	return &fibHandle{
 		instance: m.agent.Instance,
 		options:  m.options,
 		object:   object,
-		facts:    routeshm.Seal(object),
+		facts:    facts,
 	}, nil
 }
 
@@ -182,7 +180,7 @@ func (m *backend) NexthopCounters(name string, tags []metrics.Label) ([]CounterV
 		if object == nil {
 			return nil, nil
 		}
-		names, read := metrics.Query(tags, metrics.WithEntryCounters(routeshm.NexthopCounterNames(object)))
+		names, read := metrics.Query(tags, metrics.WithEntryCounters(routeshm.NexthopCounterNames(m.agent, object)))
 		if !read {
 			return nil, nil
 		}

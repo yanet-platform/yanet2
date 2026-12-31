@@ -60,7 +60,8 @@ type Host struct {
 	Nexthop Nexthop
 }
 
-// NewFIB builds a route table object in the agent's memory.
+// NewFIB builds a route table object in the agent's memory and returns it
+// with its facts.
 //
 // The object name is checked, and a nil entry iterator refused as an invalid
 // table, before anything is allocated; the one walk then checks each entry
@@ -76,30 +77,31 @@ type Host struct {
 // reusing its nexthops, as no entry is kept past its turn.
 //
 // Hosts are consumed once after the entries, in any address family order.
-// A nil host iterator means there are no direct hosts.
+// A nil host iterator means there are no direct hosts. A route of the built
+// table names a counter only if a range or host reaches that counter.
 func NewFIB(
 	owner *agent.Agent,
 	name string,
 	devices []string,
 	entries iter.Seq[Entry],
 	hosts iter.Seq[Host],
-) (_ *layout.CpObject, err error) {
+) (_ *layout.CpObject, _ TableFacts, err error) {
 	if err := cpconfig.CheckObjectNames(objectType, name); err != nil {
-		return nil, err
+		return nil, TableFacts{}, err
 	}
 	if entries == nil {
-		return nil, fmt.Errorf("route table %q: %w: no entries given", name, ErrInvalidTable)
+		return nil, TableFacts{}, fmt.Errorf("route table %q: %w: no entries given", name, ErrInvalidTable)
 	}
 
 	context := &owner.Agent.MemoryContext
 	object := (*layout.RouteFibObject)(shmalloc.ContextAlloc(context, objectSize))
 	if object == nil {
-		return nil, fmt.Errorf("allocate route table %q: %w", name, shmalloc.ErrNoMemory)
+		return nil, TableFacts{}, fmt.Errorf("allocate route table %q: %w", name, shmalloc.ErrNoMemory)
 	}
 	*object = layout.RouteFibObject{}
 	if err := cpconfig.InitObject(&object.CpObject, owner, objectType, name); err != nil {
 		shmalloc.ContextFree(context, unsafe.Pointer(object), objectSize)
-		return nil, err
+		return nil, TableFacts{}, err
 	}
 	// No registry or generation has seen the object, so a failure
 	// destroys it at once: every free of the walk is safe on a part the
@@ -111,9 +113,26 @@ func NewFIB(
 	}()
 
 	if err := fillTable(object, devices, entries, hosts); err != nil {
-		return nil, fmt.Errorf("route table %q: %w", name, err)
+		return nil, TableFacts{}, fmt.Errorf("route table %q: %w", name, err)
 	}
-	return &object.CpObject, nil
+	return &object.CpObject, dropUnreachedCounters(object), nil
+}
+
+// dropUnreachedCounters takes every counter no range or host reaches off
+// the routes naming it and returns the facts the same walk measured.
+//
+// The counter stays registered, so a nexthop that a later table reaches
+// again keeps its totals.
+func dropUnreachedCounters(object *layout.RouteFibObject) TableFacts {
+	table := newTableReader(object)
+	facts, reached := table.Measure()
+	routes := table.CountedRoutes()
+	for idx := range routes {
+		if id := routes[idx].CounterId; id != layout.CounterInvalid && !reached[id] {
+			routes[idx].CounterId = layout.CounterInvalid
+		}
+	}
+	return facts
 }
 
 // fillTable walks the entries once, appending routes and lists and

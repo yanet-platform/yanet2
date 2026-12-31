@@ -343,10 +343,10 @@ func (m *fakeBackend) NewModule(name string, devices []string) (route.ModuleHand
 	return handle, table, nil
 }
 
-// NewFIB derives the returned handle's counter names straight off
-// entries, without resolving overlaps: the fake has no LPM, so a test
-// exercising shadowed-nexthop exclusion must go through the real backend
-// instead.
+// NewFIB records the table and counts its hosts.
+//
+// The fake has no LPM, so a test of overlapping entries must go through the
+// real backend instead.
 func (m *fakeBackend) NewFIB(name string, devices []string, ranges iter.Seq[routeshm.Entry], direct iter.Seq[routeshm.Host]) (route.FIBHandle, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1272,8 +1272,11 @@ func Test_RouteService_UpdateFIB_RestartObjectPublishFailureAfterGrownModuleKeep
 	require.NoError(t, err)
 	requireHostGauges(t, all, 1, 1)
 	require.Empty(t, findMetrics(all, "route_config_updated_timestamp_seconds"))
-	require.NotEmpty(t, findMetrics(all, "route_nexthop_packets"),
-		"the counters of the table still running must keep being scraped")
+	for name, want := range map[string]uint64{"route_nexthop_packets": 7, "route_nexthop_bytes": 700} {
+		require.Len(t, findMetrics(all, name), 1)
+		kept := requireMetric(t, all, name, map[string]string{"config": "cfg", "counter": "nexthop_a"})
+		require.Equal(t, want, kept.Counter, "the counters of the table still running must keep being scraped")
+	}
 
 	list, err := service.ListConfigs(t.Context(), &routefb.ListConfigsRequest{})
 	require.NoError(t, err)

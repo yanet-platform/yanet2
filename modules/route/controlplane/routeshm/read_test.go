@@ -7,11 +7,11 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
-	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
@@ -50,7 +50,7 @@ func Test_ReadPublished_ReadsModuleAndTable(t *testing.T) {
 	dataplane := newRouteDataplane(t)
 	instance := dataplane.Instance()
 	dataplane.publish(t, "route0", []string{"port2", "port1"})
-	object, err := routeshm.NewFIB(dataplane.owner, "orphan", nil, slices.Values([]routeshm.Entry(nil)), nil)
+	object, _, err := routeshm.NewFIB(dataplane.owner, "orphan", nil, slices.Values([]routeshm.Entry(nil)), nil)
 	require.NoError(t, err)
 	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{object}, dataplane.deliver()))
 
@@ -145,7 +145,7 @@ func Test_ReadFIB_OutOfRangeReadsEmpty(t *testing.T) {
 	instance := dataplane.Instance()
 	module, _, err := routeshm.NewModule(dataplane.owner, "route0", []string{"port1"})
 	require.NoError(t, err)
-	object, err := routeshm.NewFIB(dataplane.owner, "route0", []string{"", "port1", "port2"}, slices.Values([]routeshm.Entry{
+	object, _, err := routeshm.NewFIB(dataplane.owner, "route0", []string{"", "port1", "port2"}, slices.Values([]routeshm.Entry{
 		prefixEntry("10.0.0.0/24", hop(0x0a, "port1", "nexthop_a")),
 		prefixEntry("10.0.1.0/24", hop(0x0b, "port2", "nexthop_b")),
 		prefixEntry("10.0.2.0/24", hop(0x0c, "port1", "nexthop_c"), hop(0x0a, "port1", "")),
@@ -185,19 +185,74 @@ func Test_ReadFIB_OutOfRangeReadsEmpty(t *testing.T) {
 	}, snapshot.Entries)
 }
 
-// Test_Seal_KeepsReachedCounters verifies that sealing a table counts its
-// routes, those no range reaches any more included, and leaves counters to
-// the reached ones alone.
-func Test_Seal_KeepsReachedCounters(t *testing.T) {
-	object := (*layout.CpObject)(unsafe.Pointer(newTable(t, newOwner(4*datasize.MB),
-		prefixEntry("10.0.0.0/24", hop(0x0a, "port0", "nexthop_shadowed")),
-		prefixEntry("10.0.0.0/16", hop(0x0b, "port1", "nexthop_b")),
-		prefixEntry("fd00::/16", hop(0x0c, "port0", "nexthop_c")),
-		prefixEntry("fd01::/16", hop(0x0c, "port0", "nexthop_c")),
-	)))
+// Test_NexthopCounterNames_ListsReachedCounters verifies that the names are
+// those of the counters a range or host of the table reaches, each once.
+//
+// A table of another agent reads the same as one of the reading agent, even
+// if a covered route still names its counter, and stays as published.
+func Test_NexthopCounterNames_ListsReachedCounters(t *testing.T) {
+	covered := prefixEntry("10.0.0.0/24", hop(0x0a, "port0", "nexthop_covered"))
+	covering := prefixEntry("10.0.0.0/16", hop(0x0b, "port1", "nexthop_covering"))
+	coveredHost := routeshm.Host{Address: netip.MustParseAddr("192.0.2.1"), Nexthop: hop(0x0a, "port0", "")}
+	lastCounted := distinctRoutes(routeshm.MaxRoutes)
+	lastCounted[routeshm.MaxRoutes-1].Nexthops[0].Counter = "nexthop_last"
+	// Every host has a route of its own, together as many as entries may have.
+	manyHosts := make([]routeshm.Host, routeshm.MaxRoutes)
+	for idx := range manyHosts {
+		manyHosts[idx] = routeshm.Host{
+			Address: netip.AddrFrom4([4]byte{198, 18, byte(idx >> 8), byte(idx)}),
+			Nexthop: routeshm.Nexthop{DstMAC: [6]byte{0x06, 0, 0, 0, byte(idx >> 8), byte(idx)}, SrcMAC: local, Device: "port0"},
+		}
+	}
+	cases := []struct {
+		name    string
+		entries []routeshm.Entry
+		hosts   []routeshm.Host
+		want    []string
+	}{
+		{
+			name:    "a covered nexthop",
+			entries: []routeshm.Entry{covered, covering},
+			want:    []string{"nexthop_covering"},
+		},
+		{
+			name:    "a covered nexthop of a host",
+			entries: []routeshm.Entry{covered, covering},
+			hosts:   append(manyHosts, coveredHost),
+			want:    []string{"nexthop_covered", "nexthop_covering"},
+		},
+		{
+			name:    "a covered nexthop counted with another",
+			entries: []routeshm.Entry{covered, covering, prefixEntry("fd00::/16", hop(0x0c, "port0", "nexthop_covered"))},
+			want:    []string{"nexthop_covered", "nexthop_covering"},
+		},
+		{
+			name:    "a covered nexthop and hosts of others",
+			entries: []routeshm.Entry{covered, covering},
+			hosts:   manyHosts,
+			want:    []string{"nexthop_covering"},
+		},
+		{
+			name:    "the last nexthop entries may have",
+			entries: lastCounted,
+			hosts:   manyHosts,
+			want:    []string{"nexthop_last"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := newOwner(16 * datasize.MB)
+			object, _, err := routeshm.NewFIB(owner, "route0", tableDevices, slices.Values(tc.entries), slices.Values(tc.hosts))
+			require.NoError(t, err)
 
-	facts := routeshm.Seal(object)
+			require.Equal(t, tc.want, routeshm.NexthopCounterNames(owner, object))
 
-	require.Equal(t, routeshm.TableFacts{RangesV4: 1, RangesV6: 1, Routes: 3}, facts)
-	require.Equal(t, []string{"nexthop_b", "nexthop_c"}, routeshm.NexthopCounterNames(object))
+			fib := &fibObjectOf(object).Fib
+			routes := sliceOf(fib.Routes.Get(), fib.RouteCount)
+			routes[0].CounterId = 0
+			published := slices.Clone(routes)
+			require.Equal(t, tc.want, routeshm.NexthopCounterNames(&agent.Agent{Agent: &layout.Agent{}}, object))
+			require.Equal(t, published, routes)
+		})
+	}
 }

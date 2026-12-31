@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
@@ -128,62 +130,23 @@ type TableFacts struct {
 	Routes uint64
 }
 
-// Seal measures a route table object NewFIB built and takes the counter
-// off every route no range or host reaches.
+// NexthopCounterNames returns the names of the counters the ranges and
+// hosts of a published table reach, each once.
 //
-// The table then tells by its routes alone which nexthops can count. Seal
-// writes it, so it runs before the object is published.
-func Seal(object *layout.CpObject) TableFacts {
-	fibObject := fibObjectOf(object)
-	table := newTableReader(fibObject)
-	facts := TableFacts{Routes: fibObject.Fib.RouteCount}
-	reached := map[*layout.Route]struct{}{}
-	seen := map[uint32]struct{}{}
-	table.Ranges(func(_ uint32, key []byte, route uint32) {
-		reached[table.Route(uint64(route))] = struct{}{}
-		if len(key) == 4 {
-			facts.HostsV4++
-		} else {
-			facts.HostsV6++
-		}
-	}, func(family uint8, _, _ []byte, list uint32) {
-		if family == AddressFamilyIPv4 {
-			facts.RangesV4++
-		} else {
-			facts.RangesV6++
-		}
-		if _, ok := seen[list]; ok {
-			return
-		}
-		seen[list] = struct{}{}
-		for _, route := range table.Members(list) {
-			reached[route] = struct{}{}
-		}
-	})
-	for idx := range facts.Routes {
-		route := table.Route(idx)
-		if _, ok := reached[route]; !ok {
-			route.CounterId = layout.CounterInvalid
-		}
+// The routes of a table the reading agent built name no other counter.
+// Those of a table an earlier process left behind may, so its trees are
+// walked if the routes name any.
+func NexthopCounterNames(reader *agent.Agent, object *layout.CpObject) []string {
+	table := newTableReader(fibObjectOf(object))
+	reached := table.NamedCounters()
+	if object.Entity.Agent.Get() != reader.Agent && slices.Contains(reached, true) {
+		_, reached = table.Measure()
 	}
-	return facts
-}
 
-// NexthopCounterNames returns the names the routes of a sealed table
-// object count under, each once, in route order.
-func NexthopCounterNames(object *layout.CpObject) []string {
-	fibObject := fibObjectOf(object)
-	table := newTableReader(fibObject)
-	names := []string{}
-	seen := map[uint64]struct{}{}
-	for idx := range fibObject.Fib.RouteCount {
-		id := table.Route(idx).CounterId
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		if name := table.CounterName(id); name != "" {
-			names = append(names, name)
+	var names []string
+	for id, ok := range reached {
+		if ok {
+			names = append(names, table.CounterName(uint64(id)))
 		}
 	}
 	return names
@@ -212,6 +175,62 @@ func newTableReader(object *layout.RouteFibObject) *tableReader {
 		indexes:  sliceOf(fib.RouteIndexes.Get(), fib.RouteIndexCount),
 		counters: registry,
 	}
+}
+
+// Measure walks the trees once for the facts of the table and for whether
+// a range or host reaches each counter, by counter ID.
+func (m *tableReader) Measure() (TableFacts, []bool) {
+	facts := TableFacts{Routes: uint64(len(m.routes))}
+	reached := make([]bool, m.counters.Count)
+	reach := func(route *layout.Route) {
+		if route != nil && route.CounterId < uint64(len(reached)) {
+			reached[route.CounterId] = true
+		}
+	}
+	seen := map[uint32]struct{}{}
+	m.Ranges(func(_ uint32, key []byte, route uint32) {
+		reach(m.Route(uint64(route)))
+		if len(key) == 4 {
+			facts.HostsV4++
+		} else {
+			facts.HostsV6++
+		}
+	}, func(family uint8, _, _ []byte, list uint32) {
+		if family == AddressFamilyIPv4 {
+			facts.RangesV4++
+		} else {
+			facts.RangesV6++
+		}
+		if _, ok := seen[list]; ok || len(reached) == 0 {
+			return
+		}
+		seen[list] = struct{}{}
+		for _, route := range m.Members(list) {
+			reach(route)
+		}
+	})
+	return facts, reached
+}
+
+// NamedCounters tells for each counter, by its ID, whether a route names
+// it.
+func (m *tableReader) NamedCounters() []bool {
+	if m.counters.Count == 0 {
+		return nil
+	}
+	named := make([]bool, m.counters.Count)
+	for _, route := range m.CountedRoutes() {
+		if route.CounterId < uint64(len(named)) {
+			named[route.CounterId] = true
+		}
+	}
+	return named
+}
+
+// CountedRoutes returns the only routes that can name a counter: those of
+// the entries, which come before the routes only a host uses.
+func (m *tableReader) CountedRoutes() []layout.Route {
+	return m.routes[:min(len(m.routes), MaxRoutes)]
 }
 
 // Ranges visits direct hosts separately from the remaining ordinary
