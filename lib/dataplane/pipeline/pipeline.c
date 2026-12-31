@@ -400,12 +400,50 @@ device_entry_ectx_dispatch(
 	}
 }
 
+// Run an entry whose first function has a single way to go.
+//
+// Its first module reads the batch where the inbox left it, on the input
+// list. Returns false, with nothing done, for any other entry.
+static inline bool
+device_entry_ectx_run_direct(
+	struct dp_worker *dp_worker,
+	struct device_entry_ectx *entry_ectx,
+	struct packet_front *packet_front
+) {
+	if (entry_ectx->pipeline_count != 1 ||
+	    entry_ectx->pipeline_map_size == 0) {
+		return false;
+	}
+	struct pipeline_ectx *pipeline_ectx = entry_ectx->abs_pipeline;
+	if (pipeline_ectx->length == 0) {
+		return false;
+	}
+	struct function_ectx **functions = pipeline_ectx->abs_functions;
+	if (functions[0]->chain_count != 1 ||
+	    functions[0]->chain_map_size == 0) {
+		return false;
+	}
+
+	chain_ectx_process(
+		dp_worker, functions[0], functions[0]->abs_chain, packet_front
+	);
+	for (uint64_t idx = 1; idx < pipeline_ectx->length; ++idx) {
+		function_ectx_process(
+			dp_worker, functions[idx], packet_front, false
+		);
+	}
+	return true;
+}
+
 void
 device_entry_ectx_process(
 	struct dp_worker *dp_worker,
 	struct device_entry_ectx *entry_ectx,
 	struct packet_front *packet_front
 ) {
+	if (device_entry_ectx_run_direct(dp_worker, entry_ectx, packet_front)) {
+		return;
+	}
 	packet_front_pass(packet_front);
 	device_entry_ectx_dispatch(dp_worker, entry_ectx, packet_front);
 }

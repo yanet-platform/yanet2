@@ -636,8 +636,7 @@ func TestRoute_Counters(t *testing.T) {
 		))
 
 		// The route module dispatches forwarded packets to the device output
-		// queue inside the pipeline, so packet_front->output is empty at the
-		// end of pipeline_ectx_process.
+		// queue inside the pipeline, so the output list is empty at its end.
 		//
 		// The pipeline "output" counter therefore reflects packets that
 		// remained in the output list — zero for a routed packet.

@@ -2,15 +2,13 @@
 // dispatch logic implemented in lib/dataplane/pipeline/pipeline.c.
 //
 // The tests here lock in the correctness rules of the single-chain fast path
-// added to function_ectx_process and of its device-entry counterpart added to
-// device_entry_ectx_dispatch:
+// and of its device-entry counterpart:
 //
 //  1. A function whose chains are all zero-weight must DROP all packets
 //     rather than route them to a disabled chain.
 //
-//  2. The single-chain fast path runs each function on its own packet front,
-//     so two single-chain functions chained in one pipeline hand packets from
-//     the first to the second intact and drop exactly what the chain drops.
+//  2. Two single-chain functions chained in one pipeline hand packets from the
+//     first to the second intact and drop exactly what the chain drops.
 //
 //  3. A device entry whose pipelines are all zero-weight must DROP all packets
 //     rather than route them to a disabled pipeline.
@@ -21,6 +19,9 @@
 //  5. A function or a device entry of several children lists each packet on
 //     the child its hash selects, and the child runs on a front of its own
 //     holding exactly those packets.
+//
+//  6. A function finds no drop of an earlier function on its front, also when
+//     the first function runs on the front of the device entry itself.
 package pipeline_test
 
 import (
@@ -28,6 +29,7 @@ import (
 	"math"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gopacket/gopacket"
@@ -40,12 +42,16 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	acl "github.com/yanet-platform/yanet2/modules/acl/controlplane"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 	"github.com/yanet-platform/yanet2/modules/forward/tests/forwardtest"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm"
+	"github.com/yanet-platform/yanet2/modules/pdump/controlplane/pdumpshm/pdumptest"
+	"github.com/yanet-platform/yanet2/objects/ring/controlplane/ringshm"
 )
 
 // Memory sizes for the dispatch regression harness.
@@ -137,9 +143,9 @@ func publishMatchAllACL(t *testing.T, harness *nativetest.Dataplane, backend acl
 // TestZeroWeightFunctionDropsAllPackets verifies that a function whose only
 // chain has weight 0 drops every packet instead of running its disabled chain.
 //
-// The chain is an allow-all ACL that would forward every packet if it ran, so
-// the drop is observable as an empty output. Without the dispatch guard a
-// zero-weight chain would instead process traffic.
+// The input terminal also drops packets that pass the ACL, so an empty output
+// does not prove the rule. The receive counter of the ACL shows that the
+// disabled chain saw no packet.
 func TestZeroWeightFunctionDropsAllPackets(t *testing.T) {
 	const configName = "zw-acl"
 
@@ -181,6 +187,7 @@ func TestZeroWeightFunctionDropsAllPackets(t *testing.T) {
 		"zero-weight function must not forward any packet to output")
 	require.Len(t, result.Drop, packetCount,
 		"zero-weight function must drop all packets")
+	require.Zero(t, moduleCounterPackets(t, h, configName, configName, configName+"_chain", "acl", configName, "rx"))
 }
 
 // TestSequentialSingleChainFunctions verifies that two single-chain functions
@@ -916,4 +923,57 @@ func Test_Dispatch_SingleChainAfterSplit(t *testing.T) {
 	require.Equal(t, uint64(6), device["input_reschedule"])
 	require.Equal(t, uint64(6), moduleCounterPackets(t, h, "in", "forward", "out", "forward", "send", "rx"))
 	require.Zero(t, moduleCounterPackets(t, h, "in", "forward", "out", "forward", "send", "drop"))
+}
+
+// Test_Dispatch_LaterFunctionSeesNoEarlierDrops verifies that a module of
+// the second function finds only the drops of its own chain on its front.
+//
+// The first function drops the frames that are not UDP and the second one
+// the rest, ahead of a capture of dropped packets. The capture takes a
+// burst of the drops it finds and counts the others as skipped.
+func Test_Dispatch_LaterFunctionSeesNoEarlierDrops(t *testing.T) {
+	// The frames the slowest capture rate takes at one instant.
+	const burst = 32
+
+	capture := pdumptest.NewCapture(t, nativetest.Config{
+		CPMemory: uint64(dispatchCPSize),
+		DPMemory: uint64(dispatchDPSize),
+		Modules:  []string{"acl"},
+	})
+	owner := capture.AttachAgent(t, "acl", uint64(dispatchMemSize))
+	backend := acl.NewBackend(owner, cpconfig.WithDelivery(capture.Deliver))
+	publishMatchAllACL(t, capture.Dataplane, backend, "allow", aclshm.ActionAllow)
+	publishMatchAllACL(t, capture.Dataplane, backend, "deny", aclshm.ActionDeny)
+
+	require.NoError(t, capture.SetTime(time.Unix(1_700_000_000, 0)))
+	capture.NewRing("drops", 64<<10, ringshm.DefaultPublishBatch)
+	capture.Publish(pdumpshm.Config{
+		Program: pdumptest.AcceptAll,
+		Mode:    uint32(layout.PdumpDrops),
+		RatePPS: 1,
+		Ring:    "drops",
+	}, cpconfig.ChainModuleConfig{Type: "acl", Name: "deny"})
+	require.NoError(t, capture.UpdateFunction(cpconfig.FunctionConfig{
+		Name: "first",
+		Chains: []cpconfig.FunctionChainConfig{{Weight: 1, Chain: cpconfig.ChainConfig{
+			Name: "first", Modules: []cpconfig.ChainModuleConfig{{Type: "acl", Name: "allow"}},
+		}}},
+	}))
+	require.NoError(t, capture.UpdatePipeline(cpconfig.PipelineConfig{
+		Name: "capture", Functions: []string{"first", "capture"},
+	}))
+
+	var frames [][]byte
+	for range burst + 1 {
+		frames = append(frames, dispatchUDPPacket(t).Data())
+	}
+	for range 4 {
+		frames = append(frames, pdumptest.Frame(t, pdumptest.MinFrameSize, 0))
+	}
+	result, err := capture.Round(0, 0, frames...)
+	require.NoError(t, err)
+	require.Len(t, result.Drop, len(frames))
+
+	skipped := moduleCounterPackets(t, capture.Dataplane, "capture", "capture", "capture", pdumpshm.ModuleType, pdumptest.Name, "pdump_rate_skipped")
+	require.Equal(t, uint64(1), skipped, "the capture must count the drops of its own chain only")
 }
