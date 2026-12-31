@@ -1087,6 +1087,25 @@ func Test_RouteService_Metrics_ReportsFailedCounterRead(t *testing.T) {
 	}
 }
 
+// Test_RouteService_Metrics_SkipsNexthopsNoTagSelects verifies that a scrape
+// whose "counter" tags no counter name can satisfy leaves the nexthop
+// counters unread, whose read would fail it.
+func Test_RouteService_Metrics_SkipsNexthopsNoTagSelects(t *testing.T) {
+	for _, values := range [][]string{{""}, {"", "*"}, {"", "nexthop_a"}, {"nexthop_a", "nexthop_b"}} {
+		backend := newFakeBackend()
+		service := newServiceWithConfig(t, backend)
+		backend.nexthopCountersErr = errors.New("nexthop counters were read")
+		var tags []metrics.Label
+		for _, value := range values {
+			tags = append(tags, metrics.Label{Name: "counter", Value: value})
+		}
+
+		_, err := service.Metrics(tags...)
+
+		require.NoError(t, err, "counter tags %q", values)
+	}
+}
+
 // The first UpdateFIB of a name links the request's devices in first-seen
 // order and publishes the object before the module.
 func Test_RouteService_UpdateFIB_FirstUpdatePublishesObjectThenModule(t *testing.T) {

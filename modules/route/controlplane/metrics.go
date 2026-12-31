@@ -94,8 +94,13 @@ var counterNames = slices.Sorted(maps.Keys(counterMappings))
 // counters excluded by tags are never read from shared memory, and an
 // exact tag naming anything outside a config's own reachable names leaves
 // that config with nothing to read — a module-level or foreign-config
-// counter can never surface under this family.
+// counter can never surface under this family. Tags no counter name can
+// satisfy read no config at all.
 func (m *RouteService) collectNexthopMetrics(tags []metrics.Label) ([]metrics.Sample, error) {
+	if _, read := metrics.Query(tags, metrics.WithUnknownEntryCounters()); !read {
+		return []metrics.Sample{}, nil
+	}
+
 	result := make([]metrics.Sample, 0)
 	for _, configName := range m.configs.Names() {
 		counters, err := m.backend.NexthopCounters(configName, tags)

@@ -326,6 +326,25 @@ func Test_ForwardService_Metrics_ReportsFailedRead(t *testing.T) {
 	}
 }
 
+// Test_ForwardService_Metrics_SkipsRulesNoTagSelects verifies that a scrape
+// whose "counter" tags no counter name can satisfy leaves the rule counters
+// unread, whose read would fail it.
+func Test_ForwardService_Metrics_SkipsRulesNoTagSelects(t *testing.T) {
+	svc := forward.NewForwardService(&failingMetricsBackend{err: errors.New("rule counters were read")})
+	_, err := svc.UpdateConfig(t.Context(), fbtest.Receive(forwardfb.NewUpdateConfigRequest("test", nil)))
+	require.NoError(t, err)
+	for _, values := range [][]string{{""}, {"", "*"}, {"", "rule_a"}, {"rule_a", "rule_b"}} {
+		var tags []metrics.Label
+		for _, value := range values {
+			tags = append(tags, metrics.Label{Name: "counter", Value: value})
+		}
+
+		_, err := svc.Metrics(tags...)
+
+		require.NoError(t, err, "counter tags %q", values)
+	}
+}
+
 // Test_ForwardService_ConcurrentMetrics_Reads verifies that concurrent metrics reads both reach
 // the dataplane counter backend without serializing behind the service lock.
 func Test_ForwardService_ConcurrentMetrics_Reads(t *testing.T) {

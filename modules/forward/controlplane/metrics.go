@@ -58,8 +58,12 @@ func (m *ForwardService) Metrics(tags ...metrics.Label) ([]metrics.Sample, error
 // Forward has no structural (non-per-rule) counters, so an exact tag
 // naming anything outside a config's own rule set — including a generic
 // per-module counter such as "rx" — leaves that config with nothing to
-// read.
+// read. Tags no counter name can satisfy read no config at all.
 func (m *ForwardService) collectDataplaneMetrics(tags []metrics.Label) ([]metrics.Sample, error) {
+	if _, read := metrics.Query(tags, metrics.WithUnknownEntryCounters()); !read {
+		return []metrics.Sample{}, nil
+	}
+
 	result := make([]metrics.Sample, 0)
 	for _, configName := range m.core.List() {
 		counters, err := m.backend.RuleCounters(configName, tags)
