@@ -411,6 +411,18 @@ enum device_entry_counter {
 // The values one counter of a device entry takes: packets and bytes.
 #define DEVICE_ENTRY_COUNTER_SIZE 2
 
+// The most module calls a device entry keeps prepared.
+//
+// With this many, an entry of one pipeline fills a block of 256 bytes, its
+// hash map of one slot included.
+#define DEVICE_ENTRY_CALLS_MAX 15
+
+// One prepared module call of a device entry, as an absolute address for
+// the packet hot path.
+struct device_entry_call {
+	struct module_ectx *abs_module_ectx;
+};
+
 struct device_entry_ectx {
 	// The entry's next time-driven invocation, in nanoseconds.
 	//
@@ -434,6 +446,12 @@ struct device_entry_ectx {
 	// The output-entry terminal resolves the entry's whole output
 	// through the egress backing table by this index.
 	uint16_t device_id;
+
+	// How the prepared calls below divide into functions, one bit a call.
+	//
+	// A set bit marks the last call of a function, so the highest one
+	// marks the last call of all, and an entry without calls has none.
+	uint16_t call_ends;
 
 	// The entry's counters, as one absolute address for the packet hot
 	// path: of the first, the packets the entry received.
@@ -473,6 +491,14 @@ struct device_entry_ectx {
 	// invoking the entry, so packets routed back here during processing
 	// remain queued for the next traversal.
 	struct packet_inbox schedule;
+
+	// The module calls of the entry, in order.
+	//
+	// The publishing process prepares them when every batch takes the same
+	// calls and all of them fit. The entry then has one pipeline of
+	// positive weight, and each function of it one chain of positive weight
+	// with at least one module. Any other entry has none.
+	struct device_entry_call calls[DEVICE_ENTRY_CALLS_MAX];
 
 	// The control plane keeps relative addresses for the pipelines.
 	//

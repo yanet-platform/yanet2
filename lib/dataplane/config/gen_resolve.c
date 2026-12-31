@@ -464,6 +464,45 @@ pipeline_ectx_resolve_absolutes(
 	return 0;
 }
 
+_Static_assert(
+	DEVICE_ENTRY_CALLS_MAX <= 16,
+	"a device entry marks the ends of its functions in 16 bits"
+);
+
+// Prepares the calls of an entry every batch takes the same way through.
+//
+// The contexts below the entry must hold their absolute addresses. A
+// repeated pass writes the same calls again.
+static void
+device_entry_ectx_prepare_calls(struct device_entry_ectx *entry_ectx) {
+	entry_ectx->call_ends = 0;
+	if (entry_ectx->pipeline_count != 1 ||
+	    entry_ectx->pipeline_map_size == 0) {
+		return;
+	}
+
+	struct pipeline_ectx *pipeline_ectx = entry_ectx->abs_pipeline;
+	uint64_t count = 0;
+	uint16_t ends = 0;
+	for (uint64_t idx = 0; idx < pipeline_ectx->length; ++idx) {
+		struct function_ectx *function_ectx =
+			pipeline_ectx->abs_functions[idx];
+		struct chain_ectx *chain_ectx = function_ectx->abs_chain;
+		if (function_ectx->chain_count != 1 ||
+		    function_ectx->chain_map_size == 0 ||
+		    chain_ectx->length == 0 ||
+		    chain_ectx->length > DEVICE_ENTRY_CALLS_MAX - count) {
+			return;
+		}
+		for (uint64_t pos = 0; pos < chain_ectx->length; ++pos) {
+			entry_ectx->calls[count++].abs_module_ectx =
+				chain_ectx->abs_modules[pos];
+		}
+		ends |= (uint16_t)(1u << (count - 1));
+	}
+	entry_ectx->call_ends = ends;
+}
+
 static int
 device_entry_ectx_resolve_absolutes(
 	struct device_entry_ectx *entry_ectx,
@@ -521,6 +560,7 @@ device_entry_ectx_resolve_absolutes(
 			++pos;
 		}
 	}
+	device_entry_ectx_prepare_calls(entry_ectx);
 	return 0;
 }
 

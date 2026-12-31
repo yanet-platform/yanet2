@@ -17,6 +17,8 @@
 // A generation retired by a device update returns every pointer array
 // its contexts of several children took, and their selection maps hold the
 // weights divided by their common divisor.
+//
+// An entry with a single way through it keeps its module calls prepared.
 
 #include <errno.h>
 #include <stdint.h>
@@ -881,6 +883,201 @@ run_selection_maps_divided_test(struct prepare_test_env *env) {
 	return TEST_SUCCESS;
 }
 
+// Returns the input entry of the named device in a worker's context.
+static struct device_entry_ectx *
+prepare_test_find_entry(struct config_gen_ectx *ectx, const char *name) {
+	for (uint64_t idx = 0; idx < ectx->device_count; ++idx) {
+		struct device_ectx *device_ectx =
+			config_gen_ectx_get_device(ectx, idx);
+		if (device_ectx != NULL &&
+		    strcmp(device_ectx->abs_cp_device->name, name) == 0) {
+			return device_ectx->abs_input_pipelines;
+		}
+	}
+	return NULL;
+}
+
+// Publishes a pipeline of functions of its own, each of one chain of the
+// given length, three modules at most, at the given weight.
+static int
+prepare_test_publish_straight(
+	struct prepare_test_env *env,
+	const char *name,
+	const uint8_t *chain_lengths,
+	uint64_t function_count,
+	uint64_t chain_weight,
+	yanet_error **err
+) {
+	const char *const types[] = {"dscp", "dscp", "blackhole"};
+	const char *const names[] = {"hook-a", "hook-b", "no-buffer"};
+	struct cp_pipeline_config *pipe =
+		cp_pipeline_config_create(name, function_count);
+	TEST_ASSERT_NOT_NULL(pipe, "pipeline_config_create failed");
+	for (uint64_t idx = 0; idx < function_count; ++idx) {
+		char function_name[CP_FUNCTION_NAME_LEN];
+		snprintf(
+			function_name,
+			sizeof(function_name),
+			"%s-%u",
+			name,
+			(unsigned)idx
+		);
+		struct cp_chain_config *chain = cp_chain_config_create(
+			"chain0", chain_lengths[idx], types, names
+		);
+		TEST_ASSERT_NOT_NULL(chain, "chain_config_create failed");
+		struct cp_function_config *function =
+			cp_function_config_create(function_name, 1);
+		TEST_ASSERT_NOT_NULL(function, "function_config_create failed");
+		TEST_ASSERT_SUCCESS(
+			cp_function_config_set_chain(
+				function, 0, chain, chain_weight
+			),
+			"set_chain failed"
+		);
+		TEST_ASSERT_SUCCESS(
+			cp_config_update_functions(
+				env->dp_config,
+				env->cp_config,
+				1,
+				&function,
+				err
+			),
+			"update_functions failed"
+		);
+		cp_function_config_free(function);
+		TEST_ASSERT_SUCCESS(
+			cp_pipeline_config_set_function(
+				pipe, idx, function_name
+			),
+			"set_function failed"
+		);
+	}
+	int rc = cp_config_update_pipelines(
+		env->dp_config, env->cp_config, 1, &pipe, err
+	);
+	cp_pipeline_config_free(pipe);
+	return rc;
+}
+
+// Verifies that an entry keeps its module calls prepared, in order and with
+// the last call of each function marked, exactly when it has a single way
+// through it, every function has a module and all calls fit.
+static int
+run_calls_prepared_for_single_way_test(struct prepare_test_env *env) {
+	// Each name is of a device and of the pipeline its entry runs.
+	static const struct {
+		const char *name;
+		uint8_t chain_lengths[6];
+		uint64_t function_count;
+		uint64_t chain_weight;
+		uint64_t pipeline_weight;
+		uint16_t call_ends;
+	} cases[] = {
+		{"uneven-chains", {1, 3, 2}, 3, 1, 1, 0x0029},
+		{"all-calls", {3, 3, 3, 3, 3}, 5, 1, 1, 0x4924},
+		{"one-call-too-many", {3, 3, 3, 3, 3, 1}, 6, 1, 1, 0},
+		{"chain-across-the-limit", {3, 3, 3, 3, 2, 2}, 6, 1, 1, 0},
+		{"empty-chain", {3, 0}, 2, 1, 1, 0},
+		{"empty-pipeline", {0}, 0, 1, 1, 0},
+		{"unweighted-chains", {3, 3}, 2, 0, 1, 0},
+		{"unweighted-pipeline", {3, 3}, 2, 1, 0, 0},
+	};
+	const uint64_t case_count = sizeof(cases) / sizeof(cases[0]);
+
+	yanet_error *err = NULL;
+	for (uint64_t idx = 0; idx < case_count; ++idx) {
+		struct bare_device_pipeline input = {
+			.name = cases[idx].name,
+			.weight = cases[idx].pipeline_weight,
+		};
+		TEST_ASSERT_SUCCESS(
+			prepare_test_publish_straight(
+				env,
+				cases[idx].name,
+				cases[idx].chain_lengths,
+				cases[idx].function_count,
+				cases[idx].chain_weight,
+				&err
+			),
+			"publishing '%s' failed",
+			cases[idx].name
+		);
+		TEST_ASSERT_SUCCESS(
+			prepare_test_install_device_of(
+				env->agent,
+				env->dp_config,
+				env->cp_config,
+				cases[idx].name,
+				&input,
+				1,
+				&err
+			),
+			"installing '%s' failed: %s",
+			cases[idx].name,
+			err ? yanet_error_message(err) : "?"
+		);
+	}
+	TEST_ASSERT_SUCCESS(
+		prepare_test_install_device(
+			env->agent,
+			env->dp_config,
+			env->cp_config,
+			"split-function",
+			"wide",
+			&err
+		),
+		"installing the device of a split function failed: %s",
+		err ? yanet_error_message(err) : "?"
+	);
+
+	env->gen = cp_config_current_gen(env->cp_config);
+	struct config_gen_ectx *ectx = cp_config_gen_worker_ectx(env->gen, 0);
+	TEST_ASSERT_NOT_NULL(ectx, "worker 0 execution context must exist");
+	for (uint64_t idx = 0; idx < case_count; ++idx) {
+		struct device_entry_ectx *entry =
+			prepare_test_find_entry(ectx, cases[idx].name);
+		TEST_ASSERT_NOT_NULL(entry, "entry of '%s'", cases[idx].name);
+		TEST_ASSERT_EQUAL(
+			entry->call_ends,
+			cases[idx].call_ends,
+			"marked calls of '%s'",
+			cases[idx].name
+		);
+		if (entry->call_ends == 0) {
+			continue;
+		}
+		const struct device_entry_call *call = entry->calls;
+		struct pipeline_ectx *pipeline_ectx = entry->abs_pipeline;
+		for (uint64_t pos = 0; pos < pipeline_ectx->length; ++pos) {
+			struct chain_ectx *chain_ectx =
+				pipeline_ectx->abs_functions[pos]->abs_chain;
+			for (uint64_t module_idx = 0;
+			     module_idx < chain_ectx->length;
+			     ++module_idx, ++call) {
+				TEST_ASSERT(
+					call->abs_module_ectx ==
+						chain_ectx->abs_modules
+							[module_idx],
+					"the calls follow the chains"
+				);
+			}
+		}
+	}
+
+	const char *const branching[] = {"split-function", "dev-wide"};
+	for (uint64_t idx = 0; idx < 2; ++idx) {
+		struct device_entry_ectx *entry =
+			prepare_test_find_entry(ectx, branching[idx]);
+		TEST_ASSERT_NOT_NULL(entry, "entry of '%s'", branching[idx]);
+		TEST_ASSERT_EQUAL(
+			entry->call_ends, 0, "calls of '%s'", branching[idx]
+		);
+	}
+
+	return TEST_SUCCESS;
+}
+
 int
 main(void) {
 	log_enable_name("info");
@@ -929,6 +1126,8 @@ main(void) {
 		{"retired_generation_returns_arrays",
 		 run_retired_generation_returns_arrays_test},
 		{"selection_maps_divided", run_selection_maps_divided_test},
+		{"calls_prepared_for_single_way",
+		 run_calls_prepared_for_single_way_test},
 	};
 
 	size_t total = sizeof(tests) / sizeof(tests[0]);
