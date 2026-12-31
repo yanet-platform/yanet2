@@ -435,12 +435,74 @@ device_entry_ectx_run_direct(
 	return true;
 }
 
+// Run an entry from its prepared calls, without reading the contexts between
+// the entry and its modules.
+//
+// The first module reads the batch where the inbox left it, on the input
+// list. A later function runs on the same front, or on a fresh one that
+// hides the drops and reschedules of earlier functions from its modules.
+static inline void
+device_entry_ectx_run_calls(
+	struct dp_worker *dp_worker,
+	struct device_entry_ectx *entry_ectx,
+	struct packet_front *packet_front
+) {
+	struct packet_front stage;
+	struct packet_front *active = packet_front;
+	const struct device_entry_call *call = entry_ectx->calls;
+	uint32_t ends = entry_ectx->call_ends;
+
+	while (true) {
+		struct module_ectx *module_ectx = call->abs_module_ectx;
+		++call;
+		module_ectx_process(dp_worker, module_ectx, active);
+
+		bool function_ends = ends & 1;
+		ends >>= 1;
+		if (!function_ends) {
+			packet_front_switch(active);
+			continue;
+		}
+
+		// The drops of a finished function go to the final drop list
+		// of the round, as those of any chain do.
+		if (active->drop.first != NULL) {
+			packet_list_concat(
+				&module_ectx->abs_config_gen_ectx->packet_front
+					 .drop,
+				&active->drop
+			);
+		}
+		if (active != packet_front) {
+			packet_front_merge(packet_front, active);
+			active = packet_front;
+		}
+		if (ends == 0) {
+			return;
+		}
+
+		if (front_can_reuse(packet_front)) {
+			packet_front_switch(packet_front);
+		} else {
+			packet_front_init(&stage);
+			packet_front_take_input(&stage, packet_front);
+			active = &stage;
+		}
+	}
+}
+
 void
 device_entry_ectx_process(
 	struct dp_worker *dp_worker,
 	struct device_entry_ectx *entry_ectx,
 	struct packet_front *packet_front
 ) {
+	if (entry_ectx->call_ends != 0) {
+		device_entry_ectx_run_calls(
+			dp_worker, entry_ectx, packet_front
+		);
+		return;
+	}
 	if (device_entry_ectx_run_direct(dp_worker, entry_ectx, packet_front)) {
 		return;
 	}

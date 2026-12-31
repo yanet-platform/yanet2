@@ -153,7 +153,9 @@
 // 83: L3B v2 changes session records, real bindings and packet metadata.
 // Workers process object requests through the new dp_object handler and
 // config_gen_ectx.pending_object. Reverse ownership uses an object link.
-#define YANET_MODULE_ABI_VERSION 83
+// 84: struct device_entry_ectx keeps the module calls of an entry with a
+// single way through it, ahead of what the control plane keeps.
+#define YANET_MODULE_ABI_VERSION 84
 
 // Symbol name a module .so exports carrying its compiled-against
 // YANET_MODULE_ABI_VERSION, as a uint32_t global.

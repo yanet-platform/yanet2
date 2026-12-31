@@ -25,6 +25,9 @@
 //
 //  7. The worker counts every dropped packet once, whether a chain, a
 //     zero-weight function or a zero-weight device entry drops it.
+//
+//  8. The packets a function lets through pass the later functions in order,
+//     also when it drops others of their batch.
 package pipeline_test
 
 import (
@@ -942,6 +945,33 @@ func Test_Dispatch_SingleChainAfterSplit(t *testing.T) {
 	require.Zero(t, moduleCounterPackets(t, h, "in", "forward", "out", "forward", "send", "drop"))
 }
 
+// laterFunctionPaths are the two ways from the first function of a pipeline
+// to a later one of a single chain.
+//
+// The entry runs from its prepared calls when every function has a single
+// chain with modules. A last function whose chain is empty passes all packets
+// on, but leaves the entry without such calls.
+var laterFunctionPaths = []struct {
+	name string
+	last []string
+}{
+	{name: "prepared calls"},
+	{name: "no prepared calls", last: []string{"wire"}},
+}
+
+// publishSingleChain publishes a function of one chain, both of the name
+// given. Without modules the function passes every packet on.
+func publishSingleChain(t *testing.T, h *nativetest.Dataplane, name string, modules ...cpconfig.ChainModuleConfig) {
+	t.Helper()
+
+	require.NoError(t, h.UpdateFunction(cpconfig.FunctionConfig{
+		Name: name,
+		Chains: []cpconfig.FunctionChainConfig{{
+			Weight: 1, Chain: cpconfig.ChainConfig{Name: name, Modules: modules},
+		}},
+	}))
+}
+
 // Test_Dispatch_LaterFunctionSeesNoEarlierDrops verifies that a module of
 // the second function finds only the drops of its own chain on its front.
 //
@@ -952,46 +982,91 @@ func Test_Dispatch_LaterFunctionSeesNoEarlierDrops(t *testing.T) {
 	// The frames the slowest capture rate takes at one instant.
 	const burst = 32
 
-	capture := pdumptest.NewCapture(t, nativetest.Config{
-		CPMemory: uint64(dispatchCPSize),
-		DPMemory: uint64(dispatchDPSize),
-		Modules:  []string{"acl"},
-	})
-	owner := capture.AttachAgent(t, "acl", uint64(dispatchMemSize))
-	backend := acl.NewBackend(owner, cpconfig.WithDelivery(capture.Deliver))
-	publishMatchAllACL(t, capture.Dataplane, backend, "allow", aclshm.ActionAllow)
-	publishMatchAllACL(t, capture.Dataplane, backend, "deny", aclshm.ActionDeny)
+	for _, tc := range laterFunctionPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := pdumptest.NewCapture(t, nativetest.Config{
+				CPMemory: uint64(dispatchCPSize),
+				DPMemory: uint64(dispatchDPSize),
+				Modules:  []string{"acl"},
+			})
+			owner := capture.AttachAgent(t, "acl", uint64(dispatchMemSize))
+			backend := acl.NewBackend(owner, cpconfig.WithDelivery(capture.Deliver))
+			publishMatchAllACL(t, capture.Dataplane, backend, "allow", aclshm.ActionAllow)
+			publishMatchAllACL(t, capture.Dataplane, backend, "deny", aclshm.ActionDeny)
 
-	require.NoError(t, capture.SetTime(time.Unix(1_700_000_000, 0)))
-	capture.NewRing("drops", 64<<10, ringshm.DefaultPublishBatch)
-	capture.Publish(pdumpshm.Config{
-		Program: pdumptest.AcceptAll,
-		Mode:    uint32(layout.PdumpDrops),
-		RatePPS: 1,
-		Ring:    "drops",
-	}, cpconfig.ChainModuleConfig{Type: "acl", Name: "deny"})
-	require.NoError(t, capture.UpdateFunction(cpconfig.FunctionConfig{
-		Name: "first",
-		Chains: []cpconfig.FunctionChainConfig{{Weight: 1, Chain: cpconfig.ChainConfig{
-			Name: "first", Modules: []cpconfig.ChainModuleConfig{{Type: "acl", Name: "allow"}},
-		}}},
-	}))
-	require.NoError(t, capture.UpdatePipeline(cpconfig.PipelineConfig{
-		Name: "capture", Functions: []string{"first", "capture"},
-	}))
+			require.NoError(t, capture.SetTime(time.Unix(1_700_000_000, 0)))
+			capture.NewRing("drops", 64<<10, ringshm.DefaultPublishBatch)
+			capture.Publish(pdumpshm.Config{
+				Program: pdumptest.AcceptAll,
+				Mode:    uint32(layout.PdumpDrops),
+				RatePPS: 1,
+				Ring:    "drops",
+			}, cpconfig.ChainModuleConfig{Type: "acl", Name: "deny"})
+			publishSingleChain(t, capture.Dataplane, "first", cpconfig.ChainModuleConfig{Type: "acl", Name: "allow"})
+			publishSingleChain(t, capture.Dataplane, "wire")
+			require.NoError(t, capture.UpdatePipeline(cpconfig.PipelineConfig{
+				Name: "capture", Functions: append([]string{"first", "capture"}, tc.last...),
+			}))
 
-	var frames [][]byte
-	for range burst + 1 {
-		frames = append(frames, dispatchUDPPacket(t).Data())
+			var frames [][]byte
+			for range burst + 1 {
+				frames = append(frames, dispatchUDPPacket(t).Data())
+			}
+			for range 4 {
+				frames = append(frames, pdumptest.Frame(t, pdumptest.MinFrameSize, 0))
+			}
+			result, err := capture.Round(0, 0, frames...)
+			require.NoError(t, err)
+			require.Len(t, result.Drop, len(frames))
+			requireDisposed(t, capture.Dataplane, len(frames))
+
+			skipped := moduleCounterPackets(t, capture.Dataplane, "capture", "capture", "capture", pdumpshm.ModuleType, pdumptest.Name, "pdump_rate_skipped")
+			require.Equal(t, uint64(1), skipped, "the capture must count the drops of its own chain only")
+		})
 	}
-	for range 4 {
-		frames = append(frames, pdumptest.Frame(t, pdumptest.MinFrameSize, 0))
-	}
-	result, err := capture.Round(0, 0, frames...)
-	require.NoError(t, err)
-	require.Len(t, result.Drop, len(frames))
-	requireDisposed(t, capture.Dataplane, len(frames))
+}
 
-	skipped := moduleCounterPackets(t, capture.Dataplane, "capture", "capture", "capture", pdumpshm.ModuleType, pdumptest.Name, "pdump_rate_skipped")
-	require.Equal(t, uint64(1), skipped, "the capture must count the drops of its own chain only")
+// Test_Dispatch_LaterFunctionsAfterDrops verifies that the packets the first
+// function lets through pass the later ones in order, and that only those it
+// refuses are dropped.
+func Test_Dispatch_LaterFunctionsAfterDrops(t *testing.T) {
+	for _, tc := range laterFunctionPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			h, owner, backend := setupACLBackend(t, "survivors", "forward")
+			publishMatchAllACL(t, h, backend, "allow", aclshm.ActionAllow)
+			forwardtest.PublishSink(t, h, owner, "send", forwardtest.AllRules("port0"))
+			publishSingleChain(t, h, "first", cpconfig.ChainModuleConfig{Type: "acl", Name: "allow"})
+			publishSingleChain(t, h, "second", cpconfig.ChainModuleConfig{Type: "acl", Name: "allow"})
+			publishSingleChain(t, h, "third", cpconfig.ChainModuleConfig{Type: "acl", Name: "allow"})
+			publishSingleChain(t, h, "send", cpconfig.ChainModuleConfig{Type: "forward", Name: "send"})
+			publishSingleChain(t, h, "wire")
+			require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{
+				Name: "egress", Functions: append([]string{"first", "second", "third"}, tc.last...),
+			}))
+			require.NoError(t, h.UpdatePipeline(cpconfig.PipelineConfig{Name: "in", Functions: []string{"send"}}))
+			h.UpdatePlainDevices(t, owner, cpconfig.DeviceConfig{
+				Name:   "port0",
+				Input:  []cpconfig.DevicePipelineConfig{{Name: "in", Weight: 1}},
+				Output: []cpconfig.DevicePipelineConfig{{Name: "egress", Weight: 1}},
+			})
+
+			// The access list takes UDP only.
+			passed := [][]byte{
+				dispatchUDPPacketFrom(t, 1).Data(),
+				dispatchUDPPacketFrom(t, 2).Data(),
+				dispatchUDPPacketFrom(t, 3).Data(),
+			}
+			refused := [][]byte{
+				pdumptest.Frame(t, pdumptest.MinFrameSize, 1),
+				pdumptest.Frame(t, pdumptest.MinFrameSize, 2),
+			}
+			result, err := h.Round(0, 0, passed[0], refused[0], passed[1], refused[1], passed[2])
+			require.NoError(t, err)
+			require.Equal(t, passed, result.Output, "the packets the first function lets through leave in order")
+			require.Equal(t, refused, result.Drop, "only the packets it refuses are dropped")
+
+			received := moduleCounterPackets(t, h, "egress", "third", "third", "acl", "allow", "rx")
+			require.Equal(t, uint64(len(passed)), received, "the third function receives all of them")
+		})
+	}
 }
