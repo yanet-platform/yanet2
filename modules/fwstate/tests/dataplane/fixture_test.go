@@ -318,6 +318,18 @@ func fwstateSiblingModuleConfig(first *testConfig, name string) *testConfig {
 	return second
 }
 
+// emitterPosition locates the config's emitting module on its first device.
+func emitterPosition(config *testConfig) zone.ModulePosition {
+	return zone.ModulePosition{
+		Device:     fmt.Sprintf("port%d", config.Devices[0]),
+		Pipeline:   config.Name,
+		Function:   config.Name,
+		Chain:      config.Name,
+		ModuleType: "fwstate",
+		ModuleName: config.Name,
+	}
+}
+
 // moduleCounter sums the config's real placement and worker counter storages.
 func moduleCounter(config *testConfig, name string) uint64 {
 	var total uint64

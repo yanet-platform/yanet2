@@ -3,6 +3,7 @@
 package nativetest_test
 
 import (
+	"syscall"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -76,4 +77,13 @@ func Test_DataplaneStages_RedirectMatchesOrdinaryRound(t *testing.T) {
 		Device: "port0", Pipeline: "redirect", Function: "redirect", Chain: "redirect_chain",
 		ModuleType: "forward", ModuleName: "redirect",
 	}, "rx", 2, uint64(2*len(frame)))
+}
+
+// Test_DataplaneStages_RefusesSurplusPacketLengths verifies that a stage with
+// more packet lengths than frames is refused.
+func Test_DataplaneStages_RefusesSurplusPacketLengths(t *testing.T) {
+	harness, _ := newStageHarness(t)
+	_, err := harness.RunStage(nativetest.Stage{PacketLengths: []uint32{100, 200}}, udpFrame(t))
+	require.ErrorIs(t, err, nativetest.ErrRefused)
+	require.ErrorIs(t, err, syscall.EINVAL)
 }

@@ -884,12 +884,24 @@ fwstate_handle_packets(
 		emitter.batch.limit = FWSTATE_SYNC_BATCH_MAX;
 	}
 
-	struct packet *packet;
-	while ((packet = packet_list_pop(&packet_front->input)) != NULL) {
-		counters->passthrough[0] += 1;
-		counters->passthrough[1] += packet_to_mbuf(packet)->pkt_len;
-		packet_front_output(packet_front, packet);
+	/*
+	 * Ordinary packets go on untouched, so their list moves in one step,
+	 * ahead of everything emitted below.
+	 *
+	 * The walk measures whole packets for the counter: the totals that
+	 * move with the list hold the length of the first segment alone.
+	 */
+	uint64_t passed = 0;
+	uint64_t passed_bytes = 0;
+	for (struct packet *packet = packet_list_first(&packet_front->input);
+	     packet != NULL;
+	     packet = packet->next) {
+		passed += 1;
+		passed_bytes += packet_to_mbuf(packet)->pkt_len;
 	}
+	counters->passthrough[0] += passed;
+	counters->passthrough[1] += passed_bytes;
+	packet_front_pass(packet_front);
 
 	// A context without a read position has no stash links, so only
 	// ordinary input is handled.

@@ -2,6 +2,7 @@ package fwstate_test
 
 import (
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/gopacket/gopacket"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/xerror"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 )
 
 // SyncPacketOption customizes the state carried by a synchronization packet.
@@ -124,6 +126,26 @@ func createSyncPacket(t *testing.T, proto layers.IPProtocol, opts ...SyncPacketO
 	payload := gopacket.Payload(syncFrame)
 
 	return xpacket.LayersToPacket(t, &eth, &vlan, &ip6, &udp, &payload)
+}
+
+// ordinaryPacket returns a datagram no listener claims, pad bytes long past
+// its headers.
+func ordinaryPacket(t *testing.T, pad int) gopacket.Packet {
+	t.Helper()
+	eth := layers.Ethernet{
+		SrcMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01},
+		DstMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x02},
+		EthernetType: layers.EthernetTypeIPv4,
+	}
+	ip4 := layers.IPv4{
+		Version: 4, TTL: 64,
+		Protocol: layers.IPProtocolUDP,
+		SrcIP:    net.ParseIP("192.0.2.1"),
+		DstIP:    net.ParseIP("192.0.2.2"),
+	}
+	udp := layers.UDP{SrcPort: 5000, DstPort: 8080}
+	require.NoError(t, udp.SetNetworkLayerForChecksum(&ip4))
+	return xpacket.LayersToPacket(t, &eth, &ip4, &udp, gopacket.Payload(make([]byte, pad)))
 }
 
 // Test_FWState_FlaggedPacketPassesThrough verifies that a sync packet an
@@ -303,6 +325,34 @@ func Test_FWState_NonSyncPacket(t *testing.T) {
 
 	require.NotEmpty(t, result.Output, "Non-sync packet should pass through")
 	require.Empty(t, result.Drop, "Non-sync packet should not be dropped")
+}
+
+// Test_FWState_PassthroughCountsWholePackets verifies that ordinary packets
+// charge their whole length to the pass-through counter and the length of
+// their first segment alone to the totals of the chain.
+func Test_FWState_PassthroughCountsWholePackets(t *testing.T) {
+	config := newFWStateFixture(t, 0)
+	nextRound(config.Worker(0))
+
+	var frames [][]byte
+	var lengths []uint32
+	var whole, first uint64
+	for idx, beyond := range []int{100, 0, 1000} {
+		frame := ordinaryPacket(t, 20+idx).Data()
+		frames = append(frames, frame)
+		lengths = append(lengths, uint32(len(frame)+beyond))
+		first += uint64(len(frame))
+		whole += uint64(len(frame) + beyond)
+	}
+
+	harness := config.Fixture.Harness
+	result, err := harness.RunOpenStage(nativetest.Stage{Output: true, PacketLengths: lengths}, frames...)
+	require.NoError(t, err)
+	require.Equal(t, frames, result.Output)
+	require.Empty(t, result.Drop)
+	harness.RequireModuleCounter(t, emitterPosition(config), "fwstate_passthrough", 3, whole)
+	harness.RequireModuleCounter(t, emitterPosition(config), "rx", 3, first)
+	harness.RequireModuleCounter(t, emitterPosition(config), "tx", 3, first)
 }
 
 // Test_FWState_LayerInsertionOldStateVisible verifies that older states remain
@@ -713,6 +763,85 @@ func Test_FWState_StashEmission_BothEndpoints(t *testing.T) {
 		{"2001:db8::3", 10000, 5},
 	}, got,
 	)
+}
+
+// Test_FWState_StashEmission_FollowsOrdinaryPackets verifies that the
+// ordinary packets of a call leave unchanged, in their order and ahead of
+// every synchronization packet, that each batch of events goes to the
+// endpoints in their configured order, and that the module counts the
+// packets and bytes of both exactly.
+func Test_FWState_StashEmission_FollowsOrdinaryPackets(t *testing.T) {
+	type syncPacket struct {
+		port    uint16
+		payload []byte
+	}
+	cases := []struct {
+		name    string
+		packets int
+		events  int
+	}{
+		{"neither packets nor events", 0, 0},
+		{"events without packets", 0, 3},
+		{"packets without events", 5, 0},
+		{"one packet and one event", 1, 1},
+		{"packets and two batches of events", 5, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := newFWStateFixture(t, 0)
+			SetSyncManyEndpoints(config, 2)
+			SetSyncMTU(config, uint16(40+8+2*frameSize))
+			worker := config.Worker(0)
+			nextRound(worker)
+
+			var packets []gopacket.Packet
+			var ordinary [][]byte
+			for idx := range tc.packets {
+				packet := ordinaryPacket(t, 20+idx)
+				packets = append(packets, packet)
+				ordinary = append(ordinary, packet.Data())
+			}
+			var events []localEvent
+			for idx := range tc.events {
+				events = append(events, v6Event(uint16(7000+idx)))
+			}
+			stashEvents(config, worker, events...)
+			// Two events fill a packet, and every endpoint gets its copy.
+			var emitted []syncPacket
+			for batch := range slices.Chunk(events, 2) {
+				var payload []byte
+				for _, event := range batch {
+					payload = append(payload, event.frame...)
+				}
+				for _, port := range []uint16{9999, 10000, 10001} {
+					emitted = append(emitted, syncPacket{port, payload})
+				}
+			}
+
+			result := runConfig(config, worker, false, packets...)
+
+			require.Empty(t, result.Drop)
+			require.Len(t, result.Output, len(ordinary)+len(emitted))
+			for idx, want := range ordinary {
+				require.Equal(t, want, result.Output[idx], "ordinary packet %d", idx)
+			}
+			for idx, want := range emitted {
+				_, port, payload := syncPayload(result.Output[len(ordinary)+idx])
+				require.Equal(t, want, syncPacket{port, payload}, "synchronization packet %d", idx)
+			}
+			for name, frames := range map[string][][]byte{
+				"fwstate_passthrough": ordinary,
+				"rx":                  ordinary,
+				"tx":                  result.Output,
+				"drop":                nil,
+			} {
+				config.Fixture.Harness.RequireModuleCounter(
+					t, emitterPosition(config), name,
+					uint64(len(frames)), uint64(len(slices.Concat(frames...))),
+				)
+			}
+		})
+	}
 }
 
 // Test_FWState_StashEmission_PortNamesBothEndsAndNeutralEthernet verifies

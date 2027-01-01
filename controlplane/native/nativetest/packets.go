@@ -672,6 +672,12 @@ type Stage struct {
 	Device      uint16
 	Output      bool
 	PacketFlags uint16
+	// PacketLengths override the whole-packet lengths the mbufs of the
+	// leading frames report.
+	//
+	// The first segment still holds just the frame, so a module that takes
+	// one length for the other is caught.
+	PacketLengths []uint32
 }
 
 // RunStage runs a published device entry on the frames, with the entries
@@ -696,6 +702,9 @@ func (m *Dataplane) RunOpenStage(stage Stage, frames ...[]byte) (*RoundResult, e
 }
 
 func (m *Dataplane) runStage(stage Stage, begin bool, frames [][]byte) (*RoundResult, error) {
+	if len(stage.PacketLengths) > len(frames) {
+		return nil, refused(syscall.EINVAL, "%d packet lengths for %d packets", len(stage.PacketLengths), len(frames))
+	}
 	request := helperproto.Request{
 		Op: uint64(helperproto.OpStage), Worker: uint64(stage.Worker),
 		Device: uint64(stage.Device), Flags: uint64(stage.PacketFlags),
@@ -703,7 +712,17 @@ func (m *Dataplane) runStage(stage Stage, begin bool, frames [][]byte) (*RoundRe
 	if stage.Output {
 		request.Value = 1
 	}
-	return m.run(round{Name: "stage", Request: request, Begin: begin}, m.built(frames, exact(nil)))
+	build := m.built(frames, exact(nil))
+	return m.run(round{Name: "stage", Request: request, Begin: begin}, func(scratch *arena, request *helperproto.Request) ([]*helperproto.Packet, error) {
+		packets, err := build(scratch, request)
+		if err != nil {
+			return packets, err
+		}
+		for idx, length := range stage.PacketLengths {
+			(*helperproto.RteMbuf)(m.local(packets[idx].Mbuf)).PktLen = length
+		}
+		return packets, nil
+	})
 }
 
 // Result contains the decoded Ethernet frames from a packet round.
