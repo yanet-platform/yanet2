@@ -978,7 +978,8 @@ dispatch_locked(
 	size_t worker_idx,
 	const uint16_t *device_ids,
 	struct dataplane_ut_input *input,
-	struct dataplane_ut_round_result *result
+	struct dataplane_ut_round_result *result,
+	uint64_t time_ns
 ) {
 	if (worker_idx >= ut->dp_config->worker_count) {
 		LOG(ERROR,
@@ -1004,8 +1005,7 @@ dispatch_locked(
 	struct dp_worker **workers = ADDR_OF(&ut->dp_config->workers);
 	struct dp_worker *dp_worker = ADDR_OF(&workers[worker_idx]);
 
-	struct worker_round round =
-		worker_round_prepare(dp_worker, ut->mock_time_ns);
+	struct worker_round round = worker_round_prepare(dp_worker, time_ns);
 	struct config_gen_ectx *config_gen_ectx = round.config_gen_ectx;
 
 	packet_list_init(&result->output);
@@ -1090,7 +1090,9 @@ dataplane_ut_run_locked(
 	struct dataplane_ut_round_result *result
 ) {
 	struct dataplane_ut_input packets = {.list = input};
-	dispatch_locked(ut, worker_idx, device_ids, &packets, result);
+	dispatch_locked(
+		ut, worker_idx, device_ids, &packets, result, ut->mock_time_ns
+	);
 }
 
 // Recycled batches have already passed admission at registration.
@@ -1104,7 +1106,9 @@ run_admitted(
 ) {
 	pthread_mutex_t *lock = dp_config_external_round_lock(ut->dp_config);
 	pthread_mutex_lock(lock);
-	dispatch_locked(ut, worker_idx, device_ids, input, result);
+	dispatch_locked(
+		ut, worker_idx, device_ids, input, result, ut->mock_time_ns
+	);
 	pthread_mutex_unlock(lock);
 }
 
@@ -1338,31 +1342,36 @@ snapshot_payload(struct saved_packet *saved) {
 	return offset == saved->data_len ? 0 : -EINVAL;
 }
 
-static int
-run_burst(
-	struct dataplane_ut *ut,
-	struct dataplane_ut_batch *batch,
-	size_t worker,
-	const uint16_t *device_ids,
-	size_t first,
-	size_t count
+int
+dataplane_ut_replay_burst(
+	const struct dataplane_ut_replay *replay, size_t first, size_t count
 ) {
+	struct dataplane_ut *ut = replay->ut;
+	struct dataplane_ut_batch *batch = replay->batch;
+	const uint16_t *device_ids = replay->devices;
+	size_t worker = replay->worker;
 	struct saved_packet *saved = batch->saved + first;
 	struct dataplane_ut_input input = {.saved = saved, .remaining = count};
 	if (first != 0) {
 		device_ids += first;
 	}
 	if (batch->burst_time_step_ns != 0) {
-		if (batch->burst_time_step_ns > UINT64_MAX - ut->mock_time_ns) {
+		if (batch->burst_time_step_ns > UINT64_MAX - *replay->time_ns) {
 			return -EOVERFLOW;
 		}
-		ut->mock_time_ns += batch->burst_time_step_ns;
+		*replay->time_ns += batch->burst_time_step_ns;
 	}
 	struct dataplane_ut_round_result output;
 	struct dataplane_ut_profile *profile = active_profile;
-	if (profile != NULL) {
-		// The profile holds the round lock across all bursts.
-		dispatch_locked(ut, worker, device_ids, &input, &output);
+	if (replay->locked) {
+		dispatch_locked(
+			ut,
+			worker,
+			device_ids,
+			&input,
+			&output,
+			*replay->time_ns
+		);
 	} else {
 		run_admitted(ut, worker, device_ids, &input, &output);
 	}
@@ -1381,14 +1390,8 @@ run_burst(
 	return result;
 }
 
-int
-dataplane_ut_batch_run(
-	struct dataplane_ut *ut,
-	struct dataplane_ut_batch *batch,
-	size_t worker,
-	const uint16_t *device_ids,
-	uint64_t rounds
-) {
+static int
+snapshot_batch(struct dataplane_ut_batch *batch, uint64_t rounds) {
 	if (batch->failed || batch->registered != batch->count) {
 		return -EINVAL;
 	}
@@ -1404,6 +1407,62 @@ dataplane_ut_batch_run(
 			}
 		}
 	}
+	return 0;
+}
+
+int
+dataplane_ut_batch_parallel(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_batch *batch,
+	const uint16_t *devices,
+	const struct dataplane_ut_parallel *run
+) {
+	int rc = snapshot_batch(batch, run->rounds);
+	if (rc) {
+		return rc;
+	}
+
+	struct dataplane_ut_replay replay = {
+		.ut = ut,
+		.batch = batch,
+		.devices = devices,
+		.locked = true,
+	};
+	dataplane_ut_round_lock_acquire(ut);
+	rc = dataplane_ut_parallel_run(
+		&replay,
+		run,
+		batch->count,
+		batch->burst_size,
+		batch->burst_time_step_ns
+	);
+	dataplane_ut_round_lock_release(ut);
+	if (rc) {
+		batch->failed = true;
+	}
+	return rc;
+}
+
+int
+dataplane_ut_batch_run(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_batch *batch,
+	size_t worker,
+	const uint16_t *device_ids,
+	uint64_t rounds
+) {
+	int rc = snapshot_batch(batch, rounds);
+	if (rc) {
+		return rc;
+	}
+	struct dataplane_ut_replay replay = {
+		.ut = ut,
+		.batch = batch,
+		.devices = device_ids,
+		.worker = worker,
+		.time_ns = &ut->mock_time_ns,
+		.locked = active_profile != NULL,
+	};
 	for (uint64_t round = 0; round < rounds; ++round) {
 		// An empty prepared batch still polls the worker once.
 		size_t first = 0;
@@ -1411,9 +1470,7 @@ dataplane_ut_batch_run(
 			size_t count =
 				RTE_MIN(batch->burst_size,
 					batch->count - first);
-			int rc = run_burst(
-				ut, batch, worker, device_ids, first, count
-			);
+			rc = dataplane_ut_replay_burst(&replay, first, count);
 			if (rc != 0) {
 				batch->failed = true;
 				return rc;

@@ -7,6 +7,46 @@
 struct dp_worker;
 struct config_gen_ectx;
 struct dataplane_ut_profile;
+struct dataplane_ut_stream;
+
+// Distinct workers borrow disjoint ranges of one prepared batch.
+struct dataplane_ut_replay {
+	struct dataplane_ut *ut;
+	struct dataplane_ut_batch *batch;
+	const uint16_t *devices;
+	size_t worker;
+	uint64_t *time_ns;
+	bool locked;
+};
+
+struct dataplane_ut_parallel {
+	struct dataplane_ut_stream *streams;
+	size_t count;
+	uint64_t rounds;
+	bool histogram;
+};
+
+int
+dataplane_ut_batch_parallel(
+	struct dataplane_ut *ut,
+	struct dataplane_ut_batch *batch,
+	const uint16_t *devices,
+	const struct dataplane_ut_parallel *run
+);
+
+int
+dataplane_ut_parallel_run(
+	const struct dataplane_ut_replay *replay,
+	const struct dataplane_ut_parallel *run,
+	size_t packets,
+	size_t burst_size,
+	uint64_t step_ns
+);
+
+int
+dataplane_ut_replay_burst(
+	const struct dataplane_ut_replay *replay, size_t first, size_t count
+);
 
 // On refusal, release the entire input and leave both result lists empty.
 bool
@@ -16,8 +56,9 @@ dataplane_ut_admit_round(
 	struct dataplane_ut_round_result *result
 );
 
-// Take the helper's packet list on success. A zero burst size keeps
-// the whole batch in one worker call.
+// Take the helper's packet list on success.
+//
+// A zero burst size keeps each stream in one worker call per pass.
 int
 dataplane_ut_batch_take_bursts(
 	struct dataplane_ut_batch *batch,

@@ -17,6 +17,7 @@ dependencies = [
 sources = files(
   'boot_clock.c',
   'dataplane_ut.c',
+  'parallel.c',
   'round_pair.c',
   'stages.c',
   'tx_pipe.c',

@@ -18,6 +18,7 @@
 
 #include <stdint.h>
 
+#include "lib/dataplane_ut/parallel.h"
 #include "lib/dataplane_ut/profile.h"
 
 // The descriptor of the storage the helper inherits from the client.
@@ -93,8 +94,8 @@ enum dataplane_helper_request_op {
 	dataplane_helper_op_bench_reserve,
 	// Parse the seeds and split the batch into worker calls.
 	//
-	// The requested count caps each burst. Zero keeps one burst for
-	// the entire batch. The time step precedes every worker call.
+	// The requested count caps each burst. Zero keeps each stream in
+	// one call per pass. The time step precedes every worker call.
 	// The flags select the reset policy. A parse failure reports the
 	// first refused packet's one-based position.
 	dataplane_helper_op_bench_prepare,
@@ -115,6 +116,11 @@ enum dataplane_helper_request_op {
 	// Time the passes as for a benchmark run, writing a profile followed
 	// by count module records at the start of scratch.
 	dataplane_helper_op_bench_profile,
+	// Split the batch across count streams in scratch.
+	//
+	// Value gives passes per worker. Nonzero flags enable burst
+	// timing. Each stream receives its own timing results in scratch.
+	dataplane_helper_op_bench_parallel,
 };
 
 // A request: its operation, then the arguments the operation reads.
@@ -144,7 +150,7 @@ struct dataplane_helper_report {
 	// A lane reports -ECANCELED if the helper freed its unstarted input.
 	int64_t status;
 	// The parse verdicts accepted, prepare calls copied or nanoseconds
-	// the benchmark rounds took.
+	// the serial benchmark rounds took.
 	uint64_t value;
 	// The pool's mbufs outstanding after the request.
 	uint64_t outstanding;
