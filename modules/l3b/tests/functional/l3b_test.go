@@ -2920,8 +2920,8 @@ func Test_L3b_FirstMatchBatchBoundary(t *testing.T) {
 	packets := make([][][]byte, 0, 514)
 	for idx := range 257 {
 		destination4, destination6 := "192.168.1.1", "2001:db8:2::1"
-		if idx%2 != 0 || idx == 256 {
-			destination4, destination6 = "192.168.1.2", "2001:db8:2::2"
+		if idx%3 != 0 {
+			destination4, destination6 = "192.168.1.2", "2001:db8:2:1::2"
 		}
 		packets = append(packets,
 			[][]byte{classifyFrame("10.0.0.1", destination4, uint16(10000+idx), 80, 6, 2, nil)},
@@ -2938,7 +2938,7 @@ func Test_L3b_FirstMatchBatchBoundary(t *testing.T) {
 		require.True(t, info.IsTunneled)
 		// Packet order identifies the service expected at each family boundary.
 		expected := "172.16.0.10"
-		if (idx/2)%2 != 0 || idx/2 == 256 {
+		if (idx/2)%3 != 0 {
 			expected = "172.16.0.11"
 		}
 		require.Equal(t, expected, info.DstIP.String(), "packet %d", idx)

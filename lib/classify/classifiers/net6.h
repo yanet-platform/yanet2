@@ -8,6 +8,7 @@
 #include "lib/classify/classify.h"
 
 #include <stdint.h>
+#include <string.h>
 
 // Marks a high half region whose row needs the two dimensional lookup:
 // the high half trie value carries the final result class directly for
@@ -45,23 +46,33 @@ struct classify_net6_roots {
 };
 
 /*
- * Resolves the class of one address through the two half longest prefix
- * matches, from the roots of its classifier.
+ * Resolves the class of an address whose high half is looked up already.
  *
  * An address resolves through the high half alone unless its region row
  * carries a low half distinction, in which case the low half resolves the
  * row of the join table behind the mark.
  */
 static inline uint32_t
-classify_net6_lookup_addr(
-	const struct classify_net6_roots *roots, const uint8_t *addr
+classify_net6_lookup_low(
+	const struct classify_net6_roots *roots,
+	uint32_t hi,
+	const uint8_t *addr
 ) {
-	uint32_t hi = lpm8_lookup(roots->hi, addr);
 	if (!(hi & FILTER_NET6_ROW_MARK)) {
 		return hi;
 	}
 	uint32_t lo = lpm8_lookup(roots->lo, addr + 8);
 	return value_rows_get(&roots->comb, hi & ~FILTER_NET6_ROW_MARK, lo);
+}
+
+// Resolves the class of one address through the two half longest prefix
+// matches, from the roots of its classifier.
+static inline uint32_t
+classify_net6_lookup_addr(
+	const struct classify_net6_roots *roots, const uint8_t *addr
+) {
+	uint32_t hi = lpm8_lookup(roots->hi, addr);
+	return classify_net6_lookup_low(roots, hi, addr);
 }
 
 // The key getter of whole IPv6 addresses laid out one after another.
@@ -70,11 +81,25 @@ classify_net6_addr_at(const void *keys, uint32_t idx) {
 	return (const uint8_t *)keys + idx * NET6_LEN;
 }
 
+// How many addresses have their high halves looked up together: at most, and
+// at least, as fewer may lose more than they gain by it.
+#define CLASSIFY_NET6_BATCH 64
+#define CLASSIFY_NET6_BATCH_MIN 8
+
+_Static_assert(
+	CLASSIFY_NET6_BATCH_MIN >= LPM8_LANES,
+	"a batch of walks holds a full group"
+);
+
 /*
  * Resolves the class of every address of a batch, each address read
  * through the key getter, as the single lookup does.
+ *
+ * The high halves are copied out first, so that nothing but the walks stands
+ * between one group of walks and the next. Inlined together with the getter of
+ * its caller.
  */
-static inline void
+static inline __attribute__((always_inline)) void
 classify_net6_lookup_by(
 	const struct classify_net6_roots *roots,
 	classify_key_get get_key,
@@ -85,9 +110,42 @@ classify_net6_lookup_by(
 	// The roots are copied, so the stores into the results cannot reload
 	// the rows of the join table.
 	const struct classify_net6_roots local = *roots;
-	for (uint32_t idx = 0; idx < count; ++idx) {
-		results[idx] =
-			classify_net6_lookup_addr(&local, get_key(keys, idx));
+
+	for (uint32_t from = 0; from < count; from += CLASSIFY_NET6_BATCH) {
+		uint32_t *classes = results + from;
+		uint32_t part = count - from;
+		if (part > CLASSIFY_NET6_BATCH) {
+			part = CLASSIFY_NET6_BATCH;
+		}
+		if (part < CLASSIFY_NET6_BATCH_MIN) {
+			for (uint32_t idx = 0; idx < part; ++idx) {
+				classes[idx] = classify_net6_lookup_addr(
+					&local, get_key(keys, from + idx)
+				);
+			}
+			break;
+		}
+
+		uint64_t high[CLASSIFY_NET6_BATCH];
+		for (uint32_t idx = 0; idx < part; ++idx) {
+			memcpy(&high[idx],
+			       get_key(keys, from + idx),
+			       sizeof(high[idx]));
+		}
+		uint32_t seen =
+			lpm8_lookup_batch(local.hi, high, classes, part);
+		if (__builtin_expect(!(seen & FILTER_NET6_ROW_MARK), 1)) {
+			continue;
+		}
+		for (uint32_t idx = 0; idx < part; ++idx) {
+			if (classes[idx] & FILTER_NET6_ROW_MARK) {
+				classes[idx] = classify_net6_lookup_low(
+					&local,
+					classes[idx],
+					get_key(keys, from + idx)
+				);
+			}
+		}
 	}
 }
 

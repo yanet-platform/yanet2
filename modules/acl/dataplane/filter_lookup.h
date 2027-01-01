@@ -411,6 +411,76 @@ acl_classify_core4(
 	}
 }
 
+// Resolves the row of every packet from its addresses, one packet after the
+// other. The source is looked up only if the destination leaves the row open.
+static inline void
+acl_classify_mid6_each(
+	const struct acl_prepared *prepared, struct acl_family_batch *batch
+) {
+	for (uint32_t idx = 0; idx < batch->count; ++idx) {
+		uint32_t dst = classify_net6_lookup_addr(
+			&prepared->dst6,
+			acl_packet_net6_dst(batch->packets, idx)
+		);
+		uint32_t mid = prepared->dst6_mid[dst];
+		if (mid == UINT32_MAX) {
+			uint32_t src = classify_net6_lookup_addr(
+				&prepared->src6,
+				acl_packet_net6_src(batch->packets, idx)
+			);
+			mid = prepared->mid6_row[value_rows_get(
+				&prepared->rows6.nets_joint, src, dst
+			)];
+		}
+		batch->core[idx] = mid;
+	}
+}
+
+/*
+ * Resolves the same rows, first all the destinations and then the sources
+ * still needed.
+ *
+ * The packets left open are gathered without a branch, as which ones they are
+ * cannot be foreseen.
+ */
+static inline void
+acl_classify_mid6(
+	const struct acl_prepared *prepared, struct acl_family_batch *batch
+) {
+	const struct packet *open[ACL_HANDLE_MAX_BATCH];
+	uint8_t at[ACL_HANDLE_MAX_BATCH];
+	uint32_t open_count = 0;
+
+	classify_net6_lookup_by(
+		&prepared->dst6,
+		acl_packet_net6_dst,
+		batch->packets,
+		batch->right,
+		batch->count
+	);
+	for (uint32_t idx = 0; idx < batch->count; ++idx) {
+		uint32_t mid = prepared->dst6_mid[batch->right[idx]];
+		batch->core[idx] = mid;
+		open[open_count] = batch->packets[idx];
+		at[open_count] = idx;
+		open_count += mid == UINT32_MAX;
+	}
+	classify_net6_lookup_by(
+		&prepared->src6,
+		acl_packet_net6_src,
+		open,
+		batch->left,
+		open_count
+	);
+	for (uint32_t idx = 0; idx < open_count; ++idx) {
+		batch->core[at[idx]] = prepared->mid6_row[value_rows_get(
+			&prepared->rows6.nets_joint,
+			batch->left[idx],
+			batch->right[at[idx]]
+		)];
+	}
+}
+
 static inline void
 acl_classify_core6(
 	const struct acl_classifier_core6 *cls,
@@ -422,26 +492,18 @@ acl_classify_core6(
 	const struct value_rows proto_joint = prepared->rows6.proto_joint;
 
 	if (prepared->dst6_mid != NULL) {
+		if (count < CLASSIFY_NET6_BATCH_MIN) {
+			acl_classify_mid6_each(prepared, batch);
+		} else {
+			acl_classify_mid6(prepared, batch);
+		}
 		for (uint32_t idx = 0; idx < count; ++idx) {
-			uint32_t dst = classify_net6_lookup_addr(
-				&prepared->dst6,
-				acl_packet_net6_dst(batch->packets, idx)
-			);
-			uint32_t mid = prepared->dst6_mid[dst];
-			if (mid == UINT32_MAX) {
-				uint32_t src = classify_net6_lookup_addr(
-					&prepared->src6,
-					acl_packet_net6_src(batch->packets, idx)
-				);
-				mid = mid_row[value_rows_get(
-					&prepared->rows6.nets_joint, src, dst
-				)];
-			}
 			uint32_t proto = acl_packet_ipproto(
 				&cls->ipproto_attr, batch->packets[idx]
 			);
-			batch->core[idx] =
-				value_rows_get(&proto_joint, mid, proto);
+			batch->core[idx] = value_rows_get(
+				&proto_joint, batch->core[idx], proto
+			);
 		}
 		return;
 	}

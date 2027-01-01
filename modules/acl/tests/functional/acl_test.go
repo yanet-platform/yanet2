@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -2533,6 +2535,101 @@ func Test_ACL_MultiBatchBurst(t *testing.T) {
 		)
 	}
 	requireModuleCounterPackets(t, h, path, "acl_no_match", uint64(counts[kindNoMatch]))
+}
+
+// Test_ACL_BurstWithOpenDestinations verifies that the packets of a burst keep
+// their verdicts, counters and order, whatever share of their destinations
+// needs the source to decide.
+func Test_ACL_BurstWithOpenDestinations(t *testing.T) {
+	flows := []struct {
+		counter        string
+		source, target string
+		host           string
+		action         uint32
+	}{
+		{"any-to-a", "::/0", "2001:db8:a::/48", "2001:db8:a::1", aclshm.ActionAllow},
+		{"any-to-b", "::/0", "2001:db8:b::/48", "2001:db8:b::1", aclshm.ActionDeny},
+		{"1-to-c", "2001:db8:1::/48", "2001:db8:c::/48", "2001:db8:c::1", aclshm.ActionAllow},
+		{"2-to-c", "2001:db8:2::/48", "2001:db8:c::/48", "2001:db8:c::1", aclshm.ActionDeny},
+		{"1-to-d1", "2001:db8:1::/48", "2001:db8:d::1/128", "2001:db8:d::1", aclshm.ActionDeny},
+		{"1-to-d2", "2001:db8:1::/48", "2001:db8:d::2/128", "2001:db8:d::2", aclshm.ActionAllow},
+	}
+	const deciding = 2
+	rules := make([]aclshm.ACLRule, 0, len(flows))
+	for _, flow := range flows {
+		rule := allow6Rule(
+			[]xnetip.BiContiguous{xnetip.MustParseBiContiguous(flow.source)},
+			[]xnetip.BiContiguous{xnetip.MustParseBiContiguous(flow.target)},
+			udpProto,
+		)
+		rule.Actions = []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: flow.action}}
+		rule.Counter = flow.counter
+		rules = append(rules, rule)
+	}
+
+	for _, tc := range []struct {
+		name string
+		// open of 64 packets need the source.
+		open int
+	}{
+		{"no destination needs the source", 0},
+		{"few destinations need the source", 4},
+		{"most destinations need the source", 48},
+		{"every destination needs the source", 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, agent, backend := setupACLHarness(t, []string{"port0"})
+			applyACLRules(t, backend, "burst", rules)
+			wireACLPipeline(t, h, agent, "port0", "burst")
+
+			random := rand.New(rand.NewPCG(1, 2))
+			packets := make([]gopacket.Packet, multibatchCount)
+			counts, sizes := make([]uint64, len(flows)), make([]uint64, len(flows))
+			var wantOutput, wantDrop [][]byte
+			for idx := range packets {
+				pick := random.IntN(deciding)
+				if random.IntN(64) < tc.open {
+					pick = deciding + random.IntN(len(flows)-deciding)
+				}
+				network := flows[pick].source
+				if pick < deciding {
+					network = flows[deciding+random.IntN(2)].source
+				}
+				eth := multibatchEth(true)
+				ip6 := layers.IPv6{
+					Version: 6, HopLimit: 64, NextHeader: layers.IPProtocolUDP,
+					SrcIP: net.ParseIP(fmt.Sprintf("%s%x", strings.TrimSuffix(network, "/48"), idx+1)),
+					DstIP: net.ParseIP(flows[pick].host),
+				}
+				udp := layers.UDP{SrcPort: 1024, DstPort: 53}
+				require.NoError(t, udp.SetNetworkLayerForChecksum(&ip6))
+				packets[idx] = xpacket.LayersToPacket(t, &eth, &ip6, &udp)
+
+				counts[pick]++
+				sizes[pick] += uint64(len(packets[idx].Data()))
+				if flows[pick].action == aclshm.ActionAllow {
+					wantOutput = append(wantOutput, packets[idx].Data())
+				} else {
+					wantDrop = append(wantDrop, packets[idx].Data())
+				}
+			}
+
+			result, err := h.HandlePackets(packets...)
+			require.NoError(t, err)
+			var gotOutput, gotDrop [][]byte
+			for _, packet := range result.Output {
+				gotOutput = append(gotOutput, packet.RawData)
+			}
+			for _, packet := range result.Drop {
+				gotDrop = append(gotDrop, packet.RawData)
+			}
+			require.Equal(t, wantOutput, gotOutput, "allowed packets must pass in their order")
+			require.Equal(t, wantDrop, gotDrop, "denied packets must be dropped in their order")
+			for idx, flow := range flows {
+				h.RequireRuleCounter(t, aclCounterPath("port0", "burst"), flow.counter, counts[idx], sizes[idx])
+			}
+		})
+	}
 }
 
 // grePayload carries a minimal GRE header - zero flags and version,

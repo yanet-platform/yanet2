@@ -93,3 +93,74 @@ static inline uint32_t
 lpm4_lookup(const struct lpm_page *base, const uint8_t *key) {
 	return lpm_lookup(base, 4, key);
 }
+
+// How many walks of a batch run side by side.
+#define LPM8_LANES 4
+
+_Static_assert(LPM8_LANES == 4, "the end of a group is tested lane by lane");
+
+/*
+ * Resolves the values of eight-byte keys, several walks side by side, and
+ * returns the bitwise or of the values. Takes at least one group of keys.
+ *
+ * Where a walk ends depends on its key, and a wrong guess of it shows only
+ * after all the loads of the walk. The walks of a group therefore end
+ * together, after no fewer steps than any group before took: a walk that is at
+ * its leaf reads it again. So the end is mostly foreseen, and the loads of one
+ * group do not wait for those of another.
+ */
+static __attribute__((noinline, unused)) uint32_t
+lpm8_lookup_batch(
+	const struct lpm_page *base,
+	const uint64_t *keys,
+	uint32_t *values,
+	uint32_t count
+) {
+	const uint32_t *slots = base->values;
+	uint32_t steps = 1;
+	uint32_t seen = 0;
+
+	for (uint32_t idx = 0; idx < count; idx += LPM8_LANES) {
+		// The last group takes keys of the one before to be full.
+		if (count - idx < LPM8_LANES) {
+			idx = count - LPM8_LANES;
+		}
+		const uint8_t *key = (const uint8_t *)(keys + idx);
+		uint64_t at[LPM8_LANES];
+		uint32_t slot[LPM8_LANES];
+
+#pragma GCC unroll 4
+		for (uint32_t lane = 0; lane < LPM8_LANES; ++lane) {
+			at[lane] = key[lane * sizeof(*keys)];
+			slot[lane] = slots[at[lane]];
+		}
+		uint32_t step = 1;
+		for (; step < steps ||
+		       (step < sizeof(*keys) && !(slot[0] & slot[1] & slot[2] &
+						  slot[3] & LPM_VALUE_FLAG));
+		     ++step) {
+#pragma GCC unroll 4
+			for (uint32_t lane = 0; lane < LPM8_LANES; ++lane) {
+				// A child slot is twice the index of its page.
+				uint64_t next =
+					(uint64_t)slot[lane] * 128 +
+					key[lane * sizeof(*keys) + step];
+				// The compiler cannot see through this, and
+				// so makes the choice below without a jump.
+				__asm__("" : "+r"(next));
+				at[lane] = slot[lane] & LPM_VALUE_FLAG
+						   ? at[lane]
+						   : next;
+				slot[lane] = slots[at[lane]];
+			}
+		}
+		steps = step;
+#pragma GCC unroll 4
+		for (uint32_t lane = 0; lane < LPM8_LANES; ++lane) {
+			values[idx + lane] = LPM_VALUE_GET(slot[lane]);
+			seen |= slot[lane];
+		}
+	}
+
+	return LPM_VALUE_GET(seen);
+}
