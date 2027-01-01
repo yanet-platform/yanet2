@@ -690,6 +690,22 @@ run(const struct dataplane_helper_request *req,
 		report->value = dataplane_ut_now_ns() - start;
 		return status;
 	}
+	case dataplane_helper_op_bench_parallel: {
+		struct dataplane_ut_parallel run = {
+			.streams = (void *)scratch,
+			.count = req->count,
+			.rounds = req->value,
+			.histogram = req->flags != 0,
+		};
+		size_t available = batch_memory - scratch;
+		if (benchmark.batch == NULL ||
+		    run.count > available / sizeof(*run.streams)) {
+			return -EINVAL;
+		}
+		return dataplane_ut_batch_parallel(
+			ut, benchmark.batch, benchmark.devices, &run
+		);
+	}
 	case dataplane_helper_op_bench_release:
 		release_benchmark();
 		return 0;

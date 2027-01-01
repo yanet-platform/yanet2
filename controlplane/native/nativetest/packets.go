@@ -274,14 +274,21 @@ func parseFailure(idx int) error {
 // devicesLocked returns the device of each of count packets: the ids
 // given, then device zero.
 func (m *Dataplane) devicesLocked(scratch *arena, ids []uint16, count int) ([]uint16, error) {
-	for idx, id := range ids {
-		if int(id) >= m.devices {
-			return nil, refused(syscall.EINVAL, "device id %d at packet %d exceeds topology device count %d", id, idx, m.devices)
-		}
+	if err := m.checkDevices(ids); err != nil {
+		return nil, err
 	}
 	devices := scratchArray[uint16](scratch, count)
 	copy(devices, ids)
 	return devices, scratch.Err
+}
+
+func (m *Dataplane) checkDevices(ids []uint16) error {
+	for idx, id := range ids {
+		if int(id) >= m.devices {
+			return refused(syscall.EINVAL, "device id %d at packet %d exceeds topology device count %d", id, idx, m.devices)
+		}
+	}
+	return nil
 }
 
 // round describes a round of packets: the request that runs them, the
@@ -818,6 +825,12 @@ func WarnUnoptimized(b *testing.B, optimized bool) {
 // prepareBench fills the helper's RX slots before it parses the seeds.
 // Only the frame slices survive the request; callbacks may reuse scratch.
 func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) ([][]byte, error) {
+	return m.prepareStreams([]WorkerBench{{Frames: frames, DeviceIDs: config.DeviceIDs}}, len(frames), config)
+}
+
+// One reservation keeps the RX layout and the lifetime of every input
+// independent of the order in which the workers finish.
+func (m *Dataplane) prepareStreams(streams []WorkerBench, count int, config BenchConfig) ([][]byte, error) {
 	if config.BurstSize < 0 || config.BurstSize > int(helperproto.MaxBurstSize) {
 		return nil, refused(
 			syscall.EINVAL, "benchmark burst size %d outside [0, %d]",
@@ -830,40 +843,52 @@ func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) ([][]byte,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	scratch := m.newArena()
-	table := scratchArray[helperproto.DataplaneHelperFrame](&scratch, len(frames))
-	devices, err := m.devicesLocked(&scratch, config.DeviceIDs, len(frames))
-	if err != nil {
-		return nil, err
+	table := scratchArray[helperproto.DataplaneHelperFrame](&scratch, count)
+	devices := scratchArray[uint16](&scratch, count)
+	if scratch.Err != nil {
+		return nil, scratch.Err
 	}
-	for idx, frame := range frames {
-		if err := fit(len(frame), alignedBufferSize(idx, len(frame))); err != nil {
-			return nil, fmt.Errorf("packet %d: %w", idx, err)
+	first := 0
+	for _, stream := range streams {
+		if err := m.checkDevices(stream.DeviceIDs); err != nil {
+			return nil, fmt.Errorf("worker %d: %w", stream.Worker, err)
 		}
-		table[idx].Length = uint64(len(frame))
+		copy(devices[first:first+len(stream.Frames)], stream.DeviceIDs)
+		for idx, frame := range stream.Frames {
+			if err := fit(len(frame), alignedBufferSize(idx, len(frame))); err != nil {
+				return nil, fmt.Errorf("packet %d: %w", first+idx, err)
+			}
+			table[first+idx].Length = uint64(len(frame))
+		}
+		first += len(stream.Frames)
 	}
-	_, err = m.exchangeLocked("reserve benchmark", helperproto.Request{
-		Op: uint64(helperproto.OpBenchReserve), Count: uint64(len(frames)),
+	_, err := m.exchangeLocked("reserve benchmark", helperproto.Request{
+		Op: uint64(helperproto.OpBenchReserve), Count: uint64(count),
 		Frames: uint64(sliceAddress(m, table)), Address: uint64(sliceAddress(m, devices)),
 	})
 	if err != nil {
 		return nil, err
 	}
-	batch := make([][]byte, len(frames))
+	batch := make([][]byte, count)
 	base := uint64(sliceAddress(m, m.batchMemory))
 	const prefix = uint64(mbufSize + headroom)
 	const header = uint64(helperproto.RxHeader)
 	limit := uint64(len(m.batchMemory))
-	for idx, frame := range frames {
-		entry := table[idx]
-		offset := entry.Data - base
-		length := uint64(len(frame))
-		if offset < header+prefix || offset >= limit || length > limit-offset ||
-			entry.Length != length || (entry.Data-prefix)%uint64(helperproto.MbufAlign) != 0 {
-			err := fmt.Errorf("benchmark frame %d: invalid helper range %#x+%d", idx, entry.Data, entry.Length)
-			return nil, errors.Join(err, m.releaseBenchLocked())
+	first = 0
+	for _, stream := range streams {
+		for idx, frame := range stream.Frames {
+			entry := table[first+idx]
+			offset := entry.Data - base
+			length := uint64(len(frame))
+			if offset < header+prefix || offset >= limit || length > limit-offset ||
+				entry.Length != length || (entry.Data-prefix)%uint64(helperproto.MbufAlign) != 0 {
+				err := fmt.Errorf("benchmark frame %d: invalid helper range %#x+%d", first+idx, entry.Data, entry.Length)
+				return nil, errors.Join(err, m.releaseBenchLocked())
+			}
+			end := offset + length
+			batch[first+idx] = m.batchMemory[offset:end:end]
 		}
-		end := offset + length
-		batch[idx] = m.batchMemory[offset:end:end]
+		first += len(stream.Frames)
 	}
 	// Check neighbors in address order before writing any seed. Only the
 	// scratch table is disposable; callbacks borrow the original order.
@@ -877,8 +902,12 @@ func (m *Dataplane) prepareBench(frames [][]byte, config BenchConfig) ([][]byte,
 			return nil, errors.Join(errors.New("overlapping benchmark frames"), m.releaseBenchLocked())
 		}
 	}
-	for idx, frame := range frames {
-		copy(batch[idx], frame)
+	first = 0
+	for _, stream := range streams {
+		for idx, frame := range stream.Frames {
+			copy(batch[first+idx], frame)
+		}
+		first += len(stream.Frames)
 	}
 	request := helperproto.Request{
 		Op:              uint64(helperproto.OpBenchPrepare),

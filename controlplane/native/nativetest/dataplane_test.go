@@ -297,10 +297,11 @@ func Test_Dataplane_MeasureRounds_Bursts(t *testing.T) {
 	dataplane.RequireModuleCounter(t, path, "rx", rounds*size, uint64(rounds*bytesPerRound))
 }
 
-// Test_Dataplane_MeasureRounds_DeviceOrder verifies that each replay keeps
-// frames on their ingress devices, including the last partial burst.
-func Test_Dataplane_MeasureRounds_DeviceOrder(t *testing.T) {
+// twoPortSink connects two ports to the same blackhole pipeline.
+func twoPortSink(t *testing.T, workers int) *nativetest.Dataplane {
+	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
+		Workers: workers,
 		Devices: []string{"port0", "port1"},
 		Modules: []string{"blackhole"},
 	})
@@ -316,6 +317,13 @@ func Test_Dataplane_MeasureRounds_DeviceOrder(t *testing.T) {
 		Input: []cpconfig.DevicePipelineConfig{{Name: "input", Weight: 1}},
 	})
 
+	return dataplane
+}
+
+// Test_Dataplane_MeasureRounds_DeviceOrder verifies that each replay keeps
+// frames on their ingress devices, including the last partial burst.
+func Test_Dataplane_MeasureRounds_DeviceOrder(t *testing.T) {
+	dataplane := twoPortSink(t, 1)
 	// Distinct powers of two identify the frames in each byte counter.
 	seed := udpFrame(t)
 	frames := make([][]byte, 5)
@@ -323,7 +331,7 @@ func Test_Dataplane_MeasureRounds_DeviceOrder(t *testing.T) {
 		frames[idx] = append(slices.Clone(seed), make([]byte, 1<<idx)...)
 	}
 	const rounds = 3
-	_, err = dataplane.MeasureRounds(rounds, frames, nativetest.BenchConfig{
+	_, err := dataplane.MeasureRounds(rounds, frames, nativetest.BenchConfig{
 		DeviceIDs: []uint16{0, 1, 1, 0, 1},
 		BurstSize: 2,
 	})
@@ -397,11 +405,13 @@ func Test_Dataplane_ProfileRounds_Retry(t *testing.T) {
 	require.Equal(t, uint64(1), profile.Modules["blackhole"].Packets)
 }
 
-// Test_Dataplane_MeasureRounds_GeometryRetry verifies that dispatch stops
-// at the first burst that changes geometry and a retry includes the tail.
-func Test_Dataplane_MeasureRounds_GeometryRetry(t *testing.T) {
+// decapDataplane strips an IPv6 tunnel and exposes the module counters.
+func decapDataplane(t *testing.T, workers int) (*nativetest.Dataplane, zone.ModulePosition) {
+	t.Helper()
 	dataplane := nativetest.NewDataplane(t, nativetest.Config{
-		Devices: []string{"port0"}, Modules: []string{"decap"},
+		Workers: workers,
+		Devices: []string{"port0"},
+		Modules: []string{"decap"},
 	})
 	owner := dataplane.AttachAgent(t, "native", uint64(8*datasize.MB))
 	module, err := decapshm.NewConfig(owner, "tunnel", []netip.Prefix{netip.MustParsePrefix("2001:db8::2/128")})
@@ -409,15 +419,21 @@ func Test_Dataplane_MeasureRounds_GeometryRetry(t *testing.T) {
 	publishPipeline(t, dataplane, []*layout.CpModule{module}, owner, cpconfig.ChainConfig{
 		Name: "strip", Modules: []cpconfig.ChainModuleConfig{{Type: "decap", Name: "tunnel"}},
 	})
-	path := zone.ModulePosition{
+	return dataplane, zone.ModulePosition{
 		Device: "port0", Pipeline: "input", Function: "strip", Chain: "strip",
 		ModuleType: "decap", ModuleName: "tunnel",
 	}
+}
+
+// Test_Dataplane_MeasureRounds_GeometryRetry verifies that dispatch stops
+// at the first burst that changes geometry and a retry includes the tail.
+func Test_Dataplane_MeasureRounds_GeometryRetry(t *testing.T) {
+	dataplane, path := decapDataplane(t, 1)
 	plain := udpFrame(t)
 	tunnel := ipv6Frame(t, layers.IPProtocolIPv4, gopacket.Payload(plain[14:]))
 	frames := [][]byte{plain, plain, tunnel, tunnel, tunnel}
 	config := nativetest.BenchConfig{BurstSize: 2, ResetPayload: true}
-	_, err = dataplane.MeasureRounds(3, frames, config)
+	_, err := dataplane.MeasureRounds(3, frames, config)
 	require.ErrorIs(t, err, syscall.EINVAL)
 	dataplane.RequireModuleCounter(t, path, "rx", 4, uint64(2*len(plain)+2*len(tunnel)))
 

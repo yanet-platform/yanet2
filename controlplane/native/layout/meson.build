@@ -186,6 +186,7 @@ if native_layout_archs.has_key(host_machine.cpu_family()) and import('fs').is_sa
     'dataplane_helper_channel',
     'dataplane_helper_frame',
     'dataplane_ut_profile',
+    'dataplane_ut_stream',
     'dataplane_ut_config',
     'dataplane_ut_worker_spec',
     'dataplane_ut_probe_call',
