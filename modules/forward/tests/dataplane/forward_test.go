@@ -1,19 +1,21 @@
 // Package forward_test drives the forward dataplane handler through the
 // shared dataplane harness.
 //
-// A handler takes a batch of packets off its input in one walk and
-// places every run of packets that matched the same rule in one step:
-// the scenarios pin that each rule is charged with exactly its own
-// packets and bytes whatever their order in the batch, that the first
+// A handler works through its input batch by batch and places every run
+// of packets that matched the same rule in one step: the scenarios pin
+// that each rule is charged with exactly its own packets and bytes
+// whatever their order in the batch, that a front of any size around
+// the handler batch keeps its order and its totals, that the first
 // matching rule wins between the line and the family rules, that each
 // mode sends its packets to the input of the target, to its output or
 // on through the chain, that the line rule of a port resolves from the
-// context of that port afresh after a rule update, that a run ends where
-// its target has gone, and that a zero source can match a rule.
+// context of that port afresh after a rule update, that a run ends
+// where its target has gone, and that a zero source can match a rule.
 package forward_test
 
 import (
 	"net"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -221,6 +223,16 @@ func outputByPort(port0, port1 [][]byte) [][]byte {
 	output = append(output, port0...)
 	output = append(output, port1...)
 	return output
+}
+
+// charged returns the packets and bytes the frames add to a counter.
+func charged(frames ...[]byte) [2]uint64 {
+	var packets, bytes uint64
+	for _, frame := range frames {
+		packets++
+		bytes += uint64(len(frame))
+	}
+	return [2]uint64{packets, bytes}
 }
 
 // ethernet returns the Ethernet header of a frame carrying the type.
@@ -721,6 +733,88 @@ func Test_ForwardHandle_RunFillingABatchEndsBeforeTheRemainder(t *testing.T) {
 	requireRuleCounters(t, harness, tailPath, 0, map[string][2]uint64{
 		"chain": {6, chainBytes},
 	})
+}
+
+// Test_ForwardHandle_BatchBoundariesKeepOrderAndTotals verifies that a front
+// of any size around the handler batch sends every packet where its own rule
+// says, each destination receiving its packets in the order they came, and
+// that every rule and the module count exactly their packets and bytes,
+// whether the decision changes where a batch ends or a run of one decision
+// crosses it.
+func Test_ForwardHandle_BatchBoundariesKeepOrderAndTotals(t *testing.T) {
+	out := dst6Rule("out", "2001:db8:1::/48")
+	in := dst6Rule("in", "2001:db8:2::/48")
+	in.Mode = forwardshm.ModeIn
+	none := dst4Rule("none", "10.9.0.0/16")
+	none.Mode = forwardshm.ModeNone
+
+	kinds := []struct {
+		rule  string
+		frame func(pad int) []byte
+	}{
+		{"out", func(pad int) []byte { return udp6(t, 0, "2001:db8:9::1", "2001:db8:1::1", pad) }},
+		{"in", func(pad int) []byte { return udp6(t, 0, "2001:db8:9::1", "2001:db8:2::1", pad) }},
+		{"none", func(pad int) []byte { return icmp4(t, "172.16.0.1", "10.9.1.1", pad) }},
+	}
+	cases := []struct {
+		name  string
+		count int
+		run   int
+	}{
+		{"no packet", 0, 1},
+		{"one packet", 1, 1},
+		{"one packet short of a batch", 63, 1},
+		{"a full batch", 64, 1},
+		{"one packet past a batch with a new decision", 65, 1},
+		{"one packet past a batch ending a run", 65, 5},
+		{"two full batches with a new decision between them", 128, 1},
+		{"two full batches with a run across them", 128, 5},
+		{"one packet past two batches with a new decision", 129, 1},
+		{"one packet past two batches ending a run", 129, 5},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, _, _ := newForwardHarness(t, out, in, none)
+
+			// The padding tells every packet of a kind from the others.
+			var frames [][]byte
+			taken := map[string][][]byte{}
+			for idx := range tc.count {
+				kind := kinds[idx/tc.run%len(kinds)]
+				frame := kind.frame(idx)
+				frames = append(frames, frame)
+				taken[kind.rule] = append(taken[kind.rule], frame)
+			}
+
+			// A stage runs the chain even when nothing was received.
+			result, err := harness.RunStage(nativetest.Stage{}, frames...)
+			require.NoError(t, err)
+			require.Empty(t, result.Drop)
+
+			// The chain ends at port0. Port1 sends what came straight
+			// to its output before what passed through its input.
+			rescheduled := slices.Concat(taken["out"], taken["in"])
+			require.Equal(
+				t, slices.Concat(taken["none"], rescheduled), result.Output,
+				"every destination receives its packets in the order they came",
+			)
+			requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{
+				"out":        charged(taken["out"]...),
+				"in":         charged(taken["in"]...),
+				"none":       charged(taken["none"]...),
+				"rx":         charged(frames...),
+				"tx":         charged(taken["none"]...),
+				"reschedule": charged(rescheduled...),
+				"drop":       {},
+			})
+			requireRuleCounters(t, harness, tailPath, 0, map[string][2]uint64{
+				"chain": charged(taken["none"]...),
+			})
+			requireRuleCounters(t, harness, sinkPath, 0, map[string][2]uint64{
+				"port1in": charged(taken["in"]...),
+			})
+		})
+	}
 }
 
 // Test_ForwardHandle_RunToAVanishedTargetIsChargedAndDropped verifies that

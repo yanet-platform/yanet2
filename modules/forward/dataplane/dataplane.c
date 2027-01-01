@@ -137,10 +137,9 @@ forward_handle_packets(
 	//
 	// A front handed to the handler has no size ceiling: routed fronts
 	// accumulate packets from other entries and cloning modules grow
-	// them further. The burst is processed batch by batch: a batch
-	// leaves the input list as it is taken, and its verdict routes
-	// exactly the packets the classification covered, so the remainder
-	// of the input list stays listed for the next iteration.
+	// them further. The burst is processed batch by batch: the verdict
+	// of a batch routes exactly the packets the classification covered,
+	// and the rest of the list waits for the next iteration.
 	struct packet *packets[FORWARD_HANDLE_MAX_BATCH];
 
 	// A terminal decision or a completed network lookup fills each slot.
@@ -149,15 +148,18 @@ forward_handle_packets(
 	struct forward_family family4;
 	struct forward_family family6;
 
-	uint32_t count;
-	while ((count = packet_front_dequeue_input(
-			packet_front, packets, FORWARD_HANDLE_MAX_BATCH
-		)) != 0) {
+	struct packet *rest = packet_front_detach_input(packet_front);
+	while (rest != NULL) {
 		family4.count = 0;
 		family6.count = 0;
 
-		for (uint32_t idx = 0; idx < count; ++idx) {
-			struct packet *packet = packets[idx];
+		uint32_t count = 0;
+		for (; rest != NULL && count < FORWARD_HANDLE_MAX_BATCH;
+		     ++count) {
+			const uint32_t idx = count;
+			struct packet *packet = rest;
+			rest = packet->next;
+			packets[idx] = packet;
 
 			const uint32_t core = core_by_vlan[packet->vlan];
 			struct forward_family *family;

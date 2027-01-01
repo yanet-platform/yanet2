@@ -106,8 +106,7 @@ acl_handle_packets(
 	/*
 	 * The burst is processed batch by batch: each batch is classified,
 	 * then its verdict places exactly the packets the classification
-	 * covered, and the remainder of the input list stays listed for the
-	 * next batch.
+	 * covered, and the rest of the list waits for the next batch.
 	 *
 	 * The scratch holds one batch: the packets with the rule each family
 	 * filter resolves for them and the two address family batches.
@@ -119,15 +118,17 @@ acl_handle_packets(
 	struct acl_family_batch ip6;
 
 	struct packet *packet;
-	uint32_t count;
-	while ((count = packet_front_dequeue_input(
-			packet_front, packets, ACL_HANDLE_MAX_BATCH
-		)) != 0) {
+	struct packet *rest = packet_front_detach_input(packet_front);
+	while (rest != NULL) {
 		// Only packets that still need a family decision enter a batch.
 		ip4.count = 0;
 		ip6.count = 0;
-		for (uint32_t idx = 0; idx < count; ++idx) {
-			packet = packets[idx];
+		uint32_t count = 0;
+		for (; rest != NULL && count < ACL_HANDLE_MAX_BATCH; ++count) {
+			const uint32_t idx = count;
+			packet = rest;
+			rest = packet->next;
+			packets[idx] = packet;
 			rules[idx] = CLASSIFY_RULE_INVALID;
 
 			// The ICMP protocol of the family of the packet: its
