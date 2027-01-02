@@ -130,6 +130,13 @@ func syncStatePacketWithPort(t *testing.T, srcPort layers.TCPPort) gopacket.Pack
 // state-creation rule.
 func syncStatePacket6(t *testing.T) gopacket.Packet {
 	t.Helper()
+	return syncStatePacket6Between(t, "2001:db8::10", "2001:db8::20", 23456)
+}
+
+// syncStatePacket6Between builds an IPv6 TCP packet that opens a connection
+// between the addresses from the given source port.
+func syncStatePacket6Between(t *testing.T, src, dst string, srcPort layers.TCPPort) gopacket.Packet {
+	t.Helper()
 
 	eth := layers.Ethernet{
 		SrcMAC:       xerror.Unwrap(net.ParseMAC("aa:bb:cc:dd:ee:ff")),
@@ -140,11 +147,11 @@ func syncStatePacket6(t *testing.T) gopacket.Packet {
 		Version:    6,
 		HopLimit:   64,
 		NextHeader: layers.IPProtocolTCP,
-		SrcIP:      net.ParseIP("2001:db8::10"),
-		DstIP:      net.ParseIP("2001:db8::20"),
+		SrcIP:      net.ParseIP(src),
+		DstIP:      net.ParseIP(dst),
 	}
 	tcp := layers.TCP{
-		SrcPort: 23456,
+		SrcPort: srcPort,
 		DstPort: 443,
 		SYN:     true,
 	}
@@ -199,6 +206,92 @@ func Test_ACL_UpdateRules_StashesSyncRecord(t *testing.T) {
 	requireModuleCounterPackets(t, h, aclCounterPath("port0", "sync-emit"), "acl_sync_sent", 2)
 	requireModuleCounterBytes(t, h, aclCounterPath("port0", "sync-emit"), "acl_sync_sent", 2*uint64(fwstatemapshm.SyncFrameSize))
 	requireModuleCounterPackets(t, h, aclCounterPath("port0", "sync-emit"), "acl_sync_overflow", 0)
+}
+
+// Test_ACL_UpdateRules_MixedDestinationsStashInOrder verifies that a batch
+// gets the same verdicts and leaves the same state records in the same order
+// as its packets do one by one, when the destination alone finds the rule
+// for some of them and the others need their source.
+func Test_ACL_UpdateRules_MixedDestinationsStashInOrder(t *testing.T) {
+	h, agent, backend := setupACLFWStateSyncHarness(t)
+	map4, map6 := publishSyncMaps(t, h, agent)
+
+	rule := func(src, dst string, kinds ...uint32) aclshm.ACLRule {
+		item := aclshm.ACLRule{
+			Kind:        aclshm.RuleKindL3,
+			Src6s:       []xnetip.BiContiguous{xnetip.MustParseBiContiguous(src)},
+			Dst6s:       []xnetip.BiContiguous{xnetip.MustParseBiContiguous(dst)},
+			Devices:     filter.Devices{{Name: "port0"}},
+			ProtoRanges: filter.ProtoRanges{{From: 6, To: 6}},
+		}
+		for _, kind := range kinds {
+			item.Actions = append(item.Actions, aclshm.ACLAction{Kind: kind})
+		}
+		return item
+	}
+	handle, err := backend.NewModule("sync-mixed", []aclshm.ACLRule{
+		rule("::/0", "2001:db8:a::/48", aclshm.ActionCreateState, aclshm.ActionAllow),
+		rule("::/0", "2001:db8:b::/48", aclshm.ActionAllow),
+		rule("2001:db8:1::/48", "::/0", aclshm.ActionCreateState, aclshm.ActionAllow),
+		rule("::/0", "::/0", aclshm.ActionDeny),
+	}, map4.Name(), map6.Name())
+	require.NoError(t, err)
+	h.RetainConfig(handle.Free)
+	require.NoError(t, backend.UpdateModule(handle))
+	wireACLPipeline(t, h, agent, "port0", "sync-mixed")
+
+	// Runs the packets in one round and returns what it let out and dropped.
+	run := func(packets ...gopacket.Packet) (output, drop [][]byte) {
+		result, err := h.HandlePackets(packets...)
+		require.NoError(t, err)
+		for _, packet := range result.Output {
+			output = append(output, packet.RawData)
+		}
+		for _, packet := range result.Drop {
+			drop = append(drop, packet.RawData)
+		}
+		return output, drop
+	}
+	// Returns the records of the last round that left any.
+	stashed := func() (frames [][]byte) {
+		records, err := map6.StashRecords(0)
+		require.NoError(t, err)
+		for _, record := range records {
+			frames = append(frames, record.Frame)
+		}
+		return frames
+	}
+
+	kinds := []struct {
+		src, dst string
+		creates  bool
+	}{
+		{"2001:db8:2::1", "2001:db8:a::1", true},  // The destination decides.
+		{"2001:db8:1::1", "2001:db8:c::1", true},  // The source decides.
+		{"2001:db8:2::1", "2001:db8:b::1", false}, // The destination decides.
+		{"2001:db8:2::1", "2001:db8:c::1", false}, // The source decides.
+	}
+	var packets []gopacket.Packet
+	var wantOutput, wantDrop, wantRecords [][]byte
+	for idx := range 64 {
+		kind := kinds[idx%len(kinds)]
+		packet := syncStatePacket6Between(t, kind.src, kind.dst, layers.TCPPort(10000+idx))
+		packets = append(packets, packet)
+		output, drop := run(packet)
+		wantOutput = append(wantOutput, output...)
+		wantDrop = append(wantDrop, drop...)
+		if kind.creates {
+			wantRecords = append(wantRecords, stashed()...)
+		}
+	}
+	path := aclCounterPath("port0", "sync-mixed")
+	requireModuleCounterPackets(t, h, path, "acl_sync_sent", 32)
+
+	output, drop := run(packets...)
+	require.Equal(t, wantOutput, output)
+	require.Equal(t, wantDrop, drop)
+	require.Equal(t, wantRecords, stashed())
+	requireModuleCounterPackets(t, h, path, "acl_sync_sent", 64)
 }
 
 // Test_ACL_UpdateRules_WithoutStateMapWritesNothing verifies that

@@ -411,6 +411,82 @@ acl_classify_core4(
 	}
 }
 
+// The smallest IPv6 batch that resolves in passes where some destinations
+// decide alone. For fewer packets the passes cost more than they save.
+#define ACL_CORE6_PASSES_MIN 8
+
+// The key getter of addresses held as pointers.
+static inline const uint8_t *
+acl_net6_addr(const void *keys, uint32_t idx) {
+	return ((const uint8_t *const *)keys)[idx];
+}
+
+/*
+ * Resolves the core classes of a batch in passes: the destinations, the
+ * sources of the packets they leave undecided, then the joins.
+ *
+ * Where a tree walk ends is hard to predict, and the work behind a wrong
+ * guess starts only once the walk is over. So a walk has nothing but the
+ * next walk behind it: the addresses are found before the walks, and the
+ * joins come after them, where their memory accesses overlap. Undecided
+ * packets are listed without a branch, as they are hard to predict too.
+ * It all stays out of line to leave the code of smaller batches alone.
+ */
+static __attribute__((noinline)) void
+acl_classify_core6_passes(
+	const struct acl_classifier_core6 *cls,
+	const struct acl_prepared *prepared,
+	struct acl_family_batch *batch
+) {
+	const uint32_t count = batch->count;
+	const uint32_t *dst_mid = prepared->dst6_mid;
+	const uint32_t *mid_row = prepared->mid6_row;
+	const struct value_rows nets_joint = prepared->rows6.nets_joint;
+	const struct value_rows proto_joint = prepared->rows6.proto_joint;
+	const uint8_t *addrs[ACL_HANDLE_MAX_BATCH];
+	uint8_t undecided[ACL_HANDLE_MAX_BATCH];
+	uint32_t undecided_count = 0;
+
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		addrs[idx] = acl_packet_net6_dst(batch->packets, idx);
+	}
+	classify_net6_lookup_by(
+		&prepared->dst6, acl_net6_addr, addrs, batch->right, count
+	);
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		const uint32_t mid = dst_mid[batch->right[idx]];
+		batch->core[idx] = mid;
+		undecided[undecided_count] = idx;
+		undecided_count += mid == UINT32_MAX;
+	}
+
+	for (uint32_t pos = 0; pos < undecided_count; ++pos) {
+		addrs[pos] =
+			acl_packet_net6_src(batch->packets, undecided[pos]);
+	}
+	classify_net6_lookup_by(
+		&prepared->src6,
+		acl_net6_addr,
+		addrs,
+		batch->left,
+		undecided_count
+	);
+	for (uint32_t pos = 0; pos < undecided_count; ++pos) {
+		const uint32_t idx = undecided[pos];
+		batch->core[idx] = mid_row[value_rows_get(
+			&nets_joint, batch->left[pos], batch->right[idx]
+		)];
+	}
+
+	for (uint32_t idx = 0; idx < count; ++idx) {
+		const uint32_t proto = acl_packet_ipproto(
+			&cls->ipproto_attr, batch->packets[idx]
+		);
+		batch->core[idx] =
+			value_rows_get(&proto_joint, batch->core[idx], proto);
+	}
+}
+
 static inline void
 acl_classify_core6(
 	const struct acl_classifier_core6 *cls,
@@ -422,6 +498,10 @@ acl_classify_core6(
 	const struct value_rows proto_joint = prepared->rows6.proto_joint;
 
 	if (prepared->dst6_mid != NULL) {
+		if (count >= ACL_CORE6_PASSES_MIN) {
+			acl_classify_core6_passes(cls, prepared, batch);
+			return;
+		}
 		for (uint32_t idx = 0; idx < count; ++idx) {
 			uint32_t dst = classify_net6_lookup_addr(
 				&prepared->dst6,

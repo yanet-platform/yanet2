@@ -20,6 +20,7 @@ package acl_test
 
 import (
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -1393,4 +1394,137 @@ func Test_AclHandle_IPv6DestinationTermination(t *testing.T) {
 		"https": charged(web), "trusted": charged(allowed),
 		"block": charged(blocked), "fallback": charged(rejected),
 	})
+}
+
+// Test_AclHandle_IPv6MixedDestinations verifies that every packet of a batch
+// takes its own rule, in its own place, whichever packets have a destination
+// that decides alone and whichever need their source too.
+//
+// Neighbours always take different rules, which depend on the protocol, the
+// source and the destination. So a class read from another packet or a result
+// put in the place of another one charges a wrong rule.
+func Test_AclHandle_IPv6MixedDestinations(t *testing.T) {
+	const (
+		server  = "2001:db8:a::1"
+		anycast = "2001:db8:b::1"
+		office  = "2001:db8:c::1"
+		lab     = "2001:db8:d::1"
+		staff   = "2001:db8:1::1"
+		guest   = "2001:db8:2::1"
+		unknown = "2001:db8:3::1"
+	)
+	networks := func(item aclshm.ACLRule, src, dst string) aclshm.ACLRule {
+		anyTransport(&item)
+		item.Src6s = []xnetip.BiContiguous{xnetip.MustParseBiContiguous(src)}
+		item.Dst6s = []xnetip.BiContiguous{xnetip.MustParseBiContiguous(dst)}
+		return item
+	}
+	serverTCP := networks(allow("serverTCP"), "::/0", "2001:db8:a::/48")
+	requireHeader(&serverTCP, tcpCondition)
+	officeTCP := networks(allow("officeTCP"), "2001:db8:1::/48", "2001:db8:c::/48")
+	requireHeader(&officeTCP, tcpCondition)
+	guestUDP := networks(allow("guestUDP"), "2001:db8:2::/48", "::/0")
+	requireHeader(&guestUDP, udpHeader)
+	ipv4 := allow("ipv4")
+	anyTransport(&ipv4)
+	ipv4.Src4s, ipv4.Dst4s = anySource4, anySource4
+	rules := []aclshm.ACLRule{
+		ipv4,
+		serverTCP,
+		networks(deny("server"), "::/0", "2001:db8:a::/48"),
+		networks(allow("anycast"), "::/0", "2001:db8:b::/48"),
+		officeTCP,
+		networks(allow("lab"), "2001:db8:1::/48", "2001:db8:d::/48"),
+		guestUDP,
+		networks(deny("rest"), "::/0", "::/0"),
+	}
+
+	type kind struct {
+		rule     string
+		allow    bool
+		tcp      bool
+		src, dst string
+	}
+	// The destination of these decides alone.
+	decided := []kind{
+		{"serverTCP", true, true, staff, server},
+		{"server", false, false, guest, server},
+		{"anycast", true, false, unknown, anycast},
+	}
+	// These need their source as well.
+	undecided := []kind{
+		{"officeTCP", true, true, staff, office},
+		{"guestUDP", true, false, guest, lab},
+		{"rest", false, false, staff, office},
+		{"lab", true, true, staff, lab},
+		{"rest", false, true, guest, office},
+		{"lab", true, false, staff, lab},
+		{"rest", false, true, unknown, lab},
+	}
+	cases := []struct {
+		name string
+		// needsSource tells whether the packet needs its source.
+		needsSource func(idx, count int) bool
+		// ipv4 puts an IPv4 packet before every third of the others.
+		ipv4 bool
+	}{
+		{name: "every destination decides", needsSource: func(int, int) bool { return false }},
+		{name: "no destination decides", needsSource: func(int, int) bool { return true }},
+		{name: "every second destination decides", needsSource: func(idx, _ int) bool { return idx%2 == 0 }},
+		{name: "destinations decide in runs of five", needsSource: func(idx, _ int) bool { return idx/5%2 == 0 }},
+		{name: "all but the first destination decide", needsSource: func(idx, _ int) bool { return idx == 0 }},
+		{name: "all but the last destination decide", needsSource: func(idx, count int) bool { return idx == count-1 }},
+		{name: "only the first destination decides", needsSource: func(idx, _ int) bool { return idx != 0 }},
+		{name: "only the last destination decides", needsSource: func(idx, count int) bool { return idx != count-1 }},
+		{name: "IPv4 packets in between", needsSource: func(idx, _ int) bool { return idx%2 == 0 }, ipv4: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, _ := newAclHarness(t, rules...)
+			taken := map[string][][]byte{"ipv4": nil}
+			for _, kind := range slices.Concat(decided, undecided) {
+				taken[kind.rule] = nil
+			}
+			for _, count := range []int{0, 1, 2, 7, 8, 9, 31, 32, 63, 64, 65, 128, 129} {
+				var frames, output, drop [][]byte
+				// Adds a frame that the rule takes.
+				add := func(rule string, allow bool, frame []byte) {
+					frames = append(frames, frame)
+					taken[rule] = append(taken[rule], frame)
+					if allow {
+						output = append(output, frame)
+					} else {
+						drop = append(drop, frame)
+					}
+				}
+				// The padding tells the packets of a kind apart.
+				for idx := range count {
+					if tc.ipv4 && idx%3 == 0 {
+						add("ipv4", true, udp4(t, "192.0.2.1", "192.0.2.2", 40000, 443, idx))
+					}
+					kinds := decided
+					if tc.needsSource(idx, count) {
+						kinds = undecided
+					}
+					kind := kinds[idx%len(kinds)]
+					frame := udp6(t, kind.src, kind.dst, 40000, 443, idx)
+					if kind.tcp {
+						frame = tcpSegment(t, 6, kind.src, kind.dst, 40000, 443, tcpACK, idx)
+					}
+					add(kind.rule, kind.allow, frame)
+				}
+
+				result, err := harness.RunStage(nativetest.Stage{}, frames...)
+				require.NoError(t, err)
+				require.Equal(t, output, result.Output, "%d IPv6 packets: the allowed ones leave in the order they came", count)
+				require.Equal(t, drop, result.Drop, "%d IPv6 packets: the others drop in the order they came", count)
+
+				want := map[string][2]uint64{}
+				for rule, frames := range taken {
+					want[rule] = charged(frames...)
+				}
+				requireRuleCounters(t, harness, mainPath, 0, want)
+			}
+		})
+	}
 }
