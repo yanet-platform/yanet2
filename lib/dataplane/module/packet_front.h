@@ -251,37 +251,22 @@ packet_front_collect_input(
 }
 
 /*
- * Takes up to the given number of packets off the head of the input
- * list into the array, in list order.
+ * Takes the whole input list off the front and returns its first packet,
+ * or none when nothing is listed.
  *
- * A handler working through an unbounded front in fixed batches takes
- * one batch after another: the packets of a batch leave the input list
- * as they are taken and stay linked one to the next, so the handler
- * places each of them exactly once, a stretch of them in one step, and
- * the remainder stays listed for the next batch. The input counters do
- * not move with them: they count what the front received, which its
+ * A handler working through an unbounded front in fixed batches follows
+ * the links itself, in the loop that reads each packet first. The packets
+ * stay linked one to the next, so the handler places a stretch of them in
+ * one step. Placing a batch cuts its last link, so the handler steps past
+ * a batch before it places any packet of it. The input counters do not
+ * move with the packets: they count what the front received, which its
  * caller reads before the handler runs.
  */
-static inline uint32_t
-packet_front_dequeue_input(
-	struct packet_front *packet_front,
-	struct packet **packets,
-	uint32_t capacity
-) {
-	struct packet *packet = packet_list_first(&packet_front->input);
-	uint32_t count = 0;
-	for (; packet != NULL && count < capacity; packet = packet->next) {
-		packets[count++] = packet;
-	}
-	if (count == 0) {
-		return 0;
-	}
-
-	packet_front->input.first = packets[count - 1]->next;
-	if (packet_front->input.first == NULL) {
-		packet_front->input.last = NULL;
-	}
-	return count;
+static inline struct packet *
+packet_front_detach_input(struct packet_front *packet_front) {
+	struct packet *first = packet_list_first(&packet_front->input);
+	packet_list_init(&packet_front->input);
+	return first;
 }
 
 // The next module or chain takes the previous output as its input.

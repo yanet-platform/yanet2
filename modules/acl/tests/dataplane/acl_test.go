@@ -1,20 +1,21 @@
 // Package acl_test drives the acl dataplane handler through the shared
 // dataplane harness.
 //
-// The handler takes its batches off the input in one walk and resolves the
-// rule of every packet in place: the classes of the device of the context
+// The handler works through its input batch by batch and resolves the rule
+// of every packet in place: the classes of the device of the context
 // resolve once per context, the addresses are read straight out of the
 // packets, and the rule of a packet is the first match across the rules
 // without networks, the family rules and the rules of its protocol path.
 // The scenarios pin that each rule is charged with exactly its own packets
 // and bytes whatever their order in a batch, on every protocol path of both
-// address families; that an ICMP type is checked for the ICMP protocol of
-// the address family of the packet alone; that the first matching rule wins
-// across the three kinds of rules; that the rules scoped to a device resolve
-// per port; that a later fragment takes the fragment rules; the
-// actions of a matched rule; that an update of the rules takes effect on the
-// next round; and that a frame of no address family follows the rules
-// without networks alone.
+// address families; that a front of any size around the handler batch keeps
+// its order and its totals; that an ICMP type is checked for the ICMP
+// protocol of the address family of the packet alone; that the first
+// matching rule wins across the three kinds of rules; that the rules scoped
+// to a device resolve per port; that a later fragment takes the fragment
+// rules; the actions of a matched rule; that an update of the rules takes
+// effect on the next round; and that a frame of no address family follows
+// the rules without networks alone.
 package acl_test
 
 import (
@@ -753,6 +754,85 @@ func Test_AclHandle_LongInterleavedBatchKeepsEveryPacket(t *testing.T) {
 	require.Empty(t, result.Drop)
 	requireRuleCounters(t, harness, mainPath, 0, want)
 	requireModuleCounters(t, harness, mainPath, 0, map[string]uint64{"acl_action_allow": 150})
+}
+
+// Test_AclHandle_BatchBoundariesKeepOrderAndTotals verifies that a front of
+// any size around the handler batch lets its allowed packets out and drops
+// the others, both in the order they came, and that every rule and the
+// module count exactly their packets and bytes, whether the decision changes
+// where a batch ends or a run of one decision crosses it.
+func Test_AclHandle_BatchBoundariesKeepOrderAndTotals(t *testing.T) {
+	kinds := []struct {
+		rule  string
+		allow bool
+		frame func(pad int) []byte
+	}{
+		{"allow4", true, func(pad int) []byte { return udp4(t, "10.1.0.1", "10.9.0.1", 40000, 40001, pad) }},
+		{"deny6", false, func(pad int) []byte { return udp6(t, "2001:db8:2::1", "2001:db8:9::1", 40000, 40001, pad) }},
+		{"allow6", true, func(pad int) []byte { return udp6(t, "2001:db8:3::1", "2001:db8:9::1", 40000, 40001, pad) }},
+		{"unmatched", false, func(pad int) []byte { return udp4(t, "10.8.0.1", "10.9.0.1", 40000, 40001, pad) }},
+	}
+	cases := []struct {
+		name  string
+		count int
+		run   int
+	}{
+		{"no packet", 0, 1},
+		{"one packet", 1, 1},
+		{"one packet short of a batch", 63, 1},
+		{"a full batch", 64, 1},
+		{"one packet past a batch with a new decision", 65, 1},
+		{"one packet past a batch ending a run", 65, 5},
+		{"two full batches with a new decision between them", 128, 1},
+		{"two full batches with a run across them", 128, 5},
+		{"one packet past two batches with a new decision", 129, 1},
+		{"one packet past two batches ending a run", 129, 5},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness, _ := newAclHarness(t,
+				src4Rule("allow4", "10.1.0.0/16"),
+				src6Deny("deny6", "2001:db8:2::/48"),
+				src6Rule("allow6", "2001:db8:3::/48"),
+			)
+
+			// The padding tells every packet of a kind from the others.
+			var frames, output, drop [][]byte
+			taken := map[string][][]byte{}
+			for idx := range tc.count {
+				kind := kinds[idx/tc.run%len(kinds)]
+				frame := kind.frame(idx)
+				frames = append(frames, frame)
+				taken[kind.rule] = append(taken[kind.rule], frame)
+				if kind.allow {
+					output = append(output, frame)
+				} else {
+					drop = append(drop, frame)
+				}
+			}
+
+			// A stage runs the chain even when nothing was received.
+			result, err := harness.RunStage(nativetest.Stage{}, frames...)
+			require.NoError(t, err)
+			require.Equal(t, output, result.Output, "the allowed packets leave in the order they came")
+			require.Equal(t, drop, result.Drop, "the other packets drop in the order they came")
+
+			requireRuleCounters(t, harness, mainPath, 0, map[string][2]uint64{
+				"allow4": charged(taken["allow4"]...),
+				"deny6":  charged(taken["deny6"]...),
+				"allow6": charged(taken["allow6"]...),
+			})
+			requireModuleCounters(t, harness, mainPath, 0, map[string]uint64{
+				"acl_action_allow": uint64(len(output)),
+				"acl_action_deny":  uint64(len(taken["deny6"])),
+				"acl_no_match":     uint64(len(taken["unmatched"])),
+			})
+			for name, counted := range map[string][][]byte{"rx": frames, "tx": output, "drop": drop} {
+				total := charged(counted...)
+				harness.RequireModuleCounter(t, mainPath, name, total[0], total[1])
+			}
+		})
+	}
 }
 
 // Test_AclHandle_FirstMatchAcrossPlainAndPathRules verifies that a UDP
