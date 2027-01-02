@@ -674,7 +674,9 @@ func Test_L3B_Traffic(t *testing.T) {
 	t.Logf("UDP pin %s, expiry %d", step, row.ExpiresAtMs)
 }
 
-// trafficServices pins one revision covering both VS on a single page.
+// trafficServices returns one binding at the current membership revision.
+//
+// The guest must list both virtual services of l3b-svc on a single page.
 func trafficServices(t *testing.T, ctx context.Context, c *pb.L3bServiceClient) *pb.ServiceListT {
 	t.Helper()
 	r, err := pb.Call(ctx, c.GetService, &pb.GetServiceRequestT{Name: "l3b-svc"})
@@ -687,7 +689,12 @@ func trafficServices(t *testing.T, ctx context.Context, c *pb.L3bServiceClient) 
 	return &pb.ServiceListT{Members: []*pb.ServiceBindingT{{Service: ref, MembershipRevision: list.Page.MembershipRevision}}}
 }
 
-// createInventory leaves the module unbound to the new UDP and TCP services.
+// createInventory leaves module l3b_0 unbound to the new service l3b-svc.
+//
+// The guest gateway must grant creation permits for unused names and accept
+// the ACL fixture certificate for the guest/allow policy. The UDP and TCP
+// virtual services each start with 64 slots, a 1024-slot ceiling and one
+// administratively enabled real at 192.0.2.1.
 func createInventory(t *testing.T, ctx context.Context, c *pb.L3bServiceClient) {
 	t.Helper()
 	permit := func(kind pb.Kind, name string) []byte {

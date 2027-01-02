@@ -373,7 +373,10 @@ func gatewayLinks(t *testing.T, c *pb.L3bServiceClient, parent *pb.ObjectRefT) *
 	return &pb.ServiceListT{Members: []*pb.ServiceBindingT{{Service: parent, MembershipRevision: r.Page.MembershipRevision}}}
 }
 
-// gatewayBatch reads every page so each change uses the current assignment and CAS token.
+// gatewayBatch pairs deadlines and weights with every real in listing order.
+//
+// Each update uses the current assignment and CAS token across all pages.
+// A zero deadline disables the real regardless of its weight.
 func gatewayBatch(t *testing.T, c *pb.L3bServiceClient, ref *pb.ObjectRefT, deadlines []uint64, weights ...uint32) *pb.BatchUpdateRealServerStateRequestT {
 	t.Helper()
 	states, err := pb.Call(t.Context(), c.ListRealServerStates, &pb.ListRealServerStatesRequestT{Vs: ref})
@@ -386,6 +389,7 @@ func gatewayBatch(t *testing.T, c *pb.L3bServiceClient, ref *pb.ObjectRefT, dead
 		states.End = page.End
 	}
 	require.Len(t, states.States, len(weights))
+	require.Len(t, deadlines, len(states.States))
 	group := &pb.BatchUpdateRealServerStateGroupT{Vs: ref}
 	for idx, row := range states.States {
 		group.Targets = append(group.Targets, &pb.SetOperationalStateT{Real: row.Real, AssignmentId: row.AssignmentId, ExpectedToken: row.Token, Sequence: row.Sequence + 1, Enabled: new(deadlines[idx] != 0), Weight: &weights[idx], ValidUntilMs: &deadlines[idx]})
@@ -393,7 +397,7 @@ func gatewayBatch(t *testing.T, c *pb.L3bServiceClient, ref *pb.ObjectRefT, dead
 	return &pb.BatchUpdateRealServerStateRequestT{Groups: []*pb.BatchUpdateRealServerStateGroupT{group}}
 }
 
-// applyBatch checks each receipt because a successful RPC can carry rejected targets.
+// applyBatch checks each receipt in one group for rejections despite RPC success.
 func applyBatch(t *testing.T, c *pb.L3bServiceClient, batch *pb.BatchUpdateRealServerStateRequestT) {
 	t.Helper()
 	result, err := pb.Call(t.Context(), c.BatchUpdateRealServerState, batch)

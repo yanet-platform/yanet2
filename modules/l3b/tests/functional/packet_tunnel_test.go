@@ -87,6 +87,11 @@ func Test_L3b_TunnelRejectedSource(t *testing.T) {
 }
 
 // checkTunnel covers two reals; IPv6 sources use a base or a template prefix.
+//
+// It exercises IPIP or GRE across IPv4/IPv6 inner and outer families, fixed
+// IPv4 sources specific to each tunnel type, IPv6 base or template sources
+// including an omitted prefix length, and ring transitions with the second
+// real initially disabled.
 func checkTunnel(t *testing.T, flags uint32, inner, real int, protocol byte, prefix int) {
 	t.Helper()
 	client, vip := "192.0.2.1", "192.168.1.1"

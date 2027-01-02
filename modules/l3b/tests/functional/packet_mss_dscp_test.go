@@ -86,6 +86,10 @@ func (m *mssDSCPHarness) setDSCP(t *testing.T, config dscpshm.Config) {
 
 // mssDSCPSnapshot returns packet and byte totals by module and metric
 // for the fixture's MSS clamp, load balancer and DSCP marker.
+//
+// Keys are "clamp" (with malformed-MSS and MSS-buffer counters), "test" and
+// "mark"; the three named modules must be present. Receive, transmit and drop
+// are common metrics, and each value is a {packets, bytes} pair.
 func mssDSCPSnapshot(t *testing.T, harness *mssDSCPHarness) map[string]map[string][2]uint64 {
 	t.Helper()
 	return map[string]map[string][2]uint64{
@@ -291,6 +295,10 @@ func mssDSCPOptionMSS(value uint16) []byte {
 
 // mssDSCPRewrittenFrame copies an untagged Ethernet frame, replaces the MSS
 // and recomputes the TCP checksum assuming TCP follows the base IP header.
+//
+// It assumes fixed 14-byte Ethernet and a base IP header (20-byte IPv4 for
+// 0x0800, otherwise 40-byte IPv6); the caller supplies the two-byte MSS
+// value's absolute byte offset from the start of the Ethernet frame.
 func mssDSCPRewrittenFrame(t *testing.T, frame []byte, valueOffset int, newValue uint16) []byte {
 	t.Helper()
 	want := bytes.Clone(frame)
