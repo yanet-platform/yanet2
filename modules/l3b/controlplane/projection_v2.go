@@ -23,6 +23,7 @@ type virtualView struct {
 	parent                     *pb.ObjectRefT
 	scheduler                  pb.Scheduler
 	power, slots               uint32
+	Ceiling                    uint32
 	States                     []pb.AcceptedRealT
 	order                      []int // worker index to canonical state index
 	deadlines                  []uint64
@@ -42,7 +43,7 @@ func (m *ModulePublisher) virtualView(generation *zone.Generation, name string) 
 		return nil, nil, status.Error(codes.NotFound, name)
 	}
 	record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(object))
-	// Pinning chooses the projection on either side of the WLC commit.
+	// Pinning chooses the projection on either side of a WLC or growth commit.
 	if m.publishingView.MatchesRecord(record) {
 		view = m.publishingView
 	}
@@ -62,7 +63,8 @@ func (m *ModulePublisher) projectVirtual(service *pb.VirtualServiceT, slots uint
 		return nil, status.Error(codes.Unavailable, "inconsistent accepted real states")
 	}
 	view := &virtualView{parent: service.Parent, scheduler: pb.Value(service.Scheduler), power: pb.Value(service.WlcPower), slots: slots,
-		States: states, order: make([]int, len(states)), deadlines: make([]uint64, len(states))}
+		Ceiling: pb.Value(service.MaxSessionSlots),
+		States:  states, order: make([]int, len(states)), deadlines: make([]uint64, len(states))}
 	if inputs == nil && m.views[service.Name] != nil {
 		inputs = m.views[service.Name].Inputs
 	}

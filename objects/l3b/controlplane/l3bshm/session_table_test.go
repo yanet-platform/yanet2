@@ -25,6 +25,17 @@ import (
 	"github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
+// Test_CanDoubleSessionTable_Overflow verifies that the largest overflow
+// chunk fits exactly and the next doubling is skipped despite a higher ceiling.
+func Test_CanDoubleSessionTable_Overflow(t *testing.T) {
+	const largest = statemap.MaxExtraBucketCount * 16
+	require.True(t, l3bshm.CanDoubleSessionTable(largest/2, largest, false))
+	require.False(t, l3bshm.CanDoubleSessionTable(largest, 2*largest, false))
+	require.True(t, l3bshm.CanDoubleSessionTable(1<<19, 1<<21, true))
+	require.False(t, l3bshm.CanDoubleSessionTable(1<<20, 1<<21, true))
+	require.True(t, l3bshm.CanDoubleSessionTable(1<<20, 1<<21, false))
+}
+
 // ownerMemory keeps the relative-pointer targets within one backing block.
 type ownerMemory struct {
 	Dp      layout.DpConfig

@@ -43,7 +43,7 @@ traffic-share, progress or churn guarantees.
 | --- | --- | --- |
 | M01 | Representation, presence, full-key identities, permits/CAS, errors and cancellation agree across direct clients and CLI. Given a stale token and equal replacement, the server returns Aborted without mutation. | #2718–#2722, #2719, #2770/#2772/#2773 |
 | M02 | Atomic structural publication, last-valid state, recoverable ownership and reader-safe retirement. Given failure before acceptance, no candidate becomes authoritative; after acceptance, recovery settles that same outcome without a second publication. | #2723–#2727, #2729/#2730, #3243 |
-| M03 | VS-owned sessions,complete transport-aware keys,concurrent authority,grow-only front/back,no resurrection and bounded inspection. l3b operator initiates autogrow through O14 with CAS/admission/back limits; parameters remain open. Front supersession followed by expiry/reuse never restores old back authority. | #2724/#2728,#2743–#2747,#2623 |
+| M03 | VS-owned sessions,complete transport-aware keys,concurrent authority,grow-only front/back,no resurrection and bounded inspection. Public L3B CP initiates local O14 with CAS, admission and physical layer limits. Front supersession followed by expiry/reuse never restores old back authority. | #2724/#2728,#2743–#2747,#2623 |
 | M04 | WRR/HASH/WLC, zero-weight and health eligibility, complete all-worker WLC samples and guarded publication/confirmation. Given one missing required worker, no partial sample is published. | #2762–#2765; reuse calculator #3125 |
 | M05 | External common ACL and one first-class Service grouping VSes; one immutable parent per VS. l3b operator owns Service create,delete. | #2736–#2740 |
 | M06 | Ordinary packets,sources,IPIP/GRE,Echo/ICMP,safe buffers,lengths,metadata and explicit RFC deviations. Separate set_mss before l3b clamps an existing TCP/IPv6 MSS(default1220),never inserts. Preparation failure writes no session. | #2742/#2748/#2749/#2750–#2755/#2760/#2761 |
@@ -684,7 +684,8 @@ CP assigns incarnation on CreateService.
 
 l3b operator owns O18/O20(Service creation,
 deletion), obtains the created parent incarnation and owns VS/reals/ModuleConfig,
-health,table growth and final readiness. It unlinks/deletes VSes before it
+health, initial session capacity, its ceiling and final readiness.
+The public CP decides when to grow the table. The operator unlinks/deletes VSes before it
 deletes an unwanted empty Service. O20's live-member prohibition does not solve
 every new-intent race.
 
@@ -708,15 +709,22 @@ Global-policy changes alone do not rewrite accepted VSes. Classifier,initial SYN
 and udp/other rules remain as defined in the representation contract. Tests are
 **NOT RUN**.
 
-Automatic grow-only resizing is MVP scope: l3b operator observes VS tables and
-initiates O14 through Gateway/CP with CAS/admission,no shrink,no growth while a
-physical back exists. Each actual growth is at least ×2; initial default65536 is
-configurable and each VS needs a finite configurable ceiling. Automatic growth
-requests exactly ×2 and admits the peak with both tables present. The trigger,
-thresholds, exact memory accounting and ceiling wire schema remain technical
-work. O02 requires an explicit ceiling or deployment default. O03 requires the field.
-This is not implicit dataplane growth or overflow-free service;
-required-write failure remains a counted drop.
+Public L3B CP initiates automatic O14 locally on its one-second maintenance
+cadence. With external worker rounds the caller drives maintenance explicitly.
+The proposed trigger is at least 75% physical front occupancy,
+including expired allocations awaiting reuse. Ignore readings above capacity.
+Skip retiring VSes, linked or detached backs and unfinished retirement.
+Request exactly twice the accepted front size under the observed VS token.
+Never clamp or shrink. The ceiling and peak memory for both tables including
+metadata must allow the change. Reobserve after contention, conflict or refusal.
+Accepted growth rotates the token once; reread before retrying a stale O03.
+
+The operator supplies creation size and ceiling. The CP initial default is
+65536; O02 requires an explicit finite ceiling or deployment default. O03
+requires the field and preserves actual capacity. The dataplane does not grow
+tables implicitly. Occupancy is not a live-flow count or an overflow guarantee;
+required-write failure remains a counted drop. Installed-pair, VM and load
+qualification: **NOT RUN**.
 
 When a valid full `services.yaml` snapshot confirms VIP exclusion, block traffic
 processing for that VIP and withdraw its route. The block covers ordinary traffic,

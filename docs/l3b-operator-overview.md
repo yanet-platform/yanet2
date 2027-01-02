@@ -158,10 +158,19 @@ WLC reserves1600*N. Physical memory includes retained generations separately.
 Overflow rejects the whole mutation,without truncation/partial fill; weights are
 0..16777215. The same address in two VSes consumes two bindings.
 
-Each VS has its own session table. Choose an initial capacity within the
-VS ceiling, including when that ceiling is below the deployment default.
-Growth requires the current VS token and enough memory for both tables.
-The dataplane does not grow the table implicitly.
+The operator supplies the initial session capacity and ceiling for each VS.
+The operator defaults are equal. To allow growth, set a power-of-two ceiling
+from 16 to 2³⁰ above the rounded initial size.
+Public L3B CP checks once a second and requests local O14 at 75% or
+more physical front occupancy, including expired slots awaiting reuse.
+This proposed trigger does not guarantee room for every new flow.
+CP doubles only if the ceiling, the layer overflow-bucket limit and memory
+for both tables and metadata allow it. For WLC the sample key array must
+fit both layers. Retirement or a retained second layer blocks growth.
+CP rechecks after
+contention, conflict or refusal. Growth advances the VS token; reconcile
+against fresh readback before retrying a replacement. Replacement preserves
+capacity and cannot lower the ceiling below it.
 
 Schedulers are interleaved WRR,HASH and adaptive WLC. Historical YANET1 PURR maps
 to changed-order WRR; historical contiguous-run WRR maps to HASH. With fixed

@@ -94,7 +94,6 @@ var errSampleBusy = errors.New("previous WLC request still active")
 
 // The generation pin protects the contexts; the table's links can still move.
 type sampleContext struct {
-	ownerHeld            bool
 	Ticket, GenerationID uint64
 	owner                *agent.Agent
 	Generation           *layout.CpConfigGen
@@ -188,26 +187,6 @@ func (m *sampleContext) Capture(ctx context.Context, owner *agent.Agent, generat
 	}
 	m.cohort = cohort.Sum(nil)
 	return m.Check(ctx)
-}
-
-// Installation already holds GenLock. Never wait for the opposite lock order.
-func (m *sampleContext) ReserveOwner() error {
-	control := m.owner.Instance.Cp
-	if !atomic.CompareAndSwapUint32(&control.AgentLock.Locked, 0, 1) {
-		return errIncomplete
-	}
-	m.ownerHeld = true
-	if !agent.IsCurrent(control, m.owner.Agent) {
-		return errIncomplete
-	}
-	return nil
-}
-
-func (m *sampleContext) ReleaseOwner() {
-	if m.ownerHeld {
-		m.ownerHeld = false
-		shm.UnlockSpin(&m.owner.Instance.Cp.AgentLock.Locked)
-	}
 }
 
 func (m *sampleContext) CheckLocked() error {

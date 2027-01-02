@@ -2,13 +2,16 @@ package l3b_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	flatbuffers "github.com/google/flatbuffers/go"
@@ -36,6 +39,7 @@ import (
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v2"
 	"github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bshm"
+	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
 // Test_L3BModule_NontrafficAdmission verifies that direct construction exposes
@@ -59,15 +63,7 @@ func Test_L3BModule_NontrafficAdmission(t *testing.T) {
 // Test_L3BModule_V2ThroughGateway verifies that one attached writer receives
 // validated requests and the delivery options selected by the caller.
 func Test_L3BModule_V2ThroughGateway(t *testing.T) {
-	directory := t.TempDir()
-	t.Setenv(nativetest.KeepEnv, directory)
-	dataplane := nativeDataplane(t)
-	files, err := filepath.Glob(filepath.Join(directory, "*"))
-	require.NoError(t, err)
-	require.Len(t, files, 1)
-	config := l3b.DefaultConfig()
-	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
-	config.InstanceID = xcfg.NewRequired(uint32(0))
+	config, dataplane := nativeModuleConfig(t)
 	restart := *config
 	restart.MemoryRequirements = xcfg.MustNonZero(16 * datasize.MB)
 	restart.SetMSS = []l3b.MSSStep{{Name: "missing"}}
@@ -163,6 +159,279 @@ func Test_ModulePublisher_RetryRejectedObjects(t *testing.T) {
 	require.Equal(t, free, owner.FreeSize())
 	_, err = publisher.GetVirtualService(ctx, &pb.GetVirtualServiceRequestT{Name: "candidate"})
 	require.Equal(t, codes.NotFound, status.Code(err))
+}
+
+// nativeModuleConfig points the module configuration at the helper's mapping.
+func nativeModuleConfig(t *testing.T) (*l3b.Config, *nativetest.Dataplane) {
+	t.Helper()
+	directory := t.TempDir()
+	t.Setenv(nativetest.KeepEnv, directory)
+	dataplane := nativeDataplane(t)
+	files, err := filepath.Glob(filepath.Join(directory, "*"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	config := l3b.DefaultConfig()
+	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
+	config.InstanceID = xcfg.NewRequired(uint32(0))
+	return config, dataplane
+}
+
+// growthConfig forces large exports to page.
+func growthConfig(t *testing.T, memory datasize.ByteSize) (*l3b.Config, *nativetest.Dataplane) {
+	t.Helper()
+	config, dataplane := nativeModuleConfig(t)
+	config.MemoryRequirements = xcfg.MustNonZero(memory)
+	config.Policy.ReadMaxResponseBytes = new(uint32(4096))
+	return config, dataplane
+}
+
+// growthModule drives publications explicitly without background maintenance.
+func growthModule(t *testing.T, memory datasize.ByteSize, options ...cpconfig.UpdateOption) *l3b.L3BModule {
+	t.Helper()
+	config, dataplane := growthConfig(t, memory)
+	require.True(t, dataplane.Instance().Dp.ExternalWorkerRounds)
+	return startGrowthModule(t, config, dataplane, options...)
+}
+
+// startGrowthModule restores helper delivery before the first publication.
+func startGrowthModule(t *testing.T, config *l3b.Config, dataplane *nativetest.Dataplane, options ...cpconfig.UpdateOption) *l3b.L3BModule {
+	t.Helper()
+	delivery := cpconfig.WithDelivery(dataplane.Deliver)
+	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(append([]cpconfig.UpdateOption{delivery}, options...)...))
+	require.NoError(t, err)
+	dataplane.BindModule(t, module)
+	dataplane.Instance().Dp.ExternalWorkerRounds = true
+	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, delivery))
+	return module
+}
+
+// growthService creates an unbound VS with a distinct parent and selector.
+func growthService(t *testing.T, publisher *l3b.ModulePublisher, service *pb.VirtualServiceT, slots uint32) *pb.AcceptedVersionT {
+	t.Helper()
+	ctx := t.Context()
+	permit := func(kind pb.Kind) []byte {
+		t.Helper()
+		grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequestT{Kind: new(kind), Name: service.Name})
+		require.NoError(t, err)
+		return grant.Permit
+	}
+	parent, err := publisher.CreateService(ctx, &pb.CreateServiceRequestT{
+		Name: service.Name, Permit: permit(pb.KindService), PolicyRef: &pb.PolicyRefT{Source: "test", Key: "allow"},
+	})
+	require.NoError(t, err)
+	service.Parent = &pb.ObjectRefT{Name: service.Name, Incarnation: parent.Accepted.Incarnation}
+	created, err := publisher.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequestT{
+		Vs: service, Permit: permit(pb.KindVirtualService), InitialSessionSlots: &slots,
+	})
+	require.NoError(t, err)
+	return created.Accepted
+}
+
+// growthTable borrows the native chain only while the caller holds its pin.
+func growthTable(t *testing.T, generation *zone.Generation, name string) *layout.L3bSessionTableObject {
+	t.Helper()
+	key := fmt.Sprintf("vs-%x", sha256.Sum256([]byte(name)))
+	object := generation.LookupObject(objectshm.SessionTableObjectType, key)
+	require.NotNil(t, object)
+	return (*layout.L3bSessionTableObject)(unsafe.Pointer(object))
+}
+
+// Test_L3BModule_GrowthTimer verifies that a blocked automatic resize releases
+// the writer and the next tick starts with the other service.
+func Test_L3BModule_GrowthTimer(t *testing.T) {
+	config, dataplane := growthConfig(t, 16*datasize.MB)
+	config.Policy.AdmissionWaitMs = new(uint32(250))
+	synctest.Test(t, func(t *testing.T) {
+		// Start production timers, then let the helper deliver each proposal.
+		instance := dataplane.Instance()
+		instance.Dp.ExternalWorkerRounds = false
+		defer func() { instance.Dp.ExternalWorkerRounds = true }()
+		var refuse, slow atomic.Bool
+		check := cpconfig.WithGenerationCheck(func(_, _ *layout.CpConfigGen) error {
+			if refuse.Swap(false) {
+				return context.DeadlineExceeded
+			}
+			if slow.Swap(false) {
+				time.Sleep(600 * time.Millisecond)
+			}
+			return nil
+		})
+		module := startGrowthModule(t, config, dataplane, check)
+		publisher := module.Publisher()
+		for idx, name := range []string{"first", "second", "third"} {
+			service := identityFixture()
+			service.Name, service.Key.Port = name, new(uint32(80+idx))
+			growthService(t, publisher, service, 64)
+		}
+		pin, err := module.NativeAgent().Instance.Pin()
+		require.NoError(t, err)
+		defer pin.Release()
+		first := growthTable(t, pin, "first")
+		second := growthTable(t, pin, "second")
+		third := growthTable(t, pin, "third")
+		atomic.StoreUint32(&first.Table.Head.Load().KeyCursor, 48)
+		atomic.StoreUint32(&second.Table.Head.Load().KeyCursor, 48)
+		atomic.StoreUint32(&third.Table.Head.Load().KeyCursor, 48)
+
+		lock := shm.LockPid(&instance.Cp.ConfigLock, int32(os.Getpid()))
+		defer lock.Unlock()
+		free := module.NativeAgent().FreeSize()
+		advance := func(d time.Duration) {
+			time.Sleep(d)
+			synctest.Wait()
+		}
+		advance(time.Second)
+		require.Less(t, module.NativeAgent().FreeSize(), free)
+		advance(500 * time.Millisecond)
+		require.Equal(t, free, module.NativeAgent().FreeSize())
+		require.NoError(t, publisher.ReclaimSessions(t.Context()))
+		require.EqualValues(t, 64, first.Table.Head.Load().IndexSize)
+		require.EqualValues(t, 64, second.Table.Head.Load().IndexSize)
+		lock.Unlock()
+
+		// After the timeout, the second service sees the refusal. The slow
+		// third commits, but the first must wait for the next tick.
+		slow.Store(true)
+		refuse.Store(true)
+		advance(1250 * time.Millisecond)
+		require.EqualValues(t, 64, first.Table.Head.Load().IndexSize)
+		require.EqualValues(t, 64, second.Table.Head.Load().IndexSize)
+		require.EqualValues(t, 128, third.Table.Head.Load().IndexSize)
+		// A detach timeout must not cancel growth on other tables.
+		refuse.Store(true)
+		advance(time.Second)
+		require.NotNil(t, third.Table.Head.Load().Next.Load())
+		require.EqualValues(t, 128, third.Table.Head.Load().IndexSize)
+		require.EqualValues(t, 128, first.Table.Head.Load().IndexSize)
+		require.EqualValues(t, 128, second.Table.Head.Load().IndexSize)
+		atomic.StoreUint32(&first.Table.Head.Load().KeyCursor, 96)
+		// An unsettled table must not block detachment on its peers.
+		atomic.StoreUint32(&third.Retirement, objectshm.LayerUnlinking)
+		advance(time.Second)
+		atomic.StoreUint32(&third.Retirement, objectshm.LayerLive)
+		require.NotNil(t, third.Table.Head.Load().Next.Load())
+		require.Nil(t, first.Table.Head.Load().Next.Load())
+		require.NotNil(t, first.Table.Stale.Load())
+		pin.Release()
+		advance(time.Second)
+		state, err := publisher.GetVirtualServiceStatus(t.Context(), &pb.GetVirtualServiceStatusRequestT{Name: "first"})
+		require.NoError(t, err)
+		require.EqualValues(t, 256, state.Page.VsState.FrontSlots)
+	})
+}
+
+// Test_L3BModule_StopGrowth verifies shutdown cancels a lock wait before
+// the admission deadline without publishing a new layer.
+func Test_L3BModule_StopGrowth(t *testing.T) {
+	config, dataplane := growthConfig(t, 16*datasize.MB)
+	config.Policy.AdmissionWaitMs = new(uint32(250))
+	synctest.Test(t, func(t *testing.T) {
+		instance := dataplane.Instance()
+		instance.Dp.ExternalWorkerRounds = false
+		defer func() { instance.Dp.ExternalWorkerRounds = true }()
+		module := startGrowthModule(t, config, dataplane)
+		service := identityFixture()
+		growthService(t, module.Publisher(), service, 64)
+		pin, err := instance.Pin()
+		require.NoError(t, err)
+		defer pin.Release()
+		table := growthTable(t, pin, service.Name)
+		atomic.StoreUint32(&table.Table.Head.Load().KeyCursor, 48)
+
+		free := module.NativeAgent().FreeSize()
+		lock := shm.LockPid(&instance.Cp.ConfigLock, int32(os.Getpid()))
+		defer lock.Unlock()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Less(t, module.NativeAgent().FreeSize(), free)
+		start := time.Now()
+		require.NoError(t, module.Close())
+		require.Less(t, time.Since(start), 100*time.Millisecond)
+		require.EqualValues(t, 64, table.Table.Head.Load().IndexSize)
+	})
+}
+
+// Test_L3BModule_StopSubmittedGrowth verifies that shutdown waits for the
+// dataplane verdict after canceling a submitted proposal.
+func Test_L3BModule_StopSubmittedGrowth(t *testing.T) {
+	config, dataplane := growthConfig(t, 16*datasize.MB)
+	config.Policy.AdmissionWaitMs = new(uint32(250))
+	synctest.Test(t, func(t *testing.T) {
+		instance := dataplane.Instance()
+		instance.Dp.ExternalWorkerRounds = false
+		defer func() { instance.Dp.ExternalWorkerRounds = true }()
+		var pause atomic.Bool
+		delivery := cpconfig.WithDelivery(func(dp *layout.DpConfig, generation *layout.CpConfigGen) error {
+			if pause.Swap(false) {
+				time.Sleep(500 * time.Millisecond)
+			}
+			return dataplane.Deliver(dp, generation)
+		})
+		module := startGrowthModule(t, config, dataplane, delivery)
+		service := identityFixture()
+		growthService(t, module.Publisher(), service, 64)
+		pin, err := instance.Pin()
+		require.NoError(t, err)
+		defer pin.Release()
+		table := growthTable(t, pin, service.Name)
+		atomic.StoreUint32(&table.Table.Head.Load().KeyCursor, 48)
+
+		free := module.NativeAgent().FreeSize()
+		pause.Store(true)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.NotNil(t, instance.Cp.Proposal.Load())
+		state, err := module.Publisher().GetVirtualServiceStatus(t.Context(), &pb.GetVirtualServiceStatusRequestT{Name: service.Name})
+		require.NoError(t, err)
+		require.EqualValues(t, 64, state.Page.VsState.FrontSlots)
+		require.Less(t, module.NativeAgent().FreeSize(), free)
+		start := time.Now()
+		require.NoError(t, module.Close())
+		require.GreaterOrEqual(t, time.Since(start), 500*time.Millisecond)
+		require.Nil(t, instance.Cp.Proposal.Load())
+		require.Same(t, pin.Gen, instance.Cp.CpConfigGen.Load())
+		require.EqualValues(t, 64, table.Table.Head.Load().IndexSize)
+	})
+}
+
+// Test_L3BModule_ExternalGrowth verifies that only an explicit pass can
+// change capacity when the caller drives worker rounds.
+func Test_L3BModule_ExternalGrowth(t *testing.T) {
+	config, dataplane := growthConfig(t, 16*datasize.MB)
+	synctest.Test(t, func(t *testing.T) {
+		var slow bool
+		module := startGrowthModule(t, config, dataplane, cpconfig.WithGenerationCheck(func(_, _ *layout.CpConfigGen) error {
+			if slow {
+				slow = false
+				time.Sleep(200 * time.Millisecond)
+			}
+			return nil
+		}))
+		publisher := module.Publisher()
+		service := identityFixture()
+		created := growthService(t, publisher, service, 64)
+		peer := identityFixture()
+		peer.Name, peer.Key.Port = "peer", new(uint32(80))
+		growthService(t, publisher, peer, 64)
+		pin, err := module.NativeAgent().Instance.Pin()
+		require.NoError(t, err)
+		defer pin.Release()
+		table := growthTable(t, pin, service.Name)
+		atomic.StoreUint32(&table.Table.Head.Load().KeyCursor, 48)
+		other := growthTable(t, pin, peer.Name)
+		atomic.StoreUint32(&other.Table.Head.Load().KeyCursor, 48)
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		current, err := publisher.GetVirtualService(t.Context(), &pb.GetVirtualServiceRequestT{Name: service.Name})
+		require.NoError(t, err)
+		require.Equal(t, created.Token, current.Page.Accepted.Token)
+		require.EqualValues(t, 64, table.Table.Head.Load().IndexSize)
+		require.EqualValues(t, 64, other.Table.Head.Load().IndexSize)
+		slow = true
+		require.NoError(t, publisher.GrowSessions(t.Context()))
+		require.EqualValues(t, 128, table.Table.Head.Load().IndexSize)
+		require.EqualValues(t, 128, other.Table.Head.Load().IndexSize)
+	})
 }
 
 // Test_ModulePublisher_CancelDuringCleanup verifies that cancellation leaves
@@ -272,16 +541,8 @@ func Test_ModulePublisher_CancelDuringPin(t *testing.T) {
 // Test_L3BModule_NativeV2ThroughGateway verifies that an equal replay keeps
 // its identity and a stale one fails against a published native module.
 func Test_L3BModule_NativeV2ThroughGateway(t *testing.T) {
-	directory := t.TempDir()
-	t.Setenv(nativetest.KeepEnv, directory)
-	dataplane := nativeDataplane(t)
-	files, err := filepath.Glob(filepath.Join(directory, "*"))
-	require.NoError(t, err)
-	require.Len(t, files, 1)
-	config := l3b.DefaultConfig()
+	config, dataplane := nativeModuleConfig(t)
 	config.MemoryRequirements = xcfg.MustNonZero(16 * datasize.MB)
-	config.MemoryPath = xcfg.MustNonEmptyString(files[0])
-	config.InstanceID = xcfg.NewRequired(uint32(0))
 	var checks, deliveries atomic.Int32
 	check := cpconfig.WithGenerationCheck(func(published, built *layout.CpConfigGen) error {
 		checks.Add(1)
@@ -470,6 +731,7 @@ func Test_L3BModule_ClosedPublisher(t *testing.T) {
 	_, err = publisher.UpdateModuleConfig(t.Context(), nil)
 	require.NoError(t, module.Close())
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(t, codes.Unavailable, status.Code(publisher.GrowSessions(t.Context())))
 	_, err = publisher.UpdateModuleConfig(t.Context(), nil)
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	_, err = publisher.PrepareCreate(t.Context(), &pb.PrepareCreateRequestT{
