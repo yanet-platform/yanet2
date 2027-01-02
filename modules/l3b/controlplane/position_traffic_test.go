@@ -187,6 +187,32 @@ func Test_L3BModule_PositionTraffic(t *testing.T) {
 			for idx := range pending.Groups {
 				require.Equal(t, before.Groups[idx].AccumulationId, pending.Groups[idx].AccumulationId)
 			}
+			// A worker that has installed the published context is adopted while
+			// another worker still runs its predecessor.
+			roots := unsafe.Slice(generation.ConfigGenEctxs.Get(), generation.ConfigGenEctxCount)
+			require.Len(t, roots, 2)
+			for idx := range workers {
+				worker := workers[idx].Get()
+				previousRoot := worker.ConfigGenEctx.Load()
+				func() {
+					worker.ConfigGenEctx.Store(roots[idx].Get())
+					defer worker.ConfigGenEctx.Store(previousRoot)
+					mixed := read(pb.AdoptionPending, frames(shared[0]+shared[1]))
+					require.Empty(t, mixed.End.NextCursor)
+					require.Equal(t, pending.TargetPublication, mixed.TargetPublication)
+					require.Equal(t, pending.Cohort, mixed.Cohort)
+					other := 1 - idx
+					require.Equal(t, pending.Workers[idx].WorkerId, mixed.Workers[idx].WorkerId)
+					require.Equal(t, pb.AdoptionAdopted, mixed.Workers[idx].Adoption)
+					require.Equal(t, mixed.TargetPublication, mixed.Workers[idx].Publication)
+					require.Equal(t, pending.Workers[other].WorkerId, mixed.Workers[other].WorkerId)
+					require.Equal(t, pb.AdoptionPending, mixed.Workers[other].Adoption)
+					require.Empty(t, mixed.Workers[other].Publication)
+					for group := range pending.Groups {
+						require.True(t, pb.Equal(pending.Groups[group], mixed.Groups[group]))
+					}
+				}()
+			}
 		}))
 		require.NoError(t, cpconfig.UpdatePipelines(instance, []cpconfig.PipelineConfig{pipeline}, window))
 		require.NotNil(t, pending)

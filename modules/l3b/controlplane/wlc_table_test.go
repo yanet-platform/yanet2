@@ -3,6 +3,7 @@
 package l3b_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -21,10 +22,12 @@ import (
 
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	l3b "github.com/yanet-platform/yanet2/modules/l3b/controlplane"
 	pb "github.com/yanet-platform/yanet2/modules/l3b/controlplane/l3bfb/v2"
+	"github.com/yanet-platform/yanet2/modules/l3b/internal/wlc"
 	objectshm "github.com/yanet-platform/yanet2/objects/l3b/controlplane/l3bshm"
 )
 
@@ -45,6 +48,32 @@ type sampleRejection func()
 func (m sampleRejection) Error() string {
 	m()
 	return "reject sample"
+}
+
+// sampleWLC drives all workers until the round completes, joining it on failure.
+func sampleWLC(t *testing.T, publisher *l3b.ModulePublisher, dataplane *nativetest.Dataplane, workers int) error {
+	t.Helper()
+	request, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	finished := make(chan error, 1)
+	go func() {
+		defer close(finished)
+		finished <- publisher.RecomputeWLC(request)
+	}()
+	defer func() { cancel(); <-finished }()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case err := <-finished:
+			require.NoError(t, request.Err())
+			return err
+		case <-poll.C:
+			for worker := range workers {
+				_, err := dataplane.Round(worker, 0)
+				require.NoError(t, err)
+			}
+		}
+	}
 }
 
 // checkWLCTables creates two services with one and three live sessions.
@@ -145,27 +174,7 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 		}
 	}
 	checkLoads()
-	sample := func() error {
-		t.Helper()
-		request, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		finished := make(chan error, 1)
-		go func() { finished <- publisher.RecomputeWLC(request) }()
-		poll := time.NewTicker(time.Millisecond)
-		defer poll.Stop()
-		for {
-			select {
-			case err := <-finished:
-				require.NoError(t, request.Err())
-				return err
-			case <-poll.C:
-				for worker := range workers {
-					_, err := dataplane.Round(worker, 0)
-					require.NoError(t, err)
-				}
-			}
-		}
-	}
+	sample := func() error { return sampleWLC(t, publisher, dataplane, workers) }
 	// Establish adaptive weights before testing an equal-weight confirmation.
 	var pending *pb.VsStatusPageT
 	request := &pb.GetVirtualServiceStatusRequestT{Name: "target"}
@@ -309,9 +318,12 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 		roots := unsafe.Slice(generation.Gen.ConfigGenEctxs.Get(), generation.Gen.ConfigGenEctxCount)
 		require.Len(t, roots, workers)
 		request, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
 		finished := make(chan error, 1)
-		go func() { finished <- publisher.RecomputeWLC(request) }()
+		go func() {
+			defer close(finished)
+			finished <- publisher.RecomputeWLC(request)
+		}()
+		defer func() { cancel(); <-finished }()
 		var previous uint64
 		for _, name := range []string{"neighbor", "target"} {
 			object := generation.LookupObject(objectshm.VirtualServiceObjectType, key(name))
@@ -454,9 +466,12 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 	slotLate := service.Samples.Get()
 	notification := &late.Gen.ConfigGenEctxs.Get().Get().PendingObject
 	limited, cancelLate := context.WithTimeout(ctx, 3*time.Second)
-	defer cancelLate()
 	resultLate := make(chan error, 1)
-	go func() { resultLate <- publisher.RecomputeWLC(limited) }()
+	go func() {
+		defer close(resultLate)
+		resultLate <- publisher.RecomputeWLC(limited)
+	}()
+	defer func() { cancelLate(); <-resultLate }()
 	require.Eventually(t, func() bool {
 		return atomic.SwapUint64(notification, 0) != 0
 	}, time.Second, time.Millisecond)
@@ -500,4 +515,207 @@ func checkWLCTables(t *testing.T, workers int, neighbor pb.Scheduler) {
 	require.NoError(t, capture.Err())
 	require.Error(t, sampleErr)
 	require.Same(t, current.Gen, instance.Cp.CpConfigGen.Load())
+}
+
+// Test_ModulePublisher_WLCExactWeights verifies that WLC weights follow the
+// real identity when one virtual service has two reals with unequal loads.
+func Test_ModulePublisher_WLCExactWeights(t *testing.T) {
+	ctx := t.Context()
+	const workers = 1
+	dataplane := nativeDataplaneWorkers(t, workers)
+	owner := dataplane.AttachAgent(t, "l3b", 16<<20)
+	instance := owner.Instance
+	unbind, err := dataplane.BindAllocatorMapping(instance)
+	require.NoError(t, err)
+	defer unbind()
+	require.NoError(t, cpconfig.UpdateModules(instance, nil, cpconfig.WithDelivery(dataplane.Deliver)))
+	publisher := l3b.NewModulePublisher(owner, cpconfig.WithDelivery(dataplane.Deliver))
+	permit := func(kind pb.Kind, name string) []byte {
+		t.Helper()
+		grant, err := publisher.PrepareCreate(ctx, &pb.PrepareCreateRequestT{Kind: new(kind), Name: name})
+		require.NoError(t, err)
+		return grant.Permit
+	}
+	parent, err := publisher.CreateService(ctx, &pb.CreateServiceRequestT{PolicyRef: &pb.PolicyRefT{Source: "test", Key: "allow"}, Name: "parent", Permit: permit(pb.KindService, "parent")})
+	require.NoError(t, err)
+	_, err = publisher.ApplyServicePolicy(ctx, &pb.ApplyServicePolicyRequestT{Service: &pb.ObjectRefT{Name: "parent", Incarnation: parent.Accepted.Incarnation}, ExpectedToken: parent.Accepted.Token, Policy: &pb.PolicyBindingT{PolicyRef: &pb.PolicyRefT{Source: "test", Key: "allow"}, Revision: "1", Rules: []*aclfb.RuleT{{Kind: aclfb.RuleKindL2, Actions: []*aclfb.ActionT{{Kind: aclfb.ActionKindPass}}}}}})
+	require.NoError(t, err)
+
+	const name = "target"
+	keyA := &pb.RealKeyT{DestinationAddress: []byte{192, 0, 2, 1}}
+	keyB := &pb.RealKeyT{DestinationAddress: []byte{192, 0, 2, 2}}
+	service := &pb.VirtualServiceT{
+		Name:            name,
+		Parent:          &pb.ObjectRefT{Name: "parent", Incarnation: parent.Accepted.Incarnation},
+		Key:             &pb.VsKeyT{Vip: []byte{192, 0, 2, 20}, Protocol: new(pb.TransportUdp), Port: new(uint32(80))},
+		Scheduler:       new(pb.SchedulerWlc),
+		WlcPower:        new(uint32(3)),
+		MaxSessionSlots: new(uint32(1024)),
+		SourceBaseIpv4:  []byte{192, 0, 2, 30},
+		Reals: &pb.RealListT{Members: []*pb.RealT{
+			{Key: keyB}, {Key: keyA},
+		}},
+	}
+	assignReals(service)
+	created, err := publisher.CreateVirtualService(ctx, &pb.CreateVirtualServiceRequestT{
+		Vs: service, Permit: permit(pb.KindVirtualService, name), InitialSessionSlots: new(uint32(64)),
+	})
+	require.NoError(t, err)
+	ref := &pb.ObjectRefT{Name: name, Incarnation: created.Accepted.Incarnation}
+	initial, err := publisher.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequestT{Name: name})
+	require.NoError(t, err)
+	require.Len(t, initial.Page.Reals, 2)
+
+	var realA, realB *pb.RealRefT
+	var targets []*pb.SetStateT
+	for _, row := range initial.Page.Reals {
+		require.Len(t, row.Real.Incarnation, 32)
+		switch {
+		case pb.Equal(row.Real.Key, keyA):
+			realA = row.Real
+		case pb.Equal(row.Real.Key, keyB):
+			realB = row.Real
+		}
+		targets = append(targets, &pb.SetStateT{Real: row.Real, Enabled: new(true)})
+	}
+	require.NotNil(t, realA)
+	require.NotNil(t, realB)
+	require.NotEqual(t, realA.Incarnation, realB.Incarnation)
+	_, err = publisher.UpdateRealServerState(ctx, &pb.UpdateRealServerStateRequestT{
+		Name: name, ExpectedToken: created.Accepted.Token, Targets: targets,
+	})
+	require.NoError(t, err)
+	updateWeights := func(weightA, weightB uint32) {
+		t.Helper()
+		states, err := publisher.ListRealServerStates(ctx, &pb.ListRealServerStatesRequestT{Vs: ref})
+		require.NoError(t, err)
+		require.Len(t, states.States, 2)
+		var rowA, rowB *pb.RealServerStateT
+		for _, row := range states.States {
+			switch {
+			case pb.Equal(row.Real, realA):
+				rowA = row
+			case pb.Equal(row.Real, realB):
+				rowB = row
+			}
+		}
+		require.NotNil(t, rowA)
+		require.NotNil(t, rowB)
+		now, err := objectshm.MonotonicMillis()
+		require.NoError(t, err)
+		batch := operationalBatch(ref, []*pb.RealServerStateT{rowA, rowB}, now+60000, weightA, weightB)
+		res, err := publisher.BatchUpdateRealServerState(ctx, batch)
+		require.NoError(t, err)
+		require.Len(t, res.Results, 1)
+		require.Nil(t, res.Results[0].Error)
+		require.Len(t, res.Results[0].Targets, 2)
+		for _, target := range res.Results[0].Targets {
+			require.NotEmpty(t, target.Token)
+		}
+	}
+	updateWeights(1, 0)
+	_, err = publisher.CreateModuleConfig(ctx, &pb.CreateModuleConfigRequestT{
+		Config: &pb.ModuleConfigT{Name: "test", Services: checkedService(t, publisher, &pb.ObjectRefT{Name: "parent", Incarnation: parent.Accepted.Incarnation}, ref)},
+		Permit: permit(pb.KindModuleConfig, "test"),
+	})
+	require.NoError(t, err)
+	nativePipeline(t, dataplane)
+	send := func(port uint16) {
+		t.Helper()
+		frame := nativeFrame(t, false, layers.IPProtocolUDP, "10.0.0.1", "192.0.2.20", port, 80)
+		result, err := dataplane.Round(0, 0, frame)
+		require.NoError(t, err)
+		require.Len(t, result.Output, 1)
+	}
+	send(12000)
+	updateWeights(0, 1)
+	for port := range 3 {
+		send(uint16(12001 + port))
+	}
+	updateWeights(1, 1)
+	checkLoads := func() {
+		t.Helper()
+		list, err := publisher.ListSessions(ctx, &pb.ListSessionsRequestT{Name: name})
+		require.NoError(t, err)
+		require.Len(t, list.Page.Records, 4)
+		bindings := map[uint32]*pb.RealRefT{}
+		for _, record := range list.Page.Records {
+			bindings[pb.Value(record.Key.ClientPort)] = record.Real
+		}
+		require.Equal(t, map[uint32]*pb.RealRefT{12000: realA, 12001: realB, 12002: realB, 12003: realB}, bindings)
+	}
+	checkLoads()
+	require.NoError(t, sampleWLC(t, publisher, dataplane, workers))
+	checkLoads()
+	final, err := publisher.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequestT{Name: name})
+	require.NoError(t, err)
+	require.Equal(t, pb.AdoptionAdopted, final.Page.VsState.Wlc.Adoption)
+	require.True(t, pb.Value(final.Page.VsState.Wlc.Applicable))
+	require.Equal(t, pb.WlcFreshnessFresh, final.Page.VsState.Wlc.Freshness)
+	require.Equal(t, final.Page.VsState.Publication, final.Page.VsState.Wlc.ResultPublication)
+	require.Len(t, final.Page.Reals, 2)
+	require.Len(t, final.Page.Groups, 3)
+	// IPv4, network address, absent port, big-endian length and incarnation.
+	keys := []string{
+		"\x04\xc0\x00\x02\x01\x00\x00\x20" + string(realA.Incarnation),
+		"\x04\xc0\x00\x02\x02\x00\x00\x20" + string(realB.Incarnation),
+	}
+	seen := [2]bool{}
+	for idx, row := range final.Page.Reals {
+		require.EqualValues(t, 1, row.ConfiguredWeight)
+		require.NotNil(t, row.SelectorWeight)
+		label := string(final.Page.Groups[idx+1].SemanticId)
+		switch {
+		case pb.Equal(row.Real, realA):
+			require.EqualValues(t, 2, *row.SelectorWeight)
+			require.Equal(t, "real:"+keys[0], label)
+			seen[0] = true
+		case pb.Equal(row.Real, realB):
+			require.EqualValues(t, 1, *row.SelectorWeight)
+			require.Equal(t, "real:"+keys[1], label)
+			seen[1] = true
+		}
+	}
+	require.Equal(t, [2]bool{true, true}, seen)
+
+	// Replay the fixture in A/B order, independent of the published server order.
+	var selector *wlc.Selector
+	var expected []uint32
+	for _, weights := range [][]uint32{{0, 0}, {1, 0}, {0, 1}, {1, 1}, {2, 1}} {
+		selector, expected, err = wlc.Build(selector, keys, weights)
+		require.NoError(t, err)
+	}
+	generation, err := instance.Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	object := generation.LookupObject(objectshm.VirtualServiceObjectType, fmt.Sprintf("vs-%x", sha256.Sum256([]byte(name))))
+	require.NotNil(t, object)
+	working := &(*layout.L3bVirtualServiceObject)(unsafe.Pointer(object)).VirtualService
+	require.EqualValues(t, 2, working.RealServerCount)
+	servers := unsafe.Slice(working.RealServers.Get(), working.RealServerCount)
+	order := make([]uint32, 2)
+	for idx := range servers {
+		require.EqualValues(t, objectshm.IPv4, servers[idx].Type)
+		require.Zero(t, servers[idx].PortPresent)
+		address := (*layout.Net4Addr)(unsafe.Pointer(&servers[idx].DestinationAddr)).Bytes
+		switch {
+		case bytes.Equal(servers[idx].Incarnation[:], realA.Incarnation):
+			require.Equal(t, keyA.DestinationAddress, address[:])
+			order[idx] = 0
+		case bytes.Equal(servers[idx].Incarnation[:], realB.Incarnation):
+			require.Equal(t, keyB.DestinationAddress, address[:])
+			order[idx] = 1
+		default:
+			t.Fatalf("unknown real at index %d", idx)
+		}
+	}
+	require.NotEqual(t, order[0], order[1])
+	ring := &working.RealRing
+	require.EqualValues(t, 2*wlc.CellsPerReal, ring.Count)
+	require.Equal(t, ring.Capacity, ring.Count)
+	require.Len(t, expected, int(ring.Count))
+	for idx, server := range unsafe.Slice(ring.ServerIndexes.Get(), ring.Count) {
+		require.Less(t, server, working.RealServerCount)
+		require.Equal(t, expected[idx], order[server], "slot %d", idx)
+	}
 }

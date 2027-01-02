@@ -276,6 +276,15 @@ func Test_ModulePublisher_WaitsForWorkerAdoption(t *testing.T) {
 	_, err = publisher.PrepareCreate(ctx, &pb.PrepareCreateRequestT{Kind: new(pb.KindModuleConfig), Name: "early"})
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, cpconfig.WithDelivery(dataplane.Deliver)))
+	worker := dataplane.Instance().Dp.Workers.Get().Get()
+	installed := worker.ConfigGenEctx.Load()
+	require.NotNil(t, installed)
+	func() {
+		worker.ConfigGenEctx.Store(nil)
+		defer worker.ConfigGenEctx.Store(installed)
+		_, err = publisher.PrepareCreate(ctx, next)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+	}()
 	reserved, err := publisher.PrepareCreate(ctx, next)
 	require.NoError(t, err)
 	permit = reserved.Permit

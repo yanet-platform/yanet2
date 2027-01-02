@@ -156,6 +156,7 @@ func Test_L3BModule_ResizeSessionsThroughGateway(t *testing.T) {
 	resize(original, new(uint32(0)), codes.InvalidArgument)
 	resize(original, new(uint32(63)), codes.FailedPrecondition)
 	require.True(t, pb.Equal(original, resize(original, new(uint32(64)), codes.OK)))
+	resize(original, new(uint32(1025)), codes.FailedPrecondition)
 	require.Equal(t, before, generation())
 	checkVersion(original, 64, nil)
 	continued := list(first.NextCursor, 2)
