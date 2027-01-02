@@ -577,20 +577,21 @@ func workingConfig(service *pb.VirtualServiceT, view *virtualView) (objectshm.Vi
 }
 
 type recordCandidate struct {
-	Options   []cpconfig.UpdateOption
-	Objects   []*layout.CpObject
-	KeepToken bool
-	View      *virtualView
-	Selector  *wlc.Selector
-	Adaptive  *adaptiveState
-	Sampling  bool
+	Options    []cpconfig.UpdateOption
+	Objects    []*layout.CpObject
+	KeepToken  bool
+	View       *virtualView
+	Selector   *wlc.Selector
+	Adaptive   *adaptiveState
+	AllowReads bool
 }
 
 type virtualUpdate struct {
-	Inputs  map[string]realInput
-	Grant   []byte
-	Sample  *adaptiveState
-	Attempt *sampleContext
+	Automatic bool
+	Inputs    map[string]realInput
+	Grant     []byte
+	Sample    *adaptiveState
+	Attempt   *sampleContext
 }
 
 func (m *ModulePublisher) checkExport(ctx context.Context, body []byte) error {
@@ -686,9 +687,11 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 	key := acceptedKey(pb.KindVirtualService, name)
 	attempt := update.Attempt
 	candidate := recordCandidate{Options: m.publicationOptions(ctx, generation, update.Grant)}
+	if update.Automatic {
+		candidate.Options = append(candidate.Options, cpconfig.WithLockTimeout(m.policy.AdmissionWait))
+	}
 	if attempt != nil {
-		candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(attempt.CheckLocked),
-			cpconfig.WithInstallReservation(attempt.ReserveOwner, attempt.ReleaseOwner))
+		candidate.Options = append(candidate.Options, cpconfig.WithInstallCheck(attempt.CheckLocked), m.reserveOwner(errIncomplete))
 	}
 	service, slots, states, decodeErr := pb.DecodeVirtualState(body)
 	if decodeErr != nil || service.Name != name || service.Validate() != nil {
@@ -782,7 +785,15 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 	if buildErr != nil {
 		return nil, status.Error(codes.ResourceExhausted, buildErr.Error())
 	}
-	defer rollback(working.Object(), "service")
+	if update.Automatic {
+		defer func() {
+			if err != nil && !working.DiscardUnpublished() {
+				m.retireObject(working.Object())
+			}
+		}()
+	} else {
+		defer rollback(working.Object(), "service")
+	}
 	record := (*layout.L3bVirtualServiceObject)(unsafe.Pointer(working.Object()))
 	for idx, real := range config.RealServers {
 		if real.EligibleUntilMs != 0 {
@@ -833,6 +844,7 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 			}
 		}()
 		front.Next.Set(layer)
+		candidate.Options = append(candidate.Options, m.reserveOwner(status.Error(codes.Unavailable, "cannot confirm growth owner")))
 		candidate.Options = append(candidate.Options, cpconfig.WithPublished(func() {
 			// Worker adoption follows this store, so the old writers drain before reclamation.
 			table.Table.Head.Store(front)
@@ -874,8 +886,8 @@ func (m *ModulePublisher) publishVirtual(ctx context.Context, generation *zone.G
 		adaptive.CaptureRing(ring)
 	}
 	candidate.View, candidate.Selector, candidate.Adaptive = view, selector, adaptive
-	candidate.Sampling = update.Sample != nil
-	candidate.KeepToken = update.Inputs != nil || candidate.Sampling
+	candidate.AllowReads = update.Sample != nil || update.Automatic
+	candidate.KeepToken = update.Inputs != nil || update.Sample != nil
 	return m.installRecord(generation, pb.KindVirtualService, name, incarnation, body, record, candidate)
 }
 
@@ -904,7 +916,7 @@ func (m *ModulePublisher) installRecord(generation *zone.Generation, kind pb.Kin
 		return nil, err
 	}
 	err := func() error {
-		if candidate.Sampling {
+		if candidate.AllowReads {
 			m.publishingView, m.publishingWLC = view, adaptive
 			m.state.Release(1)
 			defer func() {
@@ -1055,10 +1067,14 @@ func (m *ModulePublisher) CreateVirtualService(ctx context.Context, request *pb.
 
 // ResizeVirtualServiceSessions orders capacity changes with VS replacement.
 func (m *ModulePublisher) ResizeVirtualServiceSessions(ctx context.Context, request *pb.ResizeVirtualServiceSessionsRequestT) (*pb.ResizeVirtualServiceSessionsResponseT, error) {
+	return m.resizeSessions(ctx, request, virtualUpdate{})
+}
+
+func (m *ModulePublisher) resizeSessions(ctx context.Context, request *pb.ResizeVirtualServiceSessionsRequestT, update virtualUpdate) (*pb.ResizeVirtualServiceSessionsResponseT, error) {
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	accepted, err := m.updateVirtual(ctx, request.Name, nil, func(base identity.RealUpdateBase) ([]byte, error) {
+	accepted, err := m.updateVirtual(ctx, request.Name, nil, update, func(base identity.RealUpdateBase) ([]byte, error) {
 		if !bytes.Equal(base.Token, request.ExpectedToken) {
 			return nil, status.Error(codes.Aborted, "stale session resize token")
 		}
@@ -1207,7 +1223,7 @@ func (m *ModulePublisher) UpdateVirtualService(ctx context.Context, request *pb.
 		return nil, err
 	}
 	response := &pb.UpdateVirtualServiceResponseT{}
-	accepted, err := m.updateVirtual(ctx, request.Vs.Name, response, func(base identity.RealUpdateBase) ([]byte, error) {
+	accepted, err := m.updateVirtual(ctx, request.Vs.Name, response, virtualUpdate{}, func(base identity.RealUpdateBase) ([]byte, error) {
 		return m.replaceVirtualService(base, request)
 	})
 	if err != nil {
@@ -1217,13 +1233,21 @@ func (m *ModulePublisher) UpdateVirtualService(ctx context.Context, request *pb.
 	return response, nil
 }
 
-func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, response *pb.UpdateVirtualServiceResponseT, apply func(identity.RealUpdateBase) ([]byte, error)) (*pb.AcceptedVersionT, error) {
-	generation, err := m.beginWrite(ctx)
+func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, response *pb.UpdateVirtualServiceResponseT, update virtualUpdate, apply func(identity.RealUpdateBase) ([]byte, error)) (*pb.AcceptedVersionT, error) {
+	begin := m.beginWrite
+	if update.Automatic {
+		begin = m.beginMaintenance
+	}
+	generation, err := begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer m.release()
-	defer m.finishWrite(ctx, generation)
+	if update.Automatic {
+		defer m.finishMaintenance(ctx, generation)
+	} else {
+		defer m.finishWrite(ctx, generation)
+	}
 	page, err := m.pinnedExport(generation, pb.KindVirtualService, name)
 	if err != nil {
 		return nil, err
@@ -1239,7 +1263,7 @@ func (m *ModulePublisher) updateVirtual(ctx context.Context, name string, respon
 	if candidate == nil {
 		return page.Accepted, nil
 	}
-	accepted, err := m.publishVirtual(ctx, generation, name, page.Accepted.Incarnation, candidate, virtualUpdate{})
+	accepted, err := m.publishVirtual(ctx, generation, name, page.Accepted.Incarnation, candidate, update)
 	if err == nil && response != nil {
 		response.CreatedReals = m.views[name].CreatedStates(previous)
 	}
@@ -1250,7 +1274,7 @@ func (m *ModulePublisher) UpdateRealServerState(ctx context.Context, request *pb
 	if err := m.validateRequest(request); err != nil {
 		return nil, err
 	}
-	accepted, err := m.updateVirtual(ctx, request.Name, nil, func(base identity.RealUpdateBase) ([]byte, error) {
+	accepted, err := m.updateVirtual(ctx, request.Name, nil, virtualUpdate{}, func(base identity.RealUpdateBase) ([]byte, error) {
 		return identity.ApplyRealUpdate(base, request.Name, request.ExpectedToken, request.Targets)
 	})
 	if err != nil {

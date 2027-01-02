@@ -414,8 +414,10 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	if err != nil {
 		return nil, err
 	}
-	if err := m.admit(ctx, func(wait context.Context) error { return m.state.Acquire(wait, 1) }); err != nil {
-		return nil, err
+	wait, cancel := context.WithTimeout(ctx, m.policy.AdmissionWait)
+	defer cancel()
+	if err := m.state.Acquire(wait, 1); err != nil {
+		return nil, admissionError(ctx)
 	}
 	stateHeld := true
 	defer func() {
@@ -425,14 +427,17 @@ func (m *ModulePublisher) GetVirtualServiceStatus(ctx context.Context, request *
 	}()
 	// A current generation does not pin retired tables.
 	retained := request.Incarnation != nil && len(request.Cursor) == 0 && len(m.cleanupPages) != 0
-	generation, err := m.pinPublished(ctx, retained)
+	generation, err := m.pinPublished(wait, retained)
 	if err != nil {
+		if wait.Err() != nil {
+			return nil, admissionError(ctx)
+		}
 		return nil, err
 	}
 	if retained {
-		defer cpconfig.DestroyReleasedContext(ctx, m.owner.Instance, m.owner.Agent)
+		defer cpconfig.DestroyReleasedContext(wait, m.owner.Instance, m.owner.Agent)
 	}
-	defer generation.ReleaseContext(ctx)
+	defer generation.ReleaseContext(wait)
 	name := request.Name
 	if retained {
 		for table, saved := range m.cleanupPages {

@@ -11,6 +11,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
@@ -253,6 +254,16 @@ func FreeRetired(ctx context.Context, instance *zone.Instance, object *layout.Cp
 	}
 }
 
+// DiscardUnpublished frees a rejected candidate while its sole writer holds
+// the allocating agent. Never use it for a previously published service.
+func (m *VirtualService) DiscardUnpublished() bool {
+	if atomic.LoadUint64(&m.object.CpObject.Entity.ConfigItem.Refcnt) != 0 {
+		return false
+	}
+	m.destroy()
+	return true
+}
+
 // Free preserves the handle when a generation still references the service.
 func (m *VirtualService) Free() error {
 	return m.FreeContext(context.Background())
@@ -272,6 +283,8 @@ func (m *VirtualService) FreeContext(ctx context.Context) error {
 	return nil
 }
 
+const maxSampleKeys = shmalloc.MaxSize / uint64(unsafe.Sizeof(layout.L3sKey{}))
+
 // ReserveSamples allocates shared WLC keys and per-worker counts before publication.
 // Free also releases a partially built set after an allocation failure.
 func (m *VirtualService) ReserveSamples(capacity uint64) error {
@@ -280,7 +293,7 @@ func (m *VirtualService) ReserveSamples(capacity uint64) error {
 	if table == nil || table.WorkerCount == 0 || capacity == 0 || capacity > 2*uint64(math.MaxUint32) || object.SampleCount != 0 {
 		return fmt.Errorf("invalid sample geometry")
 	}
-	if capacity > math.MaxUint32 || capacity > shmalloc.MaxSize/uint64(unsafe.Sizeof(layout.L3sKey{})) {
+	if capacity > math.MaxUint32 || capacity > maxSampleKeys {
 		return shmalloc.ErrNoMemory
 	}
 	memory := &object.CpObject.Entity.MemoryContext

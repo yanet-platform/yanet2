@@ -138,7 +138,7 @@ func startModule(m *ModulePublisher, base *modulebase.Base, steps mssSettings) (
 	base.AddService(service.ServicesNames()[0], service.RegisterService)
 	var stopMaintenance func()
 	if !m.owner.Instance.Dp.ExternalWorkerRounds {
-		stopMaintenance = startMaintenance(base, m, m.policy.WLCInterval)
+		stopMaintenance = m.startMaintenance(base)
 	}
 	stop := func() {
 		if stopMaintenance != nil {
@@ -149,7 +149,7 @@ func startModule(m *ModulePublisher, base *modulebase.Base, steps mssSettings) (
 	return &L3BModule{Base: base, publisher: m, stop: stop}, nil
 }
 
-func startMaintenance(base *modulebase.Base, publisher *ModulePublisher, interval time.Duration) func() {
+func (m *ModulePublisher) startMaintenance(base *modulebase.Base) func() {
 	ctx, stop := context.WithCancel(context.Background())
 	var maintenance sync.WaitGroup
 	// A claimed WLC slot may complete late. Keep reclamation independent.
@@ -169,8 +169,17 @@ func startMaintenance(base *modulebase.Base, publisher *ModulePublisher, interva
 			}
 		}
 	}
-	maintenance.Go(func() { run(interval, publisher.RecomputeWLC, "wlc round deferred") })
-	maintenance.Go(func() { run(time.Second, publisher.ReclaimSessions, "session maintenance deferred") })
+	maintenance.Go(func() { run(m.policy.WLCInterval, m.RecomputeWLC, "wlc round deferred") })
+	// Reclaim before each batch, even when the previous batch timed out.
+	maintenance.Go(func() {
+		run(time.Second, func(ctx context.Context) error {
+			err := m.ReclaimSessions(ctx)
+			if ctx.Err() != nil {
+				return err
+			}
+			return errors.Join(err, m.growSessions(ctx, m.policy.AdmissionWait))
+		}, "session maintenance deferred")
+	})
 	return func() {
 		stop()
 		maintenance.Wait()

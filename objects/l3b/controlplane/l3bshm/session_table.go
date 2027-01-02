@@ -50,6 +50,13 @@ type SessionTable struct {
 	object   *layout.L3bSessionTableObject
 }
 
+// CanDoubleSessionTable checks whether a normalized front can double
+// within the ceiling, overflow chunk and WLC sample key array limits.
+func CanDoubleSessionTable(slots, ceiling uint32, wlc bool) bool {
+	return slots <= ceiling/2 && slots*2/16 <= statemap.MaxExtraBucketCount &&
+		(!wlc || 3*uint64(slots) <= maxSampleKeys)
+}
+
 // NewSessionTable builds a table whose zero sizes select the C defaults.
 //
 // Names and geometry are checked before allocation. A failed build releases

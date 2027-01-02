@@ -975,16 +975,32 @@ from the network key and is not reconstructed by current real lookup.
   it. A smaller capacity requires explicit unlink, delete and create under the
   existing rules, with a new incarnation and fresh sessions, losing old affinity.
   The CLI MUST NOT perform that destructive recreation implicitly for resize.
-- Automatic grow-only resizing is part of the MVP at l3b operator level: it
-  observes tables and initiates separate O14 through Gateway/CP, never an implicit
-  dataplane capacity mutation or bypass of F26/O14. Preserve CAS, admission,
-  no-shrink and no-growth while a back physically exists. Each successful growth
-  increases actual capacity at least ×2; power-of-two rounding of a larger target
-  already ensures this minimum. Every VS needs a finite configurable capacity
+- The operator supplies the creation size and finite VS ceiling. Public L3B CP
+  checks the front on its one-second maintenance cadence and initiates O14
+  locally, without a Gateway call. The trigger is at least 75% of
+  physical slots allocated, including expired slots awaiting reuse. This is
+  not a live-flow count. Ignore a transient allocation cursor above capacity.
+  Skip retiring VSes and tables with a linked back, detached storage or
+  unfinished retirement. The dataplane never changes capacity implicitly.
+  Each automatic request uses the observed VS token and exactly twice the
+  accepted front size. Busy, stale or refused requests wait for a fresh
+  observation. A refusal for one VS does not block others. Manual and automatic
+  growth share F26/O14, ownership, worker adoption, CAS and admission checks.
+  The CP rotates the first eligible VS each pass. It bounds admission to
+  the publisher, both allocators at entry and the publication lock.
+  After admission, allocation, rollback and reclamation require progress
+  of both the agent and CP allocators. With external worker rounds
+  the caller drives maintenance explicitly. Cancellation cannot
+  abandon a submitted proposal: the CP waits for the dataplane verdict before releasing storage.
+  A stalled dataplane can therefore delay maintenance and shutdown.
+  Each successful growth increases actual capacity at least ×2. Power-of-two
+  rounding of a larger target already ensures this minimum. Every VS needs a
+  finite configurable capacity
   ceiling within F26's domain: neither initial nor grown capacity may exceed it.
-  The generic API bound is not a per-VS ceiling. Automatic growth requests
-  exactly twice the current capacity. Skip it if doubling exceeds the ceiling
-  or if peak-memory admission cannot cover both old and new tables. Do not
+  The generic API bound is not a per-VS ceiling. Skip automatic growth if
+  doubling exceeds the ceiling or the layer overflow-bucket limit, or if
+  peak-memory admission cannot cover
+  both old and new tables. Do not
   clamp to a smaller increase. CP admits the peak for both tables including
   required metadata such as suppression. Setting the ceiling does not reserve
   memory. Resolve the ceiling once on O02, persist it and return it on VS
@@ -994,8 +1010,8 @@ from the network key and is not reconstructed by current real lookup.
   In O03 validate request shape and domain, then resolve the VS and check its
   token. With a current token, a ceiling below current capacity returns
   `FailedPrecondition` and changes nothing. O03 never resizes or changes sessions.
-  The VS token orders O03 and O14. Bounds, encoding, the growth
-  trigger and exact memory accounting belong to technical design.
+  The VS token orders O03 and O14. If growth wins, reread the VS before
+  retrying O03. A stale token returns `Aborted` even for an equal replacement.
   Automation does not promise no overflow
   or waive counted drops on required session-write failure. Shrink is desirable
   later, not mandatory for MVP; the current shrink prohibition remains.
@@ -1956,7 +1972,8 @@ stream, WRR cursor or mutable VS counters. Echo, ICMP delivery and ownership
 queries retain their separate packet contracts.
 
 In the selected operator integration, l3b operator owns Service Create/Delete and
-VS/reals/ModuleConfig, health and resize; it receives the CP-created parent
+VS/reals/ModuleConfig, health and initial and maximum session capacities.
+Public L3B CP initiates automatic growth. The operator receives the CP-created parent
 incarnation and binds VSes to it. The local l3b adapter desired snapshot carries
 Services, not a predetermined CP incarnation.
 
@@ -2888,15 +2905,15 @@ Required discriminating vectors include:
   session identity. Incomplete recovery gives Unavailable for mutations,accepted
   readback/lists. Separate CLI/operator/Gateway restart with a live owner does not
   invalidate tokens.
-- Bounded autogrow (**NOT RUN**): default initial65536 and valid nondefault;
-  manual O14 growth of at least ×2. Observe exactly ×2 from autogrow even when
-  ×4 would fit. Reject growth if the budget fits the new table alone but not
-  both tables together. Preserve the table and its sessions on refusal. Check
-  CAS and no third table. After ceiling
-  representation agreement test initial/grown capacity below,at,above ceiling,
-  arithmetic overflow and resource refusal: no ceiling bypass,partial acceptance,
-  shrink or lost old sessions. At ceiling no overflow-free guarantee is made;
-  required writes still fail closed.
+- Bounded autogrow (installed pair, VM and load qualification **NOT RUN**):
+  check default initial 65536 and valid nondefault sizes; manual O14 growth
+  of at least ×2. With a 64-slot front and ceiling 256, verify no change at
+  47 allocations and CP growth to 128 at 48 without an operator resize.
+  Check stale tokens and export cursors, live affinity and no third layer.
+  Reject growth if only the new table fits. Preserve sessions and accepted
+  state on refusal. Check initial and grown capacity below, at and above
+  the ceiling, arithmetic limits and resource refusal. At the ceiling
+  required writes can still fail and must fail closed.
 - O03 ceiling precedence (**NOT RUN**): submit an otherwise valid in-domain
   ceiling below current capacity. Expect `FailedPrecondition` with a current
   token and `Aborted` with a stale token. Neither request changes the accepted

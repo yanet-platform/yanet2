@@ -68,6 +68,7 @@ type ModulePublisher struct {
 	adaptive       map[string]*adaptiveState
 	serial         uint64
 	sampling       bool
+	growthAfter    string
 }
 
 // PublisherExports holds a standalone publisher's immutable snapshots.
@@ -147,7 +148,12 @@ func (m *ModulePublisher) validateRequest(request interface{ Validate() error })
 
 // Let an RPC survive a short maintenance pass without waiting indefinitely for a writer.
 func (m *ModulePublisher) acquire(ctx context.Context) error {
-	return m.admit(ctx, m.lock)
+	wait, cancel := context.WithTimeout(ctx, m.policy.AdmissionWait)
+	defer cancel()
+	if err := m.lock(wait); err != nil {
+		return admissionError(ctx)
+	}
+	return nil
 }
 
 func (m *ModulePublisher) lock(ctx context.Context) error {
@@ -177,16 +183,12 @@ func (m *ModulePublisher) release() {
 	m.writer.Release(1)
 }
 
-func (m *ModulePublisher) admit(ctx context.Context, lock func(context.Context) error) error {
-	wait, cancel := context.WithTimeout(ctx, m.policy.AdmissionWait)
-	defer cancel()
-	if err := lock(wait); err != nil {
-		if ctx.Err() != nil {
-			return status.FromContextError(ctx.Err()).Err()
-		}
-		return status.Error(codes.Unavailable, "module publisher busy")
+// Report internal contention as Unavailable unless the caller canceled or timed out.
+func admissionError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
 	}
-	return nil
+	return status.Error(codes.Unavailable, "module publisher busy")
 }
 
 // Bind client tokens to this owner without rewriting the accepted objects.
@@ -247,6 +249,23 @@ func (m *ModulePublisher) retireObject(object *layout.CpObject) {
 	m.retiredObjects = append(m.retiredObjects, object)
 }
 
+// Installation holds the generation lock. Never wait in reverse lock order.
+func (m *ModulePublisher) reserveOwner(failure error) cpconfig.UpdateOption {
+	control := m.owner.Instance.Cp
+	var held bool
+	return cpconfig.WithInstallReservation(func() error {
+		held = atomic.CompareAndSwapUint32(&control.AgentLock.Locked, 0, 1)
+		if !held || !agent.IsCurrent(control, m.owner.Agent) {
+			return failure
+		}
+		return nil
+	}, func() {
+		if held {
+			shm.UnlockSpin(&control.AgentLock.Locked)
+		}
+	})
+}
+
 func (m *ModulePublisher) beginWrite(ctx context.Context) (*zone.Generation, error) {
 	if err := m.acquire(ctx); err != nil {
 		return nil, err
@@ -257,6 +276,55 @@ func (m *ModulePublisher) beginWrite(ctx context.Context) (*zone.Generation, err
 		return nil, err
 	}
 	return generation, nil
+}
+
+// Check both arenas before each resize or reclamation.
+// Once admitted, native allocation and destruction require allocator progress.
+func (m *ModulePublisher) beginMaintenance(ctx context.Context) (*zone.Generation, error) {
+	wait, cancel := context.WithTimeout(ctx, m.policy.AdmissionWait)
+	defer cancel()
+	if err := m.acquire(wait); err != nil {
+		return nil, err
+	}
+	generation, err := m.pinMaintenance(wait, true)
+	if err != nil {
+		m.release()
+		return nil, err
+	}
+	return generation, nil
+}
+
+// Dropping the last generation reference can itself free CP storage.
+// Only the writer's owner hold makes the agent arena safe to inspect.
+func (m *ModulePublisher) pinMaintenance(ctx context.Context, writing bool) (*zone.Generation, error) {
+	if err := m.AvailabilityError(); err != nil {
+		return nil, err
+	}
+	instance := m.owner.Instance
+	lock := &instance.Cp.BlockAllocator.Lock.Locked
+	if !instance.LockContext(ctx, lock) {
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	shm.UnlockSpin(lock)
+	generation, err := m.pin(ctx, writing)
+	if err != nil || !writing {
+		return generation, err
+	}
+	lock = &m.owner.Agent.BlockAllocator.Lock.Locked
+	if !instance.LockContext(ctx, lock) {
+		generation.ReleaseContext(ctx)
+		cpconfig.DestroyReleasedContext(ctx, instance, m.owner.Agent)
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	shm.UnlockSpin(lock)
+	return generation, nil
+}
+
+// A slow scan or publication may exhaust the original admission timeout.
+func (m *ModulePublisher) finishMaintenance(ctx context.Context, generation *zone.Generation) {
+	cleanup, cancel := context.WithTimeout(ctx, m.policy.AdmissionWait)
+	defer cancel()
+	m.finishWrite(cleanup, generation)
 }
 
 func (m *ModulePublisher) finishWrite(ctx context.Context, generation *zone.Generation) {

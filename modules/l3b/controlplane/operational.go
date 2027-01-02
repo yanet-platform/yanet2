@@ -43,15 +43,20 @@ func (m *ModulePublisher) ListRealServerStates(ctx context.Context, req *pb.List
 	if err != nil {
 		return nil, err
 	}
-	if err := m.admit(ctx, func(wait context.Context) error { return m.state.Acquire(wait, 1) }); err != nil {
-		return nil, err
+	wait, cancel := context.WithTimeout(ctx, m.policy.AdmissionWait)
+	defer cancel()
+	if err := m.state.Acquire(wait, 1); err != nil {
+		return nil, admissionError(ctx)
 	}
 	defer m.state.Release(1)
-	gen, err := m.pinPublished(ctx, false)
+	gen, err := m.pinPublished(wait, false)
 	if err != nil {
+		if wait.Err() != nil {
+			return nil, admissionError(ctx)
+		}
 		return nil, err
 	}
-	defer gen.ReleaseContext(ctx)
+	defer gen.ReleaseContext(wait)
 	view, _, err := m.virtualView(gen, req.Vs.Name)
 	if err != nil {
 		return nil, err

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -115,7 +116,18 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		default:
 		}
 	}))
-	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(options))
+	var refuseGrowth bool
+	var beforeInstall func() error
+	check := cpconfig.WithGenerationCheck(func(_, _ *layout.CpConfigGen) error {
+		if beforeInstall != nil {
+			return beforeInstall()
+		}
+		if refuseGrowth {
+			return zone.ErrNotReady
+		}
+		return nil
+	})
+	module, err := l3b.NewL3BModule(config, l3b.WithUpdateOptions(options, check))
 	require.NoError(t, err)
 	dataplane.BindModule(t, module)
 	require.NotSame(t, originalInstance.Dp, module.NativeAgent().Instance.Dp)
@@ -153,6 +165,9 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		service := &pb.VirtualServiceT{Name: tc.name, Parent: parentRef,
 			Key: &pb.VsKeyT{Vip: netip.MustParseAddr(tc.vip).AsSlice(), Port: &port}, Scheduler: new(pb.SchedulerWrr),
 			Reals: &pb.RealListT{Members: []*pb.RealT{{Key: &pb.RealKeyT{DestinationAddress: netip.MustParseAddr(tc.real).AsSlice()}, InitialWeight: new(uint32(1))}}}}
+		if tc.name == joining.name {
+			service.Scheduler = new(pb.SchedulerWlc)
+		}
 		if netip.MustParseAddr(tc.source).Is4() {
 			service.SourceBaseIpv4 = netip.MustParseAddr(tc.source).AsSlice()
 		} else {
@@ -225,7 +240,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	require.Equal(t, codes.Aborted, status.Code(err))
 	t.Log("module continuation survived topology publication and expired on accepted change")
 
-	probe := func(port uint16, forwarded bool) {
+	probe := func(t *testing.T, port uint16, forwarded bool) {
 		t.Helper()
 		frame := nativeFrame(t, false, layers.IPProtocolUDP, joining.client, joining.vip, 12345, port)
 		result, err := dataplane.Round(0, 0, frame)
@@ -238,7 +253,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 			require.Empty(t, result.Output)
 		}
 	}
-	probe(80, false)
+	probe(t, 80, false)
 	t.Log("healthy confirmed VS :80 dropped traffic before the matching policy")
 	policyRequest := &pb.ApplyServicePolicyRequestT{
 		Service: parentRef, ExpectedToken: parent.Accepted.Token,
@@ -323,11 +338,11 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 	}
 	t.Log("missing Policy and empty rules at a fresh revision: InvalidArgument; accepted Service and policy unchanged")
 	addVS(joining, 443)
-	probe(443, false)
+	probe(t, 443, false)
 	cfg.Services = checkedService(t, client, parentRef, bindings.Members...)
 	pending, err := pb.Call(ctx, client.UpdateModuleConfig, &pb.UpdateModuleConfigRequestT{Config: cfg, ExpectedToken: updated.Accepted.Token})
 	require.NoError(t, err)
-	probe(443, false)
+	probe(t, 443, false)
 	admission, err := pb.Call(ctx, client.GetModuleConfigStatus, &pb.GetModuleConfigStatusRequestT{Name: cfg.Name})
 	require.NoError(t, err)
 	admitAt, err := objectshm.MonotonicMillis()
@@ -336,8 +351,115 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		Config: cfg, ExpectedToken: pending.Accepted.Token, ExpectedPublication: admission.Page.TargetPublication, AdmitBeforeMs: new(admitAt + 10000),
 	})
 	require.NoError(t, err)
-	probe(443, true)
+	probe(t, 443, true)
 	t.Log("healthy joining VS :443 dropped under allow policy until explicit confirmation, then forwarded")
+
+	// Drive both workers after a request, including the idle worker.
+	recompute := func(t *testing.T) error {
+		t.Helper()
+		var result error
+		synctest.Test(t, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() { done <- module.Publisher().RecomputeWLC(t.Context()) }()
+			synctest.Wait()
+			for worker := range 2 {
+				_, err := dataplane.Round(worker, 0)
+				require.NoError(t, err)
+			}
+			result = <-done
+		})
+		return result
+	}
+	t.Run("automatic growth preserves a live pin", func(t *testing.T) {
+		publisher := module.Publisher()
+		request := &pb.GetVirtualServiceRequestT{Name: joining.name}
+		before, err := publisher.GetVirtualService(ctx, request)
+		require.NoError(t, err)
+		ref := &pb.ObjectRefT{Name: joining.name, Incarnation: before.Page.Accepted.Incarnation}
+		// Collisions may exhaust overflow buckets before all slots are used.
+		occupied := 1
+		for port := uint16(20000); occupied < 48 && port < 21000; port++ {
+			frame := nativeFrame(t, false, layers.IPProtocolUDP, joining.client, joining.vip, port, 443)
+			result, err := dataplane.Round(0, 0, frame)
+			require.NoError(t, err)
+			occupied += len(result.Output)
+		}
+		require.Equal(t, 48, occupied)
+		publishReals(t, client, ref, 0)
+		states := &pb.ListRealServerStatesRequestT{Vs: ref}
+		previous, err := publisher.ListRealServerStates(ctx, states)
+		require.NoError(t, err)
+		// An unrelated publication is visible before workers adopt it.
+		var pending error
+		beforeSwitch <- func() { pending = publisher.GrowSessions(ctx) }
+		require.NoError(t, cpconfig.UpdateModules(dataplane.Instance(), nil, options))
+		require.Equal(t, codes.Unavailable, status.Code(pending))
+		stillAccepted, err := publisher.GetVirtualService(ctx, request)
+		require.NoError(t, err)
+		require.Equal(t, before, stillAccepted)
+
+		refuseGrowth = true
+		err = publisher.GrowSessions(ctx)
+		refuseGrowth = false
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		unchanged, err := publisher.GetVirtualService(ctx, request)
+		require.NoError(t, err)
+		require.Equal(t, before, unchanged)
+		probe(t, 443, true)
+		var during *pb.GetVirtualServiceStatusResponseT
+		var rows *pb.ListRealServerStatesResponseT
+		var statusErr, rowsErr error
+		beforeSwitch <- func() {
+			during, statusErr = publisher.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequestT{Name: joining.name})
+			rows, rowsErr = publisher.ListRealServerStates(ctx, states)
+		}
+		require.NoError(t, publisher.GrowSessions(ctx))
+		require.NoError(t, statusErr)
+		require.NoError(t, rowsErr)
+		require.Equal(t, previous, rows)
+		require.NotNil(t, during)
+		runtime := during.Page.VsState
+		require.EqualValues(t, 128, runtime.FrontSlots)
+		require.EqualValues(t, 64, pb.Value(runtime.BackSlots))
+		require.Contains(t, runtime.Readiness, &pb.ReadinessGroupT{
+			Scope: pb.ReadinessScopePublication, Availability: pb.AvailabilityAvailable,
+			Ready: new(false), Provenance: runtime.Publication,
+		})
+		after, err := publisher.GetVirtualService(ctx, request)
+		require.NoError(t, err)
+		require.Equal(t, during.Page.AcceptedToken, after.Page.Accepted.Token)
+		require.Equal(t, ref.Incarnation, after.Page.Accepted.Incarnation)
+		require.NotEqual(t, before.Page.Accepted.Token, after.Page.Accepted.Token)
+		service, slots, reals, err := pb.DecodeVirtualState(before.Page.Chunk)
+		require.NoError(t, err)
+		require.EqualValues(t, 64, slots)
+		expected, err := pb.EncodeVirtualState(service, 128, reals)
+		require.NoError(t, err)
+		require.Equal(t, expected, after.Page.Chunk)
+		current, err := publisher.ListRealServerStates(ctx, states)
+		require.NoError(t, err)
+		require.Equal(t, previous, current)
+		probe(t, 443, true)
+		sessions, err := publisher.ListSessions(ctx, &pb.ListSessionsRequestT{Name: joining.name})
+		require.NoError(t, err)
+		require.Len(t, sessions.Page.Records, 49)
+		promoted := sessions.Page.Records[0]
+		require.Equal(t, pb.LayerRoleFront, promoted.LayerRole)
+		require.EqualValues(t, 12345, pb.Value(promoted.Key.ClientPort))
+		require.True(t, pb.Equal(previous.States[0].Real, promoted.Real))
+		publishReals(t, client, ref, 1)
+		// The first adaptive result publishes a selector, not new intent.
+		control := module.NativeAgent().Instance.Cp
+		generation := control.CpConfigGen.Load()
+		require.NoError(t, recompute(t))
+		require.NotSame(t, generation, control.CpConfigGen.Load())
+		sampled, err := publisher.GetVirtualService(ctx, request)
+		require.NoError(t, err)
+		require.Equal(t, after, sampled)
+		observed, err := publisher.GetVirtualServiceStatus(ctx, &pb.GetVirtualServiceStatusRequestT{Name: joining.name})
+		require.NoError(t, err)
+		require.Equal(t, pb.WlcFreshnessFresh, observed.Page.VsState.Wlc.Freshness)
+	})
 
 	for idx, family := range families {
 		ipv6 := idx != 0
@@ -691,7 +813,7 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 		return counts
 	}
 	beforeDeny := reasons()
-	probe(80, false)
+	probe(t, 80, false)
 	afterDeny := reasons()
 	require.Equal(t, beforeDeny["acquisition"], afterDeny["acquisition"])
 	require.EqualValues(t, 1, afterDeny["policy_denied"]-beforeDeny["policy_denied"])
@@ -797,6 +919,24 @@ func Test_L3BModule_NativeRPCAndDataplane(t *testing.T) {
 			require.NotEmpty(t, request.Cursor)
 		}
 	}
+
+	t.Run("takeover rejects WLC installation after growth", func(t *testing.T) {
+		owner := module.NativeAgent()
+		current, err := module.Publisher().GetVirtualService(ctx, &pb.GetVirtualServiceRequestT{Name: joining.name})
+		require.NoError(t, err)
+		ref := &pb.ObjectRefT{Name: joining.name, Incarnation: current.Page.Accepted.Incarnation}
+		publishReals(t, client, ref, 0)
+		generation := owner.Instance.Cp.CpConfigGen.Load()
+		var replacement *agent.Agent
+		beforeInstall = func() error {
+			var err error
+			replacement, err = agent.Attach(owner.Instance, "l3b", 1<<20)
+			return err
+		}
+		require.Error(t, recompute(t))
+		require.NotNil(t, replacement)
+		require.Same(t, generation, owner.Instance.Cp.CpConfigGen.Load())
+	})
 }
 
 // Test_L3BModule_FlowIdentity verifies that only eligible, identical real
