@@ -118,7 +118,7 @@ func (m *backend) Show(ctx context.Context, name string, configOnly bool) (*pb.S
 	for idx, service := range config.Services {
 		observation.Budgets = append(observation.Budgets, observeBudget(&buckets(record)[idx], config, service, observation.Adopted && devices[service.Ingress], clock))
 	}
-	if m.agent.Instance.Cp.CpConfigGen.Load() == generation.Gen {
+	if generation.CheckPublished() == nil {
 		response.Observed = observation
 	}
 	return response, nil

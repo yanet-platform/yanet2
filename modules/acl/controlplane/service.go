@@ -28,7 +28,6 @@ import (
 type ModuleHandle interface {
 	Free() error
 	Module() *layout.CpModule
-	GetInfo() *aclshm.ConfigInfo
 }
 
 // Backend abstracts shared-memory operations for the ACL service.
@@ -82,19 +81,15 @@ func WithMetrics(factory grpcmetrics.Factory) Option {
 	}
 }
 
-// aclConfig retains the immutable request and compile metadata for readers.
+// aclConfig retains the immutable request for readers.
 // The decoded rules live only until the backend builds the module.
 type aclConfig struct {
 	Snapshot *aclsnapshot.Snapshot
 	Rules    []aclshm.ACLRule
-	Info     aclshm.ConfigInfo
 }
 
 // publishBackend adapts the two-phase compile and publish seam of the ACL
 // backend to the single update of the shared core.
-//
-// The update captures the module's compile metadata into the payload
-// before the core stores it, keeping the handle opaque to the reads.
 type publishBackend struct {
 	backend Backend
 	log     *zap.Logger
@@ -116,7 +111,6 @@ func (m *publishBackend) Update(name string, payload *aclConfig) (crud.Handle, e
 		return nil, fmt.Errorf("failed to update module: %w", err)
 	}
 
-	payload.Info = *handle.GetInfo()
 	return handle, nil
 }
 
@@ -193,19 +187,6 @@ func (m *ACLService) retention() func(metrics.MetricID) bool {
 		_, ok := live[config]
 		return ok
 	}
-}
-
-// configInfos returns the compile metadata of every published config.
-func (m *ACLService) configInfos() map[string]aclshm.ConfigInfo {
-	names := m.core.List()
-	infos := make(map[string]aclshm.ConfigInfo, len(names))
-	for _, name := range names {
-		if config, ok := m.core.Get(name); ok {
-			infos[name] = config.Info
-		}
-	}
-
-	return infos
 }
 
 func labeler(fullMethod string, request any) metrics.Labels {

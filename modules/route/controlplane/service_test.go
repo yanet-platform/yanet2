@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -22,6 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	route "github.com/yanet-platform/yanet2/modules/route/controlplane"
 	routefb "github.com/yanet-platform/yanet2/modules/route/controlplane/routefb/v1"
 	"github.com/yanet-platform/yanet2/modules/route/controlplane/routeshm"
@@ -92,14 +92,13 @@ func (m *fakeModuleHandle) Free() error {
 
 // fakeFIBHandle is an in-memory implementation of route.FIBHandle.
 type fakeFIBHandle struct {
-	backend             *fakeBackend
-	name                string
-	routeCount          uint64
-	rangesV4            uint64
-	rangesV6            uint64
-	hostsV4             uint64
-	hostsV6             uint64
-	nexthopCounterNames []string
+	backend    *fakeBackend
+	name       string
+	routeCount uint64
+	rangesV4   uint64
+	rangesV6   uint64
+	hostsV4    uint64
+	hostsV6    uint64
 
 	// publishErr, when set, is returned by the next Publish call instead
 	// of taking effect, then cleared.
@@ -125,10 +124,6 @@ func (m *fakeFIBHandle) Publish() error {
 	m.published = true
 	m.backend.recordFIBPublish(m.name)
 	return nil
-}
-
-func (m *fakeFIBHandle) ActiveNexthopCounterNames() []string {
-	return m.nexthopCounterNames
 }
 
 func (m *fakeFIBHandle) RouteCount() uint64 {
@@ -244,9 +239,6 @@ type fakeBackend struct {
 	// queries records the counterNames argument of every ModuleCounters
 	// call, in call order.
 	queries [][]string
-	// nexthopQueries records the counterNames argument of every
-	// NexthopCounters call, in call order.
-	nexthopQueries [][]string
 }
 
 func newFakeBackend() *fakeBackend {
@@ -351,10 +343,10 @@ func (m *fakeBackend) NewModule(name string, devices []string) (route.ModuleHand
 	return handle, table, nil
 }
 
-// NewFIB derives the returned handle's counter names straight off
-// entries, without resolving overlaps: the fake has no LPM, so a test
-// exercising shadowed-nexthop exclusion must go through the real backend
-// instead.
+// NewFIB records the table and counts its hosts.
+//
+// The fake has no LPM, so a test of overlapping entries must go through the
+// real backend instead.
 func (m *fakeBackend) NewFIB(name string, devices []string, ranges iter.Seq[routeshm.Entry], direct iter.Seq[routeshm.Host]) (route.FIBHandle, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -394,18 +386,6 @@ func (m *fakeBackend) NewFIB(name string, devices []string, ranges iter.Seq[rout
 				handle.hostsV6++
 			}
 		}
-	}
-
-	if handle.nexthopCounterNames == nil {
-		names := map[string]struct{}{}
-		for _, entry := range entries {
-			for _, nh := range entry.Nexthops {
-				if counter := nh.Counter; counter != "" {
-					names[counter] = struct{}{}
-				}
-			}
-		}
-		handle.nexthopCounterNames = slices.Sorted(maps.Keys(names))
 	}
 	m.lastFIBHandle[name] = handle
 
@@ -464,11 +444,10 @@ func (m *fakeBackend) ModuleCounters(name string, counterNames []string) ([]rout
 	return m.counters, m.countersErr
 }
 
-func (m *fakeBackend) NexthopCounters(name string, counterNames []string) ([]route.CounterView, error) {
+func (m *fakeBackend) NexthopCounters(name string, tags []metrics.Label) ([]route.CounterView, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.nexthopQueries = append(m.nexthopQueries, append([]string(nil), counterNames...))
 	return m.nexthopCounters, m.nexthopCountersErr
 }
 
@@ -1078,68 +1057,53 @@ func TestNexthopMetricsSumWorkerInstances(t *testing.T) {
 }
 
 // Test_RouteService_Metrics_ReportsFailedCounterRead verifies that a scrape
-// whose module or nexthop counters cannot be read fails with that error
-// instead of reporting the counters as absent.
+// whose module or nexthop counters cannot be read fails instead of
+// reporting them as absent, with a status that tells a read worth
+// repeating from any other.
 func Test_RouteService_Metrics_ReportsFailedCounterRead(t *testing.T) {
 	errUnreadable := errors.New("topology unreadable")
 	cases := []struct {
-		name string
-		fail func(backend *fakeBackend)
+		name     string
+		counters error
+		nexthops error
+		want     codes.Code
 	}{
-		{name: "module counters", fail: func(backend *fakeBackend) { backend.countersErr = errUnreadable }},
-		{name: "nexthop counters", fail: func(backend *fakeBackend) { backend.nexthopCountersErr = errUnreadable }},
+		{name: "module counters unreadable", counters: errUnreadable, want: codes.Internal},
+		{name: "module counters overtaken", counters: zone.ErrGenerationSuperseded, want: codes.Aborted},
+		{name: "nexthop counters unreadable", nexthops: errUnreadable, want: codes.Internal},
+		{name: "nexthop counters overtaken", nexthops: zone.ErrGenerationSuperseded, want: codes.Aborted},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := newFakeBackend()
-			service := route.NewRouteService(backend)
-			entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_my_counter"))
-			err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
-				ModuleName: "cfg",
-				Entries:    []*routefb.FIBEntryT{entry},
-			})
-			require.NoError(t, err)
-			tc.fail(backend)
+			service := newServiceWithConfig(t, backend)
+			backend.countersErr = tc.counters
+			backend.nexthopCountersErr = tc.nexthops
 
-			_, err = service.Metrics()
+			_, err := service.Metrics()
 
-			require.ErrorIs(t, err, errUnreadable)
+			require.Equal(t, tc.want, status.Code(err))
 		})
 	}
 }
 
-// TestNexthopMetricsExactTagNeverReadsForeignCounter verifies that an exact
-// "counter" tag naming anything outside a config's own reachable names never
-// reaches collectNexthopMetrics's dataplane read, so a foreign counter can
-// never resurface mislabeled under the route_nexthop_* family.
-func TestNexthopMetricsExactTagNeverReadsForeignCounter(t *testing.T) {
-	backend := newFakeBackend()
-	backend.nexthopCounters = []route.CounterView{
-		counterView("route_forwarded_v4", [][]uint64{{7, 700}}),
+// Test_RouteService_Metrics_SkipsNexthopsNoTagSelects verifies that a scrape
+// whose "counter" tags no counter name can satisfy leaves the nexthop
+// counters unread, whose read would fail it.
+func Test_RouteService_Metrics_SkipsNexthopsNoTagSelects(t *testing.T) {
+	for _, values := range [][]string{{""}, {"", "*"}, {"", "nexthop_a"}, {"nexthop_a", "nexthop_b"}} {
+		backend := newFakeBackend()
+		service := newServiceWithConfig(t, backend)
+		backend.nexthopCountersErr = errors.New("nexthop counters were read")
+		var tags []metrics.Label
+		for _, value := range values {
+			tags = append(tags, metrics.Label{Name: "counter", Value: value})
+		}
+
+		_, err := service.Metrics(tags...)
+
+		require.NoError(t, err, "counter tags %q", values)
 	}
-	service := route.NewRouteService(backend)
-
-	entry := testFIBEntry(t, "10.0.0.0/32", testNexthop("eth0", "nexthop_my_counter"))
-	err := updateFIB(t, service, &routefb.UpdateFIBRequestT{
-		ModuleName: "cfg",
-		Entries:    []*routefb.FIBEntryT{entry},
-	})
-	require.NoError(t, err)
-
-	tag := metrics.Label{Name: "counter", Value: "route_forwarded_v4"}
-	all, err := service.Metrics(tag)
-	require.NoError(t, err)
-
-	require.Empty(t, findMetrics(all, "route_nexthop_packets"))
-	require.Empty(t, findMetrics(all, "route_nexthop_bytes"))
-
-	// The "route_forwarded_v4" name identifies a module-level counter, which
-	// carries no "counter" label, so neither collectNexthopMetrics (whose only
-	// reachable name is "nexthop_my_counter") nor collectDataplaneMetrics
-	// (whose exact-tag branch never matches a per-entry read) has anything
-	// left to query.
-	require.Empty(t, backend.queries)
-	require.Empty(t, backend.nexthopQueries)
 }
 
 // The first UpdateFIB of a name links the request's devices in first-seen
@@ -1296,7 +1260,7 @@ func Test_RouteService_UpdateFIB_RestartObjectPublishFailureAfterGrownModuleKeep
 		{AddressFamily: routeshm.AddressFamilyIPv4, PrefixFrom: netip.MustParseAddr("10.0.1.0"), PrefixTo: netip.MustParseAddr("10.0.1.255"), Nexthops: []routeshm.FIBNexthop{nexthopA}},
 		{AddressFamily: routeshm.AddressFamilyIPv6, PrefixFrom: netip.MustParseAddr("fd00::"), PrefixTo: netip.MustParseAddr("fd00::ffff"), Nexthops: []routeshm.FIBNexthop{nexthopB}},
 	}
-	// Only the second host still reaches the counter of a covered route.
+	// Only the second host still reaches the nexthop of a covered route.
 	hostOnly := nexthopB
 	hostOnly.DstMAC = net.HardwareAddr{0, 0, 0, 0, 0, 0xc}
 	hostOnly.Counter = "nexthop_c"
@@ -1304,6 +1268,7 @@ func Test_RouteService_UpdateFIB_RestartObjectPublishFailureAfterGrownModuleKeep
 		{Address: netip.MustParseAddr("10.0.1.1"), Nexthop: nexthopA},
 		{Address: netip.MustParseAddr("fd00::1"), Nexthop: hostOnly},
 	}
+	backend.nexthopCounters = []route.CounterView{counterView("nexthop_a", [][]uint64{{7, 700}})}
 	backend.nextFIBHandle["cfg"] = &fakeFIBHandle{publishErr: errors.New("boom")}
 	service := route.NewRouteService(backend)
 
@@ -1326,8 +1291,11 @@ func Test_RouteService_UpdateFIB_RestartObjectPublishFailureAfterGrownModuleKeep
 	require.NoError(t, err)
 	requireHostGauges(t, all, 1, 1)
 	require.Empty(t, findMetrics(all, "route_config_updated_timestamp_seconds"))
-	require.Contains(t, backend.nexthopQueries, []string{"nexthop_a", "nexthop_b", "nexthop_c"},
-		"the counters of the table still running must keep being scraped")
+	for name, want := range map[string]uint64{"route_nexthop_packets": 7, "route_nexthop_bytes": 700} {
+		require.Len(t, findMetrics(all, name), 1)
+		kept := requireMetric(t, all, name, map[string]string{"config": "cfg", "counter": "nexthop_a"})
+		require.Equal(t, want, kept.Counter, "the counters of the table still running must keep being scraped")
+	}
 
 	list, err := service.ListConfigs(t.Context(), &routefb.ListConfigsRequest{})
 	require.NoError(t, err)

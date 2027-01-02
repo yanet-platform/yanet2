@@ -340,23 +340,6 @@ func Test_ForwardService_MetricsReadsRuleCountersAtEveryPosition(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Output, 1)
 
-	// counters returns the metric values keyed by name, device and counter.
-	counters := func(tags ...metrics.Label) map[string]uint64 {
-		t.Helper()
-		all, err := svc.Metrics(tags...)
-		require.NoError(t, err)
-		values := map[string]uint64{}
-		for _, metric := range all {
-			labels := map[string]string{}
-			for _, label := range metric.Labels {
-				labels[label.Name] = label.Value
-			}
-			require.Equal(t, "test", labels["config"])
-			values[metric.Name+"/"+labels["device"]+"/"+labels["counter"]] = metric.Counter
-		}
-		return values
-	}
-
 	require.Equal(t, map[string]uint64{
 		"forward_rule_packets/port0/ip4": 1,
 		"forward_rule_bytes/port0/ip4":   pktSize,
@@ -366,14 +349,65 @@ func Test_ForwardService_MetricsReadsRuleCountersAtEveryPosition(t *testing.T) {
 		"forward_rule_bytes/port1/ip4":   0,
 		"forward_rule_packets/port1/l2":  0,
 		"forward_rule_bytes/port1/l2":    0,
-	}, counters())
+	}, ruleMetrics(t, svc))
 	require.Equal(t, map[string]uint64{
 		"forward_rule_packets/port0/ip4": 1,
 		"forward_rule_bytes/port0/ip4":   pktSize,
 		"forward_rule_packets/port1/ip4": 0,
 		"forward_rule_bytes/port1/ip4":   0,
-	}, counters(metrics.Label{Name: "counter", Value: "ip4"}))
-	require.Empty(t, counters(metrics.Label{Name: "counter", Value: "rx"}))
+	}, ruleMetrics(t, svc, metrics.Label{Name: "counter", Value: "ip4"}))
+	require.Empty(t, ruleMetrics(t, svc, metrics.Label{Name: "counter", Value: "rx"}))
+}
+
+// ruleMetrics returns the metric values the service reports for the
+// configuration "test", keyed by name, device and counter, each reported
+// once.
+func ruleMetrics(t *testing.T, svc *forward.ForwardService, tags ...metrics.Label) map[string]uint64 {
+	t.Helper()
+	all, err := svc.Metrics(tags...)
+	require.NoError(t, err)
+	values := map[string]uint64{}
+	for _, metric := range all {
+		labels := map[string]string{}
+		for _, label := range metric.Labels {
+			labels[label.Name] = label.Value
+		}
+		require.Equal(t, "test", labels["config"])
+		key := metric.Name + "/" + labels["device"] + "/" + labels["counter"]
+		require.NotContains(t, values, key)
+		values[key] = metric.Counter
+	}
+	return values
+}
+
+// Test_ForwardService_Metrics_FollowPublishedRules verifies that a scrape
+// between an update's publication and the service's own record of it
+// reports the counters of the published rules and none they replaced.
+func Test_ForwardService_Metrics_FollowPublishedRules(t *testing.T) {
+	eth, ip4, _, icmp := fwdEtherLayers()
+	pkt := xpacket.LayersToPacket(t, &eth, &ip4, &icmp)
+
+	h, agent, backend := setupForwardHarness(t, []string{"port0", "port1"})
+	svc := forward.NewForwardService(backend)
+	_, err := svc.UpdateConfig(t.Context(), fbtest.Receive(forwardfb.NewUpdateConfigRequest("test", []*forwardfb.RuleT{{
+		VlanRanges: []*filterfb.VlanRangeT{{To: 4095}},
+		Action:     &forwardfb.ActionT{Target: "port1", Mode: forwardfb.ForwardModeOUT, Counter: "replaced"},
+	}})))
+	require.NoError(t, err)
+	forwardtest.WireRedirects(t, h, agent, "port0", "forward", "test", "port1")
+
+	rule := forwardshm.ForwardRule{
+		VlanRanges: filter.VlanRanges{{To: 4095}}, Target: "port1", Mode: forwardshm.ModeOut, Counter: "published",
+	}
+	applyRules(t, backend, "test", []forwardshm.ForwardRule{rule, rule})
+	_, err = h.HandlePackets(pkt)
+	require.NoError(t, err)
+
+	require.Equal(t, map[string]uint64{
+		"forward_rule_packets/port0/published": 1,
+		"forward_rule_bytes/port0/published":   uint64(len(pkt.Data())),
+	}, ruleMetrics(t, svc))
+	require.Empty(t, ruleMetrics(t, svc, metrics.Label{Name: "counter", Value: "replaced"}))
 }
 
 // updateConfig serves an update as the gateway does, request validation

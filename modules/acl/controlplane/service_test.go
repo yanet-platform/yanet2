@@ -27,8 +27,6 @@ import (
 	"github.com/yanet-platform/yanet2/common/go/testutils/memnet"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
-	"github.com/yanet-platform/yanet2/common/metricsfb/metricstest"
-	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
@@ -115,13 +113,6 @@ func (m *fakeHandle) Module() *layout.CpModule {
 	return nil
 }
 
-func (m *fakeHandle) GetInfo() *aclshm.ConfigInfo {
-	return &aclshm.ConfigInfo{
-		CompilationTimeNs:  42,
-		FilterRuleCountIp4: 7,
-	}
-}
-
 // fakeBackend is an in-memory implementation of acl.Backend for tests.
 type fakeBackend struct {
 	mu           sync.Mutex
@@ -145,14 +136,6 @@ type updateBlock struct {
 type blockingUpdateBackend struct {
 	*fakeBackend
 
-	blockMu   sync.Mutex
-	nextBlock *updateBlock
-}
-
-// blockingPinBackend pauses one Pin call after metrics capture their
-// metadata snapshot, allowing deletion to race with metric collection.
-type blockingPinBackend struct {
-	*fakeBackend
 	blockMu   sync.Mutex
 	nextBlock *updateBlock
 }
@@ -188,41 +171,6 @@ func (m *blockingUpdateBackend) UpdateModule(handle acl.ModuleHandle) error {
 	}
 
 	return m.fakeBackend.UpdateModule(handle)
-}
-
-func newBlockingPinBackend(instance *zone.Instance) *blockingPinBackend {
-	backend := newFakeBackend()
-	backend.instance = instance
-	return &blockingPinBackend{fakeBackend: backend}
-}
-
-func (m *blockingPinBackend) blockNextPin() (<-chan struct{}, func()) {
-	m.blockMu.Lock()
-	defer m.blockMu.Unlock()
-
-	block := &updateBlock{
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	m.nextBlock = block
-
-	return block.entered, sync.OnceFunc(func() {
-		close(block.release)
-	})
-}
-
-func (m *blockingPinBackend) Pin() (*zone.Generation, error) {
-	m.blockMu.Lock()
-	block := m.nextBlock
-	m.nextBlock = nil
-	m.blockMu.Unlock()
-
-	if block != nil {
-		close(block.entered)
-		<-block.release
-	}
-
-	return m.fakeBackend.Pin()
 }
 
 func newFakeBackend() *fakeBackend {
@@ -1095,135 +1043,6 @@ func TestMetrics_DoesNotWaitForUpdateConfig(t *testing.T) {
 	case <-time.After(metricsConcurrencyTestTimeout):
 		t.Fatal("UpdateConfig did not finish after the backend was released")
 	}
-}
-
-func TestMetricsSnapshotTracksConfigLifecycle(t *testing.T) {
-	instance := newMetricsSnapshotHarness(t)
-	backend := newBlockingPinBackend(instance)
-	svc := newTestService(backend)
-
-	_, err := svc.UpdateConfig(t.Context(), acltest.Update("acl0", verdict(aclshm.ActionDeny)))
-	require.NoError(t, err)
-
-	pinEntered, releasePin := backend.blockNextPin()
-	t.Cleanup(releasePin)
-
-	type metricsResult struct {
-		metrics []metrics.Sample
-		err     error
-	}
-	metricsDone := make(chan metricsResult, 1)
-	go func() {
-		response, metricsErr := acl.NewMetricsService(svc).GetMetrics(t.Context(), fbtest.Receive(metricsfb.NewRequest()))
-		if metricsErr != nil {
-			metricsDone <- metricsResult{err: metricsErr}
-			return
-		}
-		metricsDone <- metricsResult{metrics: metricstest.Samples(fbtest.Receive(response))}
-	}()
-
-	select {
-	case <-pinEntered:
-	case <-time.After(metricsConcurrencyTestTimeout):
-		releasePin()
-		t.Fatal("Metrics did not reach the blocked pin")
-	}
-
-	if _, err := svc.DeleteConfig(t.Context(), deleteRequest("acl0")); err != nil {
-		releasePin()
-		t.Fatalf("DeleteConfig failed while Metrics was blocked: %v", err)
-	}
-	releasePin()
-
-	var result metricsResult
-	select {
-	case result = <-metricsDone:
-	case <-time.After(metricsConcurrencyTestTimeout):
-		releasePin()
-		t.Fatal("Metrics did not finish after the pin was released")
-	}
-	require.NoError(t, result.err)
-	compilationTime := findMetricWithLabels(
-		result.metrics,
-		"acl_compilation_time_ns",
-		map[string]string{"config": "acl0"},
-	)
-	require.NotNil(t, compilationTime)
-	assert.Equal(t, float64(42), compilationTime.Gauge)
-	ruleCount := findMetricWithLabels(
-		result.metrics,
-		"acl_filter_rule_count_ip4",
-		map[string]string{"config": "acl0"},
-	)
-	require.NotNil(t, ruleCount)
-	assert.Equal(t, float64(7), ruleCount.Gauge)
-
-	afterDelete, err := acl.NewMetricsService(svc).GetMetrics(t.Context(), fbtest.Receive(metricsfb.NewRequest()))
-	require.NoError(t, err)
-	assert.Nil(t, findMetricWithLabels(
-		metricstest.Samples(fbtest.Receive(afterDelete)),
-		"acl_compilation_time_ns",
-		map[string]string{"config": "acl0"},
-	))
-	assert.NotNil(t, findMetricWithLabels(
-		result.metrics,
-		"acl_compilation_time_ns",
-		map[string]string{"config": "acl0"},
-	), "a returned metrics snapshot must remain immutable")
-}
-
-// TestMetricsSnapshotOrderingSurvivesConcurrentBarrage verifies that once a
-// concurrent barrage of UpdateConfig and DeleteConfig calls across several
-// config names has fully joined, the public metrics snapshot's config-name
-// set equals the ListConfigs result exactly. Concurrent updates and deletes
-// must not publish a stale snapshot after a later mutation. The test checks
-// the settled state without relying on a particular scheduling interleaving.
-func TestMetricsSnapshotOrderingSurvivesConcurrentBarrage(t *testing.T) {
-	instance := newMetricsSnapshotHarness(t)
-	backend := newFakeBackend()
-	backend.instance = instance
-	svc := newTestService(backend)
-
-	names := []string{"a", "b", "c", "d"}
-	rules := verdict(aclshm.ActionAllow)
-
-	var wg errgroup.Group
-	for round := range 60 {
-		name := names[round%len(names)]
-		wg.Go(func() error {
-			if round%3 == 0 {
-				_, _ = svc.DeleteConfig(t.Context(), deleteRequest(name))
-			} else {
-				_, _ = svc.UpdateConfig(t.Context(), acltest.Update(name, rules))
-			}
-			return nil
-		})
-	}
-	require.NoError(t, wg.Wait())
-
-	listResponse, err := svc.ListConfigs(t.Context(), &aclfb.ListConfigsRequest{})
-	require.NoError(t, err)
-	wantNames := map[string]struct{}{}
-	for _, name := range configNames(listResponse) {
-		wantNames[name] = struct{}{}
-	}
-
-	collected, err := svc.Metrics(t.Context())
-	require.NoError(t, err)
-	gotNames := map[string]struct{}{}
-	for _, metric := range collected {
-		if metric.Name != "acl_compilation_time_ns" {
-			continue
-		}
-		for _, label := range metric.GetLabels() {
-			if label.GetName() == "config" {
-				gotNames[label.GetValue()] = struct{}{}
-			}
-		}
-	}
-
-	assert.Equal(t, wantNames, gotNames,
-		"public metrics config set must match ListConfigs after the barrage settles")
 }
 
 // TestUpdateConfig_CompilesInParallel verifies that UpdateConfig calls for

@@ -18,6 +18,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
 	"github.com/yanet-platform/yanet2/controlplane/native/shm"
 	"github.com/yanet-platform/yanet2/controlplane/native/shmalloc"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 )
 
 // Test_RegisterCounter_RefusesNameItsFieldCannotHold verifies that a
@@ -255,7 +256,8 @@ func Test_RegisterCounterRange_Exhausted(t *testing.T) {
 }
 
 // Test_RegisterCounterRange_Replacement verifies that each worker keeps
-// values by name across reordered IDs and clears only an expired slot.
+// values by name across reordered IDs and clears only an expired slot, and
+// that a generation from before the slot's reuse refuses to read it.
 func Test_RegisterCounterRange_Replacement(t *testing.T) {
 	memory := newPublishedFixture(t)
 	first := newBlackhole(t, memory, "a")
@@ -275,6 +277,10 @@ func Test_RegisterCounterRange_Replacement(t *testing.T) {
 			values[0], values[1] = counter.Offset+1, workers[name]
 		}
 	}
+
+	pinned, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer pinned.Release()
 
 	// Each worker has a distinct second word, and each name a distinct first.
 	check := func(name string, offset uint64, age uint32, cleared bool) {
@@ -318,6 +324,10 @@ func Test_RegisterCounterRange_Replacement(t *testing.T) {
 	check("real/0", offsets[0], 0, false)
 	check("real/1", offsets[1], 0, false)
 	check("fresh", offsets[2], 0, true)
+
+	// The first generation still calls the reused slot by its old name.
+	_, err = pinned.CountersByTags(nil, []string{"real/2"})
+	require.ErrorIs(t, err, zone.ErrGenerationSuperseded)
 }
 
 // Benchmark_RegisterCounterRange measures generating and registering

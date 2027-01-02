@@ -6,12 +6,12 @@ import (
 	"iter"
 	"slices"
 
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	aclfb "github.com/yanet-platform/yanet2/modules/acl/controlplane/aclfb/v1"
 	"github.com/yanet-platform/yanet2/modules/acl/controlplane/aclshm"
@@ -101,7 +101,7 @@ func (m *MetricsService) GetMetricsRules(
 // "counter" label: the counters every module registers, then the ones
 // every ACL configuration registers.
 //
-// Each MUST have a named case in the switch of collectDataplaneMetrics.
+// Each MUST have a named case in the switch of generationMetrics.
 // A per-rule counter is anything not in this set; the metrics read keeps
 // only these names, so per-rule counters are never read for metrics.
 var aclStructuralCounters = slices.Concat(
@@ -177,7 +177,7 @@ func (m *ACLService) RuleCounters(ctx context.Context, selector RulePosition) (i
 			return nil, err
 		}
 		return nil, status.Errorf(
-			codes.Internal, "failed to read rule counters: %v", err,
+			crud.ReadCode(err), "failed to read rule counters: %v", err,
 		)
 	}
 
@@ -248,20 +248,15 @@ func (m *ACLService) DrainMetricsReads() {
 // The merged read carries no request selectors: every caller filters
 // the shared result on its own, so one shared-memory read of the family
 // is in flight at a time and releasing that memory is safe after the
-// drain. The read pins the dataplane's current generation and releases
-// it when done.
+// drain.
 func (m *ACLService) readRuleCounterGroups(ctx context.Context) ([]zone.CounterGroup, error) {
 	return m.ruleMetricsFlight.Do(ctx, func() ([]zone.CounterGroup, error) {
-		generation, err := m.backend.Pin()
-		if err != nil {
-			return nil, err
-		}
-		defer generation.Release()
-
-		if reader, ok := m.backend.(countersByTagsReader); ok {
-			return reader.CountersByTags(generation, ruleCounterBaseTags())
-		}
-		return generation.Counters(ruleCounterBaseTags())
+		return zone.ReadCurrent(m.backend.Pin, func(generation *zone.Generation) ([]zone.CounterGroup, error) {
+			if reader, ok := m.backend.(countersByTagsReader); ok {
+				return reader.CountersByTags(generation, ruleCounterBaseTags())
+			}
+			return generation.Counters(ruleCounterBaseTags())
+		})
 	})
 }
 
@@ -274,25 +269,24 @@ func ruleCounterBaseTags() []zone.CounterTag {
 	}
 }
 
-// collectDataplaneMetrics reads the structural counters of every position
-// the dataplane's current generation runs an ACL configuration at, all
-// from one pin of that generation, and the compile metadata of each
-// configuration it runs.
+// collectDataplaneMetrics reads the metrics of the generation the
+// dataplane runs now.
 func (m *ACLService) collectDataplaneMetrics() ([]metrics.Sample, error) {
-	// Taken before the generation is pinned, so a config deleted while
-	// the scrape runs still reports the metadata it was published with.
-	infos := m.configInfos()
-
-	generation, err := m.backend.Pin()
+	collected, err := zone.ReadCurrent(m.backend.Pin, m.generationMetrics)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to pin the dataplane configuration: %v", err)
+		return nil, status.Errorf(crud.ReadCode(err), "failed to read module counters: %v", err)
 	}
-	defer generation.Release()
+	return collected, nil
+}
 
+// generationMetrics reads the structural counters of every position a
+// generation runs an ACL configuration at and the compile metadata of
+// each configuration it runs.
+func (m *ACLService) generationMetrics(generation *zone.Generation) ([]metrics.Sample, error) {
 	names := aclStructuralCounters
 
 	result := make([]metrics.Sample, 0)
-	gaugesEmitted := make(map[string]struct{})
+	gaugesEmitted := map[string]struct{}{}
 	for pos := range generation.ModulePositions(moduleType) {
 		configName := pos.ModuleName
 
@@ -305,13 +299,14 @@ func (m *ACLService) collectDataplaneMetrics() ([]metrics.Sample, error) {
 		}
 
 		var counters []zone.Counter
+		var err error
 		if counterReader, ok := m.backend.(moduleCounterReader); ok {
 			counters, err = counterReader.ModuleCounters(generation, pos, names)
 		} else {
 			counters, err = generation.ModuleCounters(pos, names)
 		}
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to read module counters: %v", err)
+			return nil, err
 		}
 
 		for _, counter := range counters {
@@ -402,7 +397,8 @@ func (m *ACLService) collectDataplaneMetrics() ([]metrics.Sample, error) {
 				{Name: "config", Value: configName},
 			}
 
-			if info, ok := infos[configName]; ok {
+			if module := generation.LookupModule(moduleType, configName); module != nil {
+				info := aclshm.Info(module)
 				result = append(
 					result,
 					metrics.NewGaugeSample(

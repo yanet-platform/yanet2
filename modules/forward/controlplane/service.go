@@ -7,6 +7,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	forwardfb "github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardfb/v1"
@@ -26,9 +27,9 @@ type Backend interface {
 	Update(name string, payload RuleSet) (crud.Handle, error)
 	// Delete removes a module config.
 	Delete(name string) error
-	// ModuleCounters returns selected dataplane counters collected for a module config.
-	// If counterNames is nil or empty, it returns all counters for the module config.
-	ModuleCounters(name string, counterNames []string) ([]CounterView, error)
+	// RuleCounters returns the dataplane counters of a module config's
+	// rules, restricted to those a "counter" tag selects.
+	RuleCounters(name string, tags []metrics.Label) ([]CounterView, error)
 }
 
 type ForwardService struct {

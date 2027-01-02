@@ -2,6 +2,7 @@ package fwstate_test
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/nativetest"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	fwstate "github.com/yanet-platform/yanet2/modules/fwstate/controlplane"
 	fwstatefb "github.com/yanet-platform/yanet2/modules/fwstate/controlplane/fwstatefb/v1"
 	fwstatemap "github.com/yanet-platform/yanet2/objects/fwstate/controlplane"
@@ -563,4 +565,38 @@ func Test_FWStateService_IndependentModules(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, isPublished(t, owner, "fwstate-receive", "shared"))
 	require.True(t, isPublished(t, owner, "fwstate", "shared"))
+}
+
+// failingMetricsBackend fails every counter read with its error.
+type failingMetricsBackend struct {
+	fwstate.Backend
+
+	err error
+}
+
+func (m *failingMetricsBackend) Receiver() fwstate.Backend {
+	return m
+}
+
+func (m *failingMetricsBackend) ModuleCounters(names []string) ([]fwstate.CounterView, error) {
+	return nil, m.err
+}
+
+// Test_FWStateService_Metrics_ReportsFailedRead verifies that the status of
+// a failed counter read tells one worth repeating from any other.
+func Test_FWStateService_Metrics_ReportsFailedRead(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{name: "pin refused", err: errors.New("pin refused"), want: codes.Internal},
+		{name: "overtaken by updates", err: zone.ErrGenerationSuperseded, want: codes.Aborted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := fwstate.NewFWStateService(&failingMetricsBackend{err: tc.err}).Metrics()
+			require.Equal(t, tc.want, status.Code(err))
+		})
+	}
 }

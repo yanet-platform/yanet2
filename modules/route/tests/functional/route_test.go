@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	flatbuffers "github.com/google/flatbuffers/go"
@@ -1240,9 +1241,12 @@ func TestUpdateFIB_EmptyNexthopEntryDoesNotDisplaceEarlierEntry(t *testing.T) {
 	require.Empty(t, fib.Entries[0].Nexthops[0].Counter, "uncounted nexthop must round-trip as empty, not a stale or garbage name")
 }
 
-// nexthopCounterLabels returns the "counter" label value of every
-// route_nexthop_packets series.
-func nexthopCounterLabels(all []metrics.Sample) []string {
+// scrapedNexthops returns the "counter" label value of every
+// route_nexthop_packets series a scrape with the tags reports.
+func scrapedNexthops(t *testing.T, service *route.RouteService, tags ...metrics.Label) []string {
+	t.Helper()
+	all, err := service.Metrics(tags...)
+	require.NoError(t, err)
 	var names []string
 	for _, metric := range all {
 		if metric.Name != "route_nexthop_packets" {
@@ -1262,8 +1266,9 @@ func nexthopCounterLabels(all []metrics.Sample) []string {
 // route_nexthop_* series, while the surviving nexthop's series does.
 //
 // It goes through RouteService.UpdateFIB and Metrics with the real backend:
-// only the real LPM resolves the overlap, and a fake ModuleCounters can't
-// reveal which names the metrics path actually asked the dataplane for.
+// only the real LPM resolves the overlap, and only the real read selects
+// names. A tag naming the shadowed nexthop's counter or one the module
+// counts elsewhere reads none.
 func TestUpdateFIB_ShadowedNexthopCounterExcludedFromMetrics(t *testing.T) {
 	shadowedHop := FIBNexthop{
 		DstMAC:  xerror.Unwrap(net.ParseMAC("de:ad:be:ef:00:07")),
@@ -1290,12 +1295,38 @@ func TestUpdateFIB_ShadowedNexthopCounterExcludedFromMetrics(t *testing.T) {
 
 	wirePipeline(t, h, agent, "port0", "test")
 
-	all, err := service.Metrics()
-	require.NoError(t, err)
+	require.Equal(t, []string{"nexthop_surviving"}, scrapedNexthops(t, service))
+	require.Equal(t, []string{"nexthop_surviving"}, scrapedNexthops(t, service, metrics.Label{Name: "counter", Value: "nexthop_surviving"}))
+	for _, name := range []string{"nexthop_shadowed", "route_forwarded_v4"} {
+		require.Empty(t, scrapedNexthops(t, service, metrics.Label{Name: "counter", Value: name}))
+	}
+}
 
-	names := nexthopCounterLabels(all)
-	require.NotContains(t, names, "nexthop_shadowed", "a fully shadowed nexthop must not be scraped")
-	require.Contains(t, names, "nexthop_surviving")
+// Test_RouteService_Metrics_FollowPublishedTable verifies that a scrape
+// between an update's publication and the service's own record of it
+// reports the nexthops of the published table and none it replaced.
+func Test_RouteService_Metrics_FollowPublishedTable(t *testing.T) {
+	replaced, published := routeNextHop, hostHop
+	replaced.Counter = "nexthop_replaced"
+	published.Counter = "nexthop_published"
+	published.Device = replaced.Device
+	entry := func(nexthop FIBNexthop) []FIBEntry {
+		return []FIBEntry{{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{nexthop}}}
+	}
+
+	h, agent, backend := setupRouteHarness(t, "port0")
+	service := route.NewRouteService(backend)
+	_, err := service.UpdateFIB(t.Context(), fibRequest(t, "test", entry(replaced), nil))
+	require.NoError(t, err)
+	wirePipeline(t, h, agent, "port0", "test")
+	require.Equal(t, []string{"nexthop_replaced"}, scrapedNexthops(t, service))
+
+	fib, err := backend.NewFIB("test", []string{"", "port0"}, tableEntries(t, entry(published)), tableHosts(nil))
+	require.NoError(t, err)
+	t.Cleanup(func() { freeTolerant(t, fib.Free) })
+	require.NoError(t, fib.Publish())
+
+	require.Equal(t, []string{"nexthop_published"}, scrapedNexthops(t, service))
 }
 
 // nexthopCounterPrefix mirrors the unexported prefix constant in service.go
@@ -1519,16 +1550,23 @@ func requireForwardedVia(t *testing.T, h *nativetest.Dataplane, dstIP string, ds
 
 // attachRouteService attaches a native agent of the name to the harness's
 // instance and returns a route service publishing through it to the
-// harness's workers.
+// harness's workers under the options.
 //
 // A second attach under one name supersedes the first, as a restarted
 // control plane does.
-func attachRouteService(t *testing.T, h *nativetest.Dataplane, instance *zone.Instance, name string) (*route.RouteService, *nativeagent.Agent) {
+func attachRouteService(
+	t *testing.T,
+	h *nativetest.Dataplane,
+	instance *zone.Instance,
+	name string,
+	options ...cpconfig.UpdateOption,
+) (*route.RouteService, *nativeagent.Agent) {
 	t.Helper()
 
 	owner, err := nativeagent.Attach(instance, name, uint64(routeMemSize))
 	require.NoError(t, err)
-	return route.NewRouteService(route.NewBackend(owner, cpconfig.WithDelivery(h.Deliver))), owner
+	options = append(options, cpconfig.WithDelivery(h.Deliver))
+	return route.NewRouteService(route.NewBackend(owner, options...)), owner
 }
 
 // Test_RouteService_UpdateFIB_ReportsRefusalStatuses verifies that an
@@ -1784,6 +1822,97 @@ func Test_RouteService_UpdateFIB_RestartRepublishesOverEarlierAgent(t *testing.T
 	require.Zero(t, superseded(), "the earlier agent is reclaimed")
 }
 
+// scrapedNexthopTotals returns the packets and bytes a scrape reports for
+// each per-nexthop counter, added up if it reports one more than once.
+func scrapedNexthopTotals(t *testing.T, service *route.RouteService) map[string][2]uint64 {
+	t.Helper()
+	all, err := service.Metrics()
+	require.NoError(t, err)
+	totals := map[string][2]uint64{}
+	for word, family := range []string{"route_nexthop_packets", "route_nexthop_bytes"} {
+		for _, metric := range all {
+			for _, label := range metric.Labels {
+				if metric.Name == family && label.Name == "counter" {
+					total := totals[label.Value]
+					total[word] += metric.Counter
+					totals[label.Value] = total
+				}
+			}
+		}
+	}
+	return totals
+}
+
+// Test_RouteService_Metrics_RestartKeepsEarlierTable verifies that a
+// restarted control plane whose first update publishes a grown module but
+// not the table exports exactly the counters the earlier process's table
+// reaches, with their totals, and that the next update goes on with them.
+//
+// The earlier table is one of a build that left every route its counter.
+// Later entries cover two of its nexthops, and a direct host alone still
+// reaches one of those.
+func Test_RouteService_Metrics_RestartKeepsEarlierTable(t *testing.T) {
+	nexthop := func(number byte, counter string) FIBNexthop {
+		return FIBNexthop{DstMAC: net.HardwareAddr{0xde, 0xad, 0xbe, 0xef, 0, number}, SrcMAC: routeNextHop.SrcMAC, Device: "port0", Counter: counter}
+	}
+	covered, hosted, covering := nexthop(0x0a, "nexthop_covered"), nexthop(0x0b, "nexthop_hosted"), nexthop(0x0c, "nexthop_covering")
+	h, agent, _ := setupRouteHarness(t, "port0")
+	instance := agent.Instance
+	earlier, err := nativeagent.Attach(instance, "route", uint64(routeMemSize))
+	require.NoError(t, err)
+	module, devices, err := routeshm.NewModule(earlier, "test", []string{"port0"})
+	require.NoError(t, err)
+	table, _, err := routeshm.NewFIB(earlier, "test", devices, tableEntries(t, []FIBEntry{
+		{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Nexthops: []FIBNexthop{covered}},
+		{Prefix: netip.MustParsePrefix("10.0.1.0/24"), Nexthops: []FIBNexthop{hosted}},
+		{Prefix: netip.MustParsePrefix("10.0.0.0/23"), Nexthops: []FIBNexthop{covering}},
+	}), tableHosts([]FIBHost{{Address: netip.MustParseAddr("192.0.2.1"), Nexthop: nexthop(0x0b, "")}}))
+	require.NoError(t, err)
+	coveredRoute := (*layout.RouteFibObject)(unsafe.Pointer(table)).Fib.Routes.Get()
+	require.Equal(t, layout.CounterInvalid, coveredRoute.CounterId)
+	coveredRoute.CounterId = 0
+	require.NoError(t, cpconfig.UpdateObjects(instance, []*layout.CpObject{table}, cpconfig.WithDelivery(h.Deliver)))
+	require.NoError(t, cpconfig.UpdateModules(instance, []*layout.CpModule{module}, cpconfig.WithDelivery(h.Deliver)))
+	wirePipeline(t, h, agent, "port0", "test")
+
+	// The grown module goes out first, so the table is the second.
+	publications := 0
+	restarted, owner := attachRouteService(t, h, instance, "route", cpconfig.WithInstallCheck(func() error {
+		if publications++; publications == 2 {
+			return errors.New("the table is refused")
+		}
+		return nil
+	}))
+	moved := covering
+	moved.Device = "port1"
+	update := func() error {
+		_, err := restarted.UpdateFIB(t.Context(), fibRequest(t, "test", []FIBEntry{
+			{Prefix: netip.MustParsePrefix("10.0.0.0/23"), Nexthops: []FIBNexthop{moved}},
+		}, nil))
+		return err
+	}
+	require.ErrorContains(t, update(), "the table is refused")
+	generation, err := instance.Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	require.Same(t, owner.Agent, generation.LookupModule("route", "test").Entity.Agent.Get(), "the grown module is published")
+	require.Same(t, table, generation.LookupObject(fibObjectType, "test"), "the earlier table stays published")
+
+	requireForwardedVia(t, h, "10.0.0.5", covering.DstMAC)
+	requireForwardedVia(t, h, "10.0.1.5", covering.DstMAC)
+	requireForwardedVia(t, h, "192.0.2.1", hosted.DstMAC)
+
+	size := uint64(len(buildRouteIPv4Packet(t, "10.0.0.5", 64).Data()))
+	require.Equal(t, map[string][2]uint64{
+		"nexthop_covering": {2, 2 * size},
+		"nexthop_hosted":   {1, size},
+	}, scrapedNexthopTotals(t, restarted))
+	require.Zero(t, coveredRoute.CounterId, "the published table is not written")
+
+	require.NoError(t, update())
+	require.Equal(t, map[string][2]uint64{"nexthop_covering": {2, 2 * size}}, scrapedNexthopTotals(t, restarted))
+}
+
 // wireTwoPorts routes both inputs through the same module.
 func wireTwoPorts(tb testing.TB, h *nativetest.Dataplane, agent *nativeagent.Agent) {
 	tb.Helper()
@@ -2006,7 +2135,7 @@ func Test_Route_Host_NexthopsBeyondRouteListLimit(t *testing.T) {
 }
 
 // Test_Route_Host_SharesEntryNexthop verifies that a host keeps the shared
-// nexthop and its counter reachable even when it covers the entire route.
+// nexthop and its counter counting even when it covers the entire route.
 func Test_Route_Host_SharesEntryNexthop(t *testing.T) {
 	counted := hostHop
 	counted.Counter = "nexthop_shared"
@@ -2016,8 +2145,12 @@ func Test_Route_Host_SharesEntryNexthop(t *testing.T) {
 		host,
 	)
 	require.Equal(t, uint64(1), fib.RouteCount())
-	require.Equal(t, []string{counted.Counter}, fib.ActiveNexthopCounterNames())
-	requireHostForwardedVia(t, h, buildRouteIPv4Packet(t, host.Address.String(), 64), hostHop)
+	packet := buildRouteIPv4Packet(t, host.Address.String(), 64)
+	requireHostForwardedVia(t, h, packet, hostHop)
+	path := zone.ModulePosition{
+		Device: "port0", Pipeline: "test", Function: "test", Chain: "test_chain", ModuleType: "route", ModuleName: "test",
+	}
+	requireNexthopCounter(t, h, path, counted.Counter, 1, uint64(len(packet.Data())))
 }
 
 // Test_RouteService_ShowFIB_ReturnsHosts verifies that ShowFIB returns the

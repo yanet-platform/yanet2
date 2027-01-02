@@ -4,11 +4,11 @@ package routeshm
 
 import (
 	"fmt"
-	"maps"
 	"net"
 	"net/netip"
 	"slices"
 
+	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
 	"github.com/yanet-platform/yanet2/controlplane/native/lpm"
@@ -128,48 +128,28 @@ type TableFacts struct {
 	// Routes includes shadowed hardware routes at build time. A snapshot
 	// can count only those still reachable through ranges or hosts.
 	Routes uint64
-	// CounterNames lists the sorted names of counters reachable through
-	// ranges or directly connected hosts.
-	CounterNames []string
 }
 
-// Facts measures a route table object NewFIB built.
-func Facts(object *layout.CpObject) TableFacts {
-	fibObject := fibObjectOf(object)
-	table := newTableReader(fibObject)
-	facts := TableFacts{Routes: fibObject.Fib.RouteCount}
-	names := map[string]struct{}{}
-	seen := map[uint32]struct{}{}
-	recordCounter := func(route *layout.Route) {
-		if route != nil {
-			if name := table.CounterName(route.CounterId); name != "" {
-				names[name] = struct{}{}
-			}
+// NexthopCounterNames returns the names of the counters the ranges and
+// hosts of a published table reach, each once.
+//
+// The routes of a table the reading agent built name no other counter.
+// Those of a table an earlier process left behind may, so its trees are
+// walked if the routes name any.
+func NexthopCounterNames(reader *agent.Agent, object *layout.CpObject) []string {
+	table := newTableReader(fibObjectOf(object))
+	reached := table.NamedCounters()
+	if object.Entity.Agent.Get() != reader.Agent && slices.Contains(reached, true) {
+		_, reached = table.Measure()
+	}
+
+	var names []string
+	for id, ok := range reached {
+		if ok {
+			names = append(names, table.CounterName(uint64(id)))
 		}
 	}
-	table.Ranges(func(_ uint32, key []byte, route uint32) {
-		recordCounter(table.Route(uint64(route)))
-		if len(key) == 4 {
-			facts.HostsV4++
-		} else {
-			facts.HostsV6++
-		}
-	}, func(family uint8, _, _ []byte, list uint32) {
-		if family == AddressFamilyIPv4 {
-			facts.RangesV4++
-		} else {
-			facts.RangesV6++
-		}
-		if _, ok := seen[list]; ok {
-			return
-		}
-		seen[list] = struct{}{}
-		for _, route := range table.Members(list) {
-			recordCounter(route)
-		}
-	})
-	facts.CounterNames = slices.Sorted(maps.Keys(names))
-	return facts
+	return names
 }
 
 // tableReader reads a route table object in place.
@@ -195,6 +175,62 @@ func newTableReader(object *layout.RouteFibObject) *tableReader {
 		indexes:  sliceOf(fib.RouteIndexes.Get(), fib.RouteIndexCount),
 		counters: registry,
 	}
+}
+
+// Measure walks the trees once for the facts of the table and for whether
+// a range or host reaches each counter, by counter ID.
+func (m *tableReader) Measure() (TableFacts, []bool) {
+	facts := TableFacts{Routes: uint64(len(m.routes))}
+	reached := make([]bool, m.counters.Count)
+	reach := func(route *layout.Route) {
+		if route != nil && route.CounterId < uint64(len(reached)) {
+			reached[route.CounterId] = true
+		}
+	}
+	seen := map[uint32]struct{}{}
+	m.Ranges(func(_ uint32, key []byte, route uint32) {
+		reach(m.Route(uint64(route)))
+		if len(key) == 4 {
+			facts.HostsV4++
+		} else {
+			facts.HostsV6++
+		}
+	}, func(family uint8, _, _ []byte, list uint32) {
+		if family == AddressFamilyIPv4 {
+			facts.RangesV4++
+		} else {
+			facts.RangesV6++
+		}
+		if _, ok := seen[list]; ok || len(reached) == 0 {
+			return
+		}
+		seen[list] = struct{}{}
+		for _, route := range m.Members(list) {
+			reach(route)
+		}
+	})
+	return facts, reached
+}
+
+// NamedCounters tells for each counter, by its ID, whether a route names
+// it.
+func (m *tableReader) NamedCounters() []bool {
+	if m.counters.Count == 0 {
+		return nil
+	}
+	named := make([]bool, m.counters.Count)
+	for _, route := range m.CountedRoutes() {
+		if route.CounterId < uint64(len(named)) {
+			named[route.CounterId] = true
+		}
+	}
+	return named
+}
+
+// CountedRoutes returns the only routes that can name a counter: those of
+// the entries, which come before the routes only a host uses.
+func (m *tableReader) CountedRoutes() []layout.Route {
+	return m.routes[:min(len(m.routes), MaxRoutes)]
 }
 
 // Ranges visits direct hosts separately from the remaining ordinary

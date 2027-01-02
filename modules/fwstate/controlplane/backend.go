@@ -131,25 +131,21 @@ func (m *backend) Delete(name string) error {
 }
 
 func (m *backend) ModuleCounters(names []string) ([]CounterView, error) {
-	generation, err := m.agent.Instance.Pin()
-	if err != nil {
-		return nil, err
-	}
-	defer generation.Release()
-
-	var views []CounterView
-	for _, kind := range []string{moduleType, fwstateshm.ReceiverType} {
-		for position := range generation.ModulePositions(kind) {
-			counters, err := generation.ModuleCounters(position, names)
-			if err != nil {
-				return nil, err
-			}
-			for _, counter := range counters {
-				views = append(views, CounterView{Position: position, Counter: counter})
+	return zone.ReadCurrent(m.agent.Instance.Pin, func(generation *zone.Generation) ([]CounterView, error) {
+		var views []CounterView
+		for _, kind := range []string{moduleType, fwstateshm.ReceiverType} {
+			for position := range generation.ModulePositions(kind) {
+				counters, err := generation.ModuleCounters(position, names)
+				if err != nil {
+					return nil, err
+				}
+				for _, counter := range counters {
+					views = append(views, CounterView{Position: position, Counter: counter})
+				}
 			}
 		}
-	}
-	return views, nil
+		return views, nil
+	})
 }
 
 // Receiver shares the agent and delivery options with the local writer.

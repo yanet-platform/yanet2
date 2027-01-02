@@ -141,12 +141,22 @@ func Test_ACLMetrics_UntaggedScrapeUsesBoundedGenericCounters(t *testing.T) {
 		"acl_reschedule_bytes":      1500,
 		"acl_sync_overflow_records": 27,
 	}
-	actualMetrics := map[string]uint64{}
-	for _, metric := range collected {
-		actualMetrics[metric.Name] = metric.Counter
+	require.Equal(t, expectedMetrics, counterValues(t, collected))
+}
+
+// counterValues returns the values of the counters among the samples by
+// name, each sampled once.
+func counterValues(t *testing.T, samples []metrics.Sample) map[string]uint64 {
+	t.Helper()
+	values := map[string]uint64{}
+	for _, sample := range samples {
+		if sample.Type != metrics.SampleTypeCounter {
+			continue
+		}
+		require.NotContains(t, values, sample.Name)
+		values[sample.Name] = sample.Counter
 	}
-	require.Len(t, collected, len(expectedMetrics))
-	require.Equal(t, expectedMetrics, actualMetrics)
+	return values
 }
 
 // Test_ACLMetrics_QueriesRegisteredCounters verifies that the structural
@@ -205,11 +215,7 @@ func Test_ACLMetrics_ExportsActionCounters(t *testing.T) {
 	collected, err := service.Metrics(t.Context())
 	require.NoError(t, err)
 
-	actual := map[string]uint64{}
-	for _, metric := range collected {
-		actual[metric.Name] = metric.Counter
-	}
-	require.Equal(t, expected, actual)
+	require.Equal(t, expected, counterValues(t, collected))
 }
 
 // TestMetricsServiceGetMetricsForwardsTags verifies that GetMetrics forwards

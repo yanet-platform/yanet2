@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/internal/registry"
@@ -627,9 +628,17 @@ func Test_DeleteFunction_ExhaustedZoneFreesCandidate(t *testing.T) {
 	})
 }
 
-// requireStageDrops checks packet and byte totals for both workers and stages.
-func requireStageDrops(t *testing.T, generation *zone.Generation, packets, frameSize uint64) {
+// requireStageDrops checks both stages' totals of the published generation,
+// given the packets each worker dropped.
+func requireStageDrops(t *testing.T, memory *publishedFixture, frameSize int, packets ...uint64) {
 	t.Helper()
+	generation, err := memory.Instance().Pin()
+	require.NoError(t, err)
+	defer generation.Release()
+	want := make([][]uint64, 0, len(packets))
+	for _, count := range packets {
+		want = append(want, []uint64{count, count * uint64(frameSize)})
+	}
 	for _, kind := range []string{"function", "pipeline"} {
 		groups, err := generation.CountersByTags([]zone.CounterTag{
 			{Key: "pipeline", Value: "drop"}, {Key: "kind", Value: kind},
@@ -637,27 +646,17 @@ func requireStageDrops(t *testing.T, generation *zone.Generation, packets, frame
 		require.NoError(t, err)
 		require.Len(t, groups, 1)
 		require.Len(t, groups[0].Counters, 1)
-		require.Equal(t, [][]uint64{{packets, packets * frameSize}, {0, 0}}, groups[0].Counters[0].Values, kind)
+		require.Equal(t, want, groups[0].Counters[0].Values, kind)
 	}
 }
 
 // Test_UpdateFunctions_RetainsStageDrops verifies that each worker keeps
 // packet and byte totals across module removal, local drops and re-addition.
-//
-// A pinned reader of the first generation sees no retired contributions.
 func Test_UpdateFunctions_RetainsStageDrops(t *testing.T) {
 	memory := newPublishedFixture(t)
 	frames := icmpPackets(t, 3)
 	require.Len(t, handlePackets(t, memory, frames), 3)
-	first, err := memory.Instance().Pin()
-	require.NoError(t, err)
-	defer first.Release()
-
-	check := func(generation *zone.Generation, packets uint64) {
-		t.Helper()
-		requireStageDrops(t, generation, packets, uint64(len(frames[0])))
-	}
-	check(first, 3)
+	requireStageDrops(t, memory, len(frames[0]), 3, 0)
 	for idx, chains := range [][]cpconfig.FunctionChainConfig{
 		{chainOf("drop_chain", 1, "b")},
 		{chainOf("drop_chain", 0, "b")},
@@ -665,16 +664,7 @@ func Test_UpdateFunctions_RetainsStageDrops(t *testing.T) {
 	} {
 		require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{Name: "drop", Chains: chains}))
 		require.Len(t, handlePackets(t, memory, frames), 3)
-		current, err := memory.Instance().Pin()
-		require.NoError(t, err)
-		defer current.Release()
-		check(current, uint64(idx+2)*3)
-		// Local drops share the continuing function's live page.
-		if idx == 0 {
-			check(first, 3)
-		} else {
-			check(first, 6)
-		}
+		requireStageDrops(t, memory, len(frames[0]), uint64(idx+2)*3, 0)
 	}
 }
 
@@ -703,40 +693,70 @@ func Test_UpdateFunctions_ReorderedModules(t *testing.T) {
 	}
 }
 
-// Test_UpdateFunctions_StageHandoff verifies that publication freezes the old
-// subtotal until the worker switches and adds its final old round exactly once.
+// Test_UpdateFunctions_StageHandoff verifies that publication freezes each
+// worker's subtotal until that worker's own switch, which adds its late old
+// rounds exactly once, and that the replaced generation's counters are
+// refused from the publication on.
+//
+// The new chain still runs the module the late rounds count into, so a
+// subtotal that is not frozen follows them.
 func Test_UpdateFunctions_StageHandoff(t *testing.T) {
 	memory := newPublishedFixture(t)
+	instance := memory.Instance()
 	frames := icmpPackets(t, 3)
-	require.Len(t, handlePackets(t, memory, frames), 3)
+	receive := func(worker, count int) error {
+		_, err := memory.Round(worker, 0, frames[:count]...)
+		return err
+	}
+	require.NoError(t, receive(0, 3))
+	require.NoError(t, receive(1, 1))
 	require.NoError(t, updateFunctions(t, memory, cpconfig.FunctionConfig{
 		Name: "drop", Chains: []cpconfig.FunctionChainConfig{chainOf("drop_chain", 1, "b")},
 	}))
-
-	check := func(packets uint64) {
-		t.Helper()
-		current, err := memory.Instance().Pin()
-		require.NoError(t, err)
-		defer current.Release()
-		requireStageDrops(t, current, packets, uint64(len(frames[0])))
-	}
-	deliver := cpconfig.WithDelivery(func(dp *layout.DpConfig, gen *layout.CpConfigGen) error {
-		switch gen.Verdict.State {
-		case layout.CpConfigGenVerdictPrepare:
-			if err := memory.Deliver(dp, gen); err != nil {
-				return err
-			}
-			require.Len(t, handlePackets(t, memory, frames[:2]), 2)
-			return nil
-		case layout.CpConfigGenVerdictAccepted:
-			require.Len(t, handlePackets(t, memory, frames[:1]), 1)
-			check(5)
-		}
-		return memory.Deliver(dp, gen)
-	})
-	err := cpconfig.UpdateFunctions(memory.Instance(), []cpconfig.FunctionConfig{{
-		Name: "drop", Chains: []cpconfig.FunctionChainConfig{chainOf("drop_chain", 1, "a")},
-	}}, deliver)
+	old, err := instance.Pin()
 	require.NoError(t, err)
-	check(6)
+	defer old.Release()
+
+	// Each worker switches in its own next round.
+	instance.Dp.ExternalWorkerRounds = false
+	t.Cleanup(func() { instance.Dp.ExternalWorkerRounds = true })
+	var publication errgroup.Group
+	done := make(chan struct{})
+	publication.Go(func() error {
+		defer close(done)
+		return cpconfig.UpdateFunctions(instance, []cpconfig.FunctionConfig{{
+			Name: "drop", Chains: []cpconfig.FunctionChainConfig{chainOf("drop_chain", 1, "a", "b")},
+		}}, cpconfig.WithInstallCheck(func() error {
+			// The generation is prepared and not yet published.
+			return receive(0, 2)
+		}))
+	})
+	// A failed assertion can leave the publisher waiting for a worker.
+	defer func() {
+		if t.Failed() {
+			memory.Abandon()
+		}
+	}()
+	proposal := awaitProposal(t, memory, done, &publication)
+	require.NoError(t, memory.Deliver(instance.Dp, proposal))
+	// The publisher proposes the generation again once it is published.
+	require.Same(t, proposal, awaitProposal(t, memory, done, &publication))
+	require.Same(t, proposal, instance.Cp.CpConfigGen.Load())
+
+	_, err = old.CountersByTags(nil, []string{"drop"})
+	require.ErrorIs(t, err, zone.ErrGenerationSuperseded)
+	requireStageDrops(t, memory, len(frames[0]), 5, 1)
+	require.NoError(t, receive(0, 1))
+	require.NoError(t, receive(1, 2))
+	requireStageDrops(t, memory, len(frames[0]), 5, 1)
+
+	require.NoError(t, memory.Reassign())
+	require.NoError(t, receive(0, 2))
+	requireStageDrops(t, memory, len(frames[0]), 8, 1)
+	require.NoError(t, receive(1, 3))
+	requireStageDrops(t, memory, len(frames[0]), 8, 6)
+
+	require.NoError(t, memory.Deliver(instance.Dp, proposal))
+	require.NoError(t, publication.Wait())
+	requireStageDrops(t, memory, len(frames[0]), 8, 6)
 }

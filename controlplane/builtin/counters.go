@@ -2,7 +2,6 @@ package builtin
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	ynfb "github.com/yanet-platform/yanet2/controlplane/ynfb/v1"
 )
@@ -101,18 +101,12 @@ func (m *Counters) ByTags(
 		query[idx] = string(request.Query(idx))
 	}
 
-	generation, err := m.instance.Pin()
+	pin := func() (*zone.Generation, error) { return m.instance.PinContext(ctx) }
+	groups, err := zone.ReadCurrent(pin, func(generation *zone.Generation) ([]zone.CounterGroup, error) {
+		return generation.CountersByTags(tags, query)
+	})
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	defer generation.Release()
-	groups, err := generation.CountersByTags(tags, query)
-	if err != nil {
-		if errors.Is(err, zone.ErrInvalidQuery) ||
-			errors.Is(err, zone.ErrInvalidTag) {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(crud.ReadCode(err), err.Error())
 	}
 
 	builder := newCounterBuilder(len(groups))

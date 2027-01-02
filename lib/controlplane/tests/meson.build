@@ -43,6 +43,7 @@ test(
 counter_workers_test = executable(
   'counter_workers_test',
   ['counter_workers_test.c'],
+  link_args: ['-Wl,--wrap=stage_counters_add'],
   dependencies: [
     lib_dataplane_ut_dep,
     lib_agent_counters_dep,

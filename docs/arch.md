@@ -168,6 +168,11 @@ preserves the parent's history when a configuration update removes a
 source or moves a boundary. Until the worker finishes its last old round,
 a changed parent reports a sampled subtotal for its descendants.
 
+A counter read reports one configuration generation. A counter query is
+one read, while a metrics scrape may make several. If an update replaces
+the generation before a read is done, the read starts over on the new one.
+After four such attempts it fails with `ABORTED` and can be repeated as is.
+
 ABI 82 changes the shared counter registry and stage contexts. Rebuild
 plugins and restart both planes together with fresh shared memory.
 

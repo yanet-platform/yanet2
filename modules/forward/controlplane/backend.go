@@ -3,10 +3,12 @@ package forward
 import (
 	"fmt"
 
+	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/controlplane/crud"
 	"github.com/yanet-platform/yanet2/controlplane/native/agent"
 	"github.com/yanet-platform/yanet2/controlplane/native/cpconfig"
 	"github.com/yanet-platform/yanet2/controlplane/native/layout"
+	"github.com/yanet-platform/yanet2/controlplane/native/zone"
 	"github.com/yanet-platform/yanet2/modules/forward/controlplane/forwardshm"
 )
 
@@ -64,38 +66,42 @@ func (m *backend) Delete(name string) error {
 	return nil
 }
 
-// ModuleCounters reads a configuration's counters at every position the
-// current generation runs it, all from one pin of that generation.
-func (m *backend) ModuleCounters(name string, counterNames []string) ([]CounterView, error) {
-	generation, err := m.agent.Instance.Pin()
-	if err != nil {
-		return nil, err
-	}
-	defer generation.Release()
-
-	var views []CounterView
-	for position := range generation.ModulePositions(moduleType) {
-		if position.ModuleName != name {
-			continue
+// RuleCounters reads the counters at every position the published
+// generation runs the configuration, for the rules it holds there.
+func (m *backend) RuleCounters(name string, tags []metrics.Label) ([]CounterView, error) {
+	return zone.ReadCurrent(m.agent.Instance.Pin, func(generation *zone.Generation) ([]CounterView, error) {
+		module := generation.LookupModule(moduleType, name)
+		if module == nil {
+			return nil, nil
+		}
+		names, read := metrics.Query(tags, metrics.WithEntryCounters(forwardshm.RuleCounterNames(module)))
+		if !read {
+			return nil, nil
 		}
 
-		counters, err := generation.ModuleCounters(position, counterNames)
-		if err != nil {
-			return nil, err
-		}
-		for _, counter := range counters {
-			views = append(views, CounterView{
-				Device:   position.Device,
-				Pipeline: position.Pipeline,
-				Function: position.Function,
-				Chain:    position.Chain,
-				Name:     counter.Name,
-				Values:   counter.Values,
-			})
-		}
-	}
+		var views []CounterView
+		for position := range generation.ModulePositions(moduleType) {
+			if position.ModuleName != name {
+				continue
+			}
 
-	return views, nil
+			counters, err := generation.ModuleCounters(position, names)
+			if err != nil {
+				return nil, err
+			}
+			for _, counter := range counters {
+				views = append(views, CounterView{
+					Device:   position.Device,
+					Pipeline: position.Pipeline,
+					Function: position.Function,
+					Chain:    position.Chain,
+					Name:     counter.Name,
+					Values:   counter.Values,
+				})
+			}
+		}
+		return views, nil
+	})
 }
 
 // moduleHandle owns a forward configuration the backend built until its

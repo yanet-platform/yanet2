@@ -279,20 +279,25 @@ race_reader_thread(void *arg) {
 	uint64_t swaps_before = atomic_load_explicit(
 		&state->writer_iterations, memory_order_acquire
 	);
-	for (uint64_t i = 0;
-	     (i < RACE_TEST_READ_CYCLES ||
-	      atomic_load_explicit(
-		      &state->writer_iterations, memory_order_acquire
-	      ) == swaps_before) &&
-	     !atomic_load_explicit(
-		     &state->writer_failed, memory_order_acquire
-	     ) &&
-	     now_ns() < deadline;
-	     ++i) {
+	while ((state->reader_iterations < RACE_TEST_READ_CYCLES ||
+		atomic_load_explicit(
+			&state->writer_iterations, memory_order_acquire
+		) == swaps_before) &&
+	       !atomic_load_explicit(
+		       &state->writer_failed, memory_order_acquire
+	       ) &&
+	       now_ns() < deadline) {
+		yanet_error *err = NULL;
 		struct counter_worker_set_list *sets =
 			yanet_get_counters_by_tags_per_worker(
-				state->dp_config, tags, 2, NULL, NULL
+				state->dp_config, tags, 2, NULL, &err
 			);
+		// The writer may overtake every attempt of a read.
+		bool aborted = yanet_error_kind(err) == YANET_ERROR_ABORTED;
+		yanet_error_free(err);
+		if (aborted) {
+			continue;
+		}
 		struct counter_worker_set *set0 =
 			sets != NULL ? yanet_get_counter_worker_set(sets, 0)
 				     : NULL;
@@ -307,7 +312,7 @@ race_reader_thread(void *arg) {
 			break;
 		}
 		yanet_counter_worker_set_list_free(sets);
-		state->reader_iterations = i + 1;
+		state->reader_iterations += 1;
 	}
 	state->swaps_while_reading =
 		atomic_load_explicit(

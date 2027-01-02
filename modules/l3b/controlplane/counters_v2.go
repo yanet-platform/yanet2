@@ -21,7 +21,7 @@ import (
 type counterSource struct {
 	registry                 *layout.CounterRegistry
 	storages                 []*layout.CounterStorage
-	generation               *layout.CpConfigGen
+	generation               *zone.Generation
 	base                     uintptr
 	incarnation, publication []byte
 }
@@ -36,7 +36,7 @@ func nativeCounters(generation *zone.Generation, registry *layout.CounterRegistr
 	if config.Workers.IsNil() {
 		return missing
 	}
-	source := counterSource{registry: registry, incarnation: incarnation, publication: publication, base: uintptr(unsafe.Pointer(config)), generation: root}
+	source := counterSource{registry: registry, incarnation: incarnation, publication: publication, base: uintptr(unsafe.Pointer(config)), generation: generation}
 	if !source.LoadWorkers(object, positions) {
 		return missing
 	}
@@ -44,7 +44,7 @@ func nativeCounters(generation *zone.Generation, registry *layout.CounterRegistr
 }
 
 func (m *counterSource) LoadWorkers(object string, positions []zone.ModulePosition) bool {
-	root, registry := m.generation, m.registry
+	root, registry := m.generation.Gen, m.registry
 	config := root.DpConfig.Get()
 	workers := unsafe.Slice(config.Workers.Get(), config.WorkerCount)
 	roots := unsafe.Slice(root.ConfigGenEctxs.Get(), root.ConfigGenEctxCount)
@@ -137,7 +137,7 @@ func (m counterSource) Group(semantic string, metrics ...string) *pb.CounterGrou
 			writeWord(uint64(offset))
 		}
 	}
-	if m.generation.CpConfig.Get().CpConfigGen.Load() != m.generation {
+	if m.generation.CheckPublished() != nil {
 		return group
 	}
 	for idx, metric := range metrics {

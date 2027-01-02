@@ -170,9 +170,12 @@ validate_tag(struct counter_tag *tag, bool predicate, yanet_error **err) {
 	return 0;
 }
 
+// Copy the tags in the order registries keep and match them in, or refuse
+// them.
 static int
 normalize_tags(
-	struct counter_tag *tags,
+	struct counter_tag tags[MAX_TAG_COUNT],
+	const struct counter_tag *const_tags,
 	size_t tag_count,
 	bool predicate,
 	yanet_error **err
@@ -183,6 +186,7 @@ normalize_tags(
 	}
 
 	for (size_t i = 0; i < tag_count; ++i) {
+		tags[i] = const_tags[i];
 		if (validate_tag(tags + i, predicate, err) != 0) {
 			yanet_error_add(err, "tag at index %zu", i);
 			return -1;
@@ -207,16 +211,8 @@ cp_config_counter_storage_registry_insert(
 	struct counter_storage *storage,
 	yanet_error **err
 ) {
-	if (tag_count > MAX_TAG_COUNT) {
-		yanet_error_add(err, "tag count exceeds max %d", MAX_TAG_COUNT);
-		return -1;
-	}
 	struct counter_tag tags[MAX_TAG_COUNT];
-	for (size_t i = 0; i < tag_count; ++i) {
-		tags[i] = const_tags[i];
-	}
-
-	if (normalize_tags(tags, tag_count, false, err) != 0) {
+	if (normalize_tags(tags, const_tags, tag_count, false, err) != 0) {
 		return -1;
 	}
 
@@ -320,6 +316,14 @@ check_match(
 	return 1;
 }
 
+int
+counter_tag_predicates_check(
+	const struct counter_tag *tags, size_t tag_count, yanet_error **err
+) {
+	struct counter_tag normalized[MAX_TAG_COUNT];
+	return normalize_tags(normalized, tags, tag_count, true, err);
+}
+
 struct cp_counter_storage **
 cp_config_counter_storage_registry_find(
 	struct cp_config_counter_storage_registry *registry,
@@ -327,16 +331,8 @@ cp_config_counter_storage_registry_find(
 	size_t tag_count,
 	yanet_error **err
 ) {
-	if (tag_count > MAX_TAG_COUNT) {
-		yanet_error_add(err, "tag count exceeds max %d", MAX_TAG_COUNT);
-		return NULL;
-	}
 	struct counter_tag tags[MAX_TAG_COUNT];
-	for (size_t i = 0; i < tag_count; ++i) {
-		tags[i] = const_tags[i];
-	}
-
-	if (normalize_tags(tags, tag_count, true, err) != 0) {
+	if (normalize_tags(tags, const_tags, tag_count, true, err) != 0) {
 		return NULL;
 	}
 
@@ -376,15 +372,8 @@ cp_config_counter_storage_registry_lookup_exact(
 	const struct counter_tag *const_tags,
 	size_t tag_count
 ) {
-	if (tag_count > MAX_TAG_COUNT) {
-		return NULL;
-	}
 	struct counter_tag tags[MAX_TAG_COUNT];
-	for (size_t i = 0; i < tag_count; ++i) {
-		tags[i] = const_tags[i];
-	}
-
-	if (normalize_tags(tags, tag_count, true, NULL) != 0) {
+	if (normalize_tags(tags, const_tags, tag_count, true, NULL) != 0) {
 		return NULL;
 	}
 

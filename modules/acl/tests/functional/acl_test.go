@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -310,6 +311,130 @@ func TestACL_NoMatch_Drop(t *testing.T) {
 	require.Len(t, result.Drop, 1, "no-match packet must be dropped")
 
 	requireModuleCounterPackets(t, h, aclCounterPath("port0", "test"), "acl_no_match", 1)
+}
+
+// denyAll is a rule that drops every packet and counts it as "denied".
+var denyAll = aclshm.ACLRule{
+	Kind:    aclshm.RuleKindL2,
+	Counter: "denied",
+	Actions: []aclshm.ACLAction{{Kind: aclshm.ActionCount}, {Kind: aclshm.ActionDeny}},
+}
+
+// overtakenBackend runs an update after each counter read, which puts the
+// update halfway through what the service reads.
+//
+// An update that fails fails the read too. The service reads on a goroutine
+// of its own, where the test cannot be failed directly.
+type overtakenBackend struct {
+	acl.Backend
+
+	update func() error
+}
+
+func (m *overtakenBackend) ModuleCounters(generation *zone.Generation, position zone.ModulePosition, names []string) ([]zone.Counter, error) {
+	counters, err := generation.ModuleCounters(position, names)
+	return counters, errors.Join(err, m.update())
+}
+
+func (m *overtakenBackend) CountersByTags(generation *zone.Generation, tags []zone.CounterTag) ([]zone.CounterGroup, error) {
+	groups, err := generation.Counters(tags)
+	return groups, errors.Join(err, m.update())
+}
+
+// Test_ACLService_OvertakenReads_FollowReplacement verifies that a read a
+// replacement of the config overtakes reports the compile metadata and the
+// continued counters of the replacement alone, and that one overtaken on
+// every attempt asks to be repeated.
+func Test_ACLService_OvertakenReads_FollowReplacement(t *testing.T) {
+	cases := []struct {
+		name string
+		read func(svc *acl.ACLService) (map[string]float64, error)
+		want map[string]float64
+	}{
+		{
+			name: "metrics",
+			read: func(svc *acl.ACLService) (map[string]float64, error) {
+				values := map[string]float64{}
+				samples, err := svc.Metrics(t.Context())
+				for _, sample := range samples {
+					values[sample.Name] += sample.Gauge + float64(sample.Counter)
+				}
+				return values, err
+			},
+			want: map[string]float64{"acl_filter_rule_count_l2": 2, "acl_action_deny_packets": 1},
+		},
+		{
+			name: "rule counters",
+			read: func(svc *acl.ACLService) (map[string]float64, error) {
+				values := map[string]float64{}
+				counters, err := svc.RuleCounters(t.Context(), acl.RulePosition{})
+				if err != nil {
+					return nil, err
+				}
+				for counter := range counters {
+					values[counter.Name] += float64(counter.Packets)
+				}
+				return values, nil
+			},
+			want: map[string]float64{"denied": 1},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, agent, published := setupACLHarness(t, []string{"port0"})
+			backend := &overtakenBackend{Backend: published}
+			svc := acl.NewACLService(backend)
+			packet := multibatchPacket(t, kindICMP4Allow, 0)
+			var rules []aclshm.ACLRule
+			// Each replacement holds one more rule and drops one more packet.
+			replace := func() error {
+				rules = append(rules, denyAll)
+				if _, err := svc.UpdateConfig(t.Context(), acltest.Update("test", rules)); err != nil {
+					return err
+				}
+				_, err := h.HandlePackets(packet)
+				return err
+			}
+			// No pipeline runs the first one yet, so its packet is not counted.
+			require.NoError(t, replace())
+			wireACLPipeline(t, h, agent, "port0", "test")
+
+			backend.update = sync.OnceValue(replace)
+			values, err := tc.read(svc)
+			require.NoError(t, err)
+			require.Subset(t, values, tc.want)
+
+			backend.update = replace
+			_, err = tc.read(svc)
+			require.Equal(t, codes.Aborted, status.Code(err))
+		})
+	}
+}
+
+// Test_ACLService_Metrics_DescribeRunningConfigs verifies that a scrape
+// reports how a config compiled for as long as a chain runs it.
+func Test_ACLService_Metrics_DescribeRunningConfigs(t *testing.T) {
+	h, agent, backend := setupACLHarness(t, []string{"port0"})
+	svc := acl.NewACLService(backend)
+	_, err := svc.UpdateConfig(t.Context(), acltest.Update("test", []aclshm.ACLRule{denyAll}))
+	require.NoError(t, err)
+	scrape := func() map[string]float64 {
+		samples, err := svc.Metrics(t.Context())
+		require.NoError(t, err)
+		gauges := map[string]float64{}
+		for _, sample := range samples {
+			gauges[sample.Name] = sample.Gauge
+		}
+		return gauges
+	}
+
+	wireACLPipeline(t, h, agent, "port0", "test")
+	gauges := scrape()
+	require.Equal(t, 1.0, gauges["acl_filter_rule_count_l2"])
+	require.Positive(t, gauges["acl_compilation_time_ns"])
+
+	h.UpdatePlainDevices(t, agent, cpconfig.DeviceConfig{Name: "port0"})
+	require.Empty(t, scrape())
 }
 
 // Test_ACLService_UpdateConfig_ConcurrentCompiles verifies that two configs

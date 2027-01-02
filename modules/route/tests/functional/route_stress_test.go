@@ -12,6 +12,8 @@ import (
 	"github.com/gopacket/gopacket/layers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/xgrpc/fbtest"
 	"github.com/yanet-platform/yanet2/common/go/xpacket"
@@ -255,7 +257,8 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 
 	// One reader scrapes Metrics concurrently, exercising that path for
 	// panics and data races rather than asserting specific values, which
-	// the concurrent churn makes unstable.
+	// the concurrent churn makes unstable. The churn may also overtake
+	// every attempt of a scrape, which then asks to be repeated.
 	metricsReader := func() {
 		defer readers.Done()
 		for {
@@ -264,8 +267,9 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 				return
 			default:
 			}
-			_, err := service.Metrics()
-			assert.NoError(t, err)
+			if _, err := service.Metrics(); status.Code(err) != codes.Aborted {
+				assert.NoError(t, err)
+			}
 		}
 	}
 
@@ -310,6 +314,8 @@ func TestRouteStress_ConcurrentUpdatesReadsAndPacketsLeaveNoLeak(t *testing.T) {
 	writers.Wait()
 	close(stop)
 	readers.Wait()
+	_, err = service.Metrics()
+	require.NoError(t, err, "a scrape succeeds once the churn ends")
 	require.Positive(t, wholeReads.Load(), "no ShowFIB read came back whole, the torn-read check ran on nothing")
 	require.Positive(t, forwarded.Load(), "no packet was forwarded during the run")
 

@@ -2,13 +2,15 @@ package route
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"slices"
+
+	"google.golang.org/grpc/status"
 
 	"github.com/yanet-platform/yanet2/common/go/metrics"
 	"github.com/yanet-platform/yanet2/common/go/xgrpc"
 	metricsfb "github.com/yanet-platform/yanet2/common/metricsfb/v1"
+	"github.com/yanet-platform/yanet2/controlplane/crud"
 )
 
 // metricsSource provides the module's metrics, filtered by tags.
@@ -92,22 +94,18 @@ var counterNames = slices.Sorted(maps.Keys(counterMappings))
 // counters excluded by tags are never read from shared memory, and an
 // exact tag naming anything outside a config's own reachable names leaves
 // that config with nothing to read — a module-level or foreign-config
-// counter can never surface under this family.
+// counter can never surface under this family. Tags no counter name can
+// satisfy read no config at all.
 func (m *RouteService) collectNexthopMetrics(tags []metrics.Label) ([]metrics.Sample, error) {
+	if _, read := metrics.Query(tags, metrics.WithUnknownEntryCounters()); !read {
+		return []metrics.Sample{}, nil
+	}
+
 	result := make([]metrics.Sample, 0)
 	for _, configName := range m.configs.Names() {
-		entry, ok := m.configs.Get(configName)
-		if !ok {
-			continue
-		}
-		names, ok := metrics.Query(tags, metrics.WithEntryCounters(entry.NexthopCounterNames))
-		if !ok {
-			continue
-		}
-
-		counters, err := m.backend.NexthopCounters(configName, names)
+		counters, err := m.backend.NexthopCounters(configName, tags)
 		if err != nil {
-			return nil, fmt.Errorf("read nexthop counters of config %q: %w", configName, err)
+			return nil, status.Errorf(crud.ReadCode(err), "read nexthop counters of config %q: %v", configName, err)
 		}
 		for _, counter := range counters {
 			var packets, bytes uint64
@@ -158,7 +156,7 @@ func (m *RouteService) collectDataplaneMetrics(tags []metrics.Label) ([]metrics.
 	for _, configName := range m.configs.Names() {
 		counters, err := m.backend.ModuleCounters(configName, names)
 		if err != nil {
-			return nil, fmt.Errorf("read counters of config %q: %w", configName, err)
+			return nil, status.Errorf(crud.ReadCode(err), "read counters of config %q: %v", configName, err)
 		}
 		for _, counter := range counters {
 			mapping, ok := counterMappings[counter.Name]

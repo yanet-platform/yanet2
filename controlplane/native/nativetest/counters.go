@@ -27,10 +27,9 @@ func NewCounterReader(instance *zone.Instance) CounterReader {
 // Counters reads a native counter snapshot and releases its generation before returning.
 func (m CounterReader) Counters(tb testing.TB, tags []zone.CounterTag, query []string) []zone.Counter {
 	tb.Helper()
-	generation, err := m.instance.Pin()
-	require.NoError(tb, err)
-	defer generation.Release()
-	groups, err := generation.CountersByTags(tags, query)
+	groups, err := zone.ReadCurrent(m.instance.Pin, func(generation *zone.Generation) ([]zone.CounterGroup, error) {
+		return generation.CountersByTags(tags, query)
+	})
 	require.NoError(tb, err)
 	counters := make([]zone.Counter, 0)
 	for _, group := range groups {
@@ -42,10 +41,9 @@ func (m CounterReader) Counters(tb testing.TB, tags []zone.CounterTag, query []s
 // ModuleCounters reads a module position's native counters, selecting names exactly.
 func (m CounterReader) ModuleCounters(tb testing.TB, path zone.ModulePosition, names []string) []zone.Counter {
 	tb.Helper()
-	generation, err := m.instance.Pin()
-	require.NoError(tb, err)
-	defer generation.Release()
-	counters, err := generation.ModuleCounters(path, names)
+	counters, err := zone.ReadCurrent(m.instance.Pin, func(generation *zone.Generation) ([]zone.Counter, error) {
+		return generation.ModuleCounters(path, names)
+	})
 	require.NoError(tb, err)
 	return counters
 }
