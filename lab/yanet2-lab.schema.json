@@ -16,6 +16,7 @@
       "additionalProperties": false,
       "properties": {
         "dataplane": { "$ref": "#/$defs/path" },
+        "controlplane_filter": { "$ref": "#/$defs/path", "description": "Guest Bash script that renders boot.controlplane from stdin to stdout before startup." },
         "controlplane": { "$ref": "#/$defs/path" }
       }
     },
